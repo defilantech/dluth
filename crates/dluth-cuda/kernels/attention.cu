@@ -8,11 +8,7 @@
 // the longest sequence; a layer with a window has cap equal to the window, so a row is
 // overwritten exactly when its token leaves the window.
 
-// How many tokens, the newest included, the token at position `pos` may look at: all of
-// them, or the last `window` when the layer has a window (window 0 means none).
-__device__ __forceinline__ unsigned long long tokens_seen(unsigned long long pos, unsigned long long window) {
-    return (window != 0 && pos + 1 > window) ? window : pos + 1;
-}
+#include "common.cuh"
 
 // Each head's vector: multiplied element by element by `scale` (if not null), shortened
 // to length `clip` if it is longer, then multiplied by a factor that grows late in a long
