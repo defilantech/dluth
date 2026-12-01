@@ -72,6 +72,7 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
     let mut worst = 0.0f32;
     for sweep in [40, 3, 17] {
         let (before, waits) = (stats.borrow().attn_tiles, stats.borrow().waits);
+        let (scores, values) = (stats.borrow().attn_score_tiles, stats.borrow().attn_value_tiles);
         let got = wide.forward_tokens(&text[pos..pos + sweep], pos).unwrap();
         // The projections of a sweep of more than sixteen positions are one product for the
         // whole sweep, on the tensor cores; a sweep of sixteen or fewer keeps the kernels that
@@ -79,6 +80,10 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
         // applications.
         let tiled = if sweep > 16 { sweep } else { 0 };
         assert_eq!(stats.borrow().attn_tiles - before, tiled * passes, "a sweep of {sweep} from position {pos}");
+        // The scores and the weighted sums of a part go to the tensor cores' kernels in every
+        // part of a sweep of more than one part; a sweep of one part keeps the ordinary ones.
+        assert_eq!(stats.borrow().attn_score_tiles - scores, tiled * passes, "the scores of a sweep of {sweep}");
+        assert_eq!(stats.borrow().attn_value_tiles - values, tiled * passes, "the values of a sweep of {sweep}");
         // And nothing extra was read back to the host for it: each part waits once for its
         // embeddings, once in each layer application for the router's scores, and once for
         // the scores, part after part.

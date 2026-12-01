@@ -388,7 +388,9 @@ fn spare_slots_let_a_convolution_take_tokens_back() {
 /// Runs `tokens` tokens through attention with a history of `cap` rows (`history` is the
 /// rows and the window) on the device, in
 /// batches of the sizes in `batches` (taken in turn), and compares every output with
-/// `sinkattn::attend` over the tokens a window of `window` shows that token.
+/// `sinkattn::attend` over the tokens a window of `window` shows that token. With `tiles` the
+/// scores and the weighted sums are the tensor cores' kernels, otherwise the ordinary ones.
+#[allow(clippy::too_many_arguments)]
 fn attend_case(
     dev: &CudaDevice,
     at: &Attention,
@@ -397,6 +399,7 @@ fn attend_case(
     history: (usize, Option<usize>),
     tokens: usize,
     batches: &[usize],
+    tiles: bool,
 ) {
     let (rel_dim, reach) = relative;
     let (cap, window) = history;
@@ -433,24 +436,20 @@ fn attend_case(
         at.store_rows(Floats::first(&d_new_values, batch * width), history.values, width, cap, pos, batch).unwrap();
         let scratch = heads * Attention::attend_scratch(pos, window, batch);
 
-        at.attend(
-            shape,
-            Floats::first(&d_q, batch * heads * dim),
-            history,
-            Relative {
-                rel: Floats::first(&d_rel, batch * heads * rel_dim),
-                table: Floats::first(&d_table, rel_dim * reach),
-                rel_dim,
-                reach,
-            },
-            Floats::first(&d_sinks, batch * heads),
-            Floats::first(&d_weights, scratch),
-            Floats::first(&d_out, batch * heads * dim),
-            pos,
-            window,
-            batch,
-        )
-        .unwrap();
+        let out = Floats::first(&d_out, batch * heads * dim);
+        let relative = Relative {
+            rel: Floats::first(&d_rel, batch * heads * rel_dim),
+            table: Floats::first(&d_table, rel_dim * reach),
+            rel_dim,
+            reach,
+        };
+        let (sinks_at, weights) = (Floats::first(&d_sinks, batch * heads), Floats::first(&d_weights, scratch));
+        let q_at = Floats::first(&d_q, batch * heads * dim);
+        if tiles {
+            at.attend_tiles(shape, q_at, history, relative, sinks_at, weights, out, pos, window, batch).unwrap();
+        } else {
+            at.attend(shape, q_at, history, relative, sinks_at, weights, out, pos, window, batch).unwrap();
+        }
         let got = download(dev, &d_out, batch * heads * dim);
 
         for b in 0..batch {
@@ -489,6 +488,9 @@ fn attend_case(
             // Weights sum to at most 1 and values are below 2 in size. The softmax's sum is
             // added in a different order on the device, which moves every weight by a few
             // roundings of 1; the scores feeding it are sums of `dim` products of size about 1.
+            // The tensor cores' path takes both operands as three BF16 pieces and every
+            // product of a pair of them, so it differs from the reference only in the order
+            // of the additions: the same bound holds.
             let bound = 64.0 * (dim as f32) * f32::EPSILON;
             for i in 0..want.len() {
                 let g = got[b * heads * dim + i];
@@ -510,32 +512,91 @@ fn attention_matches_the_cpu_with_and_without_a_window() {
     let at = Attention::new(&dev, &module).unwrap();
     let shape = Heads { heads: 6, kv_heads: 2, dim: 8 };
     let mixed = [1usize, 3, 1, MAX_BATCH, 2, 5];
-    // A layer that sees everything: the history is as long as the sequence. Reach shorter
-    // than the sequence, so far tokens get no relative-position term; and longer. One token
-    // at a time, and in batches.
-    for batches in [&[1usize][..], &mixed[..]] {
-        attend_case(&dev, &at, shape, (4, 5), (32, None), 20, batches);
-        attend_case(&dev, &at, shape, (4, 40), (20, None), 20, batches);
+    // Every case twice: the kernels that take the inputs as they are, and the tensor cores'
+    // for the scores and the weighted sums, at the same bar.
+    for tiles in [false, true] {
+        // A layer that sees everything: the history is as long as the sequence. Reach shorter
+        // than the sequence, so far tokens get no relative-position term; and longer. One token
+        // at a time, and in batches.
+        for batches in [&[1usize][..], &mixed[..]] {
+            attend_case(&dev, &at, shape, (4, 5), (32, None), 20, batches, tiles);
+            attend_case(&dev, &at, shape, (4, 40), (20, None), 20, batches, tiles);
+        }
+        // A layer with a window of 7 and exactly 7 rows: one token at a time, the history wraps
+        // around three times over.
+        attend_case(&dev, &at, shape, (4, 7), (7, Some(7)), 23, &[1], tiles);
+        // The same window in batches of up to 4 needs 3 more rows; the batches wrap around the
+        // end of the history, and the first token of each still sees rows the batch did not take.
+        attend_case(&dev, &at, shape, (4, 7), (10, Some(7)), 41, &[4, 1, 3, 4, 2], tiles);
+        attend_case(&dev, &at, shape, (4, 7), (7 + MAX_BATCH - 1, Some(7)), 80, &[MAX_BATCH, 5, MAX_BATCH], tiles);
+        // One head, one position of history: every token sees only itself.
+        attend_case(&dev, &at, Heads { heads: 1, kv_heads: 1, dim: 4 }, (2, 3), (1, Some(1)), 4, &[1], tiles);
+        // The real shape of a head, at a few hundred tokens.
+        attend_case(
+            &dev,
+            &at,
+            Heads { heads: 24, kv_heads: 8, dim: 128 },
+            (16, 1024),
+            (300, None),
+            300,
+            &[MAX_BATCH, 1, 7, 8],
+            tiles,
+        );
     }
-    // A layer with a window of 7 and exactly 7 rows: one token at a time, the history wraps
-    // around three times over.
-    attend_case(&dev, &at, shape, (4, 7), (7, Some(7)), 23, &[1]);
-    // The same window in batches of up to 4 needs 3 more rows; the batches wrap around the
-    // end of the history, and the first token of each still sees rows the batch did not take.
-    attend_case(&dev, &at, shape, (4, 7), (10, Some(7)), 41, &[4, 1, 3, 4, 2]);
-    attend_case(&dev, &at, shape, (4, 7), (7 + MAX_BATCH - 1, Some(7)), 80, &[MAX_BATCH, 5, MAX_BATCH]);
-    // One head, one position of history: every token sees only itself.
-    attend_case(&dev, &at, Heads { heads: 1, kv_heads: 1, dim: 4 }, (2, 3), (1, Some(1)), 4, &[1]);
-    // The real shape of a head, at a few hundred tokens.
-    attend_case(
-        &dev,
-        &at,
-        Heads { heads: 24, kv_heads: 8, dim: 128 },
-        (16, 1024),
-        (300, None),
-        300,
-        &[MAX_BATCH, 1, 7, 8],
-    );
+}
+
+/// A call that `attend` makes, with one thing wrong at a time: both paths must refuse the
+/// same inputs, and the tensor cores' path must refuse nothing the ordinary one takes.
+#[test]
+fn the_tiled_attention_refuses_what_the_ordinary_one_refuses() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let heads = Heads { heads: 6, kv_heads: 2, dim: 8 };
+    let (cap, width) = (32, 2 * 8);
+    let (d_keys, d_values) = (upload(&dev, &vec![0.0f32; cap * width]), upload(&dev, &vec![0.0f32; cap * width]));
+    let (d_q, d_rel) = (upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 8]), upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 4]));
+    let (d_table, d_sinks) = (upload(&dev, &[0.0f32; 4 * 5]), upload(&dev, &[0.0f32; MAX_BATCH * 6]));
+    let d_weights = upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * (cap + 1)]);
+    let d_out = upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 8]);
+    let call = |h: Heads, pos: usize, window: Option<usize>, batch: usize, rel_dim: usize, tiles: bool| {
+        let shape = h;
+        let history =
+            History { keys: Floats::first(&d_keys, cap * width), values: Floats::first(&d_values, cap * width), cap };
+        let relative = Relative {
+            rel: Floats::first(&d_rel, batch * h.heads * rel_dim),
+            table: Floats::first(&d_table, rel_dim * 5),
+            rel_dim,
+            reach: 5,
+        };
+        let scratch = h.heads * Attention::attend_scratch(pos, window, batch);
+        let (sinks, weights) = (Floats::first(&d_sinks, batch * h.heads), Floats::first(&d_weights, scratch));
+        let out = Floats::first(&d_out, batch * h.heads * h.dim);
+        let q = Floats::first(&d_q, batch * h.heads * h.dim);
+        if tiles {
+            at.attend_tiles(shape, q, history, relative, sinks, weights, out, pos, window, batch)
+        } else {
+            at.attend(shape, q, history, relative, sinks, weights, out, pos, window, batch)
+        }
+    };
+    // (shape, position, window, batch, relative columns, what is wrong)
+    type Call = (Heads, usize, Option<usize>, usize, usize, &'static str);
+    let bad: [Call; 6] = [
+        (heads, 0, None, 0, 4, "a batch of 0"),
+        (heads, 0, None, MAX_BATCH + 1, 4, "a batch of 17"),
+        (heads, 0, Some(0), 1, 4, "a window of 0"),
+        (Heads { heads: 3, kv_heads: 2, dim: 8 }, 0, None, 1, 4, "3 heads over 2"),
+        (Heads { heads: 6, kv_heads: 2, dim: 8 }, cap, None, 1, 4, "a position past the history"),
+        (heads, 0, None, 1, 0, "a relative table of no columns"),
+    ];
+    for (h, pos, window, batch, rel_dim, what) in bad {
+        for tiles in [false, true] {
+            assert!(call(h, pos, window, batch, rel_dim, tiles).is_err(), "{what} taken with tiles {tiles}");
+        }
+    }
+    // And nothing a batch of one with the first position of a long history takes.
+    assert!(call(heads, 0, Some(4), 1, 4, false).is_ok());
+    assert!(call(heads, 0, Some(4), 1, 4, true).is_ok());
 }
 
 #[test]
