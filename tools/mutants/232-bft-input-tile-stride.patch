@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: a piece's tile of inputs is read at half the stride it is stored at.
+diff --git i/crates/dluth-cuda/kernels/bf16_tiles.cu w/crates/dluth-cuda/kernels/bf16_tiles.cu
+index 90dba8d..9f4a1dc 100644
+--- i/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ w/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -128,7 +128,7 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
+         const __nv_bfloat16* xb = xin + (size_t)c * (BFT_PIECES * BFT_VECTORS);
+         for (int t = 0; t < BFT_PIECES * (BFT_VECTORS / 16); ++t) {
+             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b;
+-            wmma::load_matrix_sync(b, xb + t * 16, BFT_PIECES * BFT_VECTORS);
++            wmma::load_matrix_sync(b, xb + t * 32, BFT_PIECES * BFT_VECTORS);
+             for (int s = 0; s < BFT_STRIPS; ++s) {
+                 int to = t % (BFT_VECTORS / 16);
+                 wmma::mma_sync(acc[s][to], a[s], b, acc[s][to]);

@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
+# needs: gpu
+# Bug: a sweep's parts are joined into a run in reverse order.
+diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
+index 520fd73..b4ca4d0 100644
+--- i/crates/dluth-cuda/src/ops.rs
++++ w/crates/dluth-cuda/src/ops.rs
+@@ -762,7 +762,7 @@ impl CudaOps<'_> {
+         }
+         let all = self.vecs(total, width)?;
+         let mut at = 0;
+-        for part in parts {
++        for part in parts.iter().rev() {
+             self.small.copy(part.all(), all.part(at * width, part.len())).map_err(failed)?;
+             at += part.count();
+         }

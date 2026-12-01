@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
+# needs: gpu
+# Bug: every part's attended values are gated by the first part's gate.
+diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
+index 520fd73..9eb633a 100644
+--- i/crates/dluth-cuda/src/ops.rs
++++ w/crates/dluth-cuda/src/ops.rs
+@@ -968,7 +968,7 @@ impl CudaOps<'_> {
+                 )
+                 .map_err(failed)?;
+             // The output is gated element by element by a function of the query input.
+-            self.attention.sigmoid_mul(out, from_q[1].part(at * q_width, c * q_width)).map_err(failed)?;
++            self.attention.sigmoid_mul(out, from_q[1].part(0, c * q_width)).map_err(failed)?;
+             at += c;
+         }
+ 

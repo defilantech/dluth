@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
+# needs: gpu
+# Bug: every part of a sweep is attended as if it began at the sweep's first position.
+diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
+index 520fd73..cce35b1 100644
+--- i/crates/dluth-cuda/src/ops.rs
++++ w/crates/dluth-cuda/src/ops.rs
+@@ -940,7 +940,7 @@ impl CudaOps<'_> {
+         let attended = self.vecs(total, q_width)?;
+         let mut at = 0;
+         for part in q_parts {
+-            let (c, p) = (part.count(), pos + at);
++            let (c, p) = (part.count(), pos);
+             for (rows, history) in
+                 [(keys.part(at * width, c * width), keys_all), (values.part(at * width, c * width), values_all)]
+             {

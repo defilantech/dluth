@@ -1,0 +1,29 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: an input goes in as two BF16 values where three are needed to hold it.
+diff --git i/crates/dluth-cuda/kernels/bf16_tiles.cu w/crates/dluth-cuda/kernels/bf16_tiles.cu
+index 90dba8d..c482c6e 100644
+--- i/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ w/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -42,7 +42,7 @@
+ // Vectors to a group, strips of 16 rows to a warp, pieces to an input, warps to a block.
+ #define BFT_VECTORS 32
+ #define BFT_STRIPS 4
+-#define BFT_PIECES 3
++#define BFT_PIECES 2
+ #define BFT_WARPS 8
+ 
+ // The BF16 nearest to a float, ties to even, as the host's f32_to_bf16 has it, but for one
+diff --git i/crates/dluth-cuda/src/bf16_tiles.rs w/crates/dluth-cuda/src/bf16_tiles.rs
+index 8ce94a4..a5e8836 100644
+--- i/crates/dluth-cuda/src/bf16_tiles.rs
++++ w/crates/dluth-cuda/src/bf16_tiles.rs
+@@ -20,7 +20,7 @@ fn unknown(e: CoreError) -> CudaError {
+ /// Vectors to a group; a group's inputs lie side by side in the packed buffer.
+ const GROUP: usize = 32;
+ /// BF16 values an input is packed as.
+-const PIECES: usize = 3;
++const PIECES: usize = 2;
+ /// Strips of 16 rows a warp takes, and warps to a block.
+ const STRIPS: usize = 4;
+ const WARPS: usize = 8;
