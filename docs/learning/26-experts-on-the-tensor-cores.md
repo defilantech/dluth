@@ -113,10 +113,11 @@ seconds for the 4,096 tokens without the tensor cores and about 25.5 with, and o
 7.1.
 The whole did not, because the experts are no longer most of it. Timing each kind of operation by itself
 in sweeps of 1,024 at that context: attention 16.5 seconds per 4,096 tokens, the experts 7.1, everything
-else about 2. Attention still runs part after part
+else about 2. Attention then still ran part after part
 on ordinary threads, and its cost grows with the text already read. It is the same kind of arithmetic,
 many queries times many keys, and the same tools apply. That is the next piece of
-[#68](https://github.com/defilantech/dluth/issues/68).
+[#68](https://github.com/defilantech/dluth/issues/68), and
+[note 27](27-attention-projections-on-the-tensor-cores.md) takes the first step of it.
 
 ## How it is checked
 
@@ -138,9 +139,10 @@ many queries times many keys, and the same tools apply. That is the next piece o
   by 0.000003; in sweeps of 128, 33 choices differed and it moved by 0.0030. Reading in batches without
   the tensor cores is as liable to this. The test asks for the same most likely token within 0.02 and the
   five most likely within 0.1; how exact the products are is the kernel tests' to say.
-- On the tiny test model no expert goes there (its matrices are not whole passes), so wide sweeps equal
-  batches to the last bit, and the draft head beside wide sweeps must propose exactly what it proposes
-  beside batches.
+- On the tiny test model no expert goes there (its matrices are not whole passes). After
+  [note 27](27-attention-projections-on-the-tensor-cores.md) a sweep's attention projections do, so wide
+  sweeps no longer equal batches to the last bit: they agree within the model's own bar, and the draft
+  head beside wide sweeps still proposes exactly what it proposes beside batches.
 - Twenty-four planted bugs each fail a test: in the kernels (the leftover dropped, the limits gone, a
   scale or a code taken from the wrong place, the factor missing, outputs or leftovers sent to the wrong
   tile, columns left out), in the wrapper, in the model's use of it, in the draft head's part-by-part

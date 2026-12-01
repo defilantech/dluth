@@ -1100,9 +1100,11 @@ impl<'w, O: Ops> Inkling<'w, O> {
     }
 
     /// How many tokens of a prompt `generate_greedy` feeds at once (1 unless set). With
-    /// operations that take batches the result is the same for any value, and what changes
-    /// is how often the weights are read. An implementation of the operations may refuse
-    /// batches; generation then fails with that refusal for any value above 1.
+    /// operations that take batches the same positions are computed for any value, and only
+    /// the last bits depend on the order of the additions and on which steps a device does
+    /// for a whole sweep; what changes is how often the weights are read. An implementation
+    /// of the operations may refuse batches; generation then fails with that refusal for any
+    /// value above 1.
     pub fn set_prompt_batch(&mut self, tokens: usize) -> Result<(), ModelError> {
         if tokens == 0 {
             return Err(ModelError::Capacity("a prompt batch of no tokens".into()));
