@@ -35,6 +35,12 @@ fn real(p: &mut f32) -> *mut c_void {
 /// Most consecutive tokens one launch takes.
 pub const MAX_BATCH: usize = 16;
 
+/// Most consecutive tokens a short convolution or `ring_store` takes: the model's widest
+/// sweep, given to one call as `wide` does it. The ring still holds `taps - 1 + MAX_BATCH`
+/// slots, which is enough for any batch: a convolution reads only the `taps - 1` tokens
+/// before its batch, and `ring_store` keeps the newest `slots`.
+pub const MAX_CONV_BATCH: usize = 1024;
+
 /// Threads that share one element of attention's output, each summing every 16th token.
 const VALUE_SEGS: u32 = 16;
 // The kernel combines them with warp shuffles, which need a power of two up to 32.
@@ -318,7 +324,7 @@ impl<'m> Attention<'m> {
         n: usize,
         batch: usize,
     ) -> Result<(usize, usize), CudaError> {
-        if n == 0 || n > 64 || batch == 0 || batch > MAX_BATCH || !current.len.is_multiple_of(batch) {
+        if n == 0 || n > 64 || batch == 0 || batch > MAX_CONV_BATCH || !current.len.is_multiple_of(batch) {
             return refuse(what, format!("{n} taps, {} floats for a batch of {batch}", current.len));
         }
         let channels = current.len / batch;
@@ -362,7 +368,7 @@ impl<'m> Attention<'m> {
         batch: usize,
     ) -> Result<(), CudaError> {
         let what = "ring_store";
-        if n == 0 || n > 64 || batch == 0 || batch > MAX_BATCH || !current.len.is_multiple_of(batch) {
+        if n == 0 || n > 64 || batch == 0 || batch > MAX_CONV_BATCH || !current.len.is_multiple_of(batch) {
             return refuse(what, format!("{n} taps, {} floats for a batch of {batch}", current.len));
         }
         if n == 1 {

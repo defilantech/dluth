@@ -19,6 +19,7 @@
 //! copies are synchronous), so the host bytes it reads may be reused as soon as it returns.
 
 use crate::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH};
+use crate::bf16_tiles::{Bf16Tiles, MAX_VECTORS};
 use crate::blockmat::{BlockFormat, BlockMat, BlockMatrices, Job, JOB_VECTORS};
 use crate::device::CudaDevice;
 use crate::error::CudaError;
@@ -195,6 +196,9 @@ pub struct OpsStats {
     /// Expert jobs run on the tensor cores: one for every 64 positions or fewer that chose
     /// the same expert in a step, counted once for the expert's two matrices.
     pub tile_jobs: usize,
+    /// Positions whose attention projections ran on the tensor cores: those of a sweep of
+    /// more than sixteen positions, once for each layer application.
+    pub attn_tiles: usize,
 }
 
 /// The operations of an Inkling forward pass on a CUDA device.
@@ -203,6 +207,9 @@ pub struct CudaOps<'m> {
     matmat: Matmat<'m>,
     blockmat: BlockMat<'m>,
     tiles: Tiles<'m>,
+    /// The tensor cores' product for hundreds of vectors at once, as a wide sweep's
+    /// attention has: one matrix, many vectors, each packing serving several matrices.
+    bf16_tiles: Bf16Tiles<'m>,
     /// Whether an expert matrix's weights are exact as 16-bit floats, by where its scales
     /// start in the weight file's mapping: found once, on first use.
     exact: HashMap<usize, bool>,
@@ -236,6 +243,7 @@ impl<'m> CudaOps<'m> {
             matmat: Matmat::new(dev, module)?,
             blockmat: BlockMat::new(dev, module)?,
             tiles: Tiles::new(dev, module)?,
+            bf16_tiles: Bf16Tiles::new(dev, module)?,
             exact: HashMap::new(),
             expert_ops: ExpertOps::new(dev, module)?,
             attention: Attention::new(dev, module)?,
@@ -737,6 +745,69 @@ impl CudaOps<'_> {
         Ok(())
     }
 
+    /// Whether a sweep's attention can multiply its projections as one product for the whole
+    /// sweep: the hidden state it reads and a position's queries it writes must both be whole
+    /// tiles of 16 columns. A sweep of 16 positions or fewer does not go there whatever its
+    /// shape; that is the caller's rule, since generation is a part or less.
+    pub(crate) fn wide_attention_takes(cfg: &InklingConfig) -> bool {
+        Bf16Tiles::takes(cfg.hidden) && Bf16Tiles::takes(cfg.heads * cfg.head_dim)
+    }
+
+    /// The parts of a sweep side by side as one run of vectors of `width` floats, position
+    /// after position, in order.
+    fn joined(&mut self, parts: &[DeviceVec], width: usize) -> Result<DeviceVec, ModelError> {
+        let total: usize = parts.iter().map(DeviceVec::count).sum();
+        if total == 0 || parts.iter().any(|part| part.width() != width) {
+            return Err(ModelError::Device(format!("{total} vectors of {width} floats in {} parts", parts.len())));
+        }
+        let all = self.vecs(total, width)?;
+        let mut at = 0;
+        for part in parts {
+            self.small.copy(part.all(), all.part(at * width, part.len())).map_err(failed)?;
+            at += part.count();
+        }
+        Ok(all)
+    }
+
+    /// `all` cut into one run per part of `parts`, in order, with as many positions as that
+    /// part has.
+    fn parts_of(&mut self, all: &DeviceVec, parts: &[DeviceVec], width: usize) -> Result<Vec<DeviceVec>, ModelError> {
+        let mut outs = Vec::with_capacity(parts.len());
+        let mut at = 0;
+        for part in parts {
+            let out = self.vecs(part.count(), width)?;
+            self.small.copy(all.part(at * width, part.len()), out.all()).map_err(failed)?;
+            at += part.count();
+            outs.push(out);
+        }
+        Ok(outs)
+    }
+
+    /// Each of `matrices` (a device buffer, where the matrix starts in it, and its rows, the
+    /// columns being the input's width) times each of the `n` vectors of `x`, on the tensor
+    /// cores. `x` is packed once and the packing serves every matrix.
+    fn tiled_products(
+        &mut self,
+        matrices: &[(Buffer, usize, usize)],
+        x: &DeviceVec,
+        n: usize,
+    ) -> Result<Vec<DeviceVec>, ModelError> {
+        let cols = x.width();
+        if !Bf16Tiles::takes(cols) || matrices.is_empty() || matrices.iter().any(|&(_, _, rows)| rows == 0) {
+            return Err(ModelError::Device(format!("a product of {cols} columns for {} matrices", matrices.len())));
+        }
+        let packed = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
+        self.bf16_tiles.pack(x.all(), cols, n, packed.buffer()).map_err(failed)?;
+        let mut outs = Vec::with_capacity(matrices.len());
+        for &(buffer, offset, rows) in matrices {
+            let y = self.vecs(n, rows)?;
+            let w = Bf16Matrix { buffer: &buffer, offset, rows, cols };
+            self.bf16_tiles.product(w, packed.buffer(), n, y.all()).map_err(failed)?;
+            outs.push(y);
+        }
+        Ok(outs)
+    }
+
     /// The expert sublayer for several batches that follow one another, as one step: an
     /// expert that positions of different batches chose is read once for all of them.
     /// Gives what `experts` gives for each batch.
@@ -757,27 +828,220 @@ impl CudaOps<'_> {
         // The inputs go side by side into one run of vectors, which the experts' jobs point
         // into. The routers are started for every part before any is read back: the first
         // read waits for them all, and the rest find the device idle.
-        let all = self.vecs(total, h)?;
-        let mut at = 0;
-        for part in parts {
-            self.small.copy(part.all(), all.part(at * h, part.len())).map_err(failed)?;
-            at += part.count();
-        }
+        let all = self.joined(parts, h)?;
         let routed = parts.iter().map(|part| self.router_scores(cfg, layer, part)).collect::<Result<Vec<_>, _>>()?;
         let mut chosen = Vec::new();
         for scores in &routed {
             self.choose_experts(cfg, layer, scores, &mut chosen)?;
         }
         let y = self.expert_layer(cfg, layer, &chosen, &all)?;
-        let mut outs = Vec::with_capacity(parts.len());
-        let mut at = 0;
-        for part in parts {
-            let out = self.vecs(part.count(), h)?;
-            self.small.copy(y.part(at * h, part.len()), out.all()).map_err(failed)?;
-            at += part.count();
-            outs.push(out);
+        self.parts_of(&y, parts, h)
+    }
+
+    /// Attention for several batches that follow one another, as one step: the six
+    /// projections and the output product are multiplied for the whole run of positions on
+    /// the tensor cores, and the per-head steps and the two short convolutions run once over
+    /// it. Only the scores, the softmax and the weighted sums stay part by part.
+    ///
+    /// The parts cannot be attended after all their rows are stored: a layer with a window
+    /// has `window + MAX_BATCH - 1` rows of history, so the rows of a sweep's last parts
+    /// would take rows its first queries still see. Each part's rows go in just before that
+    /// part attends, which leaves the history as part after part leaves it.
+    ///
+    /// Gives what `attention` gives for each part, in order.
+    pub(crate) fn attention_of_parts(
+        &mut self,
+        cfg: &InklingConfig,
+        layer: &Layer,
+        pass: &mut DevicePass,
+        inputs: [&[DeviceVec]; 3],
+        pos: usize,
+    ) -> Result<Vec<DeviceVec>, ModelError> {
+        let [q_parts, k_parts, v_parts] = inputs;
+        let (h, d, heads, kv_heads) = (cfg.hidden, cfg.head_dim, cfg.heads, cfg.kv_heads);
+        let (q_width, width) = (heads * d, kv_heads * d);
+        let rel_width = heads * cfg.rel_dim;
+        let total: usize = q_parts.iter().map(DeviceVec::count).sum();
+        let same = |of: &[DeviceVec]| {
+            of.len() == q_parts.len() && of.iter().zip(q_parts).all(|(a, b)| a.count() == b.count() && a.width() == h)
+        };
+        if q_parts.len() < 2 || !same(k_parts) || !same(v_parts) {
+            return Err(ModelError::Device(format!(
+                "wide attention over {} query parts of {h} floats, {} key and {} value",
+                q_parts.len(),
+                k_parts.len(),
+                v_parts.len()
+            )));
         }
-        Ok(outs)
+        if !Self::wide_attention_takes(cfg) || total > MAX_VECTORS {
+            return Err(ModelError::Device(format!(
+                "wide attention over {total} positions of {h} floats with {q_width} queries a position"
+            )));
+        }
+        // Before anything is written: a position beyond what the pass has room for would
+        // overwrite a row that is still visible.
+        if pos >= pass.max_seq || total > pass.max_seq - pos {
+            return Err(ModelError::Capacity(format!(
+                "positions {pos} to {} are outside the history of {} positions",
+                pos + total - 1,
+                pass.max_seq
+            )));
+        }
+        pass.pos = pos;
+        self.stats.borrow_mut().attn_tiles += total;
+
+        // The four matrices the query input reads: the queries, the output gate, the
+        // relative-position vectors and the sinks. They are stacked as `products` stacks
+        // them, so that the weights map is keyed the same way for both paths, and one
+        // packing of the input serves all four.
+        let stacked = self.stacked(&[layer.wq, layer.out_gate, layer.wr, layer.sink], h)?;
+        let q_in = self.joined(q_parts, h)?;
+        let mut offset = 0;
+        let mut sizes = Vec::with_capacity(4);
+        for &rows in &[q_width, q_width, rel_width, heads] {
+            sizes.push((stacked, offset, rows));
+            offset += rows * h * 2;
+        }
+        let from_q = self.tiled_products(&sizes, &q_in, total)?;
+        drop(q_in);
+
+        // Queries: learned scale per element, length limit per head, and the late factor of
+        // each position of the sweep.
+        let late = if layer.local { Late::none() } else { Late { pos, floor: cfg.log_floor, alpha: cfg.log_alpha } };
+        let q_scale = self.param(&layer.q_scale)?;
+        self.attention
+            .head_scale_clip(from_q[0].all(), Some(Floats::first(&q_scale, q_width)), heads, d, cfg.qk_clip, late)
+            .map_err(failed)?;
+
+        // Keys: the projection, the dynamic convolution's tap projection and the convolution
+        // that mixes in the last few tokens, all for the whole run, then the length limit.
+        let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos)?;
+        // Values: the same, normalized per head instead of limited.
+        let values = self.key_or_value(cfg, pass, layer, false, v_parts, total, width, pos)?;
+
+        // The relative-position vectors, scaled and limited per head, and the table.
+        let rel_scale = self.param(&layer.rel_scale)?;
+        self.attention
+            .head_scale_clip(
+                from_q[2].all(),
+                Some(Floats::first(&rel_scale, rel_width)),
+                heads,
+                cfg.rel_dim,
+                cfg.rel_clip,
+                late,
+            )
+            .map_err(failed)?;
+        let table = self.param(&layer.rel_table)?;
+
+        // The scores, the softmax and the weighted sums part by part, each part's rows stored
+        // just before it attends.
+        let (keys_all, values_all) =
+            (Floats::first(&pass.keys, pass.cap * width), Floats::first(&pass.values, pass.cap * width));
+        let attended = self.vecs(total, q_width)?;
+        let mut at = 0;
+        for part in q_parts {
+            let (c, p) = (part.count(), pos + at);
+            for (rows, history) in
+                [(keys.part(at * width, c * width), keys_all), (values.part(at * width, c * width), values_all)]
+            {
+                self.attention.store_rows(rows, history, width, pass.cap, p, c).map_err(failed)?;
+            }
+            let weights = self.vec(heads * Attention::attend_scratch(p, pass.window, c))?;
+            let out = attended.part(at * q_width, c * q_width);
+            self.attention
+                .attend(
+                    Heads { heads, kv_heads, dim: d },
+                    from_q[0].part(at * q_width, c * q_width),
+                    History { keys: keys_all, values: values_all, cap: pass.cap },
+                    Relative {
+                        rel: from_q[2].part(at * rel_width, c * rel_width),
+                        table: Floats::first(&table, cfg.rel_dim * layer.reach),
+                        rel_dim: cfg.rel_dim,
+                        reach: layer.reach,
+                    },
+                    from_q[3].part(at * heads, c * heads),
+                    weights.all(),
+                    out,
+                    p,
+                    pass.window,
+                    c,
+                )
+                .map_err(failed)?;
+            // The output is gated element by element by a function of the query input.
+            self.attention.sigmoid_mul(out, from_q[1].part(at * q_width, c * q_width)).map_err(failed)?;
+            at += c;
+        }
+
+        // One product for the whole run, then back into the parts.
+        let wo = self.weight(layer.wo)?;
+        let out = self.tiled_products(&[(wo, 0, h)], &attended, total)?;
+        self.parts_of(&out[0], q_parts, h)
+    }
+
+    /// A sweep's keys or values: each part joined, the projection and the dynamic tap
+    /// projection for the whole run on the tensor cores, the convolution over the last few
+    /// tokens, and then the per-head step (`keys` limits each head's length, values normalize
+    /// them). The ring is stored once for the run; it ends holding what part after part
+    /// leaves it.
+    #[allow(clippy::too_many_arguments)]
+    fn key_or_value(
+        &mut self,
+        cfg: &InklingConfig,
+        pass: &mut DevicePass,
+        layer: &Layer,
+        keys: bool,
+        parts: &[DeviceVec],
+        total: usize,
+        width: usize,
+        pos: usize,
+    ) -> Result<DeviceVec, ModelError> {
+        let (h, d, kv_heads) = (cfg.hidden, cfg.head_dim, cfg.kv_heads);
+        let n = cfg.conv_taps;
+        let input = self.joined(parts, h)?;
+        let (conv, matrix, ring) =
+            if keys { (&layer.k_conv, layer.wk, &pass.k_ring) } else { (&layer.v_conv, layer.wv, &pass.v_ring) };
+        let mut sizes = vec![(self.weight(matrix)?, 0, width)];
+        if let KvConv::Dynamic { token_proj, .. } = conv {
+            sizes.push((self.weight(token_proj)?, 0, kv_heads * n));
+        }
+        let projected = self.tiled_products(&sizes, &input, total)?;
+        let ring = Floats::first(ring, ring_slots(n) * width);
+        let out = self.vecs(total, width)?;
+        match conv {
+            KvConv::Fixed { taps } => {
+                let taps = self.param(taps)?;
+                self.attention
+                    .sconv_fixed(projected[0].all(), ring, Floats::first(&taps, n * width), out.all(), n, pos, total)
+                    .map_err(failed)?;
+            }
+            KvConv::Dynamic { fixed_taps, .. } => {
+                let fixed = self.param(fixed_taps)?;
+                self.attention
+                    .sconv_dynamic(
+                        projected[0].all(),
+                        ring,
+                        Floats::first(&fixed, n * width),
+                        projected[1].all(),
+                        out.all(),
+                        n,
+                        kv_heads,
+                        pos,
+                        total,
+                    )
+                    .map_err(failed)?;
+            }
+        }
+        self.attention.ring_store(projected[0].all(), ring, n, pos, total).map_err(failed)?;
+        if keys {
+            self.attention.head_scale_clip(out.all(), None, kv_heads, d, cfg.qk_clip, Late::none()).map_err(failed)?;
+            Ok(out)
+        } else {
+            let normalized = self.vecs(total, width)?;
+            self.attention
+                .head_rmsnorm_plain(out.all(), normalized.all(), total * kv_heads, d, cfg.eps)
+                .map_err(failed)?;
+            Ok(normalized)
+        }
     }
 
     /// A blend of more candidates than one launch takes, step by step: normalize them into
@@ -1099,7 +1363,6 @@ impl<'m> Ops for CudaOps<'m> {
             .head_scale_clip(rel, Some(Floats::first(&rel_scale, rel_width)), heads, cfg.rel_dim, cfg.rel_clip, late)
             .map_err(failed)?;
         let table = self.param(&layer.rel_table)?;
-
         let scratch = heads * Attention::attend_scratch(pos, pass.window, batch);
         let (weights, attended) = (self.vec(scratch)?, self.vecs(batch, q_width)?);
         self.attention
@@ -1121,7 +1384,6 @@ impl<'m> Ops for CudaOps<'m> {
                 batch,
             )
             .map_err(failed)?;
-
         // The output is gated element by element, by a function of the query input.
         self.attention.sigmoid_mul(attended.all(), gate).map_err(failed)?;
         self.bf16(layer.wo, h, q_width, &attended)
@@ -1299,5 +1561,32 @@ impl<'m> Ops for TimedOps<'m> {
     }
     fn scores(&mut self, cfg: &InklingConfig, unembed: &[u8], x: &DeviceVec) -> Result<Vec<f32>, ModelError> {
         self.timed("scores of the vocabulary", |o| o.scores(cfg, unembed, x))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CudaOps;
+    use dluth_model::inkling::load_config;
+    use std::path::Path;
+
+    /// Which sweeps can have attention's projections as one product for the whole sweep: the
+    /// hidden state and a position's queries must both be whole tiles of 16 columns. The test
+    /// model's shapes qualify, the released model's do too, and a size moved off a tile does
+    /// not.
+    #[test]
+    fn wide_attention_takes_whole_tiles_of_sixteen() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let mut cfg = load_config(&dir).unwrap();
+        // The test model: 32 wide, four heads of 8.
+        assert!(CudaOps::wide_attention_takes(&cfg));
+        // The released model: 2,304 wide, 24 heads of 128.
+        (cfg.hidden, cfg.heads, cfg.head_dim) = (2304, 24, 128);
+        assert!(CudaOps::wide_attention_takes(&cfg));
+        cfg.hidden = 40;
+        assert!(!CudaOps::wide_attention_takes(&cfg), "40 columns is not a whole tile");
+        cfg.hidden = 2304;
+        (cfg.heads, cfg.head_dim) = (1, 8);
+        assert!(!CudaOps::wide_attention_takes(&cfg), "8 queries per position is not a whole tile");
     }
 }
