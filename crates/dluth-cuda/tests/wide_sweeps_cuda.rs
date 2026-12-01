@@ -1,7 +1,7 @@
 //! Sweeps of more positions than one launch takes (`WideOps`), on the device. A wide sweep
-//! must compute exactly what the same positions compute sixteen at a time: only the expert
-//! step works on the whole sweep, and it reads each expert once for every position that
-//! chose it.
+//! must compute what the same positions compute sixteen at a time: the expert step and
+//! attention's projections for a sweep are done for the whole sweep on the tensor cores, and
+//! the result differs from part after part only in the last bits.
 
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::wide::{WideOps, MAX_SWEEP};
@@ -19,31 +19,89 @@ fn tokens(count: usize) -> Vec<u32> {
     (0..count).map(|p| ((p * 37 + 11) % 256) as u32).collect()
 }
 
+/// The model's own bar: four times what the reference differs from itself by, as the golden
+/// tests hold it.
+fn tolerance() -> f32 {
+    let golden: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(tiny().join("golden.json")).unwrap()).unwrap();
+    4.0 * golden["reference_self_difference"].as_f64().unwrap() as f32
+}
+
+/// One position's scores as log-probabilities.
+fn log_softmax(x: &[f32]) -> Vec<f32> {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = x.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+    x.iter().map(|v| v - max - log_sum).collect()
+}
+
+/// The five most likely tokens' log-probabilities within `tol`, and the same most likely
+/// token unless the second is nearly tied with it. Returns the largest difference among the
+/// five.
+fn close_scores(got: &[f32], want: &[f32], tol: f32, what: &str) -> f32 {
+    let (a, b) = (log_softmax(got), log_softmax(want));
+    assert_eq!(a.len(), b.len(), "{what}");
+    let mut order: Vec<usize> = (0..b.len()).collect();
+    order.sort_by(|&i, &j| b[j].total_cmp(&b[i]));
+    let mut worst = 0.0f32;
+    for &i in &order[..5] {
+        worst = worst.max((a[i] - b[i]).abs());
+        assert!((a[i] - b[i]).abs() < tol, "{what}, token {i}: {} vs {}", a[i], b[i]);
+    }
+    let top = (0..a.len()).max_by(|&i, &j| a[i].total_cmp(&a[j])).unwrap();
+    assert!(top == order[0] || b[order[0]] - b[order[1]] < tol, "{what}: {top} vs {}", order[0]);
+    worst
+}
+
 #[test]
-fn a_wide_sweep_scores_what_sixteen_positions_at_a_time_score() {
+fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
     let dir = tiny();
+    let tol = tolerance();
+    let cfg = load_config(&dir).unwrap();
+    let (vocab, passes) = (cfg.vocab_out, cfg.layer_passes());
     let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let mut plain =
         Inkling::with_ops(load_config(&dir).unwrap(), &weights, 64, CudaOps::new(&dev, &module).unwrap()).unwrap();
     let wide_ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
+    let stats = wide_ops.stats();
     let mut wide = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 64, wide_ops).unwrap();
     let text = tokens(60);
     // 40 positions in one sweep (16, 16 and 8), then 3, then 17 (16 and 1).
     let mut pos = 0;
+    let mut worst = 0.0f32;
     for sweep in [40, 3, 17] {
+        let (before, waits) = (stats.borrow().attn_tiles, stats.borrow().waits);
         let got = wide.forward_tokens(&text[pos..pos + sweep], pos).unwrap();
+        // The projections of a sweep of more than sixteen positions are one product for the
+        // whole sweep, on the tensor cores; a sweep of sixteen or fewer keeps the kernels that
+        // take the inputs as they are. Attention runs once in each of the model's layer
+        // applications.
+        let tiled = if sweep > 16 { sweep } else { 0 };
+        assert_eq!(stats.borrow().attn_tiles - before, tiled * passes, "a sweep of {sweep} from position {pos}");
+        // And nothing extra was read back to the host for it: each part waits once for its
+        // embeddings, once in each layer application for the router's scores, and once for
+        // the scores, part after part.
+        let parts = sweep.div_ceil(16);
+        assert_eq!(stats.borrow().waits - waits, parts * (passes + 2), "a sweep of {sweep} from position {pos}");
         let (mut want, mut at) = (Vec::new(), pos);
         for part in text[pos..pos + sweep].chunks(16) {
             want.extend(plain.forward_tokens(part, at).unwrap());
             at += part.len();
         }
         assert_eq!(got.len(), want.len());
-        let differing = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        assert_eq!(differing, 0, "a sweep of {sweep} from position {pos}: {differing} scores differ");
+        for i in 0..sweep {
+            let what = format!("a sweep of {sweep} from position {pos}, position {}", pos + i);
+            worst = worst.max(close_scores(
+                &got[i * vocab..(i + 1) * vocab],
+                &want[i * vocab..(i + 1) * vocab],
+                tol,
+                &what,
+            ));
+        }
         pos += sweep;
     }
+    eprintln!("wide sweeps: largest log-probability difference from sixteen at a time: {worst} (bar {tol})");
 }
 
 #[test]
@@ -87,7 +145,13 @@ fn only_the_last_sixteen_positions_part_of_a_sweep_can_be_taken_back() {
     plain.feed(&text[32..33], 32).unwrap();
     let (got, want) =
         (wide.forward_tokens(&text[33..40], 33).unwrap(), plain.forward_tokens(&text[33..40], 33).unwrap());
-    assert!(got == want, "the scores after taking back 4 of a sweep of 37 differ");
+    // Within the model's own bar: a sweep of 37 with projections on the tensor cores agrees
+    // with the same positions sixteen at a time to the last bits or close to them.
+    let (vocab, tol) = (plain.config().vocab_out, tolerance());
+    for (i, (a, b)) in got.chunks_exact(vocab).zip(want.chunks_exact(vocab)).enumerate() {
+        let what = format!("the scores at position {} after taking back 4 of a sweep of 37", 33 + i);
+        close_scores(a, b, tol, &what);
+    }
 }
 
 #[test]

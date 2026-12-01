@@ -643,8 +643,9 @@ mod on_the_device {
     }
 
     /// The head beside a model that reads in wide sweeps is told of a sweep part by part. On
-    /// the tiny model, where wide sweeps compute what batches compute to the last bit, it
-    /// must then propose exactly what it proposes beside batches, sweep after sweep.
+    /// the tiny model a sweep's attention projections are on the tensor cores too, so the
+    /// states it is told differ from a batch's in the last bits; it must still propose exactly
+    /// what it proposes beside batches, sweep after sweep.
     #[test]
     fn the_draft_head_beside_wide_sweeps_proposes_what_it_proposes_beside_batches() {
         use dluth_cuda::draft_head::CudaDraftHead;
@@ -750,9 +751,14 @@ mod on_the_device {
             model.feed(chunk, i * 16).unwrap();
         }
         assert_eq!(stats.borrow().tile_jobs, 0, "steps of up to 16 positions send no expert to the tensor cores");
+        assert_eq!(stats.borrow().attn_tiles, 0, "steps of up to 16 positions keep attention's ordinary kernels");
+        let passes = model.config().layer_passes();
         for sweep in [300, 128, 64] {
             for (i, chunk) in text.chunks(sweep).enumerate() {
+                let before = stats.borrow().attn_tiles;
                 model.feed(chunk, i * sweep).unwrap();
+                let tiled = if chunk.len() > 16 { chunk.len() } else { 0 };
+                assert_eq!(stats.borrow().attn_tiles - before, tiled * passes, "a sweep of {} positions", chunk.len());
             }
             let got = model.next_scores().unwrap();
             let (a, b) = (log_softmax(&got), log_softmax(&want));
