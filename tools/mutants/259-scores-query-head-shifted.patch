@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the scores of a head are those of the next head.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e47637e..396a413 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -60,7 +60,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
+     // The same for every lane of a warp, so a warp leaves or stays as one.
+     bool live = tile < tiles;
+     unsigned int kv = h / (heads / kv_heads);
+-    const float* qh = q + (size_t)h * dim;
++    const float* qh = q + (size_t)((h + 1) % heads) * dim;
+     const float* kh = keys + (size_t)kv * dim;
+ 
+     // The sink is one entry per run, written by the blocks of the first group.

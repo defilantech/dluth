@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: every warp of a block sums the same key tiles.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e47637e..b3e9c63 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -161,7 +161,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
+     // The block's warps split the key tiles between them, each summing every AV_WARPS-th.
+     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+     wmma::fill_fragment(acc, 0.0f);
+-    for (unsigned long long t = warp; t < tiles; t += AV_WARPS) {
++    for (unsigned long long t = 0; t < tiles; t += AV_WARPS) {
+         // The weights of this tile: a query's weight for each key it sees, zero for a key it
+         // does not (a future token, or one past its window).
+         for (unsigned int i = lane; i < AT_TILE; i += 32) {

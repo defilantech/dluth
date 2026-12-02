@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: a score's distance is counted from the wrong end.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e47637e..34fadea 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -121,7 +121,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
+         for (unsigned int i = 0; i < 8; ++i) {
+             unsigned int in_tile = half * 8 + i;
+             unsigned long long j = tile * 16 + in_tile;
+-            long long d = (long long)at - (long long)(start + j);
++            long long d = (long long)(start + j) - (long long)at;
+             if (d < 0 || (unsigned long long)d >= seen) continue;
+             float v = sums[warp][row][in_tile] * scale;
+             if ((unsigned long long)d < reach)

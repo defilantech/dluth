@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: a score goes to the run of another query.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e47637e..fe4e52e 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -116,7 +116,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
+     if (row < batch) {
+         unsigned long long at = pos + row;
+         unsigned long long seen = tokens_seen(at, window);
+-        float* run = weights + ((unsigned long long)row * heads + h) * stride;
++        float* run = weights + ((unsigned long long)h * batch + row) * stride;
+         const float* my_rel = rel + ((size_t)row * heads + h) * rel_dim;
+         for (unsigned int i = 0; i < 8; ++i) {
+             unsigned int in_tile = half * 8 + i;
