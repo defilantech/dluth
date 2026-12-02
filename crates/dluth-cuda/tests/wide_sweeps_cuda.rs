@@ -6,7 +6,7 @@
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::wide::{WideOps, MAX_SWEEP};
 use dluth_cuda::{CudaDevice, Module};
-use dluth_model::inkling::{load_config, Inkling};
+use dluth_model::inkling::{load_config, Inkling, Layer, Ops};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::path::{Path, PathBuf};
@@ -167,4 +167,24 @@ fn a_sweep_of_too_many_positions_is_refused() {
     assert!(matches!(e, ModelError::Capacity(_)), "{e}");
     // And the model goes on as if it had not been asked.
     wide.feed(&tokens(20), 0).unwrap();
+}
+
+/// A sweep that fails after the operations have been given it leaves the pass where it was:
+/// `undo` still measures the last part of the last sweep that succeeded.
+#[test]
+fn a_sweep_that_fails_leaves_the_pass_where_it_was() {
+    let dir = tiny();
+    let cfg = load_config(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let mut ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
+    let mut pass = ops.new_pass(&cfg, false, 64).unwrap();
+    let table = vec![0u8; cfg.vocab * cfg.hidden * 2];
+    let norm = vec![1.0f32; cfg.hidden];
+    let x = ops.embed(&cfg, &table, &norm, &tokens(20)).unwrap();
+    assert_eq!(x.parts().len(), 2, "20 positions are two parts");
+    // The empty layer holds no weights, so the projections refuse the sweep after it has
+    // been taken: nothing was committed, and one token cannot be taken back from it.
+    assert!(ops.attention(&cfg, &Layer::empty(), &mut pass, [&x, &x, &x], 0).is_err(), "the empty layer was taken");
+    assert!(matches!(ops.undo(&mut pass, 1), Err(ModelError::Capacity(_))), "a failed sweep widened undo");
 }

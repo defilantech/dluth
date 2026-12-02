@@ -18,8 +18,8 @@
 //! kernel has been given yet. A copy itself blocks until it is done (the driver's host
 //! copies are synchronous), so the host bytes it reads may be reused as soon as it returns.
 
-use crate::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH};
-use crate::bf16_tiles::{Bf16Tiles, MAX_VECTORS};
+use crate::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH, MAX_CONV_BATCH};
+use crate::bf16_tiles::Bf16Tiles;
 use crate::blockmat::{BlockFormat, BlockMat, BlockMatrices, Job, JOB_VECTORS};
 use crate::device::CudaDevice;
 use crate::error::CudaError;
@@ -865,7 +865,11 @@ impl CudaOps<'_> {
         let same = |of: &[DeviceVec]| {
             of.len() == q_parts.len() && of.iter().zip(q_parts).all(|(a, b)| a.count() == b.count() && a.width() == h)
         };
-        if q_parts.len() < 2 || !same(k_parts) || !same(v_parts) {
+        // The parts are a sweep's: `h` wide, at most `MAX_CONV_BATCH` positions in all, and
+        // at most `MAX_BATCH` each (`wide.rs`'s caps and producers). A caller inside the
+        // crate that gives parts of another width or more positions in all is refused here,
+        // before the projections, not after them.
+        if q_parts.len() < 2 || !same(k_parts) || !same(v_parts) || q_parts.iter().any(|p| p.width() != h) {
             return Err(ModelError::Device(format!(
                 "wide attention over {} query parts of {h} floats, {} key and {} value",
                 q_parts.len(),
@@ -873,7 +877,7 @@ impl CudaOps<'_> {
                 v_parts.len()
             )));
         }
-        if !Self::wide_attention_takes(cfg) || total > MAX_VECTORS {
+        if !Self::wide_attention_takes(cfg) || total > MAX_CONV_BATCH {
             return Err(ModelError::Device(format!(
                 "wide attention over {total} positions of {h} floats with {q_width} queries a position"
             )));
@@ -887,7 +891,6 @@ impl CudaOps<'_> {
                 pass.max_seq
             )));
         }
-        pass.pos = pos;
         self.stats.borrow_mut().attn_tiles += total;
 
         // The four matrices the query input reads: the queries, the output gate, the
@@ -975,7 +978,9 @@ impl CudaOps<'_> {
         // One product for the whole run, then back into the parts.
         let wo = self.weight(layer.wo)?;
         let out = self.tiled_products(&[(wo, 0, h)], &attended, total)?;
-        self.parts_of(&out[0], q_parts, h)
+        let out = self.parts_of(&out[0], q_parts, h)?;
+        pass.pos = pos;
+        Ok(out)
     }
 
     /// A sweep's keys or values: each part joined, the projection and the dynamic tap
@@ -1566,9 +1571,38 @@ impl<'m> Ops for TimedOps<'m> {
 
 #[cfg(test)]
 mod tests {
-    use super::CudaOps;
-    use dluth_model::inkling::load_config;
+    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops};
+    use dluth_model::inkling::{load_config, Layer};
     use std::path::Path;
+
+    /// Twenty positions as the two batches the device takes them in, [16, 4].
+    fn sweep(ops: &mut CudaOps, cfg: &InklingConfig) -> Vec<DeviceVec> {
+        let table = vec![0u8; cfg.vocab * cfg.hidden * 2];
+        let norm = vec![1.0f32; cfg.hidden];
+        let tokens: Vec<u32> = (0..20).map(|p| (p * 37 + 11) % 256).collect();
+        vec![
+            ops.embed(cfg, &table, &norm, &tokens[..16]).unwrap(),
+            ops.embed(cfg, &table, &norm, &tokens[16..]).unwrap(),
+        ]
+    }
+
+    /// A sweep the projections refuse after the pass has been given it does not move the
+    /// pass: the convolutions that follow read the position they would have read.
+    #[test]
+    fn a_failed_attention_leaves_the_device_pass_pos() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let cfg = load_config(&dir).unwrap();
+        let dev = CudaDevice::open(0).expect("GPU");
+        let module = Module::load_embedded(&dev).unwrap();
+        let mut ops = CudaOps::new(&dev, &module).unwrap();
+        let mut pass = ops.new_pass(&cfg, false, 64).unwrap();
+        let parts = sweep(&mut ops, &cfg);
+        // The empty layer holds no weights, so the projections refuse the sweep after it has
+        // been taken.
+        let failed = ops.attention_of_parts(&cfg, &Layer::empty(), &mut pass, [&parts, &parts, &parts], 20);
+        assert!(failed.is_err(), "the empty layer was taken");
+        assert_eq!(pass.pos, 0, "a failed attention moved the pass");
+    }
 
     /// Which sweeps can have attention's projections as one product for the whole sweep: the
     /// hidden state and a position's queries must both be whole tiles of 16 columns. The test

@@ -293,6 +293,46 @@ pub struct Layer<'w> {
     pub gates: Option<[Gate<'w>; 4]>,
 }
 
+impl<'w> Layer<'w> {
+    /// A layer that holds no weights and no sizes: what a test passes to an `Ops`
+    /// implementation when it expects the operation to refuse the layer before it reads
+    /// anything from it.
+    #[doc(hidden)]
+    pub fn empty() -> Self {
+        fn none<'w>() -> ExpertMatrices<'w> {
+            ExpertMatrices { rows: 0, cols: 0, stored: Stored::Mxfp8 { values: &[], scales: &[] } }
+        }
+        Layer {
+            local: false,
+            starts_block: false,
+            reach: 0,
+            attn_queries: Vec::new(),
+            expert_query: Vec::new(),
+            input_norms: [Vec::new(), Vec::new(), Vec::new()],
+            wq: &[],
+            wk: &[],
+            wv: &[],
+            wo: &[],
+            out_gate: &[],
+            wr: &[],
+            sink: &[],
+            q_scale: Vec::new(),
+            rel_scale: Vec::new(),
+            rel_table: Vec::new(),
+            k_conv: KvConv::Fixed { taps: Vec::new() },
+            v_conv: KvConv::Fixed { taps: Vec::new() },
+            attn_taps: Vec::new(),
+            expert_taps: Vec::new(),
+            expert_norm: Vec::new(),
+            router: &[],
+            router_bias: Vec::new(),
+            first: none(),
+            second: none(),
+            gates: None,
+        }
+    }
+}
+
 /// The operations a forward pass is made of, on values that live wherever the
 /// implementation keeps them.
 ///

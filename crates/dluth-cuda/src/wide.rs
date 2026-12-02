@@ -238,22 +238,25 @@ impl<'m> Ops for WideOps<'m> {
         let [q, k, v] = inputs;
         same_parts("attention", q, k)?;
         same_parts("attention", q, v)?;
-        (pass.pos, pass.last_part) = (pos, q.parts().last().map_or(0, DeviceVec::count));
         // A sweep of more than one part multiplies its projections, its per-head steps and
         // its convolutions for the whole run, and attends part by part (see
         // `attention_of_parts`). One part is a batch, and a step of generation is that or
         // less, so generation keeps the kernels that take the inputs as they are.
-        if q.parts().len() > 1 && CudaOps::wide_attention_takes(cfg) {
+        let out = if q.parts().len() > 1 && CudaOps::wide_attention_takes(cfg) {
             let parts = [q.parts(), k.parts(), v.parts()];
-            return self.inner.attention_of_parts(cfg, layer, &mut pass.inner, parts, pos).map(WideVec);
-        }
-        // Part after part: a later part's positions see the earlier parts' in the history.
-        let mut out = Vec::with_capacity(q.parts().len());
-        let mut at = pos;
-        for ((q, k), v) in q.parts().iter().zip(k.parts()).zip(v.parts()) {
-            out.push(self.inner.attention(cfg, layer, &mut pass.inner, [q, k, v], at)?);
-            at += q.count();
-        }
+            self.inner.attention_of_parts(cfg, layer, &mut pass.inner, parts, pos)?
+        } else {
+            // Part after part: a later part's positions see the earlier parts' in the history.
+            let mut out = Vec::with_capacity(q.parts().len());
+            let mut at = pos;
+            for ((q, k), v) in q.parts().iter().zip(k.parts()).zip(v.parts()) {
+                out.push(self.inner.attention(cfg, layer, &mut pass.inner, [q, k, v], at)?);
+                at += q.count();
+            }
+            out
+        };
+        // Only once the sweep has succeeded: `undo` reads the last part.
+        (pass.pos, pass.last_part) = (pos, q.parts().last().map_or(0, DeviceVec::count));
         Ok(WideVec(out))
     }
 
