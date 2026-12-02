@@ -2,15 +2,15 @@
 # needs: gpu
 # Bug: the output product covers only the first half of a sweep's positions.
 diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
-index 520fd73..3433833 100644
+index 665daf3..488c3be 100644
 --- i/crates/dluth-cuda/src/ops.rs
 +++ w/crates/dluth-cuda/src/ops.rs
-@@ -974,7 +974,7 @@ impl CudaOps<'_> {
+@@ -980,7 +980,7 @@ impl CudaOps<'_> {
  
          // One product for the whole run, then back into the parts.
          let wo = self.weight(layer.wo)?;
 -        let out = self.tiled_products(&[(wo, 0, h)], &attended, total)?;
 +        let out = self.tiled_products(&[(wo, 0, h)], &attended, total.div_ceil(2))?;
-         self.parts_of(&out[0], q_parts, h)
-     }
- 
+         let out = self.parts_of(&out[0], q_parts, h)?;
+         pass.pos = pos;
+         Ok(out)
