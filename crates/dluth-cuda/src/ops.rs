@@ -1325,7 +1325,6 @@ impl<'m> Ops for CudaOps<'m> {
                 pass.max_seq
             )));
         }
-        pass.pos = pos;
         // Global layers sharpen queries and relative-position vectors late in long contexts.
         let late = if layer.local { Late::none() } else { Late { pos, floor: cfg.log_floor, alpha: cfg.log_alpha } };
 
@@ -1394,7 +1393,9 @@ impl<'m> Ops for CudaOps<'m> {
             .map_err(failed)?;
         // The output is gated element by element, by a function of the query input.
         self.attention.sigmoid_mul(attended.all(), gate).map_err(failed)?;
-        self.bf16(layer.wo, h, q_width, &attended)
+        let out = self.bf16(layer.wo, h, q_width, &attended)?;
+        pass.pos = pos;
+        Ok(out)
     }
 
     fn attn_conv(&mut self, layer: &Layer, pass: &mut DevicePass, x: &DeviceVec) -> Result<DeviceVec, ModelError> {
@@ -1603,6 +1604,25 @@ mod tests {
         // The empty layer holds no weights, so the projections refuse the sweep after it has
         // been taken.
         let failed = ops.attention_of_parts(&cfg, &Layer::empty(), &mut pass, [&parts, &parts, &parts], 20);
+        assert!(failed.is_err(), "the empty layer was taken");
+        assert_eq!(pass.pos, 0, "a failed attention moved the pass");
+    }
+
+    /// A batch the projections refuse after the pass has been given it does not move the
+    /// pass either.
+    #[test]
+    fn a_failed_batch_attention_leaves_the_device_pass_pos() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let cfg = load_config(&dir).unwrap();
+        let dev = CudaDevice::open(0).expect("GPU");
+        let module = Module::load_embedded(&dev).unwrap();
+        let mut ops = CudaOps::new(&dev, &module).unwrap();
+        let mut pass = ops.new_pass(&cfg, false, 64).unwrap();
+        let table = vec![0u8; cfg.vocab * cfg.hidden * 2];
+        let norm = vec![1.0f32; cfg.hidden];
+        let tokens: Vec<u32> = (0..2).map(|p| (p * 37 + 11) % 256).collect();
+        let x = ops.embed(&cfg, &table, &norm, &tokens).unwrap();
+        let failed = ops.attention(&cfg, &Layer::empty(), &mut pass, [&x, &x, &x], 20);
         assert!(failed.is_err(), "the empty layer was taken");
         assert_eq!(pass.pos, 0, "a failed attention moved the pass");
     }
