@@ -2,15 +2,15 @@
 # needs: gpu
 # Bug: a key's weight is the entry of its position in the tile.
 diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
-index e47637e..8822a97 100644
+index 5510549..3508139 100644
 --- i/crates/dluth-cuda/kernels/attention_tiles.cu
 +++ w/crates/dluth-cuda/kernels/attention_tiles.cu
-@@ -170,7 +170,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
+@@ -173,7 +173,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
              if (row < batch) {
                  unsigned long long at = pos + row;
                  unsigned long long seen = tokens_seen(at, window);
--                long long d = (long long)at - (long long)(start + t * 16 + col);
-+                long long d = (long long)at - (long long)(t * 16 + col);
-                 if (d >= 0 && (unsigned long long)d < seen)
-                     x = weights[((unsigned long long)row * heads + h) * stride + d];
-             }
+-                unsigned long long p = start + t * 16 + col;
++                unsigned long long p = t * 16 + col;
+                 if (p <= at) {
+                     unsigned long long d = at - p;
+                     if (d < seen) x = weights[((unsigned long long)row * heads + h) * stride + d];

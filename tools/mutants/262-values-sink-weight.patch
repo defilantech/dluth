@@ -2,15 +2,15 @@
 # needs: gpu
 # Bug: the sink's entry is weighed as a key's.
 diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
-index e47637e..a17ea1e 100644
+index 5510549..a9b5089 100644
 --- i/crates/dluth-cuda/kernels/attention_tiles.cu
 +++ w/crates/dluth-cuda/kernels/attention_tiles.cu
-@@ -171,7 +171,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
-                 unsigned long long at = pos + row;
-                 unsigned long long seen = tokens_seen(at, window);
-                 long long d = (long long)at - (long long)(start + t * 16 + col);
--                if (d >= 0 && (unsigned long long)d < seen)
-+                if (d >= 0 && (unsigned long long)d <= seen)
-                     x = weights[((unsigned long long)row * heads + h) * stride + d];
+@@ -176,7 +176,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
+                 unsigned long long p = start + t * 16 + col;
+                 if (p <= at) {
+                     unsigned long long d = at - p;
+-                    if (d < seen) x = weights[((unsigned long long)row * heads + h) * stride + d];
++                    if (d <= seen) x = weights[((unsigned long long)row * heads + h) * stride + d];
+                 }
              }
              bf16_pieces(x, &apieces[warp][0][0][0] + row * 16 + col, AT_TILE);
