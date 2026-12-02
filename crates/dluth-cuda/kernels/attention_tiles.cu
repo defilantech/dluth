@@ -122,10 +122,12 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys, 
         for (unsigned int i = 0; i < 8; ++i) {
             unsigned int in_tile = half * 8 + i;
             unsigned long long j = tile * 16 + in_tile;
-            long long d = (long long)at - (long long)(start + j);
-            if (d < 0 || (unsigned long long)d >= seen) continue;
+            unsigned long long p = start + j;
+            if (p > at) continue;
+            unsigned long long d = at - p;
+            if (d >= seen) continue;
             float v = sums[warp][row][in_tile] * scale;
-            if ((unsigned long long)d < reach)
+            if (d < reach)
                 for (unsigned int k = 0; k < rel_dim; ++k) v += my_rel[k] * table[(size_t)k * reach + d];
             run[d] = v;
         }
@@ -171,9 +173,11 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float* 
             if (row < batch) {
                 unsigned long long at = pos + row;
                 unsigned long long seen = tokens_seen(at, window);
-                long long d = (long long)at - (long long)(start + t * 16 + col);
-                if (d >= 0 && (unsigned long long)d < seen)
-                    x = weights[((unsigned long long)row * heads + h) * stride + d];
+                unsigned long long p = start + t * 16 + col;
+                if (p <= at) {
+                    unsigned long long d = at - p;
+                    if (d < seen) x = weights[((unsigned long long)row * heads + h) * stride + d];
+                }
             }
             bf16_pieces(x, &apieces[warp][0][0][0] + row * 16 + col, AT_TILE);
         }
