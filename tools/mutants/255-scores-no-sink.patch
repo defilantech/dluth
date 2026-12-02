@@ -2,12 +2,12 @@
 # needs: gpu
 # Bug: the sink's score is not written.
 diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
-index e47637e..8b18e0c 100644
+index 5510549..1819b5e 100644
 --- i/crates/dluth-cuda/kernels/attention_tiles.cu
 +++ w/crates/dluth-cuda/kernels/attention_tiles.cu
-@@ -66,7 +66,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
-     // The sink is one entry per run, written by the blocks of the first group.
-     if (group == 0 && lane < batch) {
+@@ -67,7 +67,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
+     // first-group block: every warp that ran this would write the same address.
+     if (group == 0 && warp == 0 && lane < batch) {
          unsigned long long at = pos + lane;
 -        weights[((unsigned long long)lane * heads + h) * stride + tokens_seen(at, window)] = sinks[lane * heads + h];
 +        weights[((unsigned long long)lane * heads + h) * stride + tokens_seen(at, window)] = 0.0f;

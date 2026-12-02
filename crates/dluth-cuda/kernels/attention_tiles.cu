@@ -63,8 +63,9 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys, 
     const float* qh = q + (size_t)h * dim;
     const float* kh = keys + (size_t)kv * dim;
 
-    // The sink is one entry per run, written by the blocks of the first group.
-    if (group == 0 && lane < batch) {
+    // The sink is one entry per run, written once, by the first warp of each head's
+    // first-group block: every warp that ran this would write the same address.
+    if (group == 0 && warp == 0 && lane < batch) {
         unsigned long long at = pos + lane;
         weights[((unsigned long long)lane * heads + h) * stride + tokens_seen(at, window)] = sinks[lane * heads + h];
     }
