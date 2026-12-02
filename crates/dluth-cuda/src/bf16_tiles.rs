@@ -101,8 +101,15 @@ impl<'m> Bf16Tiles<'m> {
             return Err(CudaError::Refused(format!("{what}: a matrix of {} rows", w.rows)));
         }
         let have = self.dev.size_of(w.buffer).map_err(unknown)?;
+        // Check before adding: a huge offset would overflow the address in a debug build.
+        if w.offset > have || w.rows * w.cols * 2 > have - w.offset {
+            return Err(CudaError::Refused(format!(
+                "{what}: {} by {} at byte {} of a buffer of {have} bytes",
+                w.rows, w.cols, w.offset
+            )));
+        }
         let address = w.buffer.handle + w.offset as u64;
-        if w.offset > have || w.rows * w.cols * 2 > have - w.offset || !address.is_multiple_of(32) {
+        if !address.is_multiple_of(32) {
             return Err(CudaError::Refused(format!(
                 "{what}: {} by {} at byte {} of a buffer of {have} bytes, or not 32-byte aligned",
                 w.rows, w.cols, w.offset

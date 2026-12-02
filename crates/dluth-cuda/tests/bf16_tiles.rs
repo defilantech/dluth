@@ -300,6 +300,7 @@ fn requests_the_kernels_cannot_take_are_refused() {
         ("a product from too small a packed buffer", tiles.product(w(rows, cols, 0), &small, n, y)),
         ("more rows than the buffer holds", tiles.product(w(rows + 2, cols, 0), &packed, n, y)),
         ("an offset that pushes the matrix out", tiles.product(w(rows, cols, 96), &packed, n, y)),
+        ("an offset past the far end of the buffer", tiles.product(w(rows, cols, usize::MAX), &packed, n, y)),
         ("an offset that is not 32-byte aligned", tiles.product(w(rows, cols, 16), &packed, n, y)),
         ("an empty matrix", tiles.product(w(0, cols, 0), &packed, n, y)),
         ("an output that is too short", tiles.product(w(rows, cols, 0), &packed, n, Floats::first(&dy, n * rows - 1))),
