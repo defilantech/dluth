@@ -62,7 +62,6 @@ once for the whole run instead of once for each part:
   of recent ones. The ring has `taps - 1 + 16` slots, and a convolution given a whole sweep needs only
   the `taps - 1` tokens before it, so the same ring serves: it is the largest batch these kernels take
   that grows, from 16 to 1,024, not the ring.
-- **The output gate**, element by element, over the whole run.
 - **The output product**, one product for the run.
 
 What stays part by part is the scores, the softmax and the weighted sum of the values, sixteen queries
@@ -70,6 +69,8 @@ at a time. That is not only because those kernels are the next change; a layer w
 keeps 1,039 rows of keys and values, and a sweep of 1,024 positions stored before anyone attended would
 take rows that its first queries still see. So each part's rows go into the history just before that
 part attends, as they did part after part, and the histories and the rings end where they ended before.
+The output gate is applied to each part as that part finishes: it is element by element, so a whole-run
+call would save a launch per part and share no arithmetic.
 
 A sweep of sixteen positions or fewer never goes there. That is every step of generation, one position
 and up to fifteen guesses, and note 26 measured what happens when a step of generation is sent to the
@@ -142,7 +143,8 @@ sees, and sixteen softmax weights against the values of the tokens they weigh. T
 - An input that is exactly a BF16, one that needs two pieces and one that needs three come out of a
   pass-through matrix bit for bit. What is not a number stays so, and an infinity stays infinite.
 - The wrapper refuses what the kernels cannot take: columns that are not whole tiles, a packed buffer
-  too small or not aligned, an output inside the inputs or the weights, a matrix past its buffer.
+  too small, a matrix offset past its buffer or not 32-byte aligned, an empty matrix, an output too short
+  or inside the inputs or the weights.
 - A convolution and `ring_store` given a whole sweep of 1,024 tokens against the CPU reference token by
   token, across calls, with the model's own ring; and one token more than 1,024 refused.
 - The test model reading 60 tokens in sweeps of 40, 3 and 17 against the same tokens sixteen at a time,
