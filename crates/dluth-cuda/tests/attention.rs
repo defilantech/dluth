@@ -605,9 +605,10 @@ fn the_tiled_attention_refuses_what_the_ordinary_one_refuses() {
             assert!(call(h, pos, window, batch, rel_dim, tiles).is_err(), "{what} taken with tiles {tiles}");
         }
     }
-    // And nothing a batch of one with the first position of a long history takes.
+    // And a batch of one at the first position of a long history is taken.
     assert!(call(heads, 0, Some(4), 1, 4, false).is_ok());
     assert!(call(heads, 0, Some(4), 1, 4, true).is_ok());
+    dev.synchronize().unwrap();
 }
 
 #[test]
