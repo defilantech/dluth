@@ -542,6 +542,17 @@ fn attention_matches_the_cpu_with_and_without_a_window() {
             &[MAX_BATCH, 1, 7, 8],
             tiles,
         );
+        // A head of two tiles with four columns in the last: only the trailing tile is partial.
+        attend_case(
+            &dev,
+            &at,
+            Heads { heads: 4, kv_heads: 2, dim: 20 },
+            (4, 6),
+            (23, Some(8)),
+            30,
+            &[3, MAX_BATCH, 1],
+            tiles,
+        );
     }
 }
 
