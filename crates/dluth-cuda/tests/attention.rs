@@ -234,7 +234,7 @@ fn a_convolution_over_a_whole_sweep_matches_the_cpu_token_after_token() {
     let at = Attention::new(&dev, &module).unwrap();
     let mut rng = Lcg(17);
     let (channels, n, heads) = (36, 4, 4);
-    let largest = 40;
+    let largest = MAX_CONV_BATCH;
     let slots = n - 1 + MAX_BATCH;
     let fixed_taps = rng.vec(channels * n, 0.7);
     let (d_taps, d_cur, d_out) = (
@@ -248,7 +248,7 @@ fn a_convolution_over_a_whole_sweep_matches_the_cpu_token_after_token() {
     let ring = |b| Floats::first(b, slots * channels);
     let (mut recent_fixed, mut recent_dynamic) = (vec![0.0f32; (n - 1) * channels], vec![0.0f32; (n - 1) * channels]);
     let mut pos = 0;
-    for batch in [40usize, 3, 1, 16, 40] {
+    for batch in [40usize, 3, 1, 16, 40, MAX_CONV_BATCH, 1] {
         let current = rng.vec(batch * channels, 2.0);
         let token_taps = rng.vec(batch * heads * n, 0.5);
         put(&dev, &d_cur, &current);
