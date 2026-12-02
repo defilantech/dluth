@@ -1,4 +1,6 @@
-# test: cargo test --release -p dluth-cuda --test inkling_golden_cuda the_real_model_scores_the_same_after_a_text_read_in_wide_sweeps
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score
+# test-weights: cargo test --release -p dluth-cuda --test inkling_golden_cuda the_real_model_scores_the_same_after_a_text_read_in_wide_sweeps
+# weights-env: DLUTH_INKLING2_MINI
 # needs: gpu
 # Bug: a step of generation takes the tensor cores' kernels too.
 diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs

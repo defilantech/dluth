@@ -73,7 +73,9 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
     for sweep in [40, 3, 17] {
         let (before, waits) = (stats.borrow().attn_tiles, stats.borrow().waits);
         let (scores, values) = (stats.borrow().attn_score_tiles, stats.borrow().attn_value_tiles);
+        let calls = stats.borrow().attn_tiled_calls;
         let got = wide.forward_tokens(&text[pos..pos + sweep], pos).unwrap();
+        let parts = sweep.div_ceil(16);
         // The projections of a sweep of more than sixteen positions are one product for the
         // whole sweep, on the tensor cores; a sweep of sixteen or fewer keeps the kernels that
         // take the inputs as they are. Attention runs once in each of the model's layer
@@ -84,10 +86,16 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
         // part of a sweep of more than one part; a sweep of one part keeps the ordinary ones.
         assert_eq!(stats.borrow().attn_score_tiles - scores, tiled * passes, "the scores of a sweep of {sweep}");
         assert_eq!(stats.borrow().attn_value_tiles - values, tiled * passes, "the values of a sweep of {sweep}");
+        // Each part of the sweep goes to the tiled kernels once in each layer application;
+        // a sweep of one part keeps the ordinary ones.
+        assert_eq!(
+            stats.borrow().attn_tiled_calls - calls,
+            if sweep > 16 { (parts * passes) as u64 } else { 0 },
+            "the tiled calls of a sweep of {sweep} from position {pos}"
+        );
         // And nothing extra was read back to the host for it: each part waits once for its
         // embeddings, once in each layer application for the router's scores, and once for
         // the scores, part after part.
-        let parts = sweep.div_ceil(16);
         assert_eq!(stats.borrow().waits - waits, parts * (passes + 2), "a sweep of {sweep} from position {pos}");
         let (mut want, mut at) = (Vec::new(), pos);
         for part in text[pos..pos + sweep].chunks(16) {

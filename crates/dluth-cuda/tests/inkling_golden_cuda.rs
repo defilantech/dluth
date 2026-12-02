@@ -702,17 +702,26 @@ mod on_the_device {
             // The prompt's positions that went through a sweep of more than one part, and
             // nothing for a step of generation, which is one part or less.
             let mut positions = 0;
+            let mut parts = 0;
             let mut left = prompt.len();
             while left > 0 {
                 let chunk = left.min(sweep);
                 if chunk > 16 {
                     positions += chunk;
+                    parts += chunk.div_ceil(16);
                 }
                 left -= chunk;
             }
             let passes = cfg.layer_passes();
             assert_eq!(tiles.borrow().attn_score_tiles, positions * passes, "the scores beside sweeps of {sweep}");
             assert_eq!(tiles.borrow().attn_value_tiles, positions * passes, "the values beside sweeps of {sweep}");
+            // The prompt's tiled parts, and nothing for a step of generation, which is one
+            // part or less.
+            assert_eq!(
+                tiles.borrow().attn_tiled_calls,
+                (parts * passes) as u64,
+                "the tiled calls beside sweeps of {sweep}"
+            );
         }
     }
 
@@ -776,6 +785,7 @@ mod on_the_device {
             for (i, chunk) in text.chunks(sweep).enumerate() {
                 let before = stats.borrow().attn_tiles;
                 let (scores, values) = (stats.borrow().attn_score_tiles, stats.borrow().attn_value_tiles);
+                let calls = stats.borrow().attn_tiled_calls;
                 model.feed(chunk, i * sweep).unwrap();
                 let tiled = if chunk.len() > 16 { chunk.len() } else { 0 };
                 assert_eq!(stats.borrow().attn_tiles - before, tiled * passes, "a sweep of {} positions", chunk.len());
@@ -792,7 +802,14 @@ mod on_the_device {
                     chunk.len()
                 );
                 if tiled > 0 {
-                    assert!(stats.borrow().attn_tiled_calls > 0, "a sweep's parts reach the tiled kernels");
+                    assert_eq!(
+                        stats.borrow().attn_tiled_calls - calls,
+                        (chunk.len().div_ceil(16) * passes) as u64,
+                        "a sweep of {} positions",
+                        chunk.len()
+                    );
+                } else {
+                    assert_eq!(stats.borrow().attn_tiled_calls - calls, 0, "a batch of {} positions", chunk.len());
                 }
             }
             let got = model.next_scores().unwrap();
