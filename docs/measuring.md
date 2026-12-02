@@ -166,6 +166,28 @@ the tensor cores (`docs/learning/27`). The baseline was not re-measured; its row
   took 21.9 seconds after the change (`docs/learning/27`), of which attention is 12.6: the scores 6.3
   and the values 3.5, both still sixteen queries at a time on ordinary threads.
 
+## Prompt reading after attention's scores and weighted sums, 2026-12-01 (UTC)
+
+The two trees measured for this in one session, in turn, from a clean build of each, after attention's
+scores and its weighted sums went to the tensor cores (`docs/learning/28`). The commands are note 27's; the
+"before" rows are this branch's base measured again, not the rows above.
+
+| Dlúth, draft head | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|
+| empty context, before | 0.35 | 136.2 | 36.6 |
+| empty context, after | 0.35 | 135.6 | 36.5 (nine runs, 33.7 to 39.1) |
+| 6.7K context, before | 39.27 | 171.7 | 29.4 |
+| 6.7K context, after | 25.25 | 267.1 | 28.3 |
+
+- **A long prompt is read 1.55 times as fast.** The three long runs took 39.27, 39.25 and 39.27
+  seconds to their first token before, 25.24, 25.25 and 25.27 after. The baseline's 2.5 seconds is
+  still about 10 times away.
+- **A short prompt and generation are as they were.** 47 tokens read in three parts cost the same
+  0.35 seconds, and a step of generation runs the kernels this change leaves alone. The empty-context
+  generated rate is reported as nine runs in turn, because that is what its spread covers.
+- **What is left of #68 is smaller.** Reading 4,096 tokens in sweeps of 1,024, attention fell from 14.6
+  to 7.8 seconds (`docs/learning/28`); the experts' kernels this change does not touch are about 7.1.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

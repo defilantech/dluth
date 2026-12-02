@@ -26,7 +26,7 @@ CPU, slowly, as the reference each faster path is checked against.
   model of the same architecture, small enough to exercise every rule, is checked the same way in CI.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
-about 140 to 170 tokens per second, depending on how much text is already there. With the draft head that
+about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
 ships in the checkpoint proposing tokens, which the
 model checks several per sweep of the weights, it generates 30 to 39 tokens per second depending on the
 text, and the text is the same as without. Deliberately planted bugs must make

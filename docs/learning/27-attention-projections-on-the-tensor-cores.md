@@ -132,7 +132,8 @@ its text generated with and without the draft head is what plain generation give
 Attention is still 12.6 of the 21.9 seconds, and 9.8 of that is the scores and the weighted sums of the
 values. Both are matrix products, and both can be done on the tensor cores: a query against every key it
 sees, and sixteen softmax weights against the values of the tokens they weigh. That is the next piece of
-[#68](https://github.com/defilantech/dluth/issues/68).
+[#68](https://github.com/defilantech/dluth/issues/68), done in
+[note 28](28-attention-scores-on-the-tensor-cores.md).
 
 ## How it is checked
 
