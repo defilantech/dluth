@@ -776,7 +776,10 @@ impl CudaOps<'_> {
         let mut at = 0;
         for part in parts {
             let out = self.vecs(part.count(), width)?;
-            self.small.copy(all.part(at * width, part.len()), out.all()).map_err(failed)?;
+            // The slice is `count` vectors of `width`, which is not `part.len()` when the
+            // output's width differs from the part's.
+            let len = part.count() * width;
+            self.small.copy(all.part(at * width, len), out.all()).map_err(failed)?;
             at += part.count();
             outs.push(out);
         }
