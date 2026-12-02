@@ -41,6 +41,12 @@ pub const MAX_BATCH: usize = 16;
 /// before its batch, and `ring_store` keeps the newest `slots`.
 pub const MAX_CONV_BATCH: usize = 1024;
 
+/// Warps a block of the tiled scores' kernel has, each computing one 16 by 16 tile; and of
+/// the tiled sums' kernel, whose warps split one output tile's key tiles between them. The
+/// kernels' own AT_WARPS and AV_WARPS must be the same numbers.
+const SCORE_WARPS: usize = 4;
+const VALUE_WARPS: usize = 8;
+
 /// Threads that share one element of attention's output, each summing every 16th token.
 const VALUE_SEGS: u32 = 16;
 // The kernel combines them with warp shuffles, which need a power of two up to 32.
@@ -102,7 +108,12 @@ pub struct Attention<'m> {
     scores: Kernel<'m>,
     softmax: Kernel<'m>,
     values: Kernel<'m>,
+    scores_tiles: Kernel<'m>,
+    values_tiles: Kernel<'m>,
     sigmoid_mul: Kernel<'m>,
+    /// Calls that reached the tensor cores' scores and sums kernels. Generation and batches
+    /// of sixteen or fewer must leave it where it was.
+    tiled_calls: std::cell::Cell<u64>,
 }
 
 impl<'m> Attention<'m> {
@@ -118,8 +129,16 @@ impl<'m> Attention<'m> {
             scores: module.kernel("attn_scores")?,
             softmax: module.kernel("attn_softmax")?,
             values: module.kernel("attn_values")?,
+            scores_tiles: module.kernel("attn_scores_tiles")?,
+            values_tiles: module.kernel("attn_values_tiles")?,
             sigmoid_mul: module.kernel("sigmoid_mul")?,
+            tiled_calls: std::cell::Cell::new(0),
         })
+    }
+
+    /// How many calls have reached the tensor cores' scores and sums kernels.
+    pub fn tiled_calls(&self) -> u64 {
+        self.tiled_calls.get()
     }
 
     /// In place, for each vector of `dim` in `x`: multiply by `scale` element by element (if
@@ -424,6 +443,71 @@ impl<'m> Attention<'m> {
         unsafe { self.store_rows.launch((blocks((batch * width) as u64, 256)?, 1, 1), (256, 1, 1), &mut args) }
     }
 
+    /// What `attend` and `attend_tiles` require of their inputs, and the number of floats
+    /// each (query, head) has in `weights`. Both paths make the same refusals: a sweep's
+    /// parts must not reach a kernel the other path would have refused.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_checks(
+        &self,
+        what: &str,
+        shape: Heads,
+        q: Floats,
+        history: History,
+        relative: Relative,
+        sinks: Floats,
+        weights: Floats,
+        out: Floats,
+        pos: usize,
+        window: Option<usize>,
+        batch: usize,
+    ) -> Result<usize, CudaError> {
+        let Heads { heads, kv_heads, dim } = shape;
+        let Relative { rel, table, rel_dim, reach } = relative;
+        if heads == 0
+            || kv_heads == 0
+            || dim == 0
+            || !heads.is_multiple_of(kv_heads)
+            || heads > 1 << 16
+            || dim > 1 << 16
+        {
+            return Err(CudaError::Refused(format!("{what}: {heads} heads over {kv_heads} key-value heads of {dim}")));
+        }
+        if rel_dim == 0 || reach == 0 || rel_dim > 1 << 16 || reach > u32::MAX as usize {
+            return Err(CudaError::Refused(format!("{what}: a relative-position table of {rel_dim} by {reach}")));
+        }
+        if batch == 0 || batch > MAX_BATCH || window == Some(0) {
+            return Err(CudaError::Refused(format!("{what}: a batch of {batch} with a window of {window:?}")));
+        }
+        // Every token the first query sees must still be in its row after the batch's own
+        // tokens were stored: a token's row is taken by the token `cap` positions later.
+        let seen_first = window.map_or(pos + 1, |w| (pos + 1).min(w));
+        if seen_first + batch - 1 > history.cap {
+            return Err(CudaError::Refused(format!(
+                "{what}: position {pos} sees {seen_first} tokens and its batch has {batch}: more than a history of {}",
+                history.cap
+            )));
+        }
+        let stride = Self::attend_scratch(pos, window, batch) / batch;
+        let (width, runs) = (kv_heads * dim, batch * heads);
+        q.check(self.dev, what, runs * dim)?;
+        out.check(self.dev, what, runs * dim)?;
+        history.keys.check(self.dev, what, history.cap * width)?;
+        history.values.check(self.dev, what, history.cap * width)?;
+        rel.check(self.dev, what, runs * rel_dim)?;
+        table.check(self.dev, what, rel_dim * reach)?;
+        sinks.check(self.dev, what, runs)?;
+        weights.check(self.dev, what, runs * stride)?;
+        for read in [&q, &history.keys, &history.values, &rel, &table, &sinks] {
+            if weights.overlaps(read) || out.overlaps(read) {
+                return Err(CudaError::Refused(format!("{what}: the scratch or the output overlaps an input")));
+            }
+        }
+        if weights.overlaps(&out) {
+            return Err(CudaError::Refused(format!("{what}: the scratch overlaps the output")));
+        }
+        Ok(stride)
+    }
+
     /// Attention for a batch of `batch` query tokens, the first at position `pos`, whose
     /// own keys and values are already in the history: for each query and head, `out` is
     /// the sum over the tokens it sees of weight times value, the weights being a softmax
@@ -450,51 +534,8 @@ impl<'m> Attention<'m> {
         let what = "attend";
         let Heads { heads, kv_heads, dim } = shape;
         let Relative { rel, table, rel_dim, reach } = relative;
-        if heads == 0
-            || kv_heads == 0
-            || dim == 0
-            || !heads.is_multiple_of(kv_heads)
-            || heads > 1 << 16
-            || dim > 1 << 16
-        {
-            return refuse(what, format!("{heads} heads over {kv_heads} key-value heads of {dim}"));
-        }
-        if rel_dim == 0 || reach == 0 || rel_dim > 1 << 16 || reach > u32::MAX as usize {
-            return refuse(what, format!("a relative-position table of {rel_dim} by {reach}"));
-        }
-        if batch == 0 || batch > MAX_BATCH || window == Some(0) {
-            return refuse(what, format!("a batch of {batch} with a window of {window:?}"));
-        }
-        // Every token the first query sees must still be in its row after the batch's own
-        // tokens were stored: a token's row is taken by the token `cap` positions later.
-        let seen_first = window.map_or(pos + 1, |w| (pos + 1).min(w));
-        if seen_first + batch - 1 > history.cap {
-            return refuse(
-                what,
-                format!(
-                    "position {pos} sees {seen_first} tokens and its batch has {batch}: more than a history of {}",
-                    history.cap
-                ),
-            );
-        }
-        let stride = Self::attend_scratch(pos, window, batch) / batch;
-        let (width, runs) = (kv_heads * dim, batch * heads);
-        q.check(self.dev, what, runs * dim)?;
-        out.check(self.dev, what, runs * dim)?;
-        history.keys.check(self.dev, what, history.cap * width)?;
-        history.values.check(self.dev, what, history.cap * width)?;
-        rel.check(self.dev, what, runs * rel_dim)?;
-        table.check(self.dev, what, rel_dim * reach)?;
-        sinks.check(self.dev, what, runs)?;
-        weights.check(self.dev, what, runs * stride)?;
-        for read in [&q, &history.keys, &history.values, &rel, &table, &sinks] {
-            if weights.overlaps(read) || out.overlaps(read) {
-                return refuse(what, "the scratch or the output overlaps an input".into());
-            }
-        }
-        if weights.overlaps(&out) {
-            return refuse(what, "the scratch overlaps the output".into());
-        }
+        let stride = self.attend_checks(what, shape, q, history, relative, sinks, weights, out, pos, window, batch)?;
+        let runs = batch * heads;
 
         let (mut pq, mut pk, mut pv, mut pr, mut pt, mut ps, mut pw, mut po) = (
             q.address(),
@@ -563,6 +604,123 @@ impl<'m> Attention<'m> {
         unsafe {
             self.values.launch((blocks((runs * dim) as u64 * VALUE_SEGS as u64, 256)?, 1, 1), (256, 1, 1), &mut args)
         }
+    }
+
+    /// Attention for a batch of `batch` query tokens, the first at position `pos`, whose own
+    /// keys and values are already in the history, its scores and its weighted sums computed
+    /// a 16 by 16 tile at a time on the tensor cores. Gives what `attend` gives: the same
+    /// runs of `weights` (`heads * attend_scratch(pos, window, batch)`, entry d the score of
+    /// the token d steps back and entry `seen` the sink), the same softmax over them, and the
+    /// same output, differing only in the order of the additions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_tiles(
+        &self,
+        shape: Heads,
+        q: Floats,
+        history: History,
+        relative: Relative,
+        sinks: Floats,
+        weights: Floats,
+        out: Floats,
+        pos: usize,
+        window: Option<usize>,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "attend";
+        let Heads { heads, kv_heads, dim } = shape;
+        let Relative { rel, table, rel_dim, reach } = relative;
+        let stride = self.attend_checks(what, shape, q, history, relative, sinks, weights, out, pos, window, batch)?;
+        let runs = batch * heads;
+
+        // The tokens any query of the batch sees: `span` of them, from `start`. A query sees
+        // its own position and the newest `seen_first` tokens before it, so the oldest token
+        // any of them sees is `pos + 1 - seen_first` and the newest is the batch's last.
+        let seen_first = window.map_or(pos + 1, |w| (pos + 1).min(w));
+        let start = pos + 1 - seen_first;
+        let span = seen_first + batch - 1;
+        let tiles = span.div_ceil(16);
+        let groups = tiles.div_ceil(SCORE_WARPS);
+        let dtiles = dim.div_ceil(16);
+        if heads.saturating_mul(groups.max(dtiles)) > u32::MAX as usize {
+            return refuse(what, format!("{heads} heads in {groups} and {dtiles} groups of tiles"));
+        }
+
+        let (mut pq, mut pk, mut pv, mut pr, mut pt, mut ps, mut pw, mut po) = (
+            q.address(),
+            history.keys.address(),
+            history.values.address(),
+            rel.address(),
+            table.address(),
+            sinks.address(),
+            weights.address(),
+            out.address(),
+        );
+        let (mut h, mut kv, mut d, mut rd, mut rc) =
+            (heads as u32, kv_heads as u32, dim as u32, rel_dim as u32, reach as u32);
+        let (mut p, mut win, mut cap, mut st) =
+            (pos as u64, window.map_or(0, |w| w as u64), history.cap as u64, stride as u64);
+        let (mut b, mut s0, mut sp) = (batch as u32, start as u64, span as u64);
+        let mut scale = 1.0 / (dim as f32).sqrt();
+
+        let mut args = [
+            ptr(&mut pq),
+            ptr(&mut pk),
+            ptr(&mut pr),
+            ptr(&mut pt),
+            ptr(&mut ps),
+            ptr(&mut pw),
+            num(&mut h),
+            num(&mut kv),
+            num(&mut d),
+            num(&mut rd),
+            num(&mut rc),
+            real(&mut scale),
+            big(&mut p),
+            big(&mut win),
+            big(&mut cap),
+            big(&mut st),
+            num(&mut b),
+            big(&mut s0),
+            big(&mut sp),
+        ];
+        // SAFETY (the three launches): each argument list matches its kernel's parameters in
+        // order and type. attn_scores_tiles reads the queries' runs, the history's rows from
+        // `start` for `span` rows (rows below cap), the relative vectors, columns below
+        // `reach` of the table and the sinks, and writes into each (query, head) run of
+        // `stride` floats the entries below `seen` and the one at `seen`, no entry twice.
+        // attn_softmax rewrites those entries in place, one block of 256 threads per run.
+        // attn_values_tiles reads them and the values' rows and writes runs * dim floats to
+        // `out`. Every extent was checked above, and nothing written overlaps anything read.
+        // A block is SCORE_WARPS warps, as the kernel's AT_WARPS.
+        unsafe {
+            self.scores_tiles.launch(((heads * groups) as u32, 1, 1), (SCORE_WARPS as u32 * 32, 1, 1), &mut args)?
+        };
+        let mut args = [ptr(&mut pw), num(&mut h), big(&mut p), big(&mut win), big(&mut st), num(&mut b)];
+        unsafe { self.softmax.launch((runs as u32, 1, 1), (256, 1, 1), &mut args)? };
+        let mut args = [
+            ptr(&mut pw),
+            ptr(&mut pv),
+            ptr(&mut po),
+            num(&mut h),
+            num(&mut kv),
+            num(&mut d),
+            big(&mut p),
+            big(&mut win),
+            big(&mut cap),
+            big(&mut st),
+            num(&mut b),
+            big(&mut s0),
+            big(&mut sp),
+        ];
+        // A block is VALUE_WARPS warps, as the kernel's AV_WARPS, and one block per head's
+        // tile of 16 columns: its warps split that tile's key tiles.
+        unsafe {
+            self.values_tiles.launch(((heads * dtiles) as u32, 1, 1), (VALUE_WARPS as u32 * 32, 1, 1), &mut args)
+        }?;
+        // Only once all three launches have been taken: a failed launch is not a call that
+        // reached the kernels.
+        self.tiled_calls.set(self.tiled_calls.get() + 1);
+        Ok(())
     }
 
     /// How many floats of scratch `attend` needs per head for a batch of `batch` queries

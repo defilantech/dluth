@@ -38,45 +38,19 @@
 // CPU reference: dluth_kernels::cpu::matvec_bf16, once per vector.
 #include <mma.h>
 #include <cuda_bf16.h>
+#include "common.cuh"
 
 // Vectors to a group, strips of 16 rows to a warp, pieces to an input, warps to a block.
 #define BFT_VECTORS 32
 #define BFT_STRIPS 4
-#define BFT_PIECES 3
 #define BFT_WARPS 8
-
-// The BF16 nearest to a float, ties to even, as the host's f32_to_bf16 has it, but for one
-// case: a finite float beyond the largest BF16 gives the largest, not infinity, so that the
-// pieces after it can carry the rest.
-__device__ __forceinline__ unsigned short bf16_nearest(float f) {
-    unsigned int u = __float_as_uint(f);
-    // Something that is not a number stays so; rounding could otherwise make it infinite.
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 0x0040u);
-    unsigned int r = u + 0x7fffu + ((u >> 16) & 1u);
-    if ((r & 0x7f800000u) == 0x7f800000u && (u & 0x7f800000u) != 0x7f800000u)
-        return (unsigned short)(((u >> 16) & 0x8000u) | 0x7f7fu);
-    return (unsigned short)(r >> 16);
-}
-
-// Writes `f` as BFT_PIECES BF16 values that add up to it, `stride` apart. Each subtraction
-// is exact: what a rounding leaves over is itself a float. An infinity is its first piece
-// alone.
-__device__ __forceinline__ void bf16_pieces(float f, unsigned short* out, unsigned int stride) {
-    float left = f;
-    for (int p = 0; p < BFT_PIECES; ++p) {
-        unsigned short near = bf16_nearest(left);
-        out[(size_t)p * stride] = near;
-        float taken = __uint_as_float((unsigned int)near << 16);
-        left = (taken - taken == 0.0f || left != left) ? left - taken : 0.0f;
-    }
-}
 
 extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, unsigned int cols, unsigned int n) {
     unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long group = index / cols;
     unsigned int c = (unsigned int)(index % cols);
     if (group >= (n + BFT_VECTORS - 1) / BFT_VECTORS) return;
-    unsigned short* out = packed + (group * cols + c) * (BFT_PIECES * BFT_VECTORS);
+    unsigned short* out = packed + (group * cols + c) * (BF16_PIECES * BFT_VECTORS);
     for (unsigned int v = 0; v < BFT_VECTORS; ++v) {
         unsigned long long vector = group * BFT_VECTORS + v;
         bf16_pieces(vector < n ? x[vector * cols + c] : 0.0f, out + v, BFT_VECTORS);
@@ -100,7 +74,7 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
     unsigned int first_row = (unsigned int)(warp % sets) * (BFT_STRIPS * 16);
     const __nv_bfloat16* weights = reinterpret_cast<const __nv_bfloat16*>(w);
     const __nv_bfloat16* xin =
-        reinterpret_cast<const __nv_bfloat16*>(packed) + group * cols * (BFT_PIECES * BFT_VECTORS);
+        reinterpret_cast<const __nv_bfloat16*>(packed) + group * cols * (BF16_PIECES * BFT_VECTORS);
     unsigned int r = lane / 2, half = lane % 2;
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[BFT_STRIPS][BFT_VECTORS / 16];
@@ -125,10 +99,10 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
                 wmma::fill_fragment(a[s], __float2bfloat16(0.0f));
             }
         }
-        const __nv_bfloat16* xb = xin + (size_t)c * (BFT_PIECES * BFT_VECTORS);
-        for (int t = 0; t < BFT_PIECES * (BFT_VECTORS / 16); ++t) {
+        const __nv_bfloat16* xb = xin + (size_t)c * (BF16_PIECES * BFT_VECTORS);
+        for (int t = 0; t < BF16_PIECES * (BFT_VECTORS / 16); ++t) {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b;
-            wmma::load_matrix_sync(b, xb + t * 16, BFT_PIECES * BFT_VECTORS);
+            wmma::load_matrix_sync(b, xb + t * 16, BF16_PIECES * BFT_VECTORS);
             for (int s = 0; s < BFT_STRIPS; ++s) {
                 int to = t % (BFT_VECTORS / 16);
                 wmma::mma_sync(acc[s][to], a[s], b, acc[s][to]);

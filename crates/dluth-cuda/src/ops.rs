@@ -199,6 +199,14 @@ pub struct OpsStats {
     /// Positions whose attention projections ran on the tensor cores: those of a sweep of
     /// more than sixteen positions, once for each layer application.
     pub attn_tiles: usize,
+    /// Positions whose attention scores ran on the tensor cores: those of a sweep of more
+    /// than one part, once for each layer application.
+    pub attn_score_tiles: usize,
+    /// Positions whose weighted sums ran on the tensor cores, counted as the scores are.
+    pub attn_value_tiles: usize,
+    /// Calls that reached the tensor cores' scores and sums kernels: one for each part of a
+    /// sweep of more than one part, and none for a batch of sixteen or fewer.
+    pub attn_tiled_calls: u64,
 }
 
 /// The operations of an Inkling forward pass on a CUDA device.
@@ -844,7 +852,8 @@ impl CudaOps<'_> {
     /// Attention for several batches that follow one another, as one step: the six
     /// projections and the output product are multiplied for the whole run of positions on
     /// the tensor cores, and the per-head steps and the two short convolutions run once over
-    /// it. Only the scores, the softmax and the weighted sums stay part by part.
+    /// it. Only the scores, the softmax and the weighted sums stay part by part, the scores
+    /// and the weighted sums a 16 by 16 tile at a time on the tensor cores.
     ///
     /// The parts cannot be attended after all their rows are stored: a layer with a window
     /// has `window + MAX_BATCH - 1` rows of history, so the rows of a sweep's last parts
@@ -940,7 +949,8 @@ impl CudaOps<'_> {
         let table = self.param(&layer.rel_table)?;
 
         // The scores, the softmax and the weighted sums part by part, each part's rows stored
-        // just before it attends.
+        // just before it attends; the scores and the weighted sums are the tensor cores'
+        // kernels, a 16 by 16 tile at a time.
         let (keys_all, values_all) =
             (Floats::first(&pass.keys, pass.cap * width), Floats::first(&pass.values, pass.cap * width));
         let attended = self.vecs(total, q_width)?;
@@ -955,7 +965,7 @@ impl CudaOps<'_> {
             let weights = self.vec(heads * Attention::attend_scratch(p, pass.window, c))?;
             let out = attended.part(at * q_width, c * q_width);
             self.attention
-                .attend(
+                .attend_tiles(
                     Heads { heads, kv_heads, dim: d },
                     from_q[0].part(at * q_width, c * q_width),
                     History { keys: keys_all, values: values_all, cap: pass.cap },
@@ -973,6 +983,10 @@ impl CudaOps<'_> {
                     c,
                 )
                 .map_err(failed)?;
+            self.stats.borrow_mut().attn_score_tiles += c;
+            self.stats.borrow_mut().attn_value_tiles += c;
+            let calls = self.attention.tiled_calls();
+            self.stats.borrow_mut().attn_tiled_calls = calls;
             // The output is gated element by element by a function of the query input.
             self.attention.sigmoid_mul(out, from_q[1].part(at * q_width, c * q_width)).map_err(failed)?;
             at += c;
@@ -1391,6 +1405,8 @@ impl<'m> Ops for CudaOps<'m> {
                 batch,
             )
             .map_err(failed)?;
+        let calls = self.attention.tiled_calls();
+        self.stats.borrow_mut().attn_tiled_calls = calls;
         // The output is gated element by element, by a function of the query input.
         self.attention.sigmoid_mul(attended.all(), gate).map_err(failed)?;
         let out = self.bf16(layer.wo, h, q_width, &attended)?;

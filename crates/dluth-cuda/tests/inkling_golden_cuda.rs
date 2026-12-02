@@ -689,7 +689,9 @@ mod on_the_device {
         for sweep in [41, 20] {
             let mut ops = CudaOps::new(&dev, &module).unwrap();
             let mut beside_sweeps = Recording(head_for(&mut ops), Vec::new());
-            let mut wide = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 96, WideOps::new(ops)).unwrap();
+            let wide_ops = WideOps::new(ops);
+            let tiles = wide_ops.stats();
+            let mut wide = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 96, wide_ops).unwrap();
             wide.set_prompt_batch(sweep).unwrap();
             let (got, stats) =
                 wide.generate_greedy_drafted(&prompt, 40, u32::MAX, &mut beside_sweeps, 3, |_| {}).unwrap();
@@ -697,6 +699,29 @@ mod on_the_device {
             assert_eq!(got, want, "sweeps of {sweep}");
             assert_eq!(beside_sweeps.1, beside_batches.1, "the proposals beside sweeps of {sweep}");
             assert_eq!((stats.drafted, stats.accepted), (want_stats.drafted, want_stats.accepted));
+            // The prompt's positions that went through a sweep of more than one part, and
+            // nothing for a step of generation, which is one part or less.
+            let mut positions = 0;
+            let mut parts = 0;
+            let mut left = prompt.len();
+            while left > 0 {
+                let chunk = left.min(sweep);
+                if chunk > 16 {
+                    positions += chunk;
+                    parts += chunk.div_ceil(16);
+                }
+                left -= chunk;
+            }
+            let passes = cfg.layer_passes();
+            assert_eq!(tiles.borrow().attn_score_tiles, positions * passes, "the scores beside sweeps of {sweep}");
+            assert_eq!(tiles.borrow().attn_value_tiles, positions * passes, "the values beside sweeps of {sweep}");
+            // The prompt's tiled parts, and nothing for a step of generation, which is one
+            // part or less.
+            assert_eq!(
+                tiles.borrow().attn_tiled_calls,
+                (parts * passes) as u64,
+                "the tiled calls beside sweeps of {sweep}"
+            );
         }
     }
 
@@ -752,13 +777,40 @@ mod on_the_device {
         }
         assert_eq!(stats.borrow().tile_jobs, 0, "steps of up to 16 positions send no expert to the tensor cores");
         assert_eq!(stats.borrow().attn_tiles, 0, "steps of up to 16 positions keep attention's ordinary kernels");
+        assert_eq!(stats.borrow().attn_score_tiles, 0, "steps of up to 16 positions keep the ordinary scores");
+        assert_eq!(stats.borrow().attn_value_tiles, 0, "steps of up to 16 positions keep the ordinary sums");
+        assert_eq!(stats.borrow().attn_tiled_calls, 0, "steps of up to 16 positions reach only the ordinary kernels");
         let passes = model.config().layer_passes();
         for sweep in [300, 128, 64] {
             for (i, chunk) in text.chunks(sweep).enumerate() {
                 let before = stats.borrow().attn_tiles;
+                let (scores, values) = (stats.borrow().attn_score_tiles, stats.borrow().attn_value_tiles);
+                let calls = stats.borrow().attn_tiled_calls;
                 model.feed(chunk, i * sweep).unwrap();
                 let tiled = if chunk.len() > 16 { chunk.len() } else { 0 };
                 assert_eq!(stats.borrow().attn_tiles - before, tiled * passes, "a sweep of {} positions", chunk.len());
+                assert_eq!(
+                    stats.borrow().attn_score_tiles - scores,
+                    tiled * passes,
+                    "a sweep of {} positions",
+                    chunk.len()
+                );
+                assert_eq!(
+                    stats.borrow().attn_value_tiles - values,
+                    tiled * passes,
+                    "a sweep of {} positions",
+                    chunk.len()
+                );
+                if tiled > 0 {
+                    assert_eq!(
+                        stats.borrow().attn_tiled_calls - calls,
+                        (chunk.len().div_ceil(16) * passes) as u64,
+                        "a sweep of {} positions",
+                        chunk.len()
+                    );
+                } else {
+                    assert_eq!(stats.borrow().attn_tiled_calls - calls, 0, "a batch of {} positions", chunk.len());
+                }
             }
             let got = model.next_scores().unwrap();
             let (a, b) = (log_softmax(&got), log_softmax(&want));

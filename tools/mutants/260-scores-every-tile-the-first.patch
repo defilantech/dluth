@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: every tile writes the scores of the first tile's keys.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 5510549..f063384 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -121,7 +121,7 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys,
+         const float* my_rel = rel + ((size_t)row * heads + h) * rel_dim;
+         for (unsigned int i = 0; i < 8; ++i) {
+             unsigned int in_tile = half * 8 + i;
+-            unsigned long long j = tile * 16 + in_tile;
++            unsigned long long j = in_tile;
+             unsigned long long p = start + j;
+             if (p > at) continue;
+             unsigned long long d = at - p;

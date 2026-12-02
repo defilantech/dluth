@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: a value is read from a row past the history instead of its own.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e47637e..0d85ee7 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -182,7 +182,7 @@ extern "C" __global__ void attn_values_tiles(const float* weights, const float*
+             unsigned long long j = t * 16 + row;
+             unsigned int d = (unsigned int)(dtile * 16) + col;
+             float x = 0.0f;
+-            if (j < span && d < dim) x = vh[((start + j) % cap) * kv_heads * dim + d];
++            if (j < span && d < dim) x = vh[(start + j) * kv_heads * dim + d];
+             bf16_pieces(x, &vpieces[warp][0][0][0] + row * 16 + col, AT_TILE);
+         }
+         __syncwarp();
