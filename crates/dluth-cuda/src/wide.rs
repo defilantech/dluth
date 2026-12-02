@@ -8,16 +8,18 @@
 //! are chosen again, and an expert is read once for every position that chose it.
 //!
 //! `WideOps` is the operations for such sweeps. A value is the sweep cut into parts of up
-//! to `MAX_BATCH` positions. Every operation but one is `CudaOps`'s, part after part, in
-//! order, which is what feeding the parts as batches of their own would do. The expert step
-//! is done for the whole sweep at once, and an expert that several positions chose is
-//! multiplied on the tensor cores (`tiles`).
+//! to `MAX_BATCH` positions. Most operations run part after part, in order, which is what
+//! feeding the parts as batches of their own would do. Two run over the whole sweep: the
+//! expert step, where an expert that several positions chose is read once for all of them
+//! (`tiles`), and attention, whose projections, per-head steps and convolutions run once for
+//! a sweep of more than one part while its scores, its softmax and its values stay part by
+//! part (`CudaOps::attention_of_parts`).
 //!
 //! The result is what feeding the parts one after another gives, closely but not to the
-//! last bit. The tensor cores take each input as two 16-bit floats (about 22 of a float's
-//! 24 significant bits) and add in another order, and which experts go to them depends on
-//! how many positions of the step chose each. Where no expert goes to them (matrices whose
-//! shape they do not take, as the test model's) the result is the same to the last bit.
+//! last bit, wherever the tensor cores are used: the tiles take their inputs as a few 16-bit
+//! floats and add in another order, and which experts go there depends on how many positions
+//! of the step chose each. A step whose shape the tiles do not take (the test model's
+//! experts, whose matrices are not whole passes) keeps the ordinary kernels for it.
 //!
 //! Taking tokens back (`undo`) reaches into the last part of the last sweep only, which is
 //! all that generation with guesses needs: its sweeps are a part or less.
@@ -236,14 +238,25 @@ impl<'m> Ops for WideOps<'m> {
         let [q, k, v] = inputs;
         same_parts("attention", q, k)?;
         same_parts("attention", q, v)?;
-        // Part after part: a later part's positions see the earlier parts' in the history.
-        let mut out = Vec::with_capacity(q.0.len());
-        let mut at = pos;
-        for ((q, k), v) in q.0.iter().zip(&k.0).zip(&v.0) {
-            out.push(self.inner.attention(cfg, layer, &mut pass.inner, [q, k, v], at)?);
-            at += q.count();
-        }
-        (pass.pos, pass.last_part) = (pos, q.0.last().map_or(0, DeviceVec::count));
+        // A sweep of more than one part multiplies its projections, its per-head steps and
+        // its convolutions for the whole run, and attends part by part (see
+        // `attention_of_parts`). One part is a batch, and a step of generation is that or
+        // less, so generation keeps the kernels that take the inputs as they are.
+        let out = if q.parts().len() > 1 && CudaOps::wide_attention_takes(cfg) {
+            let parts = [q.parts(), k.parts(), v.parts()];
+            self.inner.attention_of_parts(cfg, layer, &mut pass.inner, parts, pos)?
+        } else {
+            // Part after part: a later part's positions see the earlier parts' in the history.
+            let mut out = Vec::with_capacity(q.parts().len());
+            let mut at = pos;
+            for ((q, k), v) in q.parts().iter().zip(k.parts()).zip(v.parts()) {
+                out.push(self.inner.attention(cfg, layer, &mut pass.inner, [q, k, v], at)?);
+                at += q.count();
+            }
+            out
+        };
+        // Only once the sweep has succeeded: `undo` reads the last part.
+        (pass.pos, pass.last_part) = (pos, q.parts().last().map_or(0, DeviceVec::count));
         Ok(WideVec(out))
     }
 

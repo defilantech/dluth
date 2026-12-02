@@ -8,6 +8,7 @@
 //! The declarations for the driver API are generated at build time from NVIDIA's `cuda.h`.
 
 pub mod attention;
+pub mod bf16_tiles;
 pub mod blockmat;
 mod device;
 pub mod draft_head;

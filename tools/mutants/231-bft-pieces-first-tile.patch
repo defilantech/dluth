@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: every piece of an input is added into the first tile of vectors.
+diff --git i/crates/dluth-cuda/kernels/bf16_tiles.cu w/crates/dluth-cuda/kernels/bf16_tiles.cu
+index 90dba8d..782461f 100644
+--- i/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ w/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -130,7 +130,7 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
+             wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b;
+             wmma::load_matrix_sync(b, xb + t * 16, BFT_PIECES * BFT_VECTORS);
+             for (int s = 0; s < BFT_STRIPS; ++s) {
+-                int to = t % (BFT_VECTORS / 16);
++                int to = 0;
+                 wmma::mma_sync(acc[s][to], a[s], b, acc[s][to]);
+             }
+         }

@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
+# needs: gpu
+# Bug: the late factor is the one of position zero for every position of a sweep.
+diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
+index 520fd73..79e41ec 100644
+--- i/crates/dluth-cuda/src/ops.rs
++++ w/crates/dluth-cuda/src/ops.rs
+@@ -907,7 +907,7 @@ impl CudaOps<'_> {
+ 
+         // Queries: learned scale per element, length limit per head, and the late factor of
+         // each position of the sweep.
+-        let late = if layer.local { Late::none() } else { Late { pos, floor: cfg.log_floor, alpha: cfg.log_alpha } };
++        let late = if layer.local { Late::none() } else { Late { pos: 0, floor: cfg.log_floor, alpha: cfg.log_alpha } };
+         let q_scale = self.param(&layer.q_scale)?;
+         self.attention
+             .head_scale_clip(from_q[0].all(), Some(Floats::first(&q_scale, q_width)), heads, d, cfg.qk_clip, late)

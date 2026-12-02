@@ -2,7 +2,7 @@
 //! GPU tests; they need an NVIDIA GPU of the architecture the kernels were built for.
 
 use dluth_core::{Backend, Buffer};
-use dluth_cuda::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH};
+use dluth_cuda::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH, MAX_CONV_BATCH};
 use dluth_cuda::floats::Floats;
 use dluth_cuda::{CudaDevice, CudaError, Module};
 use dluth_kernels::{cpu, sconv, sinkattn};
@@ -219,6 +219,82 @@ fn both_short_convolutions_match_the_cpu_token_after_token() {
             }
             pos += batch;
         }
+    }
+}
+
+/// A convolution given a whole sweep at once, as a wide sweep of a prompt gives it: more
+/// positions than one batch takes, with the ring the model has (`taps - 1 + MAX_BATCH`
+/// slots). The tokens of a batch read the ones before them in the same call; the ones before
+/// the call come from the ring, which keeps the newest slots. Compared with the CPU
+/// reference token after token, across calls.
+#[test]
+fn a_convolution_over_a_whole_sweep_matches_the_cpu_token_after_token() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let mut rng = Lcg(17);
+    let (channels, n, heads) = (36, 4, 4);
+    let largest = MAX_CONV_BATCH;
+    let slots = n - 1 + MAX_BATCH;
+    let fixed_taps = rng.vec(channels * n, 0.7);
+    let (d_taps, d_cur, d_out) = (
+        upload(&dev, &fixed_taps),
+        dev.alloc(largest * channels * 4).unwrap(),
+        dev.alloc(largest * channels * 4).unwrap(),
+    );
+    let d_token_taps = dev.alloc(largest * heads * n * 4).unwrap();
+    let junk = vec![99.0f32; slots * channels];
+    let (ring_fixed, ring_dynamic) = (upload(&dev, &junk), upload(&dev, &junk));
+    let ring = |b| Floats::first(b, slots * channels);
+    let (mut recent_fixed, mut recent_dynamic) = (vec![0.0f32; (n - 1) * channels], vec![0.0f32; (n - 1) * channels]);
+    let mut pos = 0;
+    for batch in [40usize, 3, 1, 16, 40, MAX_CONV_BATCH, 1] {
+        let current = rng.vec(batch * channels, 2.0);
+        let token_taps = rng.vec(batch * heads * n, 0.5);
+        put(&dev, &d_cur, &current);
+        put(&dev, &d_token_taps, &token_taps);
+        let cur = Floats::first(&d_cur, batch * channels);
+        let out = Floats::first(&d_out, batch * channels);
+        at.sconv_fixed(cur, ring(&ring_fixed), Floats::first(&d_taps, channels * n), out, n, pos, batch).unwrap();
+        if batch > 1 {
+            at.ring_store(cur, ring(&ring_fixed), n, pos, batch).unwrap();
+        }
+        let got_fixed = download(&dev, &d_out, batch * channels);
+        at.sconv_dynamic(
+            cur,
+            ring(&ring_dynamic),
+            Floats::first(&d_taps, channels * n),
+            Floats::first(&d_token_taps, batch * heads * n),
+            out,
+            n,
+            heads,
+            pos,
+            batch,
+        )
+        .unwrap();
+        if batch > 1 {
+            at.ring_store(cur, ring(&ring_dynamic), n, pos, batch).unwrap();
+        }
+        let got_dynamic = download(&dev, &d_out, batch * channels);
+        for b in 0..batch {
+            let token = &current[b * channels..(b + 1) * channels];
+            let mut want = vec![0.0f32; channels];
+            sconv::fixed(&recent_fixed, token, &fixed_taps, &mut want);
+            let what = format!("token {} of a sweep of {batch}", pos + b);
+            close(&format!("sconv_fixed, {what}"), &got_fixed[b * channels..(b + 1) * channels], &want, |_| 8.0, 4.0);
+            remember(&mut recent_fixed, token);
+            let taps = &token_taps[b * heads * n..(b + 1) * heads * n];
+            sconv::dynamic(&recent_dynamic, token, &fixed_taps, taps, heads, &mut want);
+            close(
+                &format!("sconv_dynamic, {what}"),
+                &got_dynamic[b * channels..(b + 1) * channels],
+                &want,
+                |_| 8.0,
+                4.0,
+            );
+            remember(&mut recent_dynamic, token);
+        }
+        pos += batch;
     }
 }
 
@@ -493,6 +569,28 @@ fn the_output_gate_matches_the_cpu() {
     let got = download(&dev, &dx, n);
     let want: Vec<f32> = x.iter().zip(&gate).map(|(x, g)| x * cpu::sigmoid(*g)).collect();
     close("sigmoid_mul", &got, &want, |i| want[i].abs(), 8.0);
+}
+
+/// A convolution and `ring_store` take a whole sweep of the model's widest size, and not one
+/// token more: the batch limit is `MAX_CONV_BATCH`, and the ring's slots are what the model
+/// allocates for it.
+#[test]
+fn a_convolution_takes_a_whole_sweep_and_no_more() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let largest = MAX_CONV_BATCH;
+    let f = Floats::first;
+    let (d_in, d_out) = (dev.alloc((largest + 1) * 4).unwrap(), dev.alloc((largest + 1) * 4).unwrap());
+    let (d_ring, d_taps) = (dev.alloc(4 * 4).unwrap(), dev.alloc(4 * 4).unwrap());
+    // One channel, four taps: a ring of four slots is enough for a batch of any size.
+    let run = |batch| at.sconv_fixed(f(&d_in, batch), f(&d_ring, 4), f(&d_taps, 4), f(&d_out, batch), 4, 0, batch);
+    run(largest).unwrap();
+    assert!(matches!(run(largest + 1), Err(CudaError::Refused(_))), "a batch past the widest sweep was taken");
+    let store = |batch| at.ring_store(f(&d_in, batch), f(&d_ring, 4), 4, 0, batch);
+    store(largest).unwrap();
+    assert!(matches!(store(largest + 1), Err(CudaError::Refused(_))), "a batch past the widest sweep was stored");
+    dev.synchronize().unwrap();
 }
 
 #[test]

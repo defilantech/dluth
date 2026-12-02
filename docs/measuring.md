@@ -141,6 +141,31 @@ experts that many positions chose multiplied on the tensor cores (`docs/learning
   and 35.3 after. The long-context row before is the table's above (three runs, 27.0 to 31.2); after, three
   runs gave 28.4 to 30.9.
 
+## Prompt reading after the second change for it, 2026-12-01 (UTC)
+
+The same commands on the same machine, after attention's projections for a wide sweep were multiplied on
+the tensor cores (`docs/learning/27`). The baseline was not re-measured; its rows above are from
+2026-11-26.
+
+| Dlúth, draft head | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|
+| empty context, before | 0.33 | 142 | 36.2 and 35.4 |
+| empty context, after | 0.34 and 0.35 | 137 | 36.0 and 35.7 |
+| 6.7K context, before | 46.7 | 144 | 28.5 |
+| 6.7K context, after | 39.4 | 171 | 30.2 |
+
+- **A long prompt is read about 1.2 times as fast again.** The three long runs took 39.37, 39.27 and
+  39.35 seconds to their first token. The baseline's 2.5 seconds is still about 16 times away.
+- **Generation is as it was.** A step of generation runs on the same kernels as before. The rows are
+  from a comparison made for this: the server before the change and the server after it, started in
+  turn, twice each, nine runs a time. Medians 36.2 and 35.4 before, 36.0 and 35.7 after.
+- **A short prompt pays a little.** 47 tokens, read in three parts, cost about 14 milliseconds more
+  before the first token: 0.33 seconds and 142 prompt tokens a second before, 0.34 and 0.35 seconds and
+  137 a second after.
+- **What is left is the scores and the values of attention.** Reading 4,096 tokens in sweeps of 1,024
+  took 21.9 seconds after the change (`docs/learning/27`), of which attention is 12.6: the scores 6.3
+  and the values 3.5, both still sixteen queries at a time on ordinary threads.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

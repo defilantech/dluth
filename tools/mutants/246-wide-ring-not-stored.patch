@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
+# needs: gpu
+# Bug: a sweep's projected keys and values are not stored in the convolutions' ring.
+diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
+index 520fd73..11d5ad6 100644
+--- i/crates/dluth-cuda/src/ops.rs
++++ w/crates/dluth-cuda/src/ops.rs
+@@ -1031,7 +1031,6 @@ impl CudaOps<'_> {
+                     .map_err(failed)?;
+             }
+         }
+-        self.attention.ring_store(projected[0].all(), ring, n, pos, total).map_err(failed)?;
+         if keys {
+             self.attention.head_scale_clip(out.all(), None, kv_heads, d, cfg.qk_clip, Late::none()).map_err(failed)?;
+             Ok(out)

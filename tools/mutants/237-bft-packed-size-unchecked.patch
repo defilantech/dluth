@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the packed buffer is not checked for the room the kernels write.
+diff --git i/crates/dluth-cuda/src/bf16_tiles.rs w/crates/dluth-cuda/src/bf16_tiles.rs
+index 8ce94a4..35e3751 100644
+--- i/crates/dluth-cuda/src/bf16_tiles.rs
++++ w/crates/dluth-cuda/src/bf16_tiles.rs
+@@ -57,7 +57,7 @@ impl<'m> Bf16Tiles<'m> {
+             )));
+         }
+         let have = self.dev.size_of(packed).map_err(unknown)?;
+-        if have < Self::packed_bytes(cols, n) || !packed.handle.is_multiple_of(32) {
++        if !packed.handle.is_multiple_of(32) {
+             return Err(CudaError::Refused(format!(
+                 "{what}: a buffer of {have} bytes, or not 32-byte aligned, for {} bytes of packed inputs",
+                 Self::packed_bytes(cols, n)

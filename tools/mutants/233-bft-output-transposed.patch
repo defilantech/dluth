@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: an output's vectors and rows are written in each other's place.
+diff --git i/crates/dluth-cuda/kernels/bf16_tiles.cu w/crates/dluth-cuda/kernels/bf16_tiles.cu
+index 90dba8d..d122313 100644
+--- i/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ w/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -144,7 +144,7 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
+             for (unsigned int i = 0; i < 8; ++i) {
+                 unsigned int in_tile = half * 8 + i;
+                 unsigned long long vector = group * BFT_VECTORS + t * 16 + in_tile;
+-                if (row < rows && vector < n) y[vector * rows + row] = mine[r * 16 + in_tile];
++                if (row < rows && vector < n) y[row * n + vector] = mine[r * 16 + in_tile];
+             }
+             __syncwarp();
+         }
