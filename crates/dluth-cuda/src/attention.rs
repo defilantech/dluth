@@ -644,7 +644,6 @@ impl<'m> Attention<'m> {
         if heads.saturating_mul(groups.max(dtiles)) > u32::MAX as usize {
             return refuse(what, format!("{heads} heads in {groups} and {dtiles} groups of tiles"));
         }
-        self.tiled_calls.set(self.tiled_calls.get() + 1);
 
         let (mut pq, mut pk, mut pv, mut pr, mut pt, mut ps, mut pw, mut po) = (
             q.address(),
@@ -715,7 +714,13 @@ impl<'m> Attention<'m> {
         ];
         // A block is VALUE_WARPS warps, as the kernel's AV_WARPS, and one block per head's
         // tile of 16 columns: its warps split that tile's key tiles.
-        unsafe { self.values_tiles.launch(((heads * dtiles) as u32, 1, 1), (VALUE_WARPS as u32 * 32, 1, 1), &mut args) }
+        unsafe {
+            self.values_tiles.launch(((heads * dtiles) as u32, 1, 1), (VALUE_WARPS as u32 * 32, 1, 1), &mut args)
+        }?;
+        // Only once all three launches have been taken: a failed launch is not a call that
+        // reached the kernels.
+        self.tiled_calls.set(self.tiled_calls.get() + 1);
+        Ok(())
     }
 
     /// How many floats of scratch `attend` needs per head for a batch of `batch` queries
