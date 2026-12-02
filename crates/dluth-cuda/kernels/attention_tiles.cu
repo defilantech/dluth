@@ -139,8 +139,8 @@ extern "C" __global__ void attn_scores_tiles(const float* q, const float* keys, 
 // out[query][e] is the sum over the tokens that query sees of its weight times the value's
 // element, the weights being what attn_softmax left in `weights` (entry d is the token d
 // steps back; the sink has no value). The tokens any query of the batch sees are `span` of
-// them, from `start`. One block per (head, group of AT_WARPS tiles of 16 columns of the
-// head), each warp summing every key tile into one 16 by 16 tile of the output.
+// them, from `start`. One block per (head, tile of 16 columns of the head): the block's
+// warps split the key tiles between them, and warp 0 adds their shares.
 extern "C" __global__ void attn_values_tiles(const float* weights, const float* values, float* out,
                                              unsigned int heads, unsigned int kv_heads, unsigned int dim,
                                              unsigned long long pos, unsigned long long window,
