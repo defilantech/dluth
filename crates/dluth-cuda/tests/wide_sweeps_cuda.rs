@@ -21,7 +21,8 @@ fn tokens(count: usize) -> Vec<u32> {
 
 /// The model's own bar: four times what the reference differs from itself by, as the golden
 /// tests hold it, and no tighter than the 0.02 a wide sweep's two-piece projections are
-/// measured to need (the two tests that print their worst difference show it).
+/// measured to need (this file's wide-sweep test prints its worst differences, and the real
+/// model's prints its own in `inkling_golden_cuda`).
 fn tolerance() -> f32 {
     let golden: serde_json::Value =
         serde_json::from_slice(&std::fs::read(tiny().join("golden.json")).unwrap()).unwrap();
@@ -36,8 +37,8 @@ fn log_softmax(x: &[f32]) -> Vec<f32> {
 }
 
 /// The five most likely tokens' log-probabilities against sixteen at a time: the most likely
-/// within `tol`, and the five within five times that, which is the 0.02 and the 0.1 Decisions
-/// item 1 allows once `tol` is floored at 0.02. The same most likely token unless the second
+/// within `tol`, and the five within five times that, the 0.02 top-1 and 0.1 for the five a wide
+/// sweep is allowed once `tol` is floored at 0.02. The same most likely token unless the second
 /// is nearly tied with it. Returns the largest difference of the most likely and of the five.
 fn close_scores(got: &[f32], want: &[f32], tol: f32, what: &str) -> (f32, f32) {
     let (a, b) = (log_softmax(got), log_softmax(want));

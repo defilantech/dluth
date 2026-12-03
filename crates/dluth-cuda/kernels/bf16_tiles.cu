@@ -18,8 +18,7 @@
 //     zero. What is not a number stays so.
 //
 // Two steps. bf16_pack writes the inputs as their two pieces, in groups of BFT_GROUP vectors,
-// zero for a vector past the last and for a column past the last, the pieces one after the
-// other in two equal blocks:
+// zero for a vector past the last, the pieces one after the other in two equal blocks:
 //     packed[p][group][c][v] = piece p of x[group * BFT_GROUP + v][c]
 // Then a block takes BFT_BM rows of the matrix and one group's BFT_GROUP vectors, and walks
 // the columns BFT_BK at a time: all 256 threads copy the step's rows of weights and vectors
@@ -85,7 +84,7 @@ extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, uns
     unsigned int within = v0 % BFT_GROUP;
     // The second piece's block starts after the first's, the same length.
     unsigned long long block = (unsigned long long)((n + BFT_GROUP - 1) / BFT_GROUP) * cols * BFT_GROUP;
-    // A warp reads one column of 32 vectors: 128 bytes of consecutive floats.
+    // A warp reads 32 columns of one vector: 128 bytes of consecutive floats.
     for (unsigned int j = 0; j < BFP_TILE / 8; ++j) {
         unsigned int v = threadIdx.y + j * 8;
         unsigned int c = threadIdx.x;
@@ -181,21 +180,20 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
         __syncthreads();
     }
 
-    // Each warp's four tiles go through its own 16 by 16 floats, and a lane writes the eight
-    // sums of one row of one vector: 32 bytes of consecutive floats, and nothing outside the
-    // output.
-    __syncthreads();
+    // Each warp's four tiles go through its own 16 by 16 floats, stored with the vector as the
+    // leading dimension so that a warp's stores are consecutive: the sixteen rows of one vector
+    // are 64 bytes, and two vectors go out with each instruction.
     float* mine = reinterpret_cast<float*>(smem) + warp * 256;
-    unsigned int v = lane % 16, half = lane / 16;
     for (int s = 0; s < 2; ++s) {
         for (int t = 0; t < 2; ++t) {
-            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_row_major);
+            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_col_major);
             __syncwarp();
-            unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
-            unsigned int row = first_row + warp_row * 32 + s * 16 + half * 8;
-            if (vector < n) {
-                for (unsigned int i = 0; i < 8; ++i)
-                    if (row + i < rows) y[vector * rows + row + i] = mine[(half * 8 + i) * 16 + v];
+            for (unsigned int i = 0; i < 8; ++i) {
+                unsigned int at = lane + i * 32;
+                unsigned int v = at / 16, r = at % 16;
+                unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
+                unsigned int row = first_row + warp_row * 32 + s * 16 + r;
+                if (vector < n && row < rows) y[vector * rows + row] = mine[at];
             }
             __syncwarp();
         }

@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles
 # needs: gpu
-# Bug: the vectors past the last of a group are written too
+# Bug: the vectors past the last are written too
 --- a/crates/dluth-cuda/kernels/bf16_tiles.cu
 +++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
-@@ -191,7 +191,7 @@
-             __syncwarp();
-             unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
-             unsigned int row = first_row + warp_row * 32 + s * 16 + half * 8;
--            if (vector < n) {
-+            if (vector <= n) {
-                 for (unsigned int i = 0; i < 8; ++i)
-                     if (row + i < rows) y[vector * rows + row + i] = mine[(half * 8 + i) * 16 + v];
+@@ -193,7 +193,7 @@
+                 unsigned int v = at / 16, r = at % 16;
+                 unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
+                 unsigned int row = first_row + warp_row * 32 + s * 16 + r;
+-                if (vector < n && row < rows) y[vector * rows + row] = mine[at];
++                if (vector <= n && row < rows) y[vector * rows + row] = mine[at];
              }
+             __syncwarp();
+         }
