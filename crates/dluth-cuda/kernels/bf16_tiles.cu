@@ -32,8 +32,8 @@
 // fewer than BFT_BK columns are filled with zeros, and the outputs they would add to are
 // never written. `w` and `packed` are 32-byte aligned, as the warp matrix functions ask of
 // the memory they load from; a row of `w` is a multiple of 32 bytes because cols is a
-// multiple of 16, and every tile the functions load starts at a row that is a multiple of 16
-// of a stride whose bytes are a multiple of 32.
+// multiple of 16, and every tile the functions load starts at a row that is a multiple of 16,
+// so its first address is a multiple of 32 bytes whatever the stride (16 rows of it are).
 // CPU reference: dluth_kernels::cpu::matvec_bf16 on the two pieces added, once per vector.
 #include <mma.h>
 #include <cuda_bf16.h>
@@ -75,7 +75,9 @@ extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, uns
     // A tile of vectors against columns, carried through shared memory so that both the
     // read of x and the write of packed have a warp reading or writing side by side.
     __shared__ unsigned short tile[2][BFP_TILE][BFP_COLUMNS + 1];
-    unsigned int vtiles = (n + BFP_TILE - 1) / BFP_TILE;
+    // A block takes 32 vectors, but a group is 64: the grid covers whole groups, so that the
+    // vectors past the last are written as zeros too.
+    unsigned int vtiles = ((n + BFT_GROUP - 1) / BFT_GROUP) * 2;
     unsigned int v0 = (blockIdx.x % vtiles) * BFP_TILE;
     unsigned int c0 = (blockIdx.x / vtiles) * BFP_COLUMNS;
     // A group's vectors lie side by side, so this tile is the first or the second half of one.

@@ -21,7 +21,7 @@ fn tokens(count: usize) -> Vec<u32> {
 
 /// The model's own bar: four times what the reference differs from itself by, as the golden
 /// tests hold it, and no tighter than the 0.02 a wide sweep's two-piece projections are
-/// measured to need (see the bare `eprintln!` in each test).
+/// measured to need (the two tests that print their worst difference show it).
 fn tolerance() -> f32 {
     let golden: serde_json::Value =
         serde_json::from_slice(&std::fs::read(tiny().join("golden.json")).unwrap()).unwrap();

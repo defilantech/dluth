@@ -355,11 +355,14 @@ fn the_packed_form_is_the_two_pieces_side_by_side() {
     let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 3.0).collect();
     let dx = upload(&dev, &f32_bytes(&x));
     let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
+    // A buffer as the pool might give one back: every byte of it set, so a place the packer
+    // does not write cannot pass for a zero.
+    dev.upload(&packed, &vec![0xFFu8; Bf16Tiles::packed_bytes(cols, n)]).unwrap();
     tiles.pack(Floats::first(&dx, n * cols), cols, n, &packed).unwrap();
     dev.synchronize().unwrap();
     let mut bytes = vec![0u8; Bf16Tiles::packed_bytes(cols, n)];
     dev.download(&packed, &mut bytes).unwrap();
-    let halfs: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let halfs: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let group = 64;
     let block = n.div_ceil(group) * cols * group;
     for v in 0..n.div_ceil(group) * group {

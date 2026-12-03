@@ -86,14 +86,16 @@ impl<'m> Bf16Tiles<'m> {
             &mut c as *mut u32 as *mut c_void,
             &mut count as *mut u32 as *mut c_void,
         ];
-        let threads = (n.div_ceil(PACK_TILE) * cols.div_ceil(PACK_TILE)) as u64;
+        // A block takes 32 vectors of 32 columns, and the grid covers whole groups of 64 so
+        // that the vectors past the last are written as zeros.
+        let blocks = (n.div_ceil(GROUP) * 2 * cols.div_ceil(PACK_TILE)) as u64;
         // SAFETY: the arguments match bf16_pack(const float*, unsigned short*, unsigned,
         // unsigned). One block transposes a tile of PACK_TILE vectors by PACK_TILE columns:
         // every read is one of the group's vectors of that column, within the n * cols
         // floats checked, and every write is one of the two pieces at that vector's place in
-        // the packed_bytes checked, for a column below cols. A block is PACK_TILE threads by
-        // 8.
-        unsafe { self.pack.launch((threads as u32, 1, 1), (PACK_TILE as u32, (PACK_TILE / 4) as u32, 1), &mut args) }
+        // the packed_bytes checked, for a column below cols. A block is PACK_TILE threads
+        // across and PACK_TILE / 4 down.
+        unsafe { self.pack.launch((blocks as u32, 1, 1), (PACK_TILE as u32, (PACK_TILE / 4) as u32, 1), &mut args) }
     }
 
     /// Starts `y[v][r] = sum_c w[r][c] * x[v][c]` for the `n` vectors last packed into
