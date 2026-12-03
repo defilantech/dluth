@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: every block takes the matrix's first rows, so the rows past the block are never computed
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -121,7 +121,7 @@
+     // Each warp takes 32 rows by 32 vectors, so the block's eight are four by two.
+     unsigned int warp_row = warp / 2, warp_col = warp % 2;
+     unsigned int tiles = (rows + BFT_BM - 1) / BFT_BM;
+-    unsigned int row_tile = blockIdx.x % tiles;
++    unsigned int row_tile = 0;
+     unsigned int group = blockIdx.x / tiles;
+     // The same for every thread of a block, so a block leaves or stays as one.
+     if (group >= (n + BFT_GROUP - 1) / BFT_GROUP) return;

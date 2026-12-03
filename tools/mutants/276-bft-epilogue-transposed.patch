@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the sums are stored by row, so a vector reads another vector's sums
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -186,7 +186,7 @@
+     float* mine = reinterpret_cast<float*>(smem) + warp * 256;
+     for (int s = 0; s < 2; ++s) {
+         for (int t = 0; t < 2; ++t) {
+-            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_col_major);
++            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_row_major);
+             __syncwarp();
+             for (unsigned int i = 0; i < 8; ++i) {
+                 unsigned int at = lane + i * 32;

@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: an input's first piece is truncated towards zero instead of rounded
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -67,7 +67,7 @@
+     unsigned short near = bf16_nearest(f);
+     float taken = __uint_as_float((unsigned int)near << 16);
+     float left = (taken - taken == 0.0f || f != f) ? f - taken : 0.0f;
+-    *low = near;
++    *low = (unsigned short)(__float_as_uint(f) >> 16);
+     *high = bf16_nearest(left);
+ }
+ 

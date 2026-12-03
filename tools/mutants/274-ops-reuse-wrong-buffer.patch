@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda
+# needs: gpu
+# Bug: a layer's keys read the query's packing even when they are other vectors
+--- a/crates/dluth-cuda/src/ops.rs
++++ b/crates/dluth-cuda/src/ops.rs
+@@ -965,7 +965,7 @@
+         // A local layer's keys and values are the query input: they read its packing. Each of
+         // the two is checked on its own, and the query's packing goes back to the pool before a
+         // layer that packs its own vectors, which would otherwise need a second one its size.
+-        let shares_k = Self::same_vecs(k_parts, q_parts);
++        let shares_k = true;
+         let shares_v = Self::same_vecs(v_parts, q_parts);
+         let mut packed_q = Some(packed_q);
+         if !shares_k && !shares_v {

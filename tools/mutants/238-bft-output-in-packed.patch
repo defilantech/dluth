@@ -1,11 +1,9 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles
 # needs: gpu
-# Bug: an output inside the packed inputs is taken.
-diff --git i/crates/dluth-cuda/src/bf16_tiles.rs w/crates/dluth-cuda/src/bf16_tiles.rs
-index 8ce94a4..ce3772a 100644
---- i/crates/dluth-cuda/src/bf16_tiles.rs
-+++ w/crates/dluth-cuda/src/bf16_tiles.rs
-@@ -109,7 +109,7 @@ impl<'m> Bf16Tiles<'m> {
+# Bug: an output inside the packed inputs is taken
+--- a/crates/dluth-cuda/src/bf16_tiles.rs
++++ b/crates/dluth-cuda/src/bf16_tiles.rs
+@@ -122,7 +122,7 @@
              )));
          }
          y.check(self.dev, what, n * w.rows)?;

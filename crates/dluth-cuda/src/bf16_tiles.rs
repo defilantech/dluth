@@ -1,7 +1,9 @@
 //! A BF16 matrix times many vectors on the tensor cores: the product `matmat` makes for up
 //! to sixteen vectors, for the hundreds of a wide sweep. See `kernels/bf16_tiles.cu` for
-//! how. The weights go in as stored and each input as three BF16 values that add up to it
-//! exactly, so the result differs from `matmat`'s only in the order of the additions.
+//! how. The weights go in as stored and each input as the two BF16 values that add up to it,
+//! so the result is `matmat`'s on the inputs to about 17 significant bits where a float has
+//! 24, up to the order of the additions: less exact than `matmat` by that, and the price of
+//! two values an input instead of three.
 //!
 //! The inputs are packed once and may then be multiplied by several matrices.
 
@@ -17,13 +19,15 @@ fn unknown(e: CoreError) -> CudaError {
     CudaError::Refused(e.to_string())
 }
 
-/// Vectors to a group; a group's inputs lie side by side in the packed buffer.
-const GROUP: usize = 32;
-/// BF16 values an input is packed as.
-const PIECES: usize = 3;
-/// Strips of 16 rows a warp takes, and warps to a block.
-const STRIPS: usize = 4;
+/// Vectors to a group; a group's inputs lie side by side in the packed buffer, and one block
+/// takes a whole group.
+const GROUP: usize = 64;
+/// Rows of the matrix a block takes.
+const ROWS: usize = 128;
+/// Warps to a block, each taking 32 of its rows by 32 of its vectors.
 const WARPS: usize = 8;
+/// Vectors by columns a block of the packer transposes.
+const PACK_TILE: usize = 32;
 
 /// The most vectors one call takes.
 pub const MAX_VECTORS: usize = 1 << 16;
@@ -45,9 +49,9 @@ impl<'m> Bf16Tiles<'m> {
         cols > 0 && cols.is_multiple_of(16)
     }
 
-    /// Bytes the packed form of `n` vectors of `cols` floats takes.
+    /// Bytes the packed form of `n` vectors of `cols` floats takes: two pieces of each.
     pub fn packed_bytes(cols: usize, n: usize) -> usize {
-        n.div_ceil(GROUP) * cols * PIECES * GROUP * 2
+        2 * n.div_ceil(GROUP) * cols * GROUP * 2
     }
 
     fn check_packed(&self, what: &str, packed: &Buffer, cols: usize, n: usize) -> Result<(), CudaError> {
@@ -82,12 +86,16 @@ impl<'m> Bf16Tiles<'m> {
             &mut c as *mut u32 as *mut c_void,
             &mut count as *mut u32 as *mut c_void,
         ];
-        let threads = (n.div_ceil(GROUP) * cols) as u64;
+        // A block takes 32 vectors of 32 columns, and the grid covers whole groups of 64 so
+        // that the vectors past the last are written as zeros.
+        let blocks = (n.div_ceil(GROUP) * 2 * cols.div_ceil(PACK_TILE)) as u64;
         // SAFETY: the arguments match bf16_pack(const float*, unsigned short*, unsigned,
-        // unsigned). One thread per group and column reads that column of the group's
-        // vectors that exist, within the n * cols floats checked, and writes
-        // PIECES * GROUP values of the packed_bytes checked.
-        unsafe { self.pack.launch((threads.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut args) }
+        // unsigned). One block transposes a tile of PACK_TILE vectors by PACK_TILE columns:
+        // every read is one of the group's vectors of that column, within the n * cols
+        // floats checked, and every write is one of the two pieces at that vector's place in
+        // the packed_bytes checked, for a column below cols. A block is PACK_TILE threads
+        // across and PACK_TILE / 4 down.
+        unsafe { self.pack.launch((blocks as u32, 1, 1), (PACK_TILE as u32, (PACK_TILE / 4) as u32, 1), &mut args) }
     }
 
     /// Starts `y[v][r] = sum_c w[r][c] * x[v][c]` for the `n` vectors last packed into
@@ -129,16 +137,14 @@ impl<'m> Bf16Tiles<'m> {
             &mut cols as *mut u32 as *mut c_void,
             &mut count as *mut u32 as *mut c_void,
         ];
-        let warps = (n.div_ceil(GROUP) * w.rows.div_ceil(16).div_ceil(STRIPS)) as u64;
+        let blocks = (n.div_ceil(GROUP) * w.rows.div_ceil(ROWS)) as u64;
         // SAFETY: the arguments match bf16_tiles(const unsigned short*, const unsigned
-        // short*, float*, unsigned, unsigned, unsigned). One warp per group of vectors and
-        // set of strips reads rows below `rows` of the matrix, whose rows * cols weights
-        // were checked and whose rows start 32-byte aligned (cols is a multiple of 16), and
-        // the group's packed inputs, within the packed_bytes checked; it writes rows below
-        // `rows` of vectors below `n` of `y`. A block is WARPS warps, the number of tiles
-        // the kernel keeps in shared memory.
-        unsafe {
-            self.tiles.launch((warps.div_ceil(WARPS as u64) as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args)
-        }
+        // short*, float*, unsigned, unsigned, unsigned). One block takes ROWS rows of the
+        // matrix and a whole group of GROUP vectors in both pieces: it reads rows below
+        // `rows`, whose rows * cols halfs were checked and whose rows start 32-byte aligned
+        // (cols is a multiple of 16), and the group's packed inputs, within the packed_bytes
+        // checked; it writes rows below `rows` of vectors below `n` of `y`, each element one
+        // block. A block is WARPS warps.
+        unsafe { self.tiles.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
     }
 }

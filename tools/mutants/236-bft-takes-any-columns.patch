@@ -1,11 +1,9 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles
 # needs: gpu
-# Bug: a matrix of any number of columns is taken, not only whole tiles of 16.
-diff --git i/crates/dluth-cuda/src/bf16_tiles.rs w/crates/dluth-cuda/src/bf16_tiles.rs
-index 8ce94a4..57c308b 100644
---- i/crates/dluth-cuda/src/bf16_tiles.rs
-+++ w/crates/dluth-cuda/src/bf16_tiles.rs
-@@ -42,7 +42,7 @@ impl<'m> Bf16Tiles<'m> {
+# Bug: a matrix of any number of columns is taken, not only whole tiles of 16
+--- a/crates/dluth-cuda/src/bf16_tiles.rs
++++ b/crates/dluth-cuda/src/bf16_tiles.rs
+@@ -46,7 +46,7 @@
  
      /// Whether the kernels take matrices of this many columns: whole tiles of 16.
      pub fn takes(cols: usize) -> bool {
@@ -13,4 +11,4 @@ index 8ce94a4..57c308b 100644
 +        cols > 0
      }
  
-     /// Bytes the packed form of `n` vectors of `cols` floats takes.
+     /// Bytes the packed form of `n` vectors of `cols` floats takes: two pieces of each.

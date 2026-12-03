@@ -40,10 +40,39 @@ fn download(dev: &CudaDevice, buf: &Buffer, floats: usize) -> Vec<f32> {
 /// A value no product of these tests gives: what an output holds before a kernel writes it.
 const UNTOUCHED: f32 = -123456.0;
 
+/// The two BF16 values the kernel packs a float as: the nearest, and the nearest to what it
+/// left. A finite value the host's rounding would take to infinity gives the largest BF16
+/// first, with the rest carried by the second.
+fn pieces(v: f32) -> (u16, u16) {
+    let nearest = |v: f32| match f32_to_bf16(v) {
+        0x7f80 if v.is_finite() => 0x7f7f,
+        0xff80 if v.is_finite() => 0xff7f,
+        bits => bits,
+    };
+    let low = nearest(v);
+    let taken = bf16_to_f32(low);
+    // Nothing is left of an infinity, and what is left of a value that is not a number stays
+    // one, as `bf16_pieces` in common.cuh has it. A NaN is thus one in both pieces, at
+    // whatever payload the subtraction gives it on each side.
+    let left = if taken.is_finite() || v.is_nan() { v - taken } else { 0.0 };
+    (low, nearest(left))
+}
+
+/// What the product multiplies an input as: its two pieces added, about 17 significant bits.
+fn two_pieces(v: f32) -> f32 {
+    let (low, high) = pieces(v);
+    bf16_to_f32(low) + bf16_to_f32(high)
+}
+
+/// The largest BF16 value.
+fn largest_bf16() -> f32 {
+    bf16_to_f32(0x7f7f)
+}
+
 /// Packs `x` (`n` vectors of `cols`) and multiplies it by the `rows` by `cols` matrix that
 /// starts `offset` bytes into `stored`. The output buffer has room for `spare` more floats
 /// than the product fills, before and after it; all of it is returned.
-fn product(
+fn product_with(
     dev: &CudaDevice,
     tiles: &Bf16Tiles,
     stored: &[u8],
@@ -65,13 +94,15 @@ fn product(
     got
 }
 
-/// One product on the device against the CPU reference, vector by vector.
+/// One product on the device against the CPU reference, vector by vector, at the start of a
+/// buffer and 32 bytes into one.
 ///
-/// The two add a row's products in different orders, so they are not bit-identical. The bar
-/// is the one the kernel for small batches is held to (see `matmat_bf16.rs`): 16 times what
-/// the roundings of `cols` additions come to when they add up like a random walk, relative
-/// to the sum of the products' sizes. Nothing else may differ: the weights go in as stored
-/// and the inputs exactly.
+/// The inputs go in as their two BF16 pieces, so the reference is `matvec_bf16` run on the
+/// sum of those pieces. The two add a row's products in different orders, so they are not
+/// bit-identical. The bar is the one the kernel for small batches is held to (see
+/// `matmat_bf16.rs`): 16 times what the roundings of the additions come to when they add up
+/// like a random walk, relative to the sum of the products' sizes. A block adds two pieces of
+/// every column, so there are twice as many additions as columns. Nothing else may differ.
 fn check(dev: &CudaDevice, tiles: &Bf16Tiles, shape: (usize, usize), n: usize, seed: u64) {
     let (rows, cols) = shape;
     let mut rng = Lcg(seed);
@@ -79,26 +110,44 @@ fn check(dev: &CudaDevice, tiles: &Bf16Tiles, shape: (usize, usize), n: usize, s
     let w_bytes = bf16_bytes(&bits);
     // Inputs of every size a float's 24 bits can tell apart from its neighbours.
     let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 3.0).collect();
+    // The matrix at the start of a buffer and 32 bytes into another, both 32-byte aligned.
+    let at_zero = w_bytes.clone();
+    let mut at_thirty_two = vec![0u8; 32];
+    at_thirty_two.extend_from_slice(&w_bytes);
     let spare = 40;
-    let got = product(dev, tiles, &w_bytes, (rows, cols, 0), &x, n, spare);
-    let mut want = vec![0.0f32; rows];
-    for v in 0..n {
-        let xv = &x[v * cols..(v + 1) * cols];
-        dluth_kernels::cpu::matvec_bf16(&w_bytes, rows, cols, xv, &mut want);
-        for r in 0..rows {
-            let size: f32 = (0..cols).map(|c| (bf16_to_f32(bits[r * cols + c]) * xv[c]).abs()).sum();
-            let bound = 16.0 * ((cols + 1) as f32).sqrt() * (f32::EPSILON / 2.0) * size;
-            let g = got[spare + v * rows + r];
-            assert!(
-                (g - want[r]).abs() <= bound,
-                "{rows} x {cols}, {n} vectors: vector {v} row {r}: {g} vs {} (bound {bound})",
-                want[r]
-            );
+    for (stored, offset) in [(&at_zero, 0usize), (&at_thirty_two, 32)] {
+        let got = product_with(dev, tiles, stored, (rows, cols, offset), &x, n, spare);
+        let mut want = vec![0.0f32; rows];
+        for v in 0..n {
+            // The vector as the two pieces add up, and how much the pieces themselves weigh,
+            // which is what the accumulators add.
+            let mut xv = vec![0.0f32; cols];
+            let mut weight = vec![0.0f32; cols];
+            for c in 0..cols {
+                let (low, high) = pieces(x[v * cols + c]);
+                let (l, h) = (bf16_to_f32(low), bf16_to_f32(high));
+                xv[c] = l + h;
+                weight[c] = l.abs() + h.abs();
+            }
+            dluth_kernels::cpu::matvec_bf16(&w_bytes, rows, cols, &xv, &mut want);
+            for r in 0..rows {
+                let size: f32 = (0..cols).map(|c| bf16_to_f32(bits[r * cols + c]).abs() * weight[c]).sum();
+                let bound = 16.0 * ((2 * cols + 1) as f32).sqrt() * (f32::EPSILON / 2.0) * size;
+                let g = got[spare + v * rows + r];
+                assert!(
+                    (g - want[r]).abs() <= bound,
+                    "{rows} x {cols} at byte {offset}, {n} vectors: vector {v} row {r}: {g} vs {} (bound {bound})",
+                    want[r]
+                );
+            }
         }
+        // Nothing before the first output or after the last was written.
+        let outside = got[..spare].iter().chain(&got[spare + n * rows..]);
+        assert!(
+            outside.clone().all(|v| *v == UNTOUCHED),
+            "{rows} x {cols} at byte {offset}, {n} vectors: wrote outside the output"
+        );
     }
-    // Nothing before the first output or after the last was written.
-    let outside = got[..spare].iter().chain(&got[spare + n * rows..]);
-    assert!(outside.clone().all(|v| *v == UNTOUCHED), "{rows} x {cols}, {n} vectors: wrote outside the output");
 }
 
 #[test]
@@ -107,11 +156,12 @@ fn matches_the_cpu_reference_for_every_shape_and_number_of_vectors() {
     let module = Module::load_embedded(&dev).unwrap();
     let tiles = Bf16Tiles::new(&dev, &module).unwrap();
     let mut seed = 1;
-    // One tile of columns and many; rows that are one strip, a whole set of strips, more
-    // than a set, and not whole strips (1, 4, 17, 24, 70); the tiny model's shapes.
-    for (rows, cols) in [(16, 16), (1, 16), (4, 32), (17, 48), (24, 64), (64, 32), (70, 160), (130, 16), (32, 32)] {
-        // One vector, a group less one, a group, a group and one, several groups and a part.
-        for n in [1, 31, 32, 33, 100] {
+    // The tiny model's and the real model's shapes: one tile of columns and many, a sink
+    // smaller than a block, rows that are a block, more than one and not whole blocks, the
+    // key and value projections, the query projection and the output product.
+    for (rows, cols) in [(1, 16), (8, 32), (24, 2304), (128, 32), (130, 48), (1024, 2304), (3072, 2304), (2304, 3072)] {
+        // A vector, groups less one and more one, whole groups, and several groups and a part.
+        for n in [1, 15, 31, 32, 63, 64, 65, 129, 256] {
             seed += 1;
             check(&dev, &tiles, (rows, cols), n, seed);
         }
@@ -133,11 +183,11 @@ fn matches_the_cpu_reference_on_the_real_models_shapes() {
     check(&dev, &tiles, (384, 2304), 1024, 70);
 }
 
-/// A matrix with a single weight of one in each row passes one input through to each
-/// output: the three pieces of that input, added to nothing else. The output must then be
-/// the input itself, to the last bit, whatever its size.
+/// A matrix with a single weight of one in each row passes one input through to each output
+/// as its two BF16 pieces added: one value an input would be 8 bits where this is 17. A value
+/// beyond the largest BF16 gives the largest first, with the rest carried by the second.
 #[test]
-fn an_input_goes_in_exactly() {
+fn an_input_goes_in_as_two_bf16_values() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let tiles = Bf16Tiles::new(&dev, &module).unwrap();
@@ -149,40 +199,36 @@ fn an_input_goes_in_exactly() {
         bits[r * cols + column(r)] = f32_to_bf16(1.0);
     }
     let mut rng = Lcg(11);
-    // Floats that use all 24 bits, from tiny to nearly the largest a float holds: among them
-    // ones a single BF16 holds, ones that need two pieces and ones that need three.
+    // Floats that use all 24 bits, from tiny to nearly the largest a float holds.
     let sizes = [1.0f32, 1e-3, 1e3, 1e-30, 1e30, 3e38];
     let mut x: Vec<f32> = (0..n * cols).map(|i| rng.next_f32() * sizes[i % sizes.len()]).collect();
     x[2] = 1.0;
+    // Values a single BF16 cannot hold: far below half an ulp of 1.0, exactly half of it (a
+    // tie, which rounds to the even neighbour), and a tie at the next power of two.
     x[3] = 1.0 + f32::EPSILON;
-    x[4] = 0.0;
-    // Beyond the largest BF16 (about 3.39e38) the first piece cannot round up, and the first
-    // two pieces together can exceed the largest float before the third brings them back.
-    // Such an input comes out as itself or as an infinity of its sign.
-    let largest_bf16 = bf16_to_f32(0x7f7f);
-    let beyond = [f32::MAX, -f32::MAX, largest_bf16 * (1.0 + 1e-4), -largest_bf16 * (1.0 + 3e-3)];
+    x[4] = 1.0 + 1.0 / 512.0;
+    x[5] = 1.0 + 1.0 / 256.0 + 1.0 / 512.0;
+    x[6] = 0.0;
+    x[7] = -x[3];
+    // Beyond the largest BF16 (about 3.39e38) there is no nearest: the largest it is.
+    let beyond = [f32::MAX, -f32::MAX, largest_bf16() * (1.0 + 1e-4), -largest_bf16() * (1.0 + 3e-3)];
     for (i, value) in beyond.iter().enumerate() {
         x[cols + i] = *value;
     }
-    let got = product(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
+    let got = product_with(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
     for v in 0..n {
         for r in 0..rows {
-            let (g, want) = (got[v * rows + r], x[v * cols + column(r)]);
-            if want.abs() > largest_bf16 {
-                assert!(g == want || g == f32::INFINITY.copysign(want), "vector {v} row {r}: {g:e} for {want:e}");
-            } else {
-                assert!(g == want, "vector {v} row {r}: {g:e} came out for an input of {want:e}");
-            }
+            let (g, want) = (got[v * rows + r], two_pieces(x[v * cols + column(r)]));
+            assert!(g == want, "vector {v} row {r}: {g:e} came out for an input of {want:e}");
         }
     }
 }
 
-/// The tensor cores count a value too small to be an ordinary float (below about 1.2e-38)
-/// as zero. So an input that small is lost, and so is a piece that small of a larger input:
-/// the third piece of an input is about 2^-16 of it. Either way what is lost is less than
-/// the smallest ordinary float.
+/// An input below the ordinary float range goes in as its two pieces, BF16's own subnormals
+/// included, and they come back added exactly: this hardware does not flush them. What such
+/// an input loses is its two pieces' rounding, and less than the smallest ordinary float.
 #[test]
-fn an_input_too_small_to_be_an_ordinary_float_is_off_by_less_than_the_smallest_one() {
+fn an_input_below_the_ordinary_range_comes_back_as_its_two_pieces() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let tiles = Bf16Tiles::new(&dev, &module).unwrap();
@@ -192,23 +238,35 @@ fn an_input_too_small_to_be_an_ordinary_float_is_off_by_less_than_the_smallest_o
         bits[r * cols + r] = f32_to_bf16(1.0);
     }
     let mut rng = Lcg(13);
-    let sizes = [f32::MIN_POSITIVE, f32::MIN_POSITIVE * 64.0, f32::MIN_POSITIVE * 70000.0, 1e-42, 1e-45];
+    // The smallest ordinary float, halves and 64ths of it (BF16 values below the ordinary
+    // range), values that round up and down between two of those, and values below all of
+    // them, which round to zero.
+    let sizes = [
+        f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE / 2.0,
+        f32::MIN_POSITIVE / 64.0,
+        f32::MIN_POSITIVE / 128.0,
+        5e-41,
+        9.2e-41,
+        1e-40,
+        1e-42,
+        1e-45,
+    ];
     let x: Vec<f32> = (0..n * cols).map(|i| rng.next_f32() * sizes[i % sizes.len()]).collect();
-    let got = product(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
-    let (mut lost, mut kept) = (0, 0);
+    let got = product_with(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
+    // The test is about something: some of these inputs are below the ordinary range and
+    // above zero, so their rounding is the only thing between them and the output.
+    let mut below = 0;
     for v in 0..n {
         for r in 0..rows {
-            let (g, want) = (got[v * rows + r], x[v * cols + r]);
-            assert!((g - want).abs() < f32::MIN_POSITIVE, "vector {v} row {r}: {g:e} for an input of {want:e}");
-            if g == want {
-                kept += 1
-            } else {
-                lost += 1
+            let (g, want) = (got[v * rows + r], two_pieces(x[v * cols + r]));
+            assert!(g == want, "vector {v} row {r}: {g:e} came out for an input of {want:e}");
+            if want != 0.0 && want.abs() < f32::MIN_POSITIVE {
+                below += 1;
             }
         }
     }
-    // The test is about something: some of these inputs lose a piece, and the larger keep all.
-    assert!(lost > 0 && kept > 0, "{lost} inputs lost something and {kept} did not");
+    assert!(below > 0, "no input was below the ordinary range and above zero");
 }
 
 #[test]
@@ -223,7 +281,7 @@ fn what_is_not_a_number_stays_so_and_an_infinity_stays_infinite() {
     x[5] = f32::NAN;
     x[cols + 7] = f32::INFINITY;
     x[2 * cols + 9] = f32::NEG_INFINITY;
-    let got = product(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
+    let got = product_with(&dev, &tiles, &bf16_bytes(&bits), (rows, cols, 0), &x, n, 0);
     for r in 0..rows {
         assert!(got[r].is_nan(), "row {r}: {} for a vector with something that is not a number", got[r]);
         assert!(got[rows + r] == f32::INFINITY, "row {r}: {} for a vector with an infinity", got[rows + r]);
@@ -243,6 +301,14 @@ fn one_packing_serves_several_matrices_of_one_buffer() {
     let bits: Vec<u16> = (0..shapes.iter().sum::<usize>() * cols).map(|_| f32_to_bf16(rng.next_f32() * 0.5)).collect();
     let stored = bf16_bytes(&bits);
     let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 2.0).collect();
+    // Every vector as its two pieces add up, and how much the pieces themselves weigh.
+    let (mut rounded, mut weighed) = (vec![0.0f32; n * cols], vec![0.0f32; n * cols]);
+    for (i, v) in x.iter().enumerate() {
+        let (low, high) = pieces(*v);
+        let (l, h) = (bf16_to_f32(low), bf16_to_f32(high));
+        rounded[i] = l + h;
+        weighed[i] = l.abs() + h.abs();
+    }
     let (dw, dx) = (upload(&dev, &stored), upload(&dev, &f32_bytes(&x)));
     let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
     tiles.pack(Floats::first(&dx, n * cols), cols, n, &packed).unwrap();
@@ -255,11 +321,13 @@ fn one_packing_serves_several_matrices_of_one_buffer() {
         let mine = &stored[first_row * cols * 2..(first_row + rows) * cols * 2];
         let mut want = vec![0.0f32; rows];
         for v in 0..n {
-            let xv = &x[v * cols..(v + 1) * cols];
+            let xv = &rounded[v * cols..(v + 1) * cols];
             dluth_kernels::cpu::matvec_bf16(mine, rows, cols, xv, &mut want);
             for r in 0..rows {
-                let size: f32 = (0..cols).map(|c| (bf16_to_f32(bits[(first_row + r) * cols + c]) * xv[c]).abs()).sum();
-                let bound = 16.0 * ((cols + 1) as f32).sqrt() * (f32::EPSILON / 2.0) * size;
+                let size: f32 = (0..cols)
+                    .map(|c| bf16_to_f32(bits[(first_row + r) * cols + c]).abs() * weighed[v * cols + c])
+                    .sum();
+                let bound = 16.0 * ((2 * cols + 1) as f32).sqrt() * (f32::EPSILON / 2.0) * size;
                 let g = got[v * rows + r];
                 assert!(
                     (g - want[r]).abs() <= bound,
@@ -273,6 +341,49 @@ fn one_packing_serves_several_matrices_of_one_buffer() {
     }
     for buf in [dw, dx, packed] {
         dev.free(buf).unwrap();
+    }
+}
+
+/// Packs `n` vectors of `cols` into a buffer poisoned with 0xFF, and checks every half of the
+/// packed form: the two pieces of a vector that exists, zeros past the last.
+fn check_packed_layout(dev: &CudaDevice, tiles: &Bf16Tiles<'_>, cols: usize, n: usize, seed: u64) {
+    let mut rng = Lcg(seed);
+    let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 3.0).collect();
+    let dx = upload(dev, &f32_bytes(&x));
+    let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
+    // A buffer as the pool might give one back: every byte of it set, so a place the packer
+    // does not write cannot pass for a zero.
+    dev.upload(&packed, &vec![0xFFu8; Bf16Tiles::packed_bytes(cols, n)]).unwrap();
+    tiles.pack(Floats::first(&dx, n * cols), cols, n, &packed).unwrap();
+    dev.synchronize().unwrap();
+    let mut bytes = vec![0u8; Bf16Tiles::packed_bytes(cols, n)];
+    dev.download(&packed, &mut bytes).unwrap();
+    let halfs: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    let group = 64;
+    let block = n.div_ceil(group) * cols * group;
+    for v in 0..n.div_ceil(group) * group {
+        for c in 0..cols {
+            let want = if v < n { pieces(x[v * cols + c]) } else { (0, 0) };
+            let at = ((v / group) * cols + c) * group + (v % group);
+            assert_eq!((halfs[at], halfs[block + at]), want, "{cols} columns, {n} vectors, vector {v} column {c}");
+        }
+    }
+    for buf in [dx, packed] {
+        dev.free(buf).unwrap();
+    }
+}
+
+/// The packed form is the two pieces of every vector side by side, the second piece's block
+/// after the first's: what the product's tiles read. A vector past the last is zeros, and the
+/// grid covers whole groups, so a last group of one vector writes all sixty-four.
+#[test]
+fn the_packed_form_is_the_two_pieces_side_by_side() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let tiles = Bf16Tiles::new(&dev, &module).unwrap();
+    // A whole group, one vector past it, a group of fewer, and the smallest matrix.
+    for (cols, n, seed) in [(48usize, 64usize, 31u64), (48, 65, 32), (48, 70, 33), (48, 31, 34), (16, 1, 35)] {
+        check_packed_layout(&dev, &tiles, cols, n, seed);
     }
 }
 
@@ -293,11 +404,13 @@ fn requests_the_kernels_cannot_take_are_refused() {
     let w = |rows, cols, offset| Bf16Matrix { buffer: &dw, offset, rows, cols };
     for (what, result) in [
         ("packing no vectors", tiles.pack(Floats::first(&dx, 0), cols, 0, &packed)),
+        ("packing no columns", tiles.pack(Floats::first(&dx, 0), 0, n, &packed)),
         ("packing columns that are not whole tiles", tiles.pack(Floats::first(&dx, n * 24), 24, n, &packed)),
         ("packing more vectors than the input holds", tiles.pack(Floats::first(&dx, n * cols), cols, n + 1, &packed)),
         ("packing into too small a buffer", tiles.pack(x, cols, n, &small)),
         ("packing into the inputs' own buffer", tiles.pack(x, cols, n, &dx)),
         ("a product from too small a packed buffer", tiles.product(w(rows, cols, 0), &small, n, y)),
+        ("a product of no columns", tiles.product(w(rows, 0, 0), &packed, n, y)),
         ("more rows than the buffer holds", tiles.product(w(rows + 2, cols, 0), &packed, n, y)),
         ("an offset that pushes the matrix out", tiles.product(w(rows, cols, 96), &packed, n, y)),
         ("an offset past the far end of the buffer", tiles.product(w(rows, cols, usize::MAX), &packed, n, y)),
