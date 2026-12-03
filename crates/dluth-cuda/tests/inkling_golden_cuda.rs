@@ -701,25 +701,24 @@ mod on_the_device {
             assert_eq!((stats.drafted, stats.accepted), (want_stats.drafted, want_stats.accepted));
             // The prompt's positions that went through a sweep of more than one part, and
             // nothing for a step of generation, which is one part or less.
-            let mut positions = 0;
-            let mut parts = 0;
+            let (mut positions, mut fused) = (0, 0);
             let mut left = prompt.len();
             while left > 0 {
                 let chunk = left.min(sweep);
                 if chunk > 16 {
                     positions += chunk;
-                    parts += chunk.div_ceil(16);
+                    fused += 1;
                 }
                 left -= chunk;
             }
             let passes = cfg.layer_passes();
             assert_eq!(tiles.borrow().attn_score_tiles, positions * passes, "the scores beside sweeps of {sweep}");
             assert_eq!(tiles.borrow().attn_value_tiles, positions * passes, "the values beside sweeps of {sweep}");
-            // The prompt's tiled parts, and nothing for a step of generation, which is one
-            // part or less.
+            // One fused call per layer application of each of the prompt's sweeps, and
+            // nothing for a step of generation, which is one part or less.
             assert_eq!(
                 tiles.borrow().attn_tiled_calls,
-                (parts * passes) as u64,
+                (fused * passes) as u64,
                 "the tiled calls beside sweeps of {sweep}"
             );
         }
@@ -804,7 +803,7 @@ mod on_the_device {
                 if tiled > 0 {
                     assert_eq!(
                         stats.borrow().attn_tiled_calls - calls,
-                        (chunk.len().div_ceil(16) * passes) as u64,
+                        passes as u64,
                         "a sweep of {} positions",
                         chunk.len()
                     );

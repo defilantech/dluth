@@ -216,6 +216,30 @@ base measured again, not the rows above.
   between runs: generation runs the kernels this change does not touch, and the generated column of
   the long rows is noise for the same reason.
 
+## A fused attention kernel for the wide sweeps, 2026-12-03 (UTC)
+
+Measured on the GB10 with the stage probe of `wide_sweeps_cuda.rs`
+(`times_the_attention_stage`): 4,096 positions in sweeps of 1,024, the real model, every
+kernel timed on its own, the same token ids on both trees, one tree after the other. The
+"before" row is this branch's base measured again, not the rows above.
+
+| attention's stage, 4,096 positions | before | after |
+|---|---|---|
+| the scores, the softmax and the weighted sums | 3,227 ms, three kernels | 289 ms, one kernel (275 ms) and the split (14 ms) |
+
+- **Attention fell 11.2 times.** A sweep of more than sixteen positions now attends in one
+  launch per layer application instead of a launch a part for the scores, another for the
+  softmax and another for the values. The issue asked for eight to twelve times; 4,096
+  positions in sweeps of 1,024 met it at 289 ms.
+- **The stage now reads the history as two FP16 values a head.** Two BF16 values carried
+  16 bits and moved the models' bars: the tiny model's wide sweep reached 0.047 of the most
+  likely token and 0.40 of the five, past its 0.02 and 0.1, and the real model's draft head
+  proposed differently beside a sweep. Two FP16 values carry 22 bits, and the same tests
+  measure 0.0042 and 0.036 on the tiny model and draft proposals identical to the batches'.
+- **The two-piece copy is written wherever rows are stored.** A sweep of sixteen or fewer
+  keeps attention's ordinary kernels, and its rows are read by the next sweep that goes to
+  the fused kernel, so the ordinary path writes the copy as well as the float history.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

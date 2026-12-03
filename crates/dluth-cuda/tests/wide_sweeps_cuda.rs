@@ -88,11 +88,11 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
         // part of a sweep of more than one part; a sweep of one part keeps the ordinary ones.
         assert_eq!(stats.borrow().attn_score_tiles - scores, tiled * passes, "the scores of a sweep of {sweep}");
         assert_eq!(stats.borrow().attn_value_tiles - values, tiled * passes, "the values of a sweep of {sweep}");
-        // Each part of the sweep goes to the tiled kernels once in each layer application;
-        // a sweep of one part keeps the ordinary ones.
+        // The whole sweep goes to the fused kernel once in each layer application; a sweep of
+        // one part keeps the kernels that take the inputs as they are.
         assert_eq!(
             stats.borrow().attn_tiled_calls - calls,
-            if sweep > 16 { (parts * passes) as u64 } else { 0 },
+            if sweep > 16 { passes as u64 } else { 0 },
             "the tiled calls of a sweep of {sweep} from position {pos}"
         );
         // And nothing extra was read back to the host for it: each part waits once for its
@@ -182,6 +182,54 @@ fn a_sweep_of_too_many_positions_is_refused() {
     assert!(matches!(e, ModelError::Capacity(_)), "{e}");
     // And the model goes on as if it had not been asked.
     wide.feed(&tokens(20), 0).unwrap();
+}
+
+/// The attention stage of a long prompt, every kernel timed on its own: on the base tree the
+/// values, scores and softmax kernels of each part, here the fused kernel of each sweep, over
+/// 4,096 positions in sweeps of 1,024. The bar belongs to the fused kernel, so the base tree
+/// prints its stage and asserts nothing.
+#[test]
+fn times_the_attention_stage() {
+    let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
+        eprintln!("skip: DLUTH_INKLING2_MINI not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
+    let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
+    // Token identities do not move the attention work: the same ids on both trees keep the
+    // two runs comparable.
+    let text: Vec<u32> = (0..4096).map(|p| ((p * 37 + 11) % 256) as u32).collect();
+    dev.time_kernels(true);
+    for (i, chunk) in text.chunks(1024).enumerate() {
+        model.feed(chunk, i * 1024).unwrap();
+    }
+    let times = dev.kernel_times();
+    dev.time_kernels(false);
+    let mut stage = 0.0f64;
+    let mut fused = false;
+    let mut rows: Vec<(String, u32, f64, usize)> = Vec::new();
+    for ((name, blocks), (time, calls)) in &times {
+        if !name.contains("attn") {
+            continue;
+        }
+        let ms = time.as_secs_f64() * 1000.0;
+        stage += ms;
+        fused |= name.contains("flash");
+        rows.push((name.clone(), *blocks, ms, *calls));
+    }
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (name, blocks, ms, calls) in &rows {
+        eprintln!("{name} in {blocks} blocks: {ms:.0} ms over {calls} launches");
+    }
+    eprintln!("the attention stage over 4,096 positions: {stage:.0} ms");
+    // The issue's eight times is 471 ms; the plan's floor is three times, 1,257 ms.
+    if fused {
+        assert!(stage <= 1250.0, "the attention stage took {stage:.0} ms, past the 1,250 ms the plan needs");
+    }
 }
 
 /// A sweep that fails after the operations have been given it leaves the pass where it was:
