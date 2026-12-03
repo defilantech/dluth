@@ -192,13 +192,16 @@ scores and its weighted sums went to the tensor cores (`docs/learning/28`). The 
 
 The two trees measured for this in one session, in turn, from a build of each, after the wide sweeps'
 projections took each input as two BF16 values and multiplied a block of rows by a group of vectors
-from shared memory (`docs/learning/27`). The commands are note 27's, and the "before" rows are this
-branch's base measured again, not the rows above.
+from shared memory (`docs/learning/27`). The commands are note 27's, with the server's
+`--prompt-batch 1,024` so a prompt is read in sweeps of 1,024; the "before" rows are this branch's
+base measured again, not the rows above.
 
 | Dlúth, draft head | first token, s | prompt tokens/s | generated tokens/s |
 |---|---|---|---|
 | 6.7K context, before | 25.36 | 265.9 | 28.2 |
 | 6.7K context, after | 22.52 | 299.4 | 29.1 |
+| empty context, before | 0.36 | 132.2 | 33.4 |
+| empty context, after | 0.33 | 143.8 | 36.4 |
 
 - **A long prompt is read 1.13 times as fast.** The three long runs took 25.43, 25.32 and 25.36
   seconds to their first token before, 22.47, 22.52 and 22.52 after.
@@ -207,8 +210,11 @@ branch's base measured again, not the rows above.
   5 to 8 times the first slice of #68 asked for. An input needs two BF16 values to stay inside the
   real model's `0.02` / `0.1` bar, and the second piece costs about a third of what one piece would
   have saved; the rest needs a bigger tile or double buffering.
-- **The empty context was not measured this time,** and a step of generation runs the kernels this
-  change does not touch.
+- **A short prompt and a step of generation are as they were.** 47 tokens read in one sweep took
+  0.36 seconds before and 0.33 after; the generated rate was 33.4 and 36.4 tokens a second, and the
+  section above records 33.7 to 39.1 for the same path, which is the drift between runs and not this
+  change: generation runs the kernels it does not touch. The generated column of the two long rows
+  is noise for the same reason.
 
 ## The target for the first release
 

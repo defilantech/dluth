@@ -114,8 +114,7 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
         pos += sweep;
     }
     eprintln!(
-        "wide sweeps: largest log-probability difference from sixteen at a time: {near} of the most likely (bar {tol}), {worst} of the five (bar {})",
-        5.0 * tol
+        "wide sweeps: largest log-probability difference from sixteen at a time: {near} of the most likely (bar {tol}), {worst} of the five (bar 5 times {tol})"
     );
 }
 

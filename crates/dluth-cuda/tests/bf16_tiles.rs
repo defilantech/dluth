@@ -52,7 +52,8 @@ fn pieces(v: f32) -> (u16, u16) {
     let low = nearest(v);
     let taken = bf16_to_f32(low);
     // Nothing is left of an infinity, and what is left of a value that is not a number stays
-    // one, as `bf16_pieces` in common.cuh has it.
+    // one, as `bf16_pieces` in common.cuh has it. A NaN is thus one in both pieces, at
+    // whatever payload the subtraction gives it on each side.
     let left = if taken.is_finite() || v.is_nan() { v - taken } else { 0.0 };
     (low, nearest(left))
 }
