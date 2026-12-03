@@ -801,8 +801,8 @@ impl CudaOps<'_> {
     }
 
     /// The `n` vectors of `x` packed as the tensor cores read them. The packing is of these
-    /// vectors alone: it may serve several matrices, and nothing may be packed over it until
-    /// the device has been waited for.
+    /// vectors alone; it may serve several matrices, and its buffer may be packed again once the
+    /// caller drops it, on the same stream, which is ordered after the kernels that read it.
     fn pack_for_tiles(&mut self, x: &DeviceVec, n: usize) -> Result<DeviceVec, ModelError> {
         let cols = x.width();
         if !Bf16Tiles::takes(cols) {
@@ -962,12 +962,20 @@ impl CudaOps<'_> {
 
         // Keys: the projection, the dynamic convolution's tap projection and the convolution
         // that mixes in the last few tokens, all for the whole run, then the length limit.
-        // A local layer's keys and values are the query input: they read its packing.
-        let shared = Self::same_vecs(k_parts, q_parts) && Self::same_vecs(v_parts, q_parts);
-        let packed = shared.then_some(&packed_q);
-        let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos, packed)?;
+        // A local layer's keys and values are the query input: they read its packing. Each of
+        // the two is checked on its own, and the query's packing goes back to the pool before a
+        // layer that packs its own vectors, which would otherwise need a second one its size.
+        let shares_k = Self::same_vecs(k_parts, q_parts);
+        let shares_v = Self::same_vecs(v_parts, q_parts);
+        let mut packed_q = Some(packed_q);
+        if !shares_k && !shares_v {
+            packed_q = None;
+        }
+        let packed_key = if shares_k { packed_q.as_ref() } else { None };
+        let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos, packed_key)?;
         // Values: the same, normalized per head instead of limited.
-        let values = self.key_or_value(cfg, pass, layer, false, v_parts, total, width, pos, packed)?;
+        let packed_value = if shares_v { packed_q.as_ref() } else { None };
+        let values = self.key_or_value(cfg, pass, layer, false, v_parts, total, width, pos, packed_value)?;
         drop(packed_q);
 
         // The relative-position vectors, scaled and limited per head, and the table.
