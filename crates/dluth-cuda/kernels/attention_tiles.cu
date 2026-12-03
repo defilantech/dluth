@@ -163,12 +163,14 @@ __device__ __forceinline__ void cp_async_wait() {
 extern "C" __global__ void attn_split_rows(const float* rows, unsigned short* hi, unsigned short* lo,
                                            unsigned int dim, unsigned int kv_heads, unsigned int stride,
                                            unsigned long long cap, unsigned long long pos, unsigned int batch) {
-    unsigned int per_row = kv_heads * stride;
-    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < batch * per_row; i += blockDim.x * gridDim.x) {
-        unsigned int r = i / per_row, rest = i % per_row;
-        unsigned int head = rest / stride, d = rest % stride;
+    // 64-bit: the host allows `kv_heads`, `stride` and `batch` past what a 32-bit product holds.
+    unsigned long long per_row = (unsigned long long)kv_heads * stride;
+    for (unsigned long long i = blockIdx.x * blockDim.x + threadIdx.x; i < (unsigned long long)batch * per_row;
+         i += blockDim.x * gridDim.x) {
+        unsigned long long r = i / per_row, rest = i % per_row;
+        unsigned int head = (unsigned int)(rest / stride), d = (unsigned int)(rest % stride);
         float x = (d < dim) ? rows[(size_t)r * kv_heads * dim + (size_t)head * dim + d] : 0.0f;
-        unsigned long long at = ((pos + r) % cap) * (unsigned long long)per_row + head * (unsigned long long)stride + d;
+        unsigned long long at = ((pos + r) % cap) * per_row + head * (unsigned long long)stride + d;
         f16_two(x, &hi[at], &lo[at]);
     }
 }
@@ -366,13 +368,13 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
                 unsigned long long seen = tokens_seen(at_row, window);
                 bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key < seen;
                 sc[nt][c] =
-                    ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -1e30f;
+                    ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -INFINITY;
             }
         }
 
         // The row-wise tile maximum, then the online update: each row's four lanes fold
         // their two-column pairs before the two shuffles.
-        float tmax[2] = {-1e30f, -1e30f};
+        float tmax[2] = {-INFINITY, -INFINITY};
 #pragma unroll
         for (int nt = 0; nt < BF_BC / 8; ++nt) {
             tmax[0] = fmaxf(tmax[0], fmaxf(sc[nt][0], sc[nt][1]));
@@ -404,6 +406,8 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 int r = c >= 2 ? 1 : 0;
+                // A masked key is -INFINITY, so a row whose maximum is -INFINITY (a sink of
+                // -INFINITY into a masked tile) adds nothing: zero, not exp(0).
                 float e = (m_new[r] == -INFINITY) ? 0.0f : __expf(sc[nt][c] - m_new[r]);
                 sc[nt][c] = e;
                 rsum[r] += e;

@@ -514,7 +514,7 @@ fn attend_case(
         // The batch's keys and values go to rows pos % cap onwards, as the model does it.
         at.store_rows(Floats::first(&d_new_keys, batch * width), keys_at, width, cap, pos, batch).unwrap();
         at.store_rows(Floats::first(&d_new_values, batch * width), values_at, width, cap, pos, batch).unwrap();
-        // The fused path streams the same rows as two BF16 pieces, split once for the batch.
+        // The fused path streams the same rows as two FP16 pieces, split once for the batch.
         if tiles {
             let stride = planes.4;
             let n = cap * kv_heads * stride;
@@ -563,7 +563,7 @@ fn attend_case(
         }
         let got = download(dev, &d_out, batch * heads * dim);
 
-        // The fused kernel takes its operands as one BF16 value each. The reference gets the
+        // The fused kernel takes each operand as two FP16 pieces. The reference gets the
         // same values, so what is left between them is the order of the additions and the
         // rounding of each weight the sums are made of.
         let (rq, rrel) = if tiles { (to_pieces(&q), to_pieces(&rel)) } else { (q, rel) };
@@ -609,7 +609,7 @@ fn attend_case(
             // added in a different order on the device, which moves every weight by a few
             // roundings of 1; the scores feeding it are sums of `dim` products of size about
             // 1, and the relative-position term is `rel_dim` more. The fused path takes each
-            // operand as two BF16 pieces, which count to about 15 bits, so what is left
+            // operand as two FP16 pieces, which count to about 22 bits, so what is left
             // beyond the order of the additions is under a few of those roundings of the
             // largest term.
             let order = 64.0 * (dim as f32) * f32::EPSILON;
@@ -735,7 +735,7 @@ fn the_tiled_attention_refuses_what_the_ordinary_one_refuses() {
     let (d_q, d_rel) =
         (upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 8]), upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 4]));
     let (d_table, d_sinks) = (upload(&dev, &[0.0f32; 4 * 5]), upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6]));
-    // Only the ordinary path writes the weights, and only it takes more than sixteen queries.
+    // Only the ordinary path writes the weights, and only it is held to sixteen queries.
     let d_weights = upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * (cap + 1)]);
     let d_out = upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 8]);
     let p = planes(&dev, 8, 2, cap);
@@ -843,6 +843,70 @@ fn a_head_or_a_relative_vector_wider_than_the_fused_kernel_takes_is_refused() {
     assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("at most 32"), "{e}");
 }
 
+/// The pieces the fused kernel streams must start each run on a 16-byte boundary and keep a
+/// stride a 32-bit row index holds: either is refused before a launch.
+#[test]
+fn a_piece_run_the_copies_cannot_take_is_refused() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 8usize, 4usize, 1usize);
+    let width = kv_heads * dim;
+    let n = cap * kv_heads * piece_stride(dim);
+    let d_q = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_rel = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    // Each piece in a buffer of its own, so nothing but what this test sets can make two
+    // runs touch; a buffer has one short more than the run so `at: 1` is inside it.
+    let plane = || dev.alloc((n + 1) * 2).unwrap();
+    let (k_hi, k_lo, v_hi, v_lo) = (plane(), plane(), plane(), plane());
+    let take = |pieces: Pieces| {
+        at.attend_tiles(
+            Heads { heads, kv_heads, dim },
+            Floats::first(&d_q, batch * heads * dim),
+            History {
+                keys: Floats::first(&d_keys, cap * width),
+                values: Floats::first(&d_values, cap * width),
+                cap,
+                pieces: Some(pieces),
+            },
+            Relative {
+                rel: Floats::first(&d_rel, batch * heads),
+                table: Floats::first(&d_table, 1),
+                rel_dim: 1,
+                reach: 1,
+            },
+            Floats::first(&d_sinks, batch * heads),
+            Floats::first(&d_out, batch * heads * dim),
+            0,
+            None,
+            batch,
+        )
+    };
+    let good = Pieces {
+        k_hi: Shorts { buffer: &k_hi, at: 0, len: n },
+        k_lo: Shorts { buffer: &k_lo, at: 0, len: n },
+        v_hi: Shorts { buffer: &v_hi, at: 0, len: n },
+        v_lo: Shorts { buffer: &v_lo, at: 0, len: n },
+        stride: piece_stride(dim),
+    };
+    if let Err(e) = take(good) {
+        panic!("a run on a 16-byte boundary was refused: {e}");
+    }
+    // One short into its buffer is two bytes: not the start of a 16-byte chunk.
+    let misaligned = Pieces { k_hi: Shorts { buffer: &k_hi, at: 1, len: n }, ..good };
+    let e = take(misaligned).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("16-byte"), "{e}");
+    // A stride past 1 << 23 is past what the kernel's 32-bit row index holds.
+    let wide = Pieces { stride: (1 << 23) + 8, ..good };
+    let e = take(wide).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("piece stride"), "{e}");
+}
+
 /// A tile whose scores are far above every earlier tile's forces the online softmax to
 /// rescale the sums it has already made: without the rescale the early tiles keep a weight
 /// the new maximum has taken away.
@@ -926,6 +990,84 @@ fn a_late_tile_that_raises_the_maximum_rescales_the_sums() {
                 kv_heads,
                 head_dim: dim,
                 positions: b + 1,
+            },
+            &mut want,
+        );
+        let bound = 64.0 * (dim as f32) * f32::EPSILON + 8.0 * 2f32.powi(-22);
+        for i in 0..want.len() {
+            let g = got[b * dim + i];
+            assert!((g - want[i]).abs() <= bound, "query {b}, element {i}: {g} vs {} (bound {bound})", want[i]);
+        }
+    }
+}
+
+/// A key is masked where the query's view does not reach it, and a query's first tiles can be
+/// masked throughout. A sink of `-INFINITY` leaves such a tile with no maximum at all: it must
+/// add nothing, rather than a weight of one per masked key.
+#[test]
+fn a_masked_tile_behind_a_sink_of_minus_infinity_adds_nothing() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    // A window of 8 with a batch of 41: every query from the 24th on meets a whole tile of
+    // 16 keys older than its view before it meets its own.
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 4usize, 64usize, 41usize);
+    let width = kv_heads * dim;
+    let q = [1.0f32, 0.0, 0.0, 0.0].repeat(batch);
+    let keys = vec![0.0f32; batch * width];
+    let mut values = vec![0.0f32; batch * width];
+    for j in 0..batch {
+        values[j * width] = 1.0 + 0.01 * j as f32;
+    }
+    let (d_new_keys, d_new_values) = (upload(&dev, &keys), upload(&dev, &values));
+    let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+    let keys_at = Floats::first(&d_keys, cap * width);
+    let values_at = Floats::first(&d_values, cap * width);
+    at.store_rows(Floats::first(&d_new_keys, batch * width), keys_at, width, cap, 0, batch).unwrap();
+    at.store_rows(Floats::first(&d_new_values, batch * width), values_at, width, cap, 0, batch).unwrap();
+    let d_q = upload(&dev, &q);
+    let d_rel = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![f32::NEG_INFINITY; batch * heads]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let p = planes(&dev, dim, kv_heads, cap);
+    let n = cap * kv_heads * piece_stride(dim);
+    // The rows of the batch, from the start of the history's buffers: `split_rows` takes
+    // `batch` rows, not the whole history.
+    let (key_rows, value_rows) = (Floats::first(&d_keys, batch * width), Floats::first(&d_values, batch * width));
+    at.split_rows(key_rows, shorts(&p.0, n), shorts(&p.1, n), dim, kv_heads, piece_stride(dim), cap, 0, batch).unwrap();
+    at.split_rows(value_rows, shorts(&p.2, n), shorts(&p.3, n), dim, kv_heads, piece_stride(dim), cap, 0, batch)
+        .unwrap();
+    at.attend_tiles(
+        Heads { heads, kv_heads, dim },
+        Floats::first(&d_q, batch * heads * dim),
+        History { keys: keys_at, values: values_at, cap, pieces: Some(pieces(&p, kv_heads, cap)) },
+        Relative { rel: Floats::first(&d_rel, batch * heads), table: Floats::first(&d_table, 1), rel_dim: 1, reach: 1 },
+        Floats::first(&d_sinks, batch * heads),
+        Floats::first(&d_out, batch * heads * dim),
+        0,
+        Some(8),
+        batch,
+    )
+    .unwrap();
+    let got = download(&dev, &d_out, batch * heads * dim);
+    let (rq, rkeys, rvalues) = (to_pieces(&q), to_pieces(&keys), to_pieces(&values));
+    let mut want = vec![0.0f32; heads * dim];
+    for b in 0..batch {
+        let seen = (b + 1).min(8);
+        let first = b + 1 - seen;
+        sinkattn::attend(
+            sinkattn::Query {
+                q: &rq[b * dim..(b + 1) * dim],
+                keys: &rkeys[first * width..(b + 1) * width],
+                values: &rvalues[first * width..(b + 1) * width],
+                bias: &vec![0.0f32; seen],
+                sinks: &[f32::NEG_INFINITY],
+                heads,
+                kv_heads,
+                head_dim: dim,
+                positions: seen,
             },
             &mut want,
         );
@@ -1149,7 +1291,10 @@ fn the_fused_kernel_fits_its_shared_memory_and_spills_nothing() {
         .output()
         .unwrap_or_else(|e| panic!("could not run {nvcc}: {e}. Set CUDA_HOME to the CUDA toolkit directory."));
     let log = String::from_utf8_lossy(&report.stderr);
-    assert!(report.status.success(), "nvcc failed:\n{log}");
+    // The assertions below panic: clear the cubin first so a failure leaves nothing behind.
+    let ok = report.status.success();
+    let _ = std::fs::remove_file(&cubin);
+    assert!(ok, "nvcc failed:\n{log}");
     // What ptxas says about this kernel, from its own entry-function line to the next one.
     let started = log
         .find("Compiling entry function 'attn_flash_mma'")
@@ -1169,7 +1314,6 @@ fn the_fused_kernel_fits_its_shared_memory_and_spills_nothing() {
         .and_then(|count| count.parse::<usize>().ok())
         .unwrap_or_else(|| panic!("ptxas did not report the shared memory:\n{mine}"));
     assert!(smem > 0 && smem <= 48 * 1024, "the fused kernel asks for {smem} bytes of static shared memory");
-    let _ = std::fs::remove_file(&cubin);
 }
 
 /// The split kernel's pieces add back to the float rows it read, at the rows given, with

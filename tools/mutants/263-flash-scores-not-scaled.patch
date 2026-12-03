@@ -9,7 +9,7 @@ index 0e746fd..e632182 100644
                  unsigned long long seen = tokens_seen(at_row, window);
                  bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key < seen;
                  sc[nt][c] =
--                    ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -1e30f;
-+                    ok ? sc[nt][c] + rel_s[warp][row][row + (BF_BC - 1) - key] : -1e30f;
+-                    ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -INFINITY;
++                    ok ? sc[nt][c] + rel_s[warp][row][row + (BF_BC - 1) - key] : -INFINITY;
              }
          }

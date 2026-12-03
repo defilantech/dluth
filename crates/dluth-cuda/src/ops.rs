@@ -911,8 +911,10 @@ impl CudaOps<'_> {
     /// over it too.
     ///
     /// All of the sweep's rows can be stored before any of it attends: a pass built for a
-    /// sweep (`new_pass_for_sweep`) keeps `window + MAX_SWEEP - 1` rows of a local layer, so
-    /// no row a query still sees is taken by a later position of the same sweep.
+    /// sweep (`new_pass_for_sweep`) keeps `window + MAX_SWEEP - 1` rows of a local layer when
+    /// the fused kernel takes the model, so no row a query still sees is taken by a later
+    /// position of the same sweep. (A model it refuses keeps a batch's rows instead, and this
+    /// function is not called for one.)
     ///
     /// Gives what `attention` gives for each part, in order.
     pub(crate) fn attention_of_parts(
@@ -1256,8 +1258,11 @@ impl CudaOps<'_> {
 
     /// A pass for a sweep of up to `max_sweep` positions: a local layer keeps the rows of the
     /// window plus `max_sweep - 1` more, so that all of a sweep's rows can be stored before
-    /// any of it attends. `new_pass` is this with `MAX_BATCH`, for the callers that attend
-    /// sixteen positions or fewer at a time.
+    /// any of it attends, and the pass keeps the two-piece copy of its rows that the fused
+    /// kernel streams. A model the fused kernel refuses never streams them: its sweeps attend
+    /// a batch at a time, so its pass keeps a batch's room and none of the pieces.
+    /// `new_pass` is this with `MAX_BATCH`, for the callers that attend sixteen positions or
+    /// fewer at a time.
     pub(crate) fn new_pass_for_sweep(
         &mut self,
         cfg: &InklingConfig,
@@ -1265,7 +1270,9 @@ impl CudaOps<'_> {
         max_seq: usize,
         max_sweep: usize,
     ) -> Result<DevicePass, ModelError> {
-        self.new_pass_holding(cfg, local, max_seq, max_sweep, true)
+        let fused = Self::wide_attention_takes(cfg);
+        let extra = if fused { max_sweep } else { MAX_BATCH };
+        self.new_pass_holding(cfg, local, max_seq, extra, fused)
     }
 }
 
@@ -1737,7 +1744,8 @@ impl<'m> Ops for TimedOps<'m> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops};
+    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops, MAX_BATCH};
+    use crate::wide::MAX_SWEEP;
     use dluth_model::inkling::{load_config, Layer};
     use std::path::Path;
 
@@ -1818,5 +1826,27 @@ mod tests {
         assert!(!CudaOps::wide_attention_takes(&cfg), "33 relative columns are past the fused kernel's");
         cfg.rel_dim = 32;
         assert!(CudaOps::wide_attention_takes(&cfg), "the released model and the kernel's widest fits");
+    }
+
+    /// A pass built for a sweep keeps the two-piece copy and the rows a whole sweep needs
+    /// only where the fused kernel will stream them: a model it refuses attends a batch at a
+    /// time, so its sweep pass keeps no pieces and no more rows than a batch needs.
+    #[test]
+    fn a_sweep_pass_keeps_pieces_only_where_the_fused_kernel_runs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let mut cfg = load_config(&dir).unwrap();
+        let dev = CudaDevice::open(0).expect("GPU");
+        let module = Module::load_embedded(&dev).unwrap();
+        let mut ops = CudaOps::new(&dev, &module).unwrap();
+        assert!(CudaOps::wide_attention_takes(&cfg), "the test model is a fused one");
+        let fused = ops.new_pass_for_sweep(&cfg, true, 4096, MAX_SWEEP).unwrap();
+        assert!(fused.pieces.is_some(), "a fused model's sweep pass keeps no pieces");
+        assert_eq!(fused.cap, cfg.window + MAX_SWEEP - 1, "a fused model's pass is short of a sweep's rows");
+        // Off a whole tile of sixteen columns, `wide` keeps the sweep off the fused kernel.
+        cfg.hidden = 40;
+        assert!(!CudaOps::wide_attention_takes(&cfg));
+        let narrow = ops.new_pass_for_sweep(&cfg, true, 4096, MAX_SWEEP).unwrap();
+        assert!(narrow.pieces.is_none(), "a refused model's sweep pass keeps the pieces");
+        assert_eq!(narrow.cap, cfg.window + MAX_BATCH - 1, "a refused model's pass keeps more rows than a batch");
     }
 }

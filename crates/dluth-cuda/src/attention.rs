@@ -131,8 +131,8 @@ pub struct History<'b> {
     pub values: Floats<'b>,
     pub cap: usize,
     /// The two FP16 pieces of the same rows, which the fused kernel streams instead: each a
-    /// run of `cap * stride` shorts, the token at position p in row `p % cap` again. The
-    /// ordinary kernel reads the floats and wants none.
+    /// run of `cap * kv_heads * stride` shorts, the token at position p in row `p % cap`
+    /// again. The ordinary kernel reads the floats and wants none.
     pub pieces: Option<Pieces<'b>>,
 }
 
@@ -645,8 +645,19 @@ impl<'m> Attention<'m> {
             if stride < dim || !stride.is_multiple_of(8) {
                 return refuse(what, format!("a piece stride of {stride} for heads of {dim}"));
             }
+            // The kernel's row index is 32-bit, as `split_rows`' is.
+            if stride > 1 << 23 {
+                return refuse(what, format!("a piece stride of {stride}; the kernel takes at most {}", 1 << 23));
+            }
             let runs = [&pieces.k_hi, &pieces.k_lo, &pieces.v_hi, &pieces.v_lo];
             for run in runs {
+                // The copies take 16 bytes at a time from the start of each run.
+                if !run.address().is_multiple_of(16) {
+                    return refuse(
+                        what,
+                        format!("a piece run {} shorts into its buffer, not on a 16-byte boundary", run.at),
+                    );
+                }
                 run.check(self.dev, what, history.cap * kv_heads * stride)?;
             }
             for (i, a) in runs.iter().enumerate() {
@@ -798,6 +809,8 @@ impl<'m> Attention<'m> {
     /// A head of more than `FLASH_DIM` columns or a relative-position vector of more than
     /// `FLASH_REL` elements is refused here: the kernel takes one tile of columns and two of
     /// rows. `wide_attention_takes` is false for such a model, so a sweep never reaches this.
+    /// A piece stride past `1 << 23`, or a run that does not start on a 16-byte boundary, is
+    /// refused too: the kernel indexes rows in 32 bits and copies whole 16-byte chunks.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_tiles(
         &self,
@@ -851,8 +864,9 @@ impl<'m> Attention<'m> {
         );
         let (mut h, mut kv, mut d, mut rd, mut rc) =
             (heads as u32, kv_heads as u32, dim as u32, rel_dim as u32, reach as u32);
-        let (mut p, mut win, mut cap, mut st) =
-            (pos as u64, window.map_or(0, |w| w as u64), history.cap as u64, pieces.stride as u64);
+        let (mut p, mut win, mut cap) = (pos as u64, window.map_or(0, |w| w as u64), history.cap as u64);
+        // `unsigned int` in the kernel: `attend_checks` holds a piece stride to 1 << 23.
+        let mut st = pieces.stride as u32;
         let mut b = batch as u32;
         let mut scale = 1.0 / (dim as f32).sqrt();
 
@@ -875,7 +889,7 @@ impl<'m> Attention<'m> {
             big(&mut p),
             big(&mut win),
             big(&mut cap),
-            big(&mut st),
+            num(&mut st),
             num(&mut b),
         ];
         // SAFETY: the argument list matches attn_flash_mma's parameters in order and type. It

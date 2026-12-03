@@ -12,5 +12,5 @@ index 0e746fd..e210b02 100644
 -                bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key < seen;
 +                bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key <= seen;
                  sc[nt][c] =
-                     ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -1e30f;
+                     ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -INFINITY;
              }
