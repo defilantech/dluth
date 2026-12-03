@@ -188,6 +188,28 @@ scores and its weighted sums went to the tensor cores (`docs/learning/28`). The 
 - **What is left of #68 is smaller.** Reading 4,096 tokens in sweeps of 1,024, attention fell from 14.6
   to 7.8 seconds (`docs/learning/28`); the experts' kernels this change does not touch are about 7.1.
 
+## Prompt reading after two-piece inputs and block tiling, 2026-12-03 (UTC)
+
+The two trees measured for this in one session, in turn, from a build of each, after the wide sweeps'
+projections took each input as two BF16 values and multiplied a block of rows by a group of vectors
+from shared memory (`docs/learning/27`). The commands are note 27's, and the "before" rows are this
+branch's base measured again, not the rows above.
+
+| Dlúth, draft head | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|
+| 6.7K context, before | 25.36 | 265.9 | 28.2 |
+| 6.7K context, after | 22.52 | 299.4 | 29.1 |
+
+- **A long prompt is read 1.13 times as fast.** The three long runs took 25.43, 25.32 and 25.36
+  seconds to their first token before, 22.47, 22.52 and 22.52 after.
+- **The projections themselves fell 2.6 times**, timed on their own by a probe that makes the same
+  calls for 4,096 positions in sweeps of 1,024 over 50 layer passes (0.904 to 0.347 seconds), not the
+  5 to 8 times the first slice of #68 asked for. An input needs two BF16 values to stay inside the
+  real model's `0.02` / `0.1` bar, and the second piece costs about a third of what one piece would
+  have saved; the rest needs a bigger tile or double buffering.
+- **The empty context was not measured this time,** and a step of generation runs the kernels this
+  change does not touch.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

@@ -53,7 +53,7 @@ fn pieces(v: f32) -> (u16, u16) {
     let taken = bf16_to_f32(low);
     // Nothing is left of an infinity, and what is left of a value that is not a number stays
     // one, as `bf16_pieces` in common.cuh has it.
-    let left = if taken.is_finite() { v - taken } else { 0.0 };
+    let left = if taken.is_finite() || v.is_nan() { v - taken } else { 0.0 };
     (low, nearest(left))
 }
 
@@ -343,17 +343,12 @@ fn one_packing_serves_several_matrices_of_one_buffer() {
     }
 }
 
-/// The packed form is the two pieces of every vector side by side, the second piece's block
-/// after the first's: what the product's tiles read. A vector past the last is zeros.
-#[test]
-fn the_packed_form_is_the_two_pieces_side_by_side() {
-    let dev = CudaDevice::open(0).expect("GPU");
-    let module = Module::load_embedded(&dev).unwrap();
-    let tiles = Bf16Tiles::new(&dev, &module).unwrap();
-    let (cols, n) = (48usize, 70usize);
-    let mut rng = Lcg(31);
+/// Packs `n` vectors of `cols` into a buffer poisoned with 0xFF, and checks every half of the
+/// packed form: the two pieces of a vector that exists, zeros past the last.
+fn check_packed_layout(dev: &CudaDevice, tiles: &Bf16Tiles<'_>, cols: usize, n: usize, seed: u64) {
+    let mut rng = Lcg(seed);
     let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 3.0).collect();
-    let dx = upload(&dev, &f32_bytes(&x));
+    let dx = upload(dev, &f32_bytes(&x));
     let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
     // A buffer as the pool might give one back: every byte of it set, so a place the packer
     // does not write cannot pass for a zero.
@@ -369,11 +364,25 @@ fn the_packed_form_is_the_two_pieces_side_by_side() {
         for c in 0..cols {
             let want = if v < n { pieces(x[v * cols + c]) } else { (0, 0) };
             let at = ((v / group) * cols + c) * group + (v % group);
-            assert_eq!((halfs[at], halfs[block + at]), want, "vector {v} column {c}");
+            assert_eq!((halfs[at], halfs[block + at]), want, "{cols} columns, {n} vectors, vector {v} column {c}");
         }
     }
     for buf in [dx, packed] {
         dev.free(buf).unwrap();
+    }
+}
+
+/// The packed form is the two pieces of every vector side by side, the second piece's block
+/// after the first's: what the product's tiles read. A vector past the last is zeros, and the
+/// grid covers whole groups, so a last group of one vector writes all sixty-four.
+#[test]
+fn the_packed_form_is_the_two_pieces_side_by_side() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let tiles = Bf16Tiles::new(&dev, &module).unwrap();
+    // A whole group, one vector past it, a group of fewer, and the smallest matrix.
+    for (cols, n, seed) in [(48usize, 64usize, 31u64), (48, 65, 32), (48, 70, 33), (48, 31, 34), (16, 1, 35)] {
+        check_packed_layout(&dev, &tiles, cols, n, seed);
     }
 }
 

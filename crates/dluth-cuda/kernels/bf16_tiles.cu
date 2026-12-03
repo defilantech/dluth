@@ -30,10 +30,10 @@
 // cols is a multiple of 16. rows and the number of vectors are anything from 1: a last tile
 // of fewer than BFT_BM rows, a last group of fewer than BFT_GROUP vectors and a last step of
 // fewer than BFT_BK columns are filled with zeros, and the outputs they would add to are
-// never written. `w` and `packed` are 32-byte aligned, as the warp matrix functions ask of
-// the memory they load from; a row of `w` is a multiple of 32 bytes because cols is a
-// multiple of 16, and every tile the functions load starts at a row that is a multiple of 16,
-// so its first address is a multiple of 32 bytes whatever the stride (16 rows of it are).
+// never written. `w` and `packed` are 32-byte aligned, which the wrapper requires and the
+// 16-byte vector copies keep; a row of `w` is a multiple of 32 bytes because cols is a
+// multiple of 16, and every tile the warp matrix functions read starts a multiple of 32
+// bytes into the block's shared memory, which is aligned to 32.
 // CPU reference: dluth_kernels::cpu::matvec_bf16 on the two pieces added, once per vector.
 #include <mma.h>
 #include <cuda_bf16.h>
@@ -61,8 +61,8 @@
 #define BFP_COLUMNS 32
 
 // Two BF16 values that add up to a float, as `bf16_pieces` in common.cuh writes the first two
-// of its three: the nearest, and the nearest to what it left. The subtraction is exact, and a
-// value that is not finite leaves nothing for the second.
+// of its three: the nearest, and the nearest to what it left. The subtraction is exact; an
+// infinity leaves nothing for the second, and a value that is not a number is one in both.
 __device__ __forceinline__ void bft_two(float f, unsigned short* low, unsigned short* high) {
     unsigned short near = bf16_nearest(f);
     float taken = __uint_as_float((unsigned int)near << 16);
