@@ -1,16 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles
 # needs: gpu
-# Bug: an output's vectors and rows are written in each other's place.
-diff --git i/crates/dluth-cuda/kernels/bf16_tiles.cu w/crates/dluth-cuda/kernels/bf16_tiles.cu
-index 90dba8d..d122313 100644
---- i/crates/dluth-cuda/kernels/bf16_tiles.cu
-+++ w/crates/dluth-cuda/kernels/bf16_tiles.cu
-@@ -144,7 +144,7 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
-             for (unsigned int i = 0; i < 8; ++i) {
-                 unsigned int in_tile = half * 8 + i;
-                 unsigned long long vector = group * BFT_VECTORS + t * 16 + in_tile;
--                if (row < rows && vector < n) y[vector * rows + row] = mine[r * 16 + in_tile];
-+                if (row < rows && vector < n) y[row * n + vector] = mine[r * 16 + in_tile];
-             }
+# Bug: the sums of a tile are stored by column, so the output is transposed
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -187,7 +187,7 @@
+     unsigned int v = lane % 16, half = lane / 16;
+     for (int s = 0; s < 2; ++s) {
+         for (int t = 0; t < 2; ++t) {
+-            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_row_major);
++            wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_col_major);
              __syncwarp();
-         }
+             unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
+             unsigned int row = first_row + warp_row * 32 + s * 16 + half * 8;

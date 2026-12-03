@@ -8,117 +8,192 @@
 // The tensor cores take 16-bit floats and add up in 32-bit floats. BF16 is one of the
 // formats they take, so:
 //   * The weights go in as they are stored. Nothing is converted and nothing is lost.
-//   * An input goes in as three BF16 values that add up to it exactly: the BF16 nearest to
-//     it, the BF16 nearest to what that left over, and what is left then. A float has 24
-//     significant bits and a BF16 has 8, and rounding to nearest leaves at most 16 and then
-//     at most 8, so the third piece is exact. All three are multiplied and added into the
-//     same sums. A product of two BF16 values has 16 significant bits, which a float holds
-//     exactly, so what differs from matmat_bf16.cu is only the order of the additions.
-//     One exception, measured: the tensor cores count a value too small to be an ordinary
-//     float (below about 1.2e-38) as zero, so an input that small, or a piece that small
-//     of a larger input, is lost. What is lost is less than the smallest ordinary float.
-//     And an input beyond the largest BF16 (about 3.39e38) may come out as an infinity:
-//     its pieces add up to it, but the first two alone can exceed the largest float.
+//   * An input goes in as two BF16 values that add up to it: the BF16 nearest to it, and the
+//     BF16 nearest to what that left over. Both are multiplied and added into the same sums,
+//     so an input counts to about 17 significant bits where a float has 24. (One value
+//     alone, 8 bits, moves the real model's scores past their bar; the experts' kernel
+//     measured the same for one 16-bit float and uses two.) A finite value beyond the
+//     largest BF16 gives the largest first, with the rest carried by the second; a value too
+//     small for one BF16 is carried by the two of them, and a value below both rounds to
+//     zero. What is not a number stays so.
 //
-// Two steps. bf16_pack writes the inputs as their pieces, in groups of BFT_VECTORS vectors,
-// zero for a vector past the last:
-//     packed[group][c][piece * BFT_VECTORS + v] = piece of x[group * BFT_VECTORS + v][c]
-// Then one warp per (group, BFT_STRIPS strips of 16 rows) walks its rows 16 columns at a
-// time. What limits a tensor-core kernel is not the arithmetic but getting the tiles to it:
-// measured on a GB10 with one strip to a warp, every product waited for a tile of inputs to
-// be loaded and the kernel made 3.9 trillion multiply-adds a second; with four strips to a
-// warp each loaded tile of inputs is used four times, and it made 11. The instructions are
-// NVIDIA's documented warp matrix functions (mma.h, CUDA C++ Programming Guide).
+// Two steps. bf16_pack writes the inputs as their two pieces, in groups of BFT_GROUP vectors,
+// zero for a vector past the last and for a column past the last, the pieces one after the
+// other in two equal blocks:
+//     packed[p][group][c][v] = piece p of x[group * BFT_GROUP + v][c]
+// Then a block takes BFT_BM rows of the matrix and one group's BFT_GROUP vectors, and walks
+// the columns BFT_BK at a time: all 256 threads copy the step's rows of weights and vectors
+// into shared memory, and each warp multiplies its own 32 rows by 32 vectors from there, once
+// per piece. What limits a tensor-core kernel is not the arithmetic but getting the tiles to
+// it, so the copies are coalesced and every byte a block copies serves eight warps.
 //
-// cols is a multiple of 16. rows and the number of vectors are anything from 1: a last
-// strip of fewer than 16 rows is read through a tile in shared memory, with zeros for the
-// rows it lacks. `w` and `packed` are 32-byte aligned, as the warp matrix functions ask of
+// cols is a multiple of 16. rows and the number of vectors are anything from 1: a last tile
+// of fewer than BFT_BM rows, a last group of fewer than BFT_GROUP vectors and a last step of
+// fewer than BFT_BK columns are filled with zeros, and the outputs they would add to are
+// never written. `w` and `packed` are 32-byte aligned, as the warp matrix functions ask of
 // the memory they load from; a row of `w` is a multiple of 32 bytes because cols is a
-// multiple of 16.
-// CPU reference: dluth_kernels::cpu::matvec_bf16, once per vector.
+// multiple of 16, and every tile the functions load starts at a row that is a multiple of 16
+// of a stride whose bytes are a multiple of 32.
+// CPU reference: dluth_kernels::cpu::matvec_bf16 on the two pieces added, once per vector.
 #include <mma.h>
 #include <cuda_bf16.h>
 #include "common.cuh"
 
-// Vectors to a group, strips of 16 rows to a warp, pieces to an input, warps to a block.
-#define BFT_VECTORS 32
-#define BFT_STRIPS 4
+// Vectors a packed group holds, rows a block takes, columns a step takes, halfs added to a
+// row of the weights' tile and to a row of the vectors' tile, warps to a block.
+#define BFT_GROUP 64
+#define BFT_BM 128
+#define BFT_BK 32
+#define BFT_APAD 8
+#define BFT_BPAD 16
 #define BFT_WARPS 8
+// The block's rows of weights and its pieces of the step's vectors, in halfs. A vector's row
+// is padded so that each piece's tile starts 32 bytes into the shared memory; the weights'
+// tiles start at rows that are multiples of 16 of a 80-byte stride, which is 32 bytes too.
+// The epilogue's floats (BFT_WARPS * 256 of them, 8192 bytes) fit in the same space.
+#define BFT_AS (BFT_BM * (BFT_BK + BFT_APAD))
+#define BFT_BROW (BFT_GROUP + BFT_BPAD)
+#define BFT_BS (BFT_BK * 2 * BFT_BROW)
+#define BFT_SMEM ((BFT_AS + BFT_BS) * 2)
+
+// Vectors a pack block transposes side by side, and columns of the matrix it takes.
+#define BFP_TILE 32
+#define BFP_COLUMNS 32
+
+// Two BF16 values that add up to a float, as `bf16_pieces` in common.cuh writes the first two
+// of its three: the nearest, and the nearest to what it left. The subtraction is exact, and a
+// value that is not finite leaves nothing for the second.
+__device__ __forceinline__ void bft_two(float f, unsigned short* low, unsigned short* high) {
+    unsigned short near = bf16_nearest(f);
+    float taken = __uint_as_float((unsigned int)near << 16);
+    float left = (taken - taken == 0.0f || f != f) ? f - taken : 0.0f;
+    *low = near;
+    *high = bf16_nearest(left);
+}
 
 extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, unsigned int cols, unsigned int n) {
-    unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned long long group = index / cols;
-    unsigned int c = (unsigned int)(index % cols);
-    if (group >= (n + BFT_VECTORS - 1) / BFT_VECTORS) return;
-    unsigned short* out = packed + (group * cols + c) * (BF16_PIECES * BFT_VECTORS);
-    for (unsigned int v = 0; v < BFT_VECTORS; ++v) {
-        unsigned long long vector = group * BFT_VECTORS + v;
-        bf16_pieces(vector < n ? x[vector * cols + c] : 0.0f, out + v, BFT_VECTORS);
+    // A tile of vectors against columns, carried through shared memory so that both the
+    // read of x and the write of packed have a warp reading or writing side by side.
+    __shared__ unsigned short tile[2][BFP_TILE][BFP_COLUMNS + 1];
+    unsigned int vtiles = (n + BFP_TILE - 1) / BFP_TILE;
+    unsigned int v0 = (blockIdx.x % vtiles) * BFP_TILE;
+    unsigned int c0 = (blockIdx.x / vtiles) * BFP_COLUMNS;
+    // A group's vectors lie side by side, so this tile is the first or the second half of one.
+    unsigned int group = v0 / BFT_GROUP;
+    unsigned int within = v0 % BFT_GROUP;
+    // The second piece's block starts after the first's, the same length.
+    unsigned long long block = (unsigned long long)((n + BFT_GROUP - 1) / BFT_GROUP) * cols * BFT_GROUP;
+    // A warp reads one column of 32 vectors: 128 bytes of consecutive floats.
+    for (unsigned int j = 0; j < BFP_TILE / 8; ++j) {
+        unsigned int v = threadIdx.y + j * 8;
+        unsigned int c = threadIdx.x;
+        unsigned int vector = v0 + v;
+        if (vector < n && c0 + c < cols) {
+            bft_two(x[(size_t)vector * cols + c0 + c], &tile[0][v][c], &tile[1][v][c]);
+        } else {
+            tile[0][v][c] = 0;
+            tile[1][v][c] = 0;
+        }
+    }
+    __syncthreads();
+    // A warp writes 32 vectors of one column: 64 bytes of consecutive halfs, once per piece.
+    for (unsigned int j = 0; j < BFP_COLUMNS / 8; ++j) {
+        unsigned int c = threadIdx.y + j * 8;
+        unsigned int v = threadIdx.x;
+        if (c0 + c < cols) {
+            size_t at = ((size_t)group * cols + c0 + c) * BFT_GROUP + within + v;
+            packed[at] = tile[0][v][c];
+            packed[block + at] = tile[1][v][c];
+        }
     }
 }
 
 extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned short* packed, float* y,
                                       unsigned int rows, unsigned int cols, unsigned int n) {
     using namespace nvcuda;
-    // Room for 16 by 16 floats per warp: for a last strip's rows on the way in, and for the
-    // sums on the way out.
-    __shared__ __align__(32) float spare[BFT_WARPS][256];
+    // The block's rows of weights, the step's vectors in both pieces, and after them the
+    // sums, which fit in the space the weights no longer need once the last step is read.
+    __shared__ __align__(32) unsigned char smem[BFT_SMEM];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(smem);
+    __nv_bfloat16* Bs = As + BFT_AS;
     unsigned int lane = threadIdx.x % 32;
-    float* mine = spare[threadIdx.x / 32];
-    unsigned long long warp = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    unsigned int strips = (rows + 15) / 16;
-    unsigned int sets = (strips + BFT_STRIPS - 1) / BFT_STRIPS;
-    unsigned long long group = warp / sets;
-    // The same for every lane of a warp, so a warp leaves or stays as one.
-    if (group >= (n + BFT_VECTORS - 1) / BFT_VECTORS) return;
-    unsigned int first_row = (unsigned int)(warp % sets) * (BFT_STRIPS * 16);
+    unsigned int warp = threadIdx.x / 32;
+    // Each warp takes 32 rows by 32 vectors, so the block's eight are four by two.
+    unsigned int warp_row = warp / 2, warp_col = warp % 2;
+    unsigned int tiles = (rows + BFT_BM - 1) / BFT_BM;
+    unsigned int row_tile = blockIdx.x % tiles;
+    unsigned int group = blockIdx.x / tiles;
+    // The same for every thread of a block, so a block leaves or stays as one.
+    if (group >= (n + BFT_GROUP - 1) / BFT_GROUP) return;
+    unsigned int first_row = row_tile * BFT_BM;
+    unsigned long long block = (unsigned long long)((n + BFT_GROUP - 1) / BFT_GROUP) * cols * BFT_GROUP;
     const __nv_bfloat16* weights = reinterpret_cast<const __nv_bfloat16*>(w);
     const __nv_bfloat16* xin =
-        reinterpret_cast<const __nv_bfloat16*>(packed) + group * cols * (BF16_PIECES * BFT_VECTORS);
-    unsigned int r = lane / 2, half = lane % 2;
+        reinterpret_cast<const __nv_bfloat16*>(packed) + (size_t)group * cols * BFT_GROUP;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[BFT_STRIPS][BFT_VECTORS / 16];
-    for (int s = 0; s < BFT_STRIPS; ++s)
-        for (int t = 0; t < BFT_VECTORS / 16; ++t) wmma::fill_fragment(acc[s][t], 0.0f);
-    for (unsigned int c = 0; c < cols; c += 16) {
-        wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[BFT_STRIPS];
-        for (int s = 0; s < BFT_STRIPS; ++s) {
-            unsigned int row = first_row + s * 16;
-            if (row + 16 <= rows) {
-                wmma::load_matrix_sync(a[s], weights + (size_t)row * cols + c, cols);
-            } else if (row < rows) {
-                // Fewer than 16 rows are left: each lane copies half of one row's 16
-                // weights, or zeros for a row past the last.
-                unsigned short* tile = reinterpret_cast<unsigned short*>(mine);
-                for (unsigned int i = 0; i < 8; ++i)
-                    tile[r * 16 + half * 8 + i] = row + r < rows ? w[(size_t)(row + r) * cols + c + half * 8 + i] : 0;
-                __syncwarp();
-                wmma::load_matrix_sync(a[s], reinterpret_cast<const __nv_bfloat16*>(tile), 16);
-                __syncwarp();
-            } else {
-                wmma::fill_fragment(a[s], __float2bfloat16(0.0f));
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    for (int s = 0; s < 2; ++s)
+        for (int t = 0; t < 2; ++t) wmma::fill_fragment(acc[s][t], 0.0f);
+
+    for (unsigned int c = 0; c < cols; c += BFT_BK) {
+        // The block's rows of weights: 128 rows of 32 columns, 8 halfs (16 bytes) a load.
+        // A row past the last, and a column past the last, are zero: a last step is short.
+        for (int i = 0; i < 2; ++i) {
+            unsigned int at = threadIdx.x + i * 256;
+            unsigned int row = at / 4, seg = at % 4;
+            unsigned int column = c + seg * 8;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (first_row + row < rows && column + 8 <= cols)
+                v = *reinterpret_cast<const uint4*>(weights + (size_t)(first_row + row) * cols + column);
+            *reinterpret_cast<uint4*>(As + row * (BFT_BK + BFT_APAD) + seg * 8) = v;
+        }
+        // The group's vectors in both pieces: 32 columns of 64 vectors, 8 vectors a load. A
+        // vector past the last is zero in the packed form already.
+        for (int i = 0; i < 2; ++i) {
+            unsigned int at = threadIdx.x + i * 256;
+            unsigned int row = at / 16, rest = at % 16;
+            unsigned int piece = rest / 8, seg = rest % 8;
+            unsigned int column = c + row;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (column < cols)
+                v = *reinterpret_cast<const uint4*>(xin + piece * block + (size_t)column * BFT_GROUP + seg * 8);
+            *reinterpret_cast<uint4*>(Bs + ((size_t)piece * BFT_BK + row) * BFT_BROW + seg * 8) = v;
+        }
+        __syncthreads();
+        // Two steps of 16 columns, and both pieces of each; every lane of a warp runs all
+        // sixteen products.
+        for (unsigned int k = 0; k < BFT_BK; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[2];
+            for (int s = 0; s < 2; ++s)
+                wmma::load_matrix_sync(
+                    a[s], As + (warp_row * 32 + s * 16) * (BFT_BK + BFT_APAD) + k, BFT_BK + BFT_APAD);
+            for (unsigned int piece = 0; piece < 2; ++piece) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b[2];
+                for (int t = 0; t < 2; ++t)
+                    wmma::load_matrix_sync(
+                        b[t], Bs + ((size_t)piece * BFT_BK + k) * BFT_BROW + warp_col * 32 + t * 16, BFT_BROW);
+                for (int s = 0; s < 2; ++s)
+                    for (int t = 0; t < 2; ++t) wmma::mma_sync(acc[s][t], a[s], b[t], acc[s][t]);
             }
         }
-        const __nv_bfloat16* xb = xin + (size_t)c * (BF16_PIECES * BFT_VECTORS);
-        for (int t = 0; t < BF16_PIECES * (BFT_VECTORS / 16); ++t) {
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b;
-            wmma::load_matrix_sync(b, xb + t * 16, BF16_PIECES * BFT_VECTORS);
-            for (int s = 0; s < BFT_STRIPS; ++s) {
-                int to = t % (BFT_VECTORS / 16);
-                wmma::mma_sync(acc[s][to], a[s], b, acc[s][to]);
-            }
-        }
+        __syncthreads();
     }
-    // Each lane writes half of one row of each tile: eight vectors' sums for that row.
-    for (int s = 0; s < BFT_STRIPS; ++s) {
-        unsigned int row = first_row + s * 16 + r;
-        for (int t = 0; t < BFT_VECTORS / 16; ++t) {
+
+    // Each warp's four tiles go through its own 16 by 16 floats, and a lane writes the eight
+    // sums of one row of one vector: 32 bytes of consecutive floats, and nothing outside the
+    // output.
+    __syncthreads();
+    float* mine = reinterpret_cast<float*>(smem) + warp * 256;
+    unsigned int v = lane % 16, half = lane / 16;
+    for (int s = 0; s < 2; ++s) {
+        for (int t = 0; t < 2; ++t) {
             wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_row_major);
             __syncwarp();
-            for (unsigned int i = 0; i < 8; ++i) {
-                unsigned int in_tile = half * 8 + i;
-                unsigned long long vector = group * BFT_VECTORS + t * 16 + in_tile;
-                if (row < rows && vector < n) y[vector * rows + row] = mine[r * 16 + in_tile];
+            unsigned long long vector = (unsigned long long)group * BFT_GROUP + warp_col * 32 + t * 16 + v;
+            unsigned int row = first_row + warp_row * 32 + s * 16 + half * 8;
+            if (vector < n) {
+                for (unsigned int i = 0; i < 8; ++i)
+                    if (row + i < rows) y[vector * rows + row + i] = mine[(half * 8 + i) * 16 + v];
             }
             __syncwarp();
         }

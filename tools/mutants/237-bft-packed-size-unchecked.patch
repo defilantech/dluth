@@ -1,11 +1,9 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles
 # needs: gpu
-# Bug: the packed buffer is not checked for the room the kernels write.
-diff --git i/crates/dluth-cuda/src/bf16_tiles.rs w/crates/dluth-cuda/src/bf16_tiles.rs
-index 8ce94a4..35e3751 100644
---- i/crates/dluth-cuda/src/bf16_tiles.rs
-+++ w/crates/dluth-cuda/src/bf16_tiles.rs
-@@ -57,7 +57,7 @@ impl<'m> Bf16Tiles<'m> {
+# Bug: the packed buffer is not checked for the room the kernels write
+--- a/crates/dluth-cuda/src/bf16_tiles.rs
++++ b/crates/dluth-cuda/src/bf16_tiles.rs
+@@ -61,7 +61,7 @@
              )));
          }
          let have = self.dev.size_of(packed).map_err(unknown)?;

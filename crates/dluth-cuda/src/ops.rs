@@ -777,6 +777,12 @@ impl CudaOps<'_> {
         Ok(all)
     }
 
+    /// Whether two runs of vectors are the same values. The same slot, not merely a buffer of
+    /// the same size: the pool can hand a buffer it has back to another vector between calls.
+    fn same_vecs(a: &[DeviceVec], b: &[DeviceVec]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Rc::ptr_eq(&x.0, &y.0))
+    }
+
     /// `all` cut into one run per part of `parts`, in order, with as many positions as that
     /// part has.
     fn parts_of(&mut self, all: &DeviceVec, parts: &[DeviceVec], width: usize) -> Result<Vec<DeviceVec>, ModelError> {
@@ -794,21 +800,32 @@ impl CudaOps<'_> {
         Ok(outs)
     }
 
-    /// Each of `matrices` (a device buffer, where the matrix starts in it, and its rows, the
-    /// columns being the input's width) times each of the `n` vectors of `x`, on the tensor
-    /// cores. `x` is packed once and the packing serves every matrix.
-    fn tiled_products(
-        &mut self,
-        matrices: &[(Buffer, usize, usize)],
-        x: &DeviceVec,
-        n: usize,
-    ) -> Result<Vec<DeviceVec>, ModelError> {
+    /// The `n` vectors of `x` packed as the tensor cores read them. The packing is of these
+    /// vectors alone: it may serve several matrices, and nothing may be packed over it until
+    /// the device has been waited for.
+    fn pack_for_tiles(&mut self, x: &DeviceVec, n: usize) -> Result<DeviceVec, ModelError> {
         let cols = x.width();
-        if !Bf16Tiles::takes(cols) || matrices.is_empty() || matrices.iter().any(|&(_, _, rows)| rows == 0) {
-            return Err(ModelError::Device(format!("a product of {cols} columns for {} matrices", matrices.len())));
+        if !Bf16Tiles::takes(cols) {
+            return Err(ModelError::Device(format!("a packing of {cols} columns")));
         }
         let packed = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
         self.bf16_tiles.pack(x.all(), cols, n, packed.buffer()).map_err(failed)?;
+        Ok(packed)
+    }
+
+    /// Each of `matrices` (a device buffer, where the matrix starts in it, and its rows, the
+    /// columns being `cols`) times each of the `n` vectors packed in `packed`, on the tensor
+    /// cores.
+    fn products_from_packed(
+        &mut self,
+        matrices: &[(Buffer, usize, usize)],
+        packed: &DeviceVec,
+        cols: usize,
+        n: usize,
+    ) -> Result<Vec<DeviceVec>, ModelError> {
+        if !Bf16Tiles::takes(cols) || matrices.is_empty() || matrices.iter().any(|&(_, _, rows)| rows == 0) {
+            return Err(ModelError::Device(format!("a product of {cols} columns for {} matrices", matrices.len())));
+        }
         let mut outs = Vec::with_capacity(matrices.len());
         for &(buffer, offset, rows) in matrices {
             let y = self.vecs(n, rows)?;
@@ -817,6 +834,19 @@ impl CudaOps<'_> {
             outs.push(y);
         }
         Ok(outs)
+    }
+
+    /// Each of `matrices` times each of the `n` vectors of `x`, on the tensor cores. `x` is
+    /// packed once and the packing serves every matrix.
+    fn tiled_products(
+        &mut self,
+        matrices: &[(Buffer, usize, usize)],
+        x: &DeviceVec,
+        n: usize,
+    ) -> Result<Vec<DeviceVec>, ModelError> {
+        let cols = x.width();
+        let packed = self.pack_for_tiles(x, n)?;
+        self.products_from_packed(matrices, &packed, cols, n)
     }
 
     /// The expert sublayer for several batches that follow one another, as one step: an
@@ -917,7 +947,9 @@ impl CudaOps<'_> {
             sizes.push((stacked, offset, rows));
             offset += rows * h * 2;
         }
-        let from_q = self.tiled_products(&sizes, &q_in, total)?;
+        // One packing of the query input serves the four matrices.
+        let packed_q = self.pack_for_tiles(&q_in, total)?;
+        let from_q = self.products_from_packed(&sizes, &packed_q, h, total)?;
         drop(q_in);
 
         // Queries: learned scale per element, length limit per head, and the late factor of
@@ -930,9 +962,13 @@ impl CudaOps<'_> {
 
         // Keys: the projection, the dynamic convolution's tap projection and the convolution
         // that mixes in the last few tokens, all for the whole run, then the length limit.
-        let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos)?;
+        // A local layer's keys and values are the query input: they read its packing.
+        let shared = Self::same_vecs(k_parts, q_parts) && Self::same_vecs(v_parts, q_parts);
+        let packed = shared.then_some(&packed_q);
+        let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos, packed)?;
         // Values: the same, normalized per head instead of limited.
-        let values = self.key_or_value(cfg, pass, layer, false, v_parts, total, width, pos)?;
+        let values = self.key_or_value(cfg, pass, layer, false, v_parts, total, width, pos, packed)?;
+        drop(packed_q);
 
         // The relative-position vectors, scaled and limited per head, and the table.
         let rel_scale = self.param(&layer.rel_scale)?;
@@ -1000,11 +1036,12 @@ impl CudaOps<'_> {
         Ok(out)
     }
 
-    /// A sweep's keys or values: each part joined, the projection and the dynamic tap
-    /// projection for the whole run on the tensor cores, the convolution over the last few
-    /// tokens, and then the per-head step (`keys` limits each head's length, values normalize
-    /// them). The ring is stored once for the run; it ends holding what part after part
-    /// leaves it.
+    /// A sweep's keys or values: the projection and the dynamic tap projection for the whole
+    /// run on the tensor cores, the convolution over the last few tokens, and then the
+    /// per-head step (`keys` limits each head's length, values normalize them). The inputs are
+    /// the parts joined and packed, or `already_packed` when the caller has packed these very
+    /// vectors for another matrix. The ring is stored once for the run; it ends holding what
+    /// part after part leaves it.
     #[allow(clippy::too_many_arguments)]
     fn key_or_value(
         &mut self,
@@ -1016,17 +1053,28 @@ impl CudaOps<'_> {
         total: usize,
         width: usize,
         pos: usize,
+        already_packed: Option<&DeviceVec>,
     ) -> Result<DeviceVec, ModelError> {
         let (h, d, kv_heads) = (cfg.hidden, cfg.head_dim, cfg.kv_heads);
         let n = cfg.conv_taps;
-        let input = self.joined(parts, h)?;
+        let mut packed_here = None;
+        let packed: &DeviceVec = match already_packed {
+            Some(packed) => packed,
+            None => {
+                let input = self.joined(parts, h)?;
+                packed_here = Some(self.pack_for_tiles(&input, total)?);
+                drop(input);
+                packed_here.as_ref().expect("packed above")
+            }
+        };
         let (conv, matrix, ring) =
             if keys { (&layer.k_conv, layer.wk, &pass.k_ring) } else { (&layer.v_conv, layer.wv, &pass.v_ring) };
         let mut sizes = vec![(self.weight(matrix)?, 0, width)];
         if let KvConv::Dynamic { token_proj, .. } = conv {
             sizes.push((self.weight(token_proj)?, 0, kv_heads * n));
         }
-        let projected = self.tiled_products(&sizes, &input, total)?;
+        let projected = self.products_from_packed(&sizes, packed, h, total)?;
+        drop(packed_here);
         let ring = Floats::first(ring, ring_slots(n) * width);
         let out = self.vecs(total, width)?;
         match conv {

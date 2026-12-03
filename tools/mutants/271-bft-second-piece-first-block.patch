@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the second piece of every vector is read from the first piece's block
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -156,7 +156,7 @@
+             unsigned int column = c + row;
+             uint4 v = make_uint4(0, 0, 0, 0);
+             if (column < cols)
+-                v = *reinterpret_cast<const uint4*>(xin + piece * block + (size_t)column * BFT_GROUP + seg * 8);
++                v = *reinterpret_cast<const uint4*>(xin + (size_t)column * BFT_GROUP + seg * 8);
+             *reinterpret_cast<uint4*>(Bs + ((size_t)piece * BFT_BK + row) * BFT_BROW + seg * 8) = v;
+         }
+         __syncthreads();

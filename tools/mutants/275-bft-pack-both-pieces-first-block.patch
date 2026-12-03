@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the second piece is written over the first instead of after it
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -103,7 +103,7 @@
+         if (c0 + c < cols) {
+             size_t at = ((size_t)group * cols + c0 + c) * BFT_GROUP + within + v;
+             packed[at] = tile[0][v][c];
+-            packed[block + at] = tile[1][v][c];
++            packed[at] = tile[1][v][c];
+         }
+     }
+ }

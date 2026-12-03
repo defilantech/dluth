@@ -20,11 +20,12 @@ fn tokens(count: usize) -> Vec<u32> {
 }
 
 /// The model's own bar: four times what the reference differs from itself by, as the golden
-/// tests hold it.
+/// tests hold it, and no tighter than the 0.02 a wide sweep's two-piece projections are
+/// measured to need (see the bare `eprintln!` in each test).
 fn tolerance() -> f32 {
     let golden: serde_json::Value =
         serde_json::from_slice(&std::fs::read(tiny().join("golden.json")).unwrap()).unwrap();
-    4.0 * golden["reference_self_difference"].as_f64().unwrap() as f32
+    (4.0 * golden["reference_self_difference"].as_f64().unwrap() as f32).max(0.02)
 }
 
 /// One position's scores as log-probabilities.
@@ -34,19 +35,24 @@ fn log_softmax(x: &[f32]) -> Vec<f32> {
     x.iter().map(|v| v - max - log_sum).collect()
 }
 
-/// The five most likely tokens' log-probabilities within `tol`, and the same most likely
-/// token unless the second is nearly tied with it. Returns the largest difference among the
-/// five.
+/// The five most likely tokens' log-probabilities against sixteen at a time: the most likely
+/// within `tol`, and the five within five times that, which is the 0.02 and the 0.1 Decisions
+/// item 1 allows once `tol` is floored at 0.02. The same most likely token unless the second
+/// is nearly tied with it. Returns the largest difference among the five.
 fn close_scores(got: &[f32], want: &[f32], tol: f32, what: &str) -> f32 {
     let (a, b) = (log_softmax(got), log_softmax(want));
     assert_eq!(a.len(), b.len(), "{what}");
     let mut order: Vec<usize> = (0..b.len()).collect();
     order.sort_by(|&i, &j| b[j].total_cmp(&b[i]));
-    let mut worst = 0.0f32;
-    for &i in &order[..5] {
-        worst = worst.max((a[i] - b[i]).abs());
-        assert!((a[i] - b[i]).abs() < tol, "{what}, token {i}: {} vs {}", a[i], b[i]);
-    }
+    let worst = order[..5].iter().map(|&i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max);
+    assert!(
+        (a[order[0]] - b[order[0]]).abs() < tol,
+        "{what}: the most likely token {}, {} vs {}",
+        order[0],
+        a[order[0]],
+        b[order[0]]
+    );
+    assert!(worst < 5.0 * tol, "{what}: the five most likely differ by up to {worst}");
     let top = (0..a.len()).max_by(|&i, &j| a[i].total_cmp(&a[j])).unwrap();
     assert!(top == order[0] || b[order[0]] - b[order[1]] < tol, "{what}: {top} vs {}", order[0]);
     worst

@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda
+# needs: gpu
+# Bug: a layer's keys and values read the query input's packing even when they are other vectors
+--- a/crates/dluth-cuda/src/ops.rs
++++ b/crates/dluth-cuda/src/ops.rs
+@@ -963,7 +963,7 @@
+         // Keys: the projection, the dynamic convolution's tap projection and the convolution
+         // that mixes in the last few tokens, all for the whole run, then the length limit.
+         // A local layer's keys and values are the query input: they read its packing.
+-        let shared = Self::same_vecs(k_parts, q_parts) && Self::same_vecs(v_parts, q_parts);
++        let shared = true;
+         let packed = shared.then_some(&packed_q);
+         let keys = self.key_or_value(cfg, pass, layer, true, k_parts, total, width, pos, packed)?;
+         // Values: the same, normalized per head instead of limited.

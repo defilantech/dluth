@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the block's rows of weights are copied at the unpadded stride
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -145,7 +145,7 @@
+             uint4 v = make_uint4(0, 0, 0, 0);
+             if (first_row + row < rows && column + 8 <= cols)
+                 v = *reinterpret_cast<const uint4*>(weights + (size_t)(first_row + row) * cols + column);
+-            *reinterpret_cast<uint4*>(As + row * (BFT_BK + BFT_APAD) + seg * 8) = v;
++            *reinterpret_cast<uint4*>(As + row * BFT_BK + seg * 8) = v;
+         }
+         // The group's vectors in both pieces: 32 columns of 64 vectors, 8 vectors a load. A
+         // vector past the last is zero in the packed form already.

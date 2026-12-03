@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles
+# needs: gpu
+# Bug: the second step of 16 columns is skipped
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -162,7 +162,7 @@
+         __syncthreads();
+         // Two steps of 16 columns, and both pieces of each; every lane of a warp runs all
+         // sixteen products.
+-        for (unsigned int k = 0; k < BFT_BK; k += 16) {
++        for (unsigned int k = 0; k < BFT_BK; k += 32) {
+             wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[2];
+             for (int s = 0; s < 2; ++s)
+                 wmma::load_matrix_sync(
