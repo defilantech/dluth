@@ -1,0 +1,18 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the values are loaded without the transpose the product needs.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..3b23833 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -438,8 +438,8 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+             for (int nd = 0; nd < BF_DT; ++nd) {
+                 unsigned int vrow = kt * 16 + ((lane % 16) / 8) * 8 + (lane % 8);
+                 unsigned vb_hi[2], vb_lo[2];
+-                ldmatrix_x2_trans(vb_hi, &v_hi[vrow * BF_DS + nd * 8]);
+-                ldmatrix_x2_trans(vb_lo, &v_lo[vrow * BF_DS + nd * 8]);
++                ldmatrix_x2(vb_hi, &v_hi[vrow * BF_DS + nd * 8]);
++                ldmatrix_x2(vb_lo, &v_lo[vrow * BF_DS + nd * 8]);
+                 mma_f16(o[nd], pa_hi, vb_hi, o[nd]);
+                 mma_f16(o[nd], pa_hi, vb_lo, o[nd]);
+                 mma_f16(o[nd], pa_lo, vb_hi, o[nd]);

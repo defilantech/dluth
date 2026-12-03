@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention the_two_piece_split_adds_back_to_the_float_rows
+# needs: gpu
+# Bug: the split writes the nearest value alone, with no second piece.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..773fefb 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -169,6 +169,7 @@ extern "C" __global__ void attn_split_rows(const float* rows, unsigned short* hi
+         unsigned int head = rest / stride, d = rest % stride;
+         float x = (d < dim) ? rows[(size_t)r * kv_heads * dim + (size_t)head * dim + d] : 0.0f;
+         unsigned long long at = ((pos + r) % cap) * (unsigned long long)per_row + head * (unsigned long long)stride + d;
+-        f16_two(x, &hi[at], &lo[at]);
++        hi[at] = f16_nearest(x);
++        lo[at] = 0;
+     }
+ }

@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the output's adjacent columns are written swapped.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..0a2bdeb 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -457,7 +457,7 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+ #pragma unroll
+         for (int c = 0; c < 4; ++c) {
+             unsigned int rb = rbase + group + (c >= 2 ? 8 : 0);
+-            unsigned int d = nd * 8 + 2 * tig + (c & 1);
++            unsigned int d = nd * 8 + 2 * tig + (1 - (c & 1));
+             if (rb < batch && d < dim) out[((size_t)rb * heads + h) * dim + d] = o[nd][c] * inv_l[c >= 2 ? 1 : 0];
+         }
+     }

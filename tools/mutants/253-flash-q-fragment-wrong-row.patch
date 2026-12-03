@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the queries' fragments come from the row after each warp's own.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..5ca3c6e 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -210,7 +210,7 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+         if ((int)(warp / 2) == half) {
+ #pragma unroll
+             for (int ks = 0; ks < BF_KSTEPS; ++ks) {
+-                unsigned int qrow = (warp % 2) * BF_ROWS + ((lane / 8) % 2) * 8 + (lane % 8);
++                unsigned int qrow = (warp % 2) * BF_ROWS + ((lane / 8) % 2) * 8 + ((lane + 1) % 8);
+                 unsigned int qcol = ks * 16 + (lane / 16) * 8;
+                 ldmatrix_x4(qa_hi[ks], &qhi[qrow * BF_DS + qcol]);
+                 ldmatrix_x4(qa_lo[ks], &qlo[qrow * BF_DS + qcol]);

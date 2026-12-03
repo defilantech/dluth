@@ -1,0 +1,17 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# test-weights: cargo test --release -p dluth-cuda --test inkling_golden_cuda the_real_model_scores_the_same_after_a_text_read_in_wide_sweeps
+# weights-env: DLUTH_INKLING2_MINI
+# needs: gpu
+# Bug: the values' second piece is dropped.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..4096ab8 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -441,7 +441,6 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+                 ldmatrix_x2_trans(vb_hi, &v_hi[vrow * BF_DS + nd * 8]);
+                 ldmatrix_x2_trans(vb_lo, &v_lo[vrow * BF_DS + nd * 8]);
+                 mma_f16(o[nd], pa_hi, vb_hi, o[nd]);
+-                mma_f16(o[nd], pa_hi, vb_lo, o[nd]);
+                 mma_f16(o[nd], pa_lo, vb_hi, o[nd]);
+             }
+         }

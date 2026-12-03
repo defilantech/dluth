@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the weights' second piece is dropped.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..6f2d839 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -442,7 +442,6 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+                 ldmatrix_x2_trans(vb_lo, &v_lo[vrow * BF_DS + nd * 8]);
+                 mma_f16(o[nd], pa_hi, vb_hi, o[nd]);
+                 mma_f16(o[nd], pa_hi, vb_lo, o[nd]);
+-                mma_f16(o[nd], pa_lo, vb_hi, o[nd]);
+             }
+         }
+         // The values are rewritten next step: every warp is done with them.
