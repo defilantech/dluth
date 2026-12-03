@@ -190,31 +190,31 @@ scores and its weighted sums went to the tensor cores (`docs/learning/28`). The 
 
 ## Prompt reading after two-piece inputs and block tiling, 2026-12-03 (UTC)
 
-The two trees measured for this in one session, in turn, from a build of each, after the wide sweeps'
+The two trees measured for this on the GB10, in turn, from a build of each, after the wide sweeps'
 projections took each input as two BF16 values and multiplied a block of rows by a group of vectors
 from shared memory (`docs/learning/27`). The commands are note 27's, with the server's
-`--prompt-batch 1,024` so a prompt is read in sweeps of 1,024; the "before" rows are this branch's
+`--prompt-batch 1024` so a prompt is read in sweeps of 1,024; the "before" rows are this branch's
 base measured again, not the rows above.
 
 | Dlúth, draft head | first token, s | prompt tokens/s | generated tokens/s |
 |---|---|---|---|
-| 6.7K context, before | 25.36 | 265.9 | 28.2 |
-| 6.7K context, after | 22.52 | 299.4 | 29.1 |
-| empty context, before | 0.36 | 132.2 | 33.4 |
-| empty context, after | 0.33 | 143.8 | 36.4 |
+| 6.7K context, before | 25.34 | 266.1 | 29.4 |
+| 6.7K context, after | 22.58 | 298.5 | 29.0 |
+| empty context, before | 0.36 | 131.1 | 35.1 |
+| empty context, after | 0.32 | 148.1 | 36.8 |
 
-- **A long prompt is read 1.13 times as fast.** The three long runs took 25.43, 25.32 and 25.36
-  seconds to their first token before, 22.47, 22.52 and 22.52 after.
-- **The projections themselves fell 2.6 times**, timed on their own by a probe that makes the same
-  calls for 4,096 positions in sweeps of 1,024 over 50 layer passes (0.904 to 0.347 seconds), not the
+- **A long prompt is read 1.12 times as fast.** The three long runs took 25.32, 25.34 and 25.38
+  seconds to their first token before, 22.57, 22.58 and 22.61 after.
+- **The projections themselves fell 2.8 times**, timed on their own by a probe that makes the same
+  calls for 4,096 positions in sweeps of 1,024 over 50 layer passes (0.904 to 0.323 seconds), not the
   5 to 8 times the first slice of #68 asked for. An input needs two BF16 values to stay inside the
   real model's `0.02` / `0.1` bar, and the second piece costs about a third of what one piece would
-  have saved; the rest needs a bigger tile or double buffering.
-- **A short prompt and a step of generation are as they were.** 47 tokens read in one sweep took
-  0.36 seconds before and 0.33 after; the generated rate was 33.4 and 36.4 tokens a second, and the
-  section above records 33.7 to 39.1 for the same path, which is the drift between runs and not this
-  change: generation runs the kernels it does not touch. The generated column of the two long rows
-  is noise for the same reason.
+  have saved; the rest needs a bigger K tile or double buffering.
+- **A short prompt gains a little too:** 47 tokens are one wide sweep, so its first token went from
+  0.36 seconds to 0.32, and 131.1 prompt tokens a second to 148.1. The generated rate was 35.1 and
+  36.8, inside the 33.7 to 39.1 spread the section above records for the same path, which is drift
+  between runs: generation runs the kernels this change does not touch, and the generated column of
+  the long rows is noise for the same reason.
 
 ## The target for the first release
 
