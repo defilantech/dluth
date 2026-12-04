@@ -83,6 +83,10 @@ impl Qwen4Config {
 /// shapes are products of several sizes.
 const MAX_SIZE: usize = u32::MAX as usize;
 
+/// Upper limit on the derived number of n-gram heads. The real checkpoint derives 16; this
+/// bounds the prime walk in `ngram_shard_shape`.
+const MAX_NGRAM_HEADS: usize = 1_000_000;
+
 #[derive(Deserialize)]
 struct RawTop {
     model_type: String,
@@ -293,9 +297,9 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         ));
     }
     let ngram_heads = (t.ngram_size - 1) * t.heads_per_ngram;
-    if ngram_heads > 1_000_000 {
+    if ngram_heads > MAX_NGRAM_HEADS {
         return refuse(format!(
-            "{ngram_heads} n-gram heads from ngram_size {} and heads_per_ngram {} exceed this engine's limit",
+            "{ngram_heads} n-gram heads from ngram_size {} and heads_per_ngram {} exceed this engine's limit ({MAX_NGRAM_HEADS})",
             t.ngram_size, t.heads_per_ngram
         ));
     }
@@ -379,28 +383,36 @@ fn is_prime(value: usize) -> bool {
     true
 }
 
-/// The `count`th prime strictly after `start`.
-fn nth_prime_after(start: usize, count: usize) -> usize {
-    let mut prime = start;
-    for _ in 0..count {
-        prime += 1;
-        while !is_prime(prime) {
-            prime += 1;
-        }
-    }
-    prime
-}
-
 /// Shape of one n-gram embedding shard: rows are the padded total vocabulary split evenly,
-/// columns are `ple_embed_dim / ngram_heads`.
+/// columns are `ple_embed_dim / ngram_heads`. Layer `ple_layer_index` uses the primes with
+/// ordinals `ple_layer_index * ngram_heads + 1` through `(ple_layer_index + 1) * ngram_heads`.
 fn ngram_shard_shape(cfg: &Qwen4Config, ple_layer_index: usize) -> Result<(usize, usize), ModelError> {
     let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
-    let mut total = 0usize;
-    for head in 0..ngram_heads {
-        let size = nth_prime_after(cfg.ngram_vocab_size_base - 1, ple_layer_index * ngram_heads + head + 1);
-        total = total.checked_add(size).ok_or_else(|| ModelError::Unsupported("ngram vocabulary overflows".into()))?;
+    if ngram_heads == 0 {
+        return Err(ModelError::Unsupported("ngram_size and heads_per_ngram give no n-gram heads".into()));
     }
     let divisor = cfg.make_ngram_vocab_size_divisible_by;
+    if divisor == 0 || cfg.split_ngram_parts == 0 {
+        return Err(ModelError::Unsupported("the n-gram split sizes are 0".into()));
+    }
+    let skip = ple_layer_index
+        .checked_mul(ngram_heads)
+        .ok_or_else(|| ModelError::Unsupported("ngram heads overflow".into()))?;
+    let last = skip.checked_add(ngram_heads).ok_or_else(|| ModelError::Unsupported("ngram heads overflow".into()))?;
+    let mut prime = cfg.ngram_vocab_size_base - 1;
+    let mut found = 0usize;
+    let mut total = 0usize;
+    while found < last {
+        prime += 1;
+        if !is_prime(prime) {
+            continue;
+        }
+        found += 1;
+        if found > skip {
+            total =
+                total.checked_add(prime).ok_or_else(|| ModelError::Unsupported("ngram vocabulary overflows".into()))?;
+        }
+    }
     let padded = total
         .div_ceil(divisor)
         .checked_mul(divisor)
@@ -752,7 +764,16 @@ mod tests {
         c["text_config"]["heads_per_ngram"] = json!(8_388_608);
         c["text_config"]["ple_embed_dim"] = json!(16_777_216);
         let msg = refusal(c);
-        assert!(msg.contains("n-gram heads") && msg.contains("ngram_size"), "{msg}");
+        assert!(msg.contains("n-gram heads") && msg.contains("ngram_size") && msg.contains("1000000"), "{msg}");
+    }
+
+    #[test]
+    fn ngram_shard_shape_uses_one_global_prime_sequence() {
+        let d = config_dir(&minimal_config());
+        let cfg = load_config(d.path()).unwrap();
+        // base 10, two heads: layer 0 uses 11 + 13, layer 1 uses 17 + 19.
+        assert_eq!(ngram_shard_shape(&cfg, 0).unwrap(), (12, 2));
+        assert_eq!(ngram_shard_shape(&cfg, 1).unwrap(), (20, 2));
     }
 
     #[test]
