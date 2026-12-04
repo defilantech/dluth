@@ -133,6 +133,7 @@ version = "0.0.0"
 dependencies = [
  "dluth-core",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

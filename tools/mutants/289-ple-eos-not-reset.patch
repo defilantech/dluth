@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-kernels --lib ple::tests::rows_reset_at_eos
+# Bug: the hash window ignores end-of-sequence resets.
+diff --git i/crates/dluth-kernels/src/ple.rs w/crates/dluth-kernels/src/ple.rs
+index dcc36b9d..0da94b28 100644
+--- i/crates/dluth-kernels/src/ple.rs
++++ w/crates/dluth-kernels/src/ple.rs
+@@ -50,7 +50,7 @@ pub fn rows(tokens: &[u32], n: &Ngram, out: &mut [usize]) {
+         for s in 1..n.size {
+             // The reset starts after the marker: the marker itself still hashes its
+             // predecessors, and the first token after it sees only the marker.
+-            let value = if t >= s && !tokens[t - s..t].contains(&n.eos) { tokens[t - s] } else { n.eos };
++            let value = if t >= s { tokens[t - s] } else { n.eos };
+             shifted[s * seq + t] = value;
+         }
+     }

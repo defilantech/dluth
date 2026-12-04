@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-kernels --lib qsa::tests::selection_matches_reference
+# Bug: the indexer score drops the positive clamp on each head.
+diff --git i/crates/dluth-kernels/src/qsa.rs w/crates/dluth-kernels/src/qsa.rs
+index ca317754..d0db7088 100644
+--- i/crates/dluth-kernels/src/qsa.rs
++++ w/crates/dluth-kernels/src/qsa.rs
+@@ -244,9 +244,7 @@ pub fn indexer_scores(
+                     &q_idx[t * idx_q_width + h * idx_dim..t * idx_q_width + (h + 1) * idx_dim],
+                     &block_k[b * idx_dim..(b + 1) * idx_dim],
+                 );
+-                if value > 0.0 {
+-                    sum += value;
+-                }
++                sum += value;
+             }
+             scores[t * blocks + b] = sum / (idx_dim as f32).sqrt();
+         }

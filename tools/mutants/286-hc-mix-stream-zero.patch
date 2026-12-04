@@ -1,0 +1,21 @@
+# test: cargo test -p dluth-kernels --lib hyperconn::tests::mix_matches_reference
+# Bug: the mix reads stream 0 instead of the mean over the streams.
+diff --git i/crates/dluth-kernels/src/hyperconn.rs w/crates/dluth-kernels/src/hyperconn.rs
+index 7998250d..316085e8 100644
+--- i/crates/dluth-kernels/src/hyperconn.rs
++++ w/crates/dluth-kernels/src/hyperconn.rs
+@@ -114,12 +114,12 @@ pub fn mix(
+         *v = sigmoid(*v);
+     }
+     out.fill(0.0);
+-    for g in 0..d.hc {
++    for g in 0..1 {
+         for i in 0..d.hidden {
+             out[i] += weights[g * d.hidden + i] * normed[g * d.hidden + i];
+         }
+     }
+-    let inv = 1.0 / d.hc as f32;
++    let inv = 1.0f32;
+     for v in out.iter_mut() {
+         *v *= inv;
+     }

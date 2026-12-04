@@ -145,6 +145,7 @@ impl TinyModel {
                 let elem = match *dtype {
                     "F32" => 4,
                     "BF16" => 2,
+                    "I64" => 8,
                     "U8" | "F8_E4M3" => 1,
                     other => panic!("test model: no element size for {other}"),
                 };
@@ -161,6 +162,7 @@ impl TinyModel {
                         }
                     };
                     match elem {
+                        8 => data.extend_from_slice(&0i64.to_le_bytes()),
                         4 => data.extend_from_slice(&value.to_le_bytes()),
                         2 => data.extend_from_slice(&dluth_core::f32_to_bf16(value).to_le_bytes()),
                         // One-byte types (packed 4-bit pairs, 8-bit floats, scale codes): zero.
@@ -332,9 +334,145 @@ impl TinyModel {
         TinyModel { config, tensors: t, fill: Fill::Zeros, write_second_shard: true, index_override: None }
     }
 
+    /// A model directory with the tiny Qwen4 text shape used by the kernel tests.
+    pub fn qwen4() -> Self {
+        // Built in pieces: one literal with every key is deeper than the JSON macro allows.
+        let mut text = serde_json::json!({
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 32, "num_hidden_layers": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+            "vocab_size": 64, "max_position_embeddings": 64,
+            "bos_token_id": 1, "eos_token_id": 1,
+            "rms_norm_eps": 1e-6, "attention_bias": false, "tie_word_embeddings": false,
+            "hidden_act": "silu", "output_gate_type": "sigmoid", "mamba_ssm_dtype": "float32",
+            "hc_count": 4, "hc_lowrank": 8,
+            "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+            "shared_expert_intermediate_size": 16
+        });
+        let linear = serde_json::json!({
+            "linear_conv_kernel_dim": 4, "linear_key_head_dim": 8, "linear_value_head_dim": 8,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+            "indexer_budget": 16, "indexer_compress_ratio": 4, "indexer_head_dim": 8,
+            "indexer_kv_heads": 1, "indexer_n_heads": 2
+        });
+        let moe = serde_json::json!({
+            "ple_layer_ids": [2], "ple_embed_dim": 16, "ple_conv_kernel_size": 4,
+            "ngram_size": 3, "heads_per_ngram": 4, "ngram_vocab_size_base": 100,
+            "split_ngram_parts": 4, "make_ngram_vocab_size_divisible_by": 8,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": {
+                "rope_type": "default", "rope_theta": 10000.0, "mrope_interleaved": true,
+                "mrope_section": [1, 1, 0], "partial_rotary_factor": 0.25
+            }
+        });
+        for part in [linear, moe] {
+            for (key, value) in part.as_object().expect("an object") {
+                text[key] = value.clone();
+            }
+        }
+        let config = serde_json::json!({"model_type": "qwen4_moe", "text_config": text});
+        let mut t: Vec<(String, Vec<usize>, &'static str)> = vec![
+            ("model.language_model.embed_tokens.weight".into(), vec![64, 32], "BF16"),
+            ("lm_head.weight".into(), vec![64, 32], "BF16"),
+            ("model.language_model.hyper_connection_mixer.hc_norm.weight".into(), vec![128], "BF16"),
+            ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".into(), vec![8, 128], "BF16"),
+            ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight".into(), vec![128, 8], "BF16"),
+        ];
+        for layer in 0..4 {
+            let p = format!("model.language_model.layers.{layer}");
+            for part in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let x = format!("{p}.{part}");
+                t.push((format!("{x}.hc_norm.weight"), vec![128], "BF16"));
+                t.push((format!("{x}.input_mix_weight_down.weight"), vec![8, 128], "BF16"));
+                t.push((format!("{x}.input_mix_weight_up.weight"), vec![128, 8], "BF16"));
+                t.push((format!("{x}.block_inject_weight.weight"), vec![4, 128], "BF16"));
+            }
+            if layer == 3 {
+                let x = format!("{p}.self_attn");
+                for (name, shape) in [
+                    ("q_proj.weight", vec![128, 32]),
+                    ("k_proj.weight", vec![32, 32]),
+                    ("v_proj.weight", vec![32, 32]),
+                    ("o_proj.weight", vec![32, 64]),
+                    ("q_norm.weight", vec![16]),
+                    ("k_norm.weight", vec![16]),
+                    ("indexer.index_qk_proj.weight", vec![24, 32]),
+                    ("indexer.q_layernorm.weight", vec![8]),
+                    ("indexer.k_layernorm.weight", vec![8]),
+                ] {
+                    t.push((format!("{x}.{name}"), shape, "BF16"));
+                }
+            } else {
+                let x = format!("{p}.linear_attn");
+                for (name, shape) in [
+                    ("in_proj_qkv.weight", vec![64, 32]),
+                    ("in_proj_z.weight", vec![32, 32]),
+                    ("in_proj_a.weight", vec![4, 32]),
+                    ("in_proj_b.weight", vec![4, 32]),
+                    ("conv1d.weight", vec![64, 1, 4]),
+                    ("A_log", vec![4]),
+                    ("dt_bias", vec![4]),
+                    ("norm.weight", vec![8]),
+                    ("out_proj.weight", vec![32, 32]),
+                ] {
+                    t.push((format!("{x}.{name}"), shape, "BF16"));
+                }
+            }
+            let mlp = format!("{p}.mlp");
+            for (name, shape) in [
+                ("gate.weight", vec![8, 32]),
+                ("experts.gate_up_proj", vec![8, 32, 32]),
+                ("experts.down_proj", vec![8, 32, 16]),
+                ("shared_expert.gate_proj.weight", vec![16, 32]),
+                ("shared_expert.up_proj.weight", vec![16, 32]),
+                ("shared_expert.down_proj.weight", vec![32, 16]),
+                ("shared_expert_gate.weight", vec![1, 32]),
+            ] {
+                t.push((format!("{mlp}.{name}"), shape, "BF16"));
+            }
+            if layer == 1 {
+                let x = format!("{p}.ple");
+                for (name, shape) in [
+                    ("key_proj.weight", vec![128, 16]),
+                    ("value_proj.weight", vec![32, 16]),
+                    ("norm_key.weight", vec![128]),
+                    ("norm_query.weight", vec![128]),
+                    ("norm_conv.weight", vec![128]),
+                    ("conv1d.weight", vec![128, 1, 4]),
+                ] {
+                    t.push((format!("{x}.{name}"), shape, "BF16"));
+                }
+                let e = format!("{x}.ple_embedding");
+                t.push((format!("{e}.layer_multipliers"), vec![3], "I64"));
+                t.push((format!("{e}.ngram_heads_offsets"), vec![8], "I64"));
+                t.push((format!("{e}.ngram_heads_vocab_sizes"), vec![8], "I64"));
+                for shard in 0..4 {
+                    t.push((format!("{e}.ngram_embedding.shard_{shard}.weight"), vec![232, 2], "BF16"));
+                }
+            }
+        }
+        TinyModel { config, tensors: t, fill: Fill::Random(0x5154), write_second_shard: true, index_override: None }
+    }
+
     /// Edits the nested text configuration of an Inkling model.
     pub fn with_text_config(mut self, edit: impl FnOnce(&mut serde_json::Value)) -> Self {
         edit(&mut self.config["text_config"]);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_writes_a_valid_directory() {
+        let dir = TinyModel::qwen4().write();
+        let cfg = crate::qwen4::config::load_config(dir.path()).unwrap();
+        assert_eq!((cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size), (32, 4, 64));
+        assert_eq!(cfg.ple_layers, [1]);
+        let weights = crate::weights::Weights::open_dir(dir.path()).unwrap();
+        crate::qwen4::config::validate_weights(&cfg, &weights).unwrap();
     }
 }

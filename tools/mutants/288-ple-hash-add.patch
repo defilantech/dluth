@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-kernels --lib ple::tests::rows_match_reference
+# Bug: the n-gram hash adds instead of xors.
+diff --git i/crates/dluth-kernels/src/ple.rs w/crates/dluth-kernels/src/ple.rs
+index dcc36b9d..f52434a0 100644
+--- i/crates/dluth-kernels/src/ple.rs
++++ w/crates/dluth-kernels/src/ple.rs
+@@ -59,7 +59,7 @@ pub fn rows(tokens: &[u32], n: &Ngram, out: &mut [usize]) {
+         for ngram in 2..=n.size {
+             let mut mixed = 0u64;
+             for p in 0..ngram {
+-                mixed ^= (shifted[p * seq + t] as u64).wrapping_mul(n.multipliers[p] as u64);
++                mixed = mixed.wrapping_add((shifted[p * seq + t] as u64).wrapping_mul(n.multipliers[p] as u64));
+             }
+             for h in head..head + n.heads_per_ngram {
+                 out[t * heads + h] = (mixed % n.vocab_sizes[h] as u64) as usize + n.offsets[h] as usize;

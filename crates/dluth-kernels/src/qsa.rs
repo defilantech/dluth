@@ -1,0 +1,503 @@
+//! Qwen sparse attention: partial interleaved mRoPE, a sigmoid output gate, and a block
+//! indexer that keeps a token budget of complete blocks plus the trailing incomplete block.
+//!
+//! For text, all three mRoPE position coordinates are equal, so the frequency vector is
+//! repeated and the first `rotary_dim` elements of each head are rotated. The selection is
+//! causal by construction: a query at `t` may choose complete blocks that end before `t`,
+//! and always keeps the trailing block that ends at `t`.
+
+use crate::cpu::{sigmoid, softmax_inplace};
+use crate::hyperconn::{grouped_rmsnorm_one_plus_w, matvec};
+
+/// Shape numbers of one sparse-attention layer.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    /// `int(head_dim * partial_rotary_factor)`.
+    pub rotary_dim: usize,
+    pub theta: f32,
+    pub indexer_heads: usize,
+    pub indexer_head_dim: usize,
+    pub budget: usize,
+    pub compress_ratio: usize,
+    pub eps: f32,
+}
+
+/// Applies partial mRoPE to `heads` vectors of `head_dim`, rotating the first `rotary_dim`.
+///
+/// The mRoPE layout for text repeats the frequency vector, so element `i` and element
+/// `i + rotary_dim/2` share one frequency. The remaining elements are untouched.
+pub fn partial_rope_inplace(x: &mut [f32], heads: usize, head_dim: usize, rotary_dim: usize, pos: usize, theta: f32) {
+    assert!(
+        heads > 0
+            && head_dim > 0
+            && rotary_dim <= head_dim
+            && rotary_dim.is_multiple_of(2)
+            && x.len() == heads * head_dim,
+        "qsa::partial_rope: {} values for {heads} heads of {head_dim}, rotary {rotary_dim}",
+        x.len()
+    );
+    let half = rotary_dim / 2;
+    let mut cos = vec![0.0f32; rotary_dim];
+    let mut sin = vec![0.0f32; rotary_dim];
+    for i in 0..half {
+        let frequency = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+        let (s, c) = (pos as f32 * frequency).sin_cos();
+        cos[i] = c;
+        sin[i] = s;
+        cos[i + half] = c;
+        sin[i + half] = s;
+    }
+    for h in 0..heads {
+        let v = &mut x[h * head_dim..h * head_dim + rotary_dim];
+        for i in 0..half {
+            let a = v[i];
+            let b = v[i + half];
+            v[i] = a * cos[i] - b * sin[i];
+            v[i + half] = a * sin[i] + b * cos[i];
+        }
+    }
+}
+
+/// Selects the tokens each query attends to.
+///
+/// `scores` is `[seq, blocks]`, where block `b` covers tokens `b*ratio..(b+1)*ratio`. A
+/// query at `t` may choose complete blocks that end before it, up to `group_budget` of
+/// them, and always keeps the trailing tokens `complete*ratio..=t`. Ties at the cutoff are
+/// broken by the lower block index; the golden generator asserts the cutoff is strict.
+pub fn select_tokens(
+    scores: &[f32],
+    seq: usize,
+    blocks: usize,
+    ratio: usize,
+    group_budget: usize,
+    out: &mut [Vec<usize>],
+) {
+    assert!(
+        ratio > 0 && seq > 0 && out.len() == seq && (blocks == 0 || scores.len() == seq * blocks),
+        "qsa::select_tokens: {} scores for {seq} queries and {blocks} blocks",
+        scores.len()
+    );
+    for t in 0..seq {
+        let complete = (t + 1) / ratio;
+        let mut candidates: Vec<usize> = (0..complete.min(blocks)).collect();
+        if blocks > 0 {
+            candidates.sort_by(|&a, &b| scores[t * blocks + b].total_cmp(&scores[t * blocks + a]).then(a.cmp(&b)));
+        }
+        let take = group_budget.min(candidates.len());
+        let mut tokens = Vec::new();
+        for &b in &candidates[..take] {
+            for i in 0..ratio {
+                tokens.push(b * ratio + i);
+            }
+        }
+        for p in complete * ratio..=t {
+            tokens.push(p);
+        }
+        tokens.sort_unstable();
+        tokens.dedup();
+        out[t] = tokens;
+    }
+}
+
+/// The layer weights, widened to f32.
+pub struct Weights<'a> {
+    /// `[2*heads*head_dim, hidden]`.
+    pub q_proj: &'a [f32],
+    /// `[kv_heads*head_dim, hidden]`.
+    pub k_proj: &'a [f32],
+    pub v_proj: &'a [f32],
+    /// `[hidden, heads*head_dim]`.
+    pub o_proj: &'a [f32],
+    /// `[head_dim]`.
+    pub q_norm: &'a [f32],
+    pub k_norm: &'a [f32],
+    /// `[(indexer_heads + 1) * indexer_head_dim, hidden]`.
+    pub index_qk_proj: &'a [f32],
+    /// `[indexer_head_dim]`.
+    pub index_q_norm: &'a [f32],
+    pub index_k_norm: &'a [f32],
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn per_head_norm(x: &mut [f32], weight: &[f32], heads: usize, dim: usize, eps: f32) {
+    let mut normed = vec![0.0f32; x.len()];
+    for h in 0..heads {
+        grouped_rmsnorm_one_plus_w(&x[h * dim..(h + 1) * dim], weight, 1, dim, eps, &mut normed[h * dim..][..dim]);
+    }
+    x.copy_from_slice(&normed);
+}
+
+/// The indexer's normalized query rows and compressed block keys.
+///
+/// `q_idx` is `[seq, indexer_heads*indexer_head_dim]`; `block_k` is
+/// `[(seq/compress_ratio), indexer_head_dim]`. The trailing partial block has no
+/// row here; `select_tokens` keeps its tokens directly.
+pub fn indexer_inputs(hidden: &[f32], seq: usize, c: &Config, w: &Weights) -> (Vec<f32>, Vec<f32>) {
+    let idx_dim = c.indexer_head_dim;
+    let idx_q_width = c.indexer_heads * idx_dim;
+    let ratio = c.compress_ratio;
+    let blocks = seq / ratio;
+    assert!(
+        seq > 0
+            && c.indexer_heads > 0
+            && ratio > 0
+            && c.rotary_dim <= idx_dim
+            && hidden.len() == seq * c.hidden
+            && w.index_qk_proj.len() == (idx_q_width + idx_dim) * c.hidden
+            && w.index_q_norm.len() == idx_dim
+            && w.index_k_norm.len() == idx_dim,
+        "qsa::indexer_inputs: hidden {}, index_qk {} for {seq} tokens",
+        hidden.len(),
+        w.index_qk_proj.len()
+    );
+    let mut qk_idx = vec![0.0f32; seq * (idx_q_width + idx_dim)];
+    for t in 0..seq {
+        let x = &hidden[t * c.hidden..(t + 1) * c.hidden];
+        matvec(
+            w.index_qk_proj,
+            idx_q_width + idx_dim,
+            c.hidden,
+            x,
+            &mut qk_idx[t * (idx_q_width + idx_dim)..][..idx_q_width + idx_dim],
+        );
+    }
+    let mut q_idx = vec![0.0f32; seq * idx_q_width];
+    let mut k_idx = vec![0.0f32; seq * idx_dim];
+    for t in 0..seq {
+        let row = &qk_idx[t * (idx_q_width + idx_dim)..(t + 1) * (idx_q_width + idx_dim)];
+        q_idx[t * idx_q_width..(t + 1) * idx_q_width].copy_from_slice(&row[..idx_q_width]);
+        k_idx[t * idx_dim..(t + 1) * idx_dim].copy_from_slice(&row[idx_q_width..]);
+        per_head_norm(
+            &mut q_idx[t * idx_q_width..(t + 1) * idx_q_width],
+            w.index_q_norm,
+            c.indexer_heads,
+            idx_dim,
+            c.eps,
+        );
+        partial_rope_inplace(
+            &mut q_idx[t * idx_q_width..(t + 1) * idx_q_width],
+            c.indexer_heads,
+            idx_dim,
+            c.rotary_dim,
+            t,
+            c.theta,
+        );
+    }
+    let mut block_k = vec![0.0f32; blocks * idx_dim];
+    for b in 0..blocks {
+        for d in 0..idx_dim {
+            let mut sum = 0.0f32;
+            for p in b * ratio..(b + 1) * ratio {
+                sum += k_idx[p * idx_dim + d];
+            }
+            block_k[b * idx_dim + d] = sum / ratio as f32;
+        }
+        per_head_norm(&mut block_k[b * idx_dim..(b + 1) * idx_dim], w.index_k_norm, 1, idx_dim, c.eps);
+        partial_rope_inplace(
+            &mut block_k[b * idx_dim..(b + 1) * idx_dim],
+            1,
+            idx_dim,
+            c.rotary_dim,
+            b * ratio,
+            c.theta,
+        );
+    }
+    (q_idx, block_k)
+}
+
+/// Relevance of each complete block to each query: the clamped head sums.
+pub fn indexer_scores(
+    q_idx: &[f32],
+    block_k: &[f32],
+    seq: usize,
+    blocks: usize,
+    ratio: usize,
+    indexer_heads: usize,
+    idx_dim: usize,
+) -> Vec<f32> {
+    assert!(
+        seq > 0
+            && ratio > 0
+            && indexer_heads > 0
+            && idx_dim > 0
+            && q_idx.len() == seq * indexer_heads * idx_dim
+            && block_k.len() == blocks * idx_dim,
+        "qsa::indexer_scores: {} query values and {} block values for {seq} queries and {blocks} blocks",
+        q_idx.len(),
+        block_k.len()
+    );
+    let idx_q_width = indexer_heads * idx_dim;
+    let mut scores = vec![0.0f32; seq * blocks];
+    for t in 0..seq {
+        let complete = (t + 1) / ratio;
+        for b in 0..complete.min(blocks) {
+            let mut sum = 0.0f32;
+            for h in 0..indexer_heads {
+                let value = dot(
+                    &q_idx[t * idx_q_width + h * idx_dim..t * idx_q_width + (h + 1) * idx_dim],
+                    &block_k[b * idx_dim..(b + 1) * idx_dim],
+                );
+                if value > 0.0 {
+                    sum += value;
+                }
+            }
+            scores[t * blocks + b] = sum / (idx_dim as f32).sqrt();
+        }
+    }
+    scores
+}
+
+/// Runs the whole layer over a sequence.
+pub fn attention(hidden: &[f32], seq: usize, c: &Config, w: &Weights, out: &mut [f32]) {
+    let hd = c.head_dim;
+    let q_width = c.heads * hd;
+    let kv_width = c.kv_heads * hd;
+    let value_width = c.heads * hd;
+    let idx_q_width = c.indexer_heads * c.indexer_head_dim;
+    let idx_dim = c.indexer_head_dim;
+    assert!(
+        seq > 0
+            && c.heads.is_multiple_of(c.kv_heads)
+            && c.indexer_heads > 0
+            && c.compress_ratio > 0
+            && c.budget > 0
+            && c.rotary_dim <= hd
+            && c.rotary_dim <= idx_dim
+            && hidden.len() == seq * c.hidden
+            && out.len() == hidden.len()
+            && w.q_proj.len() == 2 * q_width * c.hidden
+            && w.k_proj.len() == kv_width * c.hidden
+            && w.v_proj.len() == kv_width * c.hidden
+            && w.o_proj.len() == c.hidden * value_width
+            && w.q_norm.len() == hd
+            && w.k_norm.len() == hd
+            && w.index_qk_proj.len() == (idx_q_width + idx_dim) * c.hidden
+            && w.index_q_norm.len() == idx_dim
+            && w.index_k_norm.len() == idx_dim,
+        "qsa::attention: hidden {}, out {}, q_proj {}, index_qk {} for {seq} tokens",
+        hidden.len(),
+        out.len(),
+        w.q_proj.len(),
+        w.index_qk_proj.len()
+    );
+    let mut qg = vec![0.0f32; seq * 2 * q_width];
+    let mut q = vec![0.0f32; seq * q_width];
+    let mut gate = vec![0.0f32; seq * q_width];
+    let mut k = vec![0.0f32; seq * kv_width];
+    let mut v = vec![0.0f32; seq * kv_width];
+    for t in 0..seq {
+        let x = &hidden[t * c.hidden..(t + 1) * c.hidden];
+        matvec(w.q_proj, 2 * q_width, c.hidden, x, &mut qg[t * 2 * q_width..][..2 * q_width]);
+        matvec(w.k_proj, kv_width, c.hidden, x, &mut k[t * kv_width..][..kv_width]);
+        matvec(w.v_proj, kv_width, c.hidden, x, &mut v[t * kv_width..][..kv_width]);
+        for h in 0..c.heads {
+            let base = t * 2 * q_width + h * 2 * hd;
+            q[t * q_width + h * hd..][..hd].copy_from_slice(&qg[base..base + hd]);
+            gate[t * q_width + h * hd..][..hd].copy_from_slice(&qg[base + hd..base + 2 * hd]);
+        }
+    }
+    for t in 0..seq {
+        per_head_norm(&mut q[t * q_width..(t + 1) * q_width], w.q_norm, c.heads, hd, c.eps);
+        per_head_norm(&mut k[t * kv_width..(t + 1) * kv_width], w.k_norm, c.kv_heads, hd, c.eps);
+        partial_rope_inplace(&mut q[t * q_width..(t + 1) * q_width], c.heads, hd, c.rotary_dim, t, c.theta);
+        partial_rope_inplace(&mut k[t * kv_width..(t + 1) * kv_width], c.kv_heads, hd, c.rotary_dim, t, c.theta);
+    }
+
+    let ratio = c.compress_ratio;
+    let blocks = seq / ratio;
+    let (q_idx, block_k) = indexer_inputs(hidden, seq, c, w);
+    let scores = indexer_scores(&q_idx, &block_k, seq, blocks, ratio, c.indexer_heads, idx_dim);
+
+    let mut selected = vec![Vec::new(); seq];
+    if seq <= c.budget {
+        for (t, tokens) in selected.iter_mut().enumerate() {
+            *tokens = (0..=t).collect();
+        }
+    } else {
+        select_tokens(&scores, seq, blocks, ratio, c.budget / ratio, &mut selected);
+    }
+
+    let group = c.heads / c.kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut attended = vec![0.0f32; seq * q_width];
+    for t in 0..seq {
+        let tokens = &selected[t];
+        assert!(!tokens.is_empty(), "qsa::attention: query {t} selected no tokens");
+        let mut weights = vec![0.0f32; tokens.len()];
+        for h in 0..c.heads {
+            let kv_head = h / group;
+            for (i, &p) in tokens.iter().enumerate() {
+                let key = &k[p * kv_width + kv_head * hd..p * kv_width + (kv_head + 1) * hd];
+                weights[i] = dot(&q[t * q_width + h * hd..t * q_width + (h + 1) * hd], key) * scale;
+            }
+            softmax_inplace(&mut weights);
+            for d in 0..hd {
+                let mut sum = 0.0f32;
+                for (i, &p) in tokens.iter().enumerate() {
+                    sum += weights[i] * v[p * kv_width + kv_head * hd + d];
+                }
+                attended[t * q_width + h * hd + d] = sum;
+            }
+        }
+    }
+    for t in 0..seq {
+        for i in 0..q_width {
+            attended[t * q_width + i] *= sigmoid(gate[t * q_width + i]);
+        }
+        matvec(
+            w.o_proj,
+            c.hidden,
+            q_width,
+            &attended[t * q_width..(t + 1) * q_width],
+            &mut out[t * c.hidden..][..c.hidden],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::golden;
+
+    const C: Config = Config {
+        hidden: 32,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 16,
+        rotary_dim: 4,
+        theta: 10000.0,
+        indexer_heads: 2,
+        indexer_head_dim: 8,
+        budget: 16,
+        compress_ratio: 4,
+        eps: 1e-6,
+    };
+
+    #[test]
+    fn rope_leaves_non_rotary_dims() {
+        let mut x: Vec<f32> = (0..4 * 16).map(|i| (i as f32 - 30.0) * 0.1).collect();
+        let before = x.clone();
+        partial_rope_inplace(&mut x, 4, 16, 4, 3, 10000.0);
+        for h in 0..4 {
+            assert_eq!(&x[h * 16 + 4..(h + 1) * 16], &before[h * 16 + 4..(h + 1) * 16], "head {h} non-rotary dims");
+        }
+    }
+
+    #[test]
+    fn rope_rotates_with_the_repeated_frequency() {
+        let mut x = vec![0.0f32; 4];
+        x[0] = 1.0;
+        partial_rope_inplace(&mut x, 1, 4, 2, 1, 10000.0);
+        let angle = 1.0f32;
+        assert!((x[0] - angle.cos()).abs() < 1e-6, "{x:?}");
+        assert!((x[1] - angle.sin()).abs() < 1e-6, "{x:?}");
+        assert_eq!(&x[2..], &[0.0, 0.0]);
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn weights(
+        g: &serde_json::Value,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        (
+            golden::f32s(&g["q_proj"]),
+            golden::f32s(&g["k_proj"]),
+            golden::f32s(&g["v_proj"]),
+            golden::f32s(&g["o_proj"]),
+            golden::f32s(&g["q_norm"]),
+            golden::f32s(&g["k_norm"]),
+            golden::f32s(&g["index_qk_proj"]),
+            golden::f32s(&g["index_q_norm"]),
+            golden::f32s(&g["index_k_norm"]),
+        )
+    }
+
+    #[test]
+    fn selection_matches_reference() {
+        let g = &golden::doc()["qsa"];
+        let (q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, index_qk_proj, index_q_norm, index_k_norm) = weights(g);
+        let w = Weights {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            o_proj: &o_proj,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            index_qk_proj: &index_qk_proj,
+            index_q_norm: &index_q_norm,
+            index_k_norm: &index_k_norm,
+        };
+        for case in g["cases"].as_array().expect("cases") {
+            let seq = case["seq"].as_u64().expect("seq") as usize;
+            let golden_blocks = case["blocks"].as_u64().expect("blocks") as usize;
+            let blocks = seq / C.compress_ratio;
+            let input = golden::f32s(&case["input"]);
+            let (q_idx, block_k) = indexer_inputs(&input, seq, &C, &w);
+            let got_scores =
+                indexer_scores(&q_idx, &block_k, seq, blocks, C.compress_ratio, C.indexer_heads, C.indexer_head_dim);
+            let want_scores = golden::f32s(&case["scores"]);
+            for t in 0..seq {
+                let complete = (t + 1) / C.compress_ratio;
+                for b in 0..blocks.min(complete) {
+                    let got = got_scores[t * blocks + b];
+                    let want = want_scores[t * golden_blocks + b];
+                    assert!((got - want).abs() < 1e-5, "seq {seq}, query {t}, block {b}: {got} vs {want}");
+                }
+            }
+            let mut got = vec![Vec::new(); seq];
+            select_tokens(&got_scores, seq, blocks, C.compress_ratio, C.budget / C.compress_ratio, &mut got);
+            for t in 0..seq {
+                let mut want = golden::usizes(&case["selected"][t]);
+                want.sort_unstable();
+                want.dedup();
+                assert_eq!(got[t], want, "seq {seq}, query {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_matches_reference() {
+        let g = &golden::doc()["qsa"];
+        let (q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, index_qk_proj, index_q_norm, index_k_norm) = weights(g);
+        let w = Weights {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            o_proj: &o_proj,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            index_qk_proj: &index_qk_proj,
+            index_q_norm: &index_q_norm,
+            index_k_norm: &index_k_norm,
+        };
+        for case in g["cases"].as_array().expect("cases") {
+            let seq = case["seq"].as_u64().expect("seq") as usize;
+            let input = golden::f32s(&case["input"]);
+            let want = golden::f32s(&case["output"]);
+            let mut got = vec![0.0f32; seq * C.hidden];
+            attention(&input, seq, &C, &w, &mut got);
+            golden::close(&got, &want, 1e-5, &format!("qsa::attention seq {seq}"));
+        }
+    }
+
+    #[test]
+    fn trailing_block_is_attended() {
+        let g = &golden::doc()["qsa"];
+        let case =
+            g["cases"].as_array().expect("cases").iter().find(|c| c["seq"].as_u64() == Some(26)).expect("seq 26");
+        let seq = 26;
+        let blocks = case["blocks"].as_u64().expect("blocks") as usize;
+        let scores = golden::f32s(&case["scores"]);
+        let mut got = vec![Vec::new(); seq];
+        select_tokens(&scores, seq, blocks, C.compress_ratio, C.budget / C.compress_ratio, &mut got);
+        let last = &got[seq - 1];
+        assert!(last.contains(&(seq - 1)), "the trailing token is attended: {last:?}");
+        assert!(last.iter().all(|&p| p < seq), "no future token is attended: {last:?}");
+    }
+}
