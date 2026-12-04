@@ -236,6 +236,8 @@ def main() -> None:
 
     # Qwen sparse attention on layer 3, across the parity matrix.
     attn = lm.model.layers[3].self_attn
+    # Ties at the cutoff are the Rust's own choice, covered by
+    # qsa::tests::selection_breaks_ties_by_lower_block_index; these vectors are tie-free.
     torch.manual_seed(36)
     base = torch.randn(1, SEQ, cfg.hidden_size)
     original = q4.select_compression_indices

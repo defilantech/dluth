@@ -504,4 +504,29 @@ mod tests {
         assert!(last.contains(&(seq - 1)), "the trailing token is attended: {last:?}");
         assert!(last.iter().all(|&p| p < seq), "no future token is attended: {last:?}");
     }
+
+    #[test]
+    fn selection_breaks_ties_by_lower_block_index() {
+        let seq = 8 * C.compress_ratio;
+        let blocks = 8;
+        let budget = 4;
+        let mut scores = vec![0.0f32; seq * blocks];
+        let row = (seq - 1) * blocks;
+        for (b, score) in [10.0f32, 9.0, 8.0, 5.0, 5.0, 4.0, 3.0, 2.0].iter().enumerate() {
+            scores[row + b] = *score;
+        }
+        let mut got = vec![Vec::new(); seq];
+        select_tokens(&scores, seq, blocks, C.compress_ratio, budget, &mut got);
+        let kept = &got[seq - 1];
+        assert!(kept.contains(&(3 * C.compress_ratio)), "the lower tied block is kept: {kept:?}");
+        assert!(!kept.contains(&(4 * C.compress_ratio)), "the higher tied block is dropped: {kept:?}");
+        for (b, score) in [10.0f32, 9.0, 5.0, 5.0, 4.0, 3.0, 2.0, 1.0].iter().enumerate() {
+            scores[row + b] = *score;
+        }
+        let mut got = vec![Vec::new(); seq];
+        select_tokens(&scores, seq, blocks, C.compress_ratio, budget, &mut got);
+        let kept = &got[seq - 1];
+        assert!(kept.contains(&(2 * C.compress_ratio)), "the first tied block is kept: {kept:?}");
+        assert!(kept.contains(&(3 * C.compress_ratio)), "the second tied block is kept: {kept:?}");
+    }
 }

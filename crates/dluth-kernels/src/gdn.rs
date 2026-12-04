@@ -368,11 +368,12 @@ mod tests {
     fn decay_stays_in_the_unit_interval() {
         let d = Dims { hidden: 1, heads_k: 1, heads_v: 1, k_dim: 1, v_dim: 1, kernel: 1 };
         for (a_value, dt) in [(-30.0f32, 30.0f32), (30.0, -30.0)] {
-            // v equals the decayed state, so the delta update is zero and the state shows the decay.
+            // v is zero and b is negative, so the state shows decay * (1 - sigmoid(b)).
             let mut state = vec![1.0f32; 1];
             let mut out = [0.0f32; 1];
-            step(&mut state, &[1.0], &[1.0], &[0.5], &[a_value], &[40.0], &[0.0], &[dt], d, &mut out);
-            assert!((state[0] - 0.5).abs() < 1e-5, "decay for a {a_value} dt {dt}: {}", state[0]);
+            step(&mut state, &[1.0], &[1.0], &[0.0], &[a_value], &[-2.0], &[0.0], &[dt], d, &mut out);
+            let want = 0.5 * (1.0 - sigmoid(-2.0));
+            assert!((state[0] - want).abs() < 1e-5, "decay for a {a_value} dt {dt}: {} expected {want}", state[0]);
             assert!(out[0].is_finite(), "a {a_value} dt {dt}");
         }
     }
@@ -410,11 +411,22 @@ mod tests {
 
     #[test]
     fn step_matches_reference() {
-        let one = Dims { hidden: 1, heads_k: 1, heads_v: 1, k_dim: 1, v_dim: 1, kernel: 1 };
-        let mut direct_state = vec![0.0f32; 1];
+        let one = Dims { hidden: 1, heads_k: 1, heads_v: 1, k_dim: 2, v_dim: 1, kernel: 1 };
+        let mut direct_state = vec![0.0f32; 2];
         let mut direct_out = [0.0f32; 1];
-        step(&mut direct_state, &[1.0], &[1.0], &[2.0], &[0.0], &[40.0], &[0.0], &[0.0], one, &mut direct_out);
-        assert!((direct_out[0] - 2.0).abs() < 1e-5, "direct step: {}", direct_out[0]);
+        step(
+            &mut direct_state,
+            &[1.0, 1.0],
+            &[3.0, 0.0],
+            &[2.0],
+            &[0.0],
+            &[40.0],
+            &[0.0],
+            &[0.0],
+            one,
+            &mut direct_out,
+        );
+        assert!((direct_out[0] - 1.0).abs() < 1e-5, "direct step: {}", direct_out[0]);
         let g = &golden::doc()["gdn"];
         let in_qkv = golden::f32s(&g["in_qkv"]);
         let in_z = golden::f32s(&g["in_z"]);

@@ -23,5 +23,5 @@ fn loads_the_tiny_qwen4_directory() {
     let tokenizer = Tokenizer::from_dir(dir).unwrap();
     let ids = tokenizer.encode("<|im_start|>user\nhello<|im_end|>\n").unwrap();
     assert!(!ids.is_empty());
-    assert!(ids.iter().all(|&id| (id as usize) < cfg.vocab_size), "tokenizer ids {ids:?} fit vocab {}", cfg.vocab_size);
+    assert!(ids.iter().all(|&id| (id as usize) < cfg.vocab_size), "ids {ids:?} fit vocab {}", cfg.vocab_size);
 }
