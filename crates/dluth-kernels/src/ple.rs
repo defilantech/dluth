@@ -21,6 +21,7 @@ pub struct Ngram<'a> {
 
 impl Ngram<'_> {
     pub fn heads(&self) -> usize {
+        assert!(self.size >= 1, "ple::heads: ngram size must be at least 1");
         (self.size - 1) * self.heads_per_ngram
     }
 }
@@ -41,6 +42,7 @@ pub fn rows(tokens: &[u32], n: &Ngram, out: &mut [usize]) {
         n.multipliers.len()
     );
     assert!(n.vocab_sizes.iter().all(|&v| v > 0), "ple::rows: vocab sizes must be positive: {:?}", n.vocab_sizes);
+    assert!(n.offsets.iter().all(|&o| o >= 0), "ple::rows: offsets must be non-negative: {:?}", n.offsets);
     if tokens.is_empty() {
         return;
     }
@@ -63,7 +65,7 @@ pub fn rows(tokens: &[u32], n: &Ngram, out: &mut [usize]) {
                 mixed ^= (shifted[p * seq + t] as u64).wrapping_mul(n.multipliers[p] as u64);
             }
             for h in head..head + n.heads_per_ngram {
-                out[t * heads + h] = (mixed % n.vocab_sizes[h] as u64) as usize + n.offsets[h] as usize;
+                out[t * heads + h] = (mixed as i64).rem_euclid(n.vocab_sizes[h]) as usize + n.offsets[h] as usize;
             }
             head += n.heads_per_ngram;
         }
@@ -95,21 +97,21 @@ pub fn gather(shards: &[&[u8]], rows_per_shard: usize, width: usize, ids: &[usiz
 
 /// Causal depthwise convolution over a whole sequence, with SiLU on the result.
 ///
-/// `weight` is `[channels, kernel]`; tap `j` reads the token `j * dilation` steps back.
+/// `weight` is `[channels, kernel]`; tap `j` reads the token `(kernel - 1 - j) * dilation` steps back.
 pub fn conv(input: &[f32], weight: &[f32], channels: usize, kernel: usize, dilation: usize, out: &mut [f32]) {
-    let seq = input.len() / channels;
     assert!(
         channels > 0
             && kernel > 0
             && dilation > 0
             && !input.is_empty()
-            && input.len() == seq * channels
+            && input.len().is_multiple_of(channels)
             && weight.len() == channels * kernel
             && out.len() == input.len(),
         "ple::conv: {} values, {} weights for {channels} channels and kernel {kernel}",
         input.len(),
         weight.len()
     );
+    let seq = input.len() / channels;
     for t in 0..seq {
         for c in 0..channels {
             let mut sum = 0.0f32;
@@ -141,7 +143,7 @@ pub fn conv_step(
         channels > 0
             && kernel > 0
             && dilation > 0
-            && state.len() == channels * taps
+            && state.len() == channels * (kernel - 1) * dilation
             && x.len() == channels
             && weight.len() == channels * kernel
             && out.len() == channels,
@@ -199,7 +201,10 @@ pub fn layer(
     let seq = tokens.len();
     let hc_hidden = hc * hidden_size;
     let heads = n.heads();
-    assert!(heads > 0 && ple_dim.is_multiple_of(heads), "ple::layer: {ple_dim} columns for {heads} heads");
+    assert!(
+        seq > 0 && ple_dim > 0 && heads > 0 && ple_dim.is_multiple_of(heads),
+        "ple::layer: {ple_dim} columns for {heads} heads"
+    );
     assert!(
         hidden.len() == seq * hc_hidden
             && out.len() == seq * hc_hidden
@@ -384,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "ngram size")]
+    fn rows_refuse_a_zero_size() {
+        let n = Ngram { size: 0, heads_per_ngram: 4, eos: 1, vocab_sizes: &[], offsets: &[], multipliers: &[] };
+        let mut out = [];
+        rows(&[1], &n, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "ple::conv")]
+    fn conv_refuses_zero_channels() {
+        let mut out = [0.0f32; 1];
+        conv(&[1.0], &[], 0, 1, 1, &mut out);
+    }
+
+    #[test]
     fn gather_reads_across_shards() {
         let g = &golden::doc()["ple"];
         let (_, shards) = golden_ngram();
@@ -407,15 +427,18 @@ mod tests {
 
     #[test]
     fn conv_step_matches_the_full_convolution() {
-        let weight = [0.5f32, -0.25, 0.75];
-        let input: Vec<f32> = (0..7).map(|i| (i as f32 - 2.0) * 0.3).collect();
-        let mut full = vec![0.0f32; 7];
-        conv(&input, &weight, 1, 3, 2, &mut full);
-        let mut state = vec![0.0f32; (3 - 1) * 2];
-        let mut step = vec![0.0f32; 1];
+        let channels = 3;
+        let weight: Vec<f32> = (0..channels * 3).map(|i| (i as f32 - 2.0) * 0.15).collect();
+        let input: Vec<f32> = (0..7 * channels).map(|i| (i as f32 - 5.0) * 0.1).collect();
+        let mut full = vec![0.0f32; 7 * channels];
+        conv(&input, &weight, channels, 3, 2, &mut full);
+        let mut state = vec![0.0f32; channels * (3 - 1) * 2];
+        let mut step = vec![0.0f32; channels];
         for t in 0..7 {
-            conv_step(&mut state, &input[t..t + 1], &weight, 1, 3, 2, &mut step);
-            assert!((step[0] - full[t]).abs() < 1e-6, "step {t}: {} vs {}", step[0], full[t]);
+            conv_step(&mut state, &input[t * channels..(t + 1) * channels], &weight, channels, 3, 2, &mut step);
+            for c in 0..channels {
+                assert!((step[c] - full[t * channels + c]).abs() < 1e-6, "step {t} channel {c}");
+            }
         }
     }
 

@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-kernels --lib gdn::tests::step_matches_reference
 # Bug: the decay uses +exp(A_log) instead of -exp(A_log).
 diff --git i/crates/dluth-kernels/src/gdn.rs w/crates/dluth-kernels/src/gdn.rs
-index cec168c0..4aa32742 100644
+index 0475dc74..19849be5 100644
 --- i/crates/dluth-kernels/src/gdn.rs
 +++ w/crates/dluth-kernels/src/gdn.rs
-@@ -137,7 +137,7 @@ pub fn step(
+@@ -140,7 +140,7 @@ pub fn step(
      let mut delta = vec![0.0f32; d.v_dim];
      for h in 0..d.heads_v {
          let key_head = h / ratio;

@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-kernels --lib gdn::tests::step_matches_reference
 # Bug: the recurrent step skips the q/k L2 normalization.
 diff --git i/crates/dluth-kernels/src/gdn.rs w/crates/dluth-kernels/src/gdn.rs
-index cec168c0..479b7dd5 100644
+index 0475dc74..48464b17 100644
 --- i/crates/dluth-kernels/src/gdn.rs
 +++ w/crates/dluth-kernels/src/gdn.rs
-@@ -132,8 +132,8 @@ pub fn step(
+@@ -135,8 +135,8 @@ pub fn step(
      let ratio = d.heads_v / d.heads_k;
      let mut qn = vec![0.0f32; q.len()];
      let mut kn = vec![0.0f32; k.len()];

@@ -38,6 +38,7 @@ pub struct State {
 
 impl State {
     pub fn zeros(d: Dims) -> Self {
+        assert!(d.kernel > 0, "gdn::State::zeros: kernel must be positive");
         State { conv: vec![0.0; d.conv_dim() * (d.kernel - 1)], recurrent: vec![0.0; d.heads_v * d.k_dim * d.v_dim] }
     }
 }
@@ -111,6 +112,8 @@ pub fn step(
     assert!(
         d.heads_k > 0
             && d.heads_v > 0
+            && d.k_dim > 0
+            && d.v_dim > 0
             && d.heads_v.is_multiple_of(d.heads_k)
             && q.len() == d.heads_k * d.k_dim
             && k.len() == q.len()
@@ -220,6 +223,7 @@ pub fn layer(hidden: &[f32], seq: usize, w: &Weights, d: Dims, eps: f32, state: 
     let value_dim = d.value_dim();
     assert!(
         seq > 0
+            && d.kernel > 0
             && hidden.len() == seq * d.hidden
             && out.len() == hidden.len()
             && w.in_qkv.len() == conv_dim * d.hidden
@@ -356,26 +360,42 @@ mod tests {
     #[test]
     fn gated_norm_uses_sigmoid_gate() {
         let x = [1.0f32];
-        let weight = [1.0f32];
+        let weight = [2.5f32];
         let mut out = [0.0f32; 1];
         gated_norm(&x, &[0.0], &weight, 1, 1, 0.0, &mut out);
-        assert!((out[0] - 0.5).abs() < 1e-6, "{out:?}");
+        assert!((out[0] - 1.25).abs() < 1e-6, "{out:?}");
         gated_norm(&x, &[40.0], &weight, 1, 1, 0.0, &mut out);
-        assert!((out[0] - 1.0).abs() < 1e-6, "{out:?}");
+        assert!((out[0] - 2.5).abs() < 1e-6, "{out:?}");
     }
 
     #[test]
     fn decay_stays_in_the_unit_interval() {
         let d = Dims { hidden: 1, heads_k: 1, heads_v: 1, k_dim: 1, v_dim: 1, kernel: 1 };
-        for (a_value, dt) in [(-30.0f32, 30.0f32), (30.0, -30.0)] {
+        for (a_value, dt, a_log, decay) in [
+            (-30.0f32, 30.0f32, 0.0f32, 0.5f32),
+            (30.0, -30.0, 0.0, 0.5),
+            (50.0, 0.0, 0.0, (-50.0f32).exp()),
+            (100.0, 0.0, -100.0, 1.0),
+            (-50.0, 0.0, 0.0, 1.0),
+        ] {
             // v is zero and b is negative, so the state shows decay * (1 - sigmoid(b)).
             let mut state = vec![1.0f32; 1];
             let mut out = [0.0f32; 1];
-            step(&mut state, &[1.0], &[1.0], &[0.0], &[a_value], &[-2.0], &[0.0], &[dt], d, &mut out);
-            let want = 0.5 * (1.0 - sigmoid(-2.0));
-            assert!((state[0] - want).abs() < 1e-5, "decay for a {a_value} dt {dt}: {} expected {want}", state[0]);
-            assert!(out[0].is_finite(), "a {a_value} dt {dt}");
+            step(&mut state, &[1.0], &[1.0], &[0.0], &[a_value], &[-2.0], &[a_log], &[dt], d, &mut out);
+            let want = decay * (1.0 - sigmoid(-2.0));
+            assert!(
+                (state[0] - want).abs() < 1e-5,
+                "decay for a {a_value} dt {dt} a_log {a_log}: {} expected {want}",
+                state[0]
+            );
+            assert!(out[0].is_finite(), "a {a_value} dt {dt} a_log {a_log}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "kernel must be positive")]
+    fn state_refuses_zero_kernel() {
+        let _ = State::zeros(Dims { hidden: 1, heads_k: 1, heads_v: 1, k_dim: 1, v_dim: 1, kernel: 0 });
     }
 
     #[test]
@@ -453,6 +473,20 @@ mod tests {
         let mut state = State::zeros(D);
         let mut got = vec![0.0f32; SEQ * D.hidden];
         layer(&input, SEQ, &w, D, 1e-6, &mut state, &mut got);
+        let mut incremental_state = State::zeros(D);
+        let mut incremental = vec![0.0f32; SEQ * D.hidden];
+        for t in 0..SEQ {
+            layer(
+                &input[t * D.hidden..(t + 1) * D.hidden],
+                1,
+                &w,
+                D,
+                1e-6,
+                &mut incremental_state,
+                &mut incremental[t * D.hidden..(t + 1) * D.hidden],
+            );
+        }
+        golden::close(&incremental, &want, 1e-5, "gdn::step incremental");
         let last = (SEQ - 1) * D.hidden;
         golden::close(&got[last..last + D.hidden], &want[last..last + D.hidden], 1e-5, "gdn::step");
     }

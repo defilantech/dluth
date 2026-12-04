@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-kernels --lib ple::tests::conv_uses_ngram_dilation
 # Bug: the PLE convolution uses dilation 1.
 diff --git i/crates/dluth-kernels/src/ple.rs w/crates/dluth-kernels/src/ple.rs
-index dcc36b9d..aa084d49 100644
+index 6ad9e561..32036c40 100644
 --- i/crates/dluth-kernels/src/ple.rs
 +++ w/crates/dluth-kernels/src/ple.rs
-@@ -113,7 +113,7 @@ pub fn conv(input: &[f32], weight: &[f32], channels: usize, kernel: usize, dilat
+@@ -116,7 +116,7 @@ pub fn conv(input: &[f32], weight: &[f32], channels: usize, kernel: usize, dilat
          for c in 0..channels {
              let mut sum = 0.0f32;
              for j in 0..kernel {

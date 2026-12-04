@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-kernels --lib qsa::tests::trailing_block_is_attended
 # Bug: the selection drops the trailing incomplete block.
 diff --git i/crates/dluth-kernels/src/qsa.rs w/crates/dluth-kernels/src/qsa.rs
-index ca317754..cd096fc7 100644
+index 5e656497..e2b5bb24 100644
 --- i/crates/dluth-kernels/src/qsa.rs
 +++ w/crates/dluth-kernels/src/qsa.rs
-@@ -94,9 +94,6 @@ pub fn select_tokens(
+@@ -86,9 +86,6 @@ pub fn select_tokens(
                  tokens.push(b * ratio + i);
              }
          }

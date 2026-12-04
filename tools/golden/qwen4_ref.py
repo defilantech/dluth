@@ -128,10 +128,6 @@ def flat(t: torch.Tensor) -> list:
     return [float(x) for x in t.detach().reshape(-1).to(torch.float32).tolist()]
 
 
-def tensors(sd: dict, names: list) -> dict:
-    return {name: flat(sd[name]) for name in names}
-
-
 def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit("usage: python -I qwen4_ref.py <fixtures_dir>")
@@ -143,6 +139,18 @@ def main() -> None:
     torch.manual_seed(SEED)
     lm = Qwen4MoeForCausalLM(cfg).float()
     lm.eval()
+    # _init_weights leaves the PLE conv and every RMSNorm weight at zero and the
+    # GDN dt_bias uniform; randomize them so the vectors exercise those paths.
+    with torch.no_grad():
+        for module in lm.modules():
+            if isinstance(module, q4.Qwen4MoeTextRMSNorm):
+                module.weight.normal_(0.0, 0.2)
+            elif isinstance(module, q4.Qwen4MoeTextRMSNormGated):
+                module.weight.normal_(1.0, 0.2)
+            elif isinstance(module, q4.Qwen4MoeTextGatedDeltaNet):
+                module.dt_bias.normal_(0.0, 0.5)
+            elif isinstance(module, q4.Qwen4MoeTextPLELayer):
+                module.conv1d.weight.normal_(0.0, 0.2)
     bf16 = rounded_weights(lm)
     sd = lm.state_dict()
 

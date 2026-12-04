@@ -41,23 +41,15 @@ pub fn partial_rope_inplace(x: &mut [f32], heads: usize, head_dim: usize, rotary
         x.len()
     );
     let half = rotary_dim / 2;
-    let mut cos = vec![0.0f32; rotary_dim];
-    let mut sin = vec![0.0f32; rotary_dim];
-    for i in 0..half {
-        let frequency = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
-        let (s, c) = (pos as f32 * frequency).sin_cos();
-        cos[i] = c;
-        sin[i] = s;
-        cos[i + half] = c;
-        sin[i + half] = s;
-    }
     for h in 0..heads {
         let v = &mut x[h * head_dim..h * head_dim + rotary_dim];
         for i in 0..half {
+            let frequency = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+            let (s, c) = (pos as f32 * frequency).sin_cos();
             let a = v[i];
             let b = v[i + half];
-            v[i] = a * cos[i] - b * sin[i];
-            v[i + half] = a * sin[i] + b * cos[i];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
         }
     }
 }
@@ -143,10 +135,11 @@ pub fn indexer_inputs(hidden: &[f32], seq: usize, c: &Config, w: &Weights) -> (V
     let idx_dim = c.indexer_head_dim;
     let idx_q_width = c.indexer_heads * idx_dim;
     let ratio = c.compress_ratio;
-    let blocks = seq / ratio;
     assert!(
         seq > 0
             && c.indexer_heads > 0
+            && idx_dim > 0
+            && c.hidden > 0
             && ratio > 0
             && c.rotary_dim <= idx_dim
             && hidden.len() == seq * c.hidden
@@ -157,6 +150,7 @@ pub fn indexer_inputs(hidden: &[f32], seq: usize, c: &Config, w: &Weights) -> (V
         hidden.len(),
         w.index_qk_proj.len()
     );
+    let blocks = seq / ratio;
     let mut qk_idx = vec![0.0f32; seq * (idx_q_width + idx_dim)];
     for t in 0..seq {
         let x = &hidden[t * c.hidden..(t + 1) * c.hidden];
@@ -259,15 +253,20 @@ pub fn attention(hidden: &[f32], seq: usize, c: &Config, w: &Weights, out: &mut 
     let hd = c.head_dim;
     let q_width = c.heads * hd;
     let kv_width = c.kv_heads * hd;
-    let value_width = c.heads * hd;
     let idx_q_width = c.indexer_heads * c.indexer_head_dim;
     let idx_dim = c.indexer_head_dim;
     assert!(
         seq > 0
+            && c.hidden > 0
+            && c.heads > 0
+            && c.kv_heads > 0
             && c.heads.is_multiple_of(c.kv_heads)
             && c.indexer_heads > 0
             && c.compress_ratio > 0
+            && c.budget >= c.compress_ratio
+            && c.budget.is_multiple_of(c.compress_ratio)
             && c.budget > 0
+            && hd > 0
             && c.rotary_dim <= hd
             && c.rotary_dim <= idx_dim
             && hidden.len() == seq * c.hidden
@@ -275,7 +274,7 @@ pub fn attention(hidden: &[f32], seq: usize, c: &Config, w: &Weights, out: &mut 
             && w.q_proj.len() == 2 * q_width * c.hidden
             && w.k_proj.len() == kv_width * c.hidden
             && w.v_proj.len() == kv_width * c.hidden
-            && w.o_proj.len() == c.hidden * value_width
+            && w.o_proj.len() == c.hidden * q_width
             && w.q_norm.len() == hd
             && w.k_norm.len() == hd
             && w.index_qk_proj.len() == (idx_q_width + idx_dim) * c.hidden
@@ -312,15 +311,14 @@ pub fn attention(hidden: &[f32], seq: usize, c: &Config, w: &Weights, out: &mut 
 
     let ratio = c.compress_ratio;
     let blocks = seq / ratio;
-    let (q_idx, block_k) = indexer_inputs(hidden, seq, c, w);
-    let scores = indexer_scores(&q_idx, &block_k, seq, blocks, ratio, c.indexer_heads, idx_dim);
-
     let mut selected = vec![Vec::new(); seq];
     if seq <= c.budget {
         for (t, tokens) in selected.iter_mut().enumerate() {
             *tokens = (0..=t).collect();
         }
     } else {
+        let (q_idx, block_k) = indexer_inputs(hidden, seq, c, w);
+        let scores = indexer_scores(&q_idx, &block_k, seq, blocks, ratio, c.indexer_heads, idx_dim);
         select_tokens(&scores, seq, blocks, ratio, c.budget / ratio, &mut selected);
     }
 
@@ -392,13 +390,15 @@ mod tests {
 
     #[test]
     fn rope_rotates_with_the_repeated_frequency() {
-        let mut x = vec![0.0f32; 4];
+        let mut x = vec![0.0f32; 8];
         x[0] = 1.0;
-        partial_rope_inplace(&mut x, 1, 4, 2, 1, 10000.0);
-        let angle = 1.0f32;
-        assert!((x[0] - angle.cos()).abs() < 1e-6, "{x:?}");
-        assert!((x[1] - angle.sin()).abs() < 1e-6, "{x:?}");
-        assert_eq!(&x[2..], &[0.0, 0.0]);
+        x[1] = 1.0;
+        partial_rope_inplace(&mut x, 1, 8, 4, 3, 10000.0);
+        let (s0, c0) = 3.0f32.sin_cos();
+        let (s1, c1) = (3.0f32 / 100.0).sin_cos();
+        assert!((x[0] - c0).abs() < 1e-6 && (x[2] - s0).abs() < 1e-6, "{x:?}");
+        assert!((x[1] - c1).abs() < 1e-6 && (x[3] - s1).abs() < 1e-6, "{x:?}");
+        assert_eq!(&x[4..], &[0.0; 4]);
     }
 
     #[allow(clippy::type_complexity)]
@@ -491,6 +491,25 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "qsa::attention")]
+    fn attention_refuses_a_budget_below_the_ratio() {
+        let c = Config { budget: 3, ..C };
+        let w = Weights {
+            q_proj: &[],
+            k_proj: &[],
+            v_proj: &[],
+            o_proj: &[],
+            q_norm: &[],
+            k_norm: &[],
+            index_qk_proj: &[],
+            index_q_norm: &[],
+            index_k_norm: &[],
+        };
+        let mut out = vec![0.0f32; 4 * C.hidden];
+        attention(&[0.0f32; 4 * C.hidden], 4, &c, &w, &mut out);
+    }
+
+    #[test]
     fn trailing_block_is_attended() {
         let g = &golden::doc()["qsa"];
         let case =
@@ -509,14 +528,14 @@ mod tests {
     fn selection_breaks_ties_by_lower_block_index() {
         let seq = 8 * C.compress_ratio;
         let blocks = 8;
-        let budget = 4;
+        let group_budget = 4;
         let mut scores = vec![0.0f32; seq * blocks];
         let row = (seq - 1) * blocks;
         for (b, score) in [10.0f32, 9.0, 8.0, 5.0, 5.0, 4.0, 3.0, 2.0].iter().enumerate() {
             scores[row + b] = *score;
         }
         let mut got = vec![Vec::new(); seq];
-        select_tokens(&scores, seq, blocks, C.compress_ratio, budget, &mut got);
+        select_tokens(&scores, seq, blocks, C.compress_ratio, group_budget, &mut got);
         let kept = &got[seq - 1];
         assert!(kept.contains(&(3 * C.compress_ratio)), "the lower tied block is kept: {kept:?}");
         assert!(!kept.contains(&(4 * C.compress_ratio)), "the higher tied block is dropped: {kept:?}");
@@ -524,7 +543,7 @@ mod tests {
             scores[row + b] = *score;
         }
         let mut got = vec![Vec::new(); seq];
-        select_tokens(&scores, seq, blocks, C.compress_ratio, budget, &mut got);
+        select_tokens(&scores, seq, blocks, C.compress_ratio, group_budget, &mut got);
         let kept = &got[seq - 1];
         assert!(kept.contains(&(2 * C.compress_ratio)), "the first tied block is kept: {kept:?}");
         assert!(kept.contains(&(3 * C.compress_ratio)), "the second tied block is kept: {kept:?}");

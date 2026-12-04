@@ -200,6 +200,9 @@ mod tests {
         assert!((out[0] - 3.0 / rms).abs() < 1e-6 && (out[1] - 4.0 / rms).abs() < 1e-6, "{out:?}");
         grouped_rmsnorm_one_plus_w(&x, &[1.0, 1.0, 1.0, 1.0], 2, 2, 0.0, &mut out);
         assert!((out[0] - 6.0 / rms).abs() < 1e-6 && (out[1] - 8.0 / rms).abs() < 1e-6, "{out:?}");
+        grouped_rmsnorm_one_plus_w(&x, &[0.0, 0.5, 1.0, 2.0], 2, 2, 0.0, &mut out);
+        assert!((out[0] - 3.0 / rms).abs() < 1e-6 && (out[1] - 6.0 / rms).abs() < 1e-6, "{out:?}");
+        assert!((out[2] - 6.0 / rms).abs() < 1e-6 && (out[3] - 12.0 / rms).abs() < 1e-6, "{out:?}");
     }
 
     fn token(all: &[f32], t: usize, width: usize) -> &[f32] {
@@ -208,7 +211,7 @@ mod tests {
 
     #[test]
     fn mix_matches_reference() {
-        let g = golden::doc()["hyperconn"].clone();
+        let g = &golden::doc()["hyperconn"];
         let norm = golden::f32s(&g["hc_norm"]);
         let down = golden::f32s(&g["down"]);
         let up = golden::f32s(&g["up"]);
@@ -233,7 +236,7 @@ mod tests {
 
     #[test]
     fn inject_matches_reference() {
-        let g = golden::doc()["hyperconn"].clone();
+        let g = &golden::doc()["hyperconn"];
         let norm = golden::f32s(&g["hc_norm"]);
         let block = golden::f32s(&g["block"]);
         let hyper = golden::f32s(&g["hyper"]);
@@ -258,7 +261,7 @@ mod tests {
 
     #[test]
     fn final_mix_matches_reference() {
-        let g = golden::doc()["hyperconn"].clone();
+        let g = &golden::doc()["hyperconn"];
         let norm = golden::f32s(&g["mixer_norm"]);
         let down = golden::f32s(&g["mixer_down"]);
         let up = golden::f32s(&g["mixer_up"]);
@@ -283,7 +286,7 @@ mod tests {
 
     #[test]
     fn zero_output_leaves_the_streams_alone() {
-        let g = golden::doc()["hyperconn"].clone();
+        let g = &golden::doc()["hyperconn"];
         let norm = golden::f32s(&g["hc_norm"]);
         let block = golden::f32s(&g["block"]);
         let hyper = &golden::f32s(&g["hyper"])[..D.hc * D.hidden];

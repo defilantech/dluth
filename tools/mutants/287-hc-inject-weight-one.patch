@@ -1,7 +1,7 @@
 # test: cargo test -p dluth-kernels --lib hyperconn::tests::inject_matches_reference
 # Bug: the injection weight is 1.0 instead of 2*sigmoid.
 diff --git i/crates/dluth-kernels/src/hyperconn.rs w/crates/dluth-kernels/src/hyperconn.rs
-index 7998250d..0f88f215 100644
+index befad716..7c3346de 100644
 --- i/crates/dluth-kernels/src/hyperconn.rs
 +++ w/crates/dluth-kernels/src/hyperconn.rs
 @@ -154,7 +154,7 @@ pub fn inject(
