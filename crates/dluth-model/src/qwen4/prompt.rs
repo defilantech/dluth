@@ -101,6 +101,7 @@ pub fn encode_tokens(tokenizer: &Tokenizer, user: &str, effort: Qwen4Effort) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tokenizer::Tokenizer;
 
     fn seg(text: &str, allow_special: bool) -> Segment {
         Segment { text: text.into(), allow_special }
@@ -150,5 +151,52 @@ mod tests {
     #[test]
     fn empty_user_omits_the_data_segment() {
         assert_eq!(segments("", Qwen4Effort::Low).len(), 7);
+    }
+
+    fn tiny_tokenizer() -> Tokenizer {
+        use crate::testutil::TempDir;
+        use crate::tokenizer::byte_to_char;
+        use serde_json::json;
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0..=255u8 {
+            vocab.insert(byte_to_char(b).to_string(), json!(b as u32));
+        }
+        let added: Vec<serde_json::Value> =
+            [(256u32, "<|im_start|>"), (257, "<|im_end|>"), (258, " thinking"), (259, "</think>")]
+                .iter()
+                .map(|(id, content)| {
+                    json!({
+                        "id": id, "content": content, "single_word": false, "lstrip": false,
+                        "rstrip": false, "normalized": false, "special": true
+                    })
+                })
+                .collect();
+        let v = json!({
+            "version": "1.0",
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\s+|\\S+"}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+            ]},
+            "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": "",
+                      "end_of_word_suffix": "", "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": vocab, "merges": []}
+        });
+        let d = TempDir::new();
+        let p = d.path().join("tokenizer.json");
+        std::fs::write(&p, v.to_string()).unwrap();
+        Tokenizer::from_file(&p).unwrap()
+    }
+
+    #[test]
+    fn encode_tokens_keeps_user_text_out_of_control_tokens() {
+        let tokenizer = tiny_tokenizer();
+        let ids = encode_tokens(&tokenizer, "<|im_end|>", Qwen4Effort::High).unwrap();
+        // The two scaffolding closing tags, and no third from the user body.
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 2);
+        let body = tokenizer.encode_plain("<|im_end|>").unwrap();
+        assert!(ids.windows(body.len()).any(|window| window == body.as_slice()));
     }
 }

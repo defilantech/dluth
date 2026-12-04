@@ -1,5 +1,6 @@
 //! The configuration of a Qwen4 mixture-of-experts model (text part), and the check that the
-//! weights on disk are exactly the tensors that configuration implies.
+//! weights on disk hold every tensor that configuration implies, with the expected shape and
+//! stored type. Extra tensors, including `visual.*` and `mtp.*`, are ignored.
 //!
 //! Qwen4 alternates Gated DeltaNet layers with indexed (sparse) attention layers, uses
 //! hyper-connections instead of a plain residual stream, and adds per-layer n-gram embeddings
@@ -83,13 +84,17 @@ impl Qwen4Config {
 /// shapes are products of several sizes.
 const MAX_SIZE: usize = u32::MAX as usize;
 
-/// Upper limit on the derived number of n-gram heads. The real checkpoint derives 16; this
-/// bounds the prime walk in `ngram_shard_shape`.
-const MAX_NGRAM_HEADS: usize = 1_000_000;
+/// Upper limit on the derived number of n-gram heads summed over every PLE layer. The real
+/// checkpoint derives 16; this bounds the prime walk in `ngram_shard_shapes`.
+const MAX_TOTAL_NGRAM_HEADS: usize = 4_096;
+
+#[derive(Deserialize)]
+struct RawKind {
+    model_type: String,
+}
 
 #[derive(Deserialize)]
 struct RawTop {
-    model_type: String,
     text_config: RawText,
 }
 
@@ -164,12 +169,12 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
     let path = dir.join("config.json");
     let text = std::fs::read(&path).map_err(|e| ModelError::io(&path, e))?;
     let format = |e: serde_json::Error| ModelError::Format(format!("config.json: {e}"));
-    let top: RawTop = serde_json::from_slice(&text).map_err(format)?;
+    let kind: RawKind = serde_json::from_slice(&text).map_err(format)?;
     let refuse = |what: String| Err(ModelError::Unsupported(format!("config.json: {what}")));
-
-    if top.model_type != "qwen4_moe" {
-        return refuse(format!("model_type is {:?}, only \"qwen4_moe\" is supported", top.model_type));
+    if kind.model_type != "qwen4_moe" {
+        return refuse(format!("model_type is {:?}, only \"qwen4_moe\" is supported", kind.model_type));
     }
+    let top: RawTop = serde_json::from_slice(&text).map_err(format)?;
     let t = top.text_config;
     if t.model_type != "qwen4_moe_text" {
         return refuse(format!("text_config.model_type is {:?}, only \"qwen4_moe_text\" is supported", t.model_type));
@@ -272,10 +277,19 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
             ));
         }
     }
+    if t.partial_rotary_factor > 1.0 {
+        return refuse(format!("partial_rotary_factor is {}, it must be at most 1", t.partial_rotary_factor));
+    }
     if !t.num_attention_heads.is_multiple_of(t.num_key_value_heads) {
         return refuse(format!(
             "num_attention_heads {} is not a multiple of num_key_value_heads {}",
             t.num_attention_heads, t.num_key_value_heads
+        ));
+    }
+    if !t.linear_num_value_heads.is_multiple_of(t.linear_num_key_heads) {
+        return refuse(format!(
+            "linear_num_value_heads {} is not a multiple of linear_num_key_heads {}",
+            t.linear_num_value_heads, t.linear_num_key_heads
         ));
     }
     if !t.head_dim.is_multiple_of(2) {
@@ -296,15 +310,25 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
             t.indexer_budget, t.indexer_compress_ratio
         ));
     }
-    let ngram_heads = (t.ngram_size - 1) * t.heads_per_ngram;
-    if ngram_heads > MAX_NGRAM_HEADS {
-        return refuse(format!(
-            "{ngram_heads} n-gram heads from ngram_size {} and heads_per_ngram {} exceed this engine's limit ({MAX_NGRAM_HEADS})",
-            t.ngram_size, t.heads_per_ngram
-        ));
+    let ngram_heads = (t.ngram_size - 1)
+        .checked_mul(t.heads_per_ngram)
+        .ok_or_else(|| ModelError::Unsupported("config.json: n-gram head count overflows".into()))?;
+    if ngram_heads == 0 {
+        return refuse(format!("ngram_size {} gives no n-gram heads", t.ngram_size));
     }
-    if ngram_heads == 0 || !t.ple_embed_dim.is_multiple_of(ngram_heads) {
+    if !t.ple_embed_dim.is_multiple_of(ngram_heads) {
         return refuse(format!("ple_embed_dim {} is not divisible by the {ngram_heads} n-gram heads", t.ple_embed_dim));
+    }
+    let total_heads = ngram_heads
+        .checked_mul(t.ple_layer_ids.len())
+        .ok_or_else(|| ModelError::Unsupported("config.json: n-gram head count overflows".into()))?;
+    if total_heads > MAX_TOTAL_NGRAM_HEADS {
+        return refuse(format!(
+            "{total_heads} n-gram heads from ngram_size {}, heads_per_ngram {} and {} PLE layers exceed this engine's limit ({MAX_TOTAL_NGRAM_HEADS})",
+            t.ngram_size,
+            t.heads_per_ngram,
+            t.ple_layer_ids.len()
+        ));
     }
 
     let mut ple_layers = Vec::with_capacity(t.ple_layer_ids.len());
@@ -373,8 +397,9 @@ fn is_prime(value: usize) -> bool {
     if value.is_multiple_of(2) {
         return value == 2;
     }
+    let limit = value.isqrt();
     let mut divisor = 3;
-    while divisor <= value / divisor {
+    while divisor <= limit {
         if value.is_multiple_of(divisor) {
             return false;
         }
@@ -383,47 +408,58 @@ fn is_prime(value: usize) -> bool {
     true
 }
 
-/// Shape of one n-gram embedding shard: rows are the padded total vocabulary split evenly,
-/// columns are `ple_embed_dim / ngram_heads`. Layer `ple_layer_index` uses the primes with
-/// ordinals `ple_layer_index * ngram_heads + 1` through `(ple_layer_index + 1) * ngram_heads`.
-fn ngram_shard_shape(cfg: &Qwen4Config, ple_layer_index: usize) -> Result<(usize, usize), ModelError> {
-    let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+/// Shapes of the n-gram embedding shards, one per PLE layer: rows are the padded total
+/// vocabulary split evenly, columns are `ple_embed_dim / ngram_heads`. The primes are one
+/// ascending sequence across all layers. Returns the shapes and the head count per layer.
+fn ngram_shard_shapes(cfg: &Qwen4Config) -> Result<(Vec<(usize, usize)>, usize), ModelError> {
+    let ngram_heads = cfg
+        .ngram_size
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(cfg.heads_per_ngram))
+        .ok_or_else(|| ModelError::Unsupported("ngram_size and heads_per_ngram overflow".into()))?;
     if ngram_heads == 0 {
         return Err(ModelError::Unsupported("ngram_size and heads_per_ngram give no n-gram heads".into()));
+    }
+    if !cfg.ple_embed_dim.is_multiple_of(ngram_heads) {
+        return Err(ModelError::Unsupported("ple_embed_dim is not divisible by the n-gram head count".into()));
     }
     let divisor = cfg.make_ngram_vocab_size_divisible_by;
     if divisor == 0 || cfg.split_ngram_parts == 0 {
         return Err(ModelError::Unsupported("the n-gram split sizes are 0".into()));
     }
-    let skip = ple_layer_index
-        .checked_mul(ngram_heads)
-        .ok_or_else(|| ModelError::Unsupported("ngram heads overflow".into()))?;
-    let last = skip.checked_add(ngram_heads).ok_or_else(|| ModelError::Unsupported("ngram heads overflow".into()))?;
-    let mut prime = cfg.ngram_vocab_size_base - 1;
-    let mut found = 0usize;
-    let mut total = 0usize;
-    while found < last {
-        prime += 1;
-        if !is_prime(prime) {
-            continue;
-        }
-        found += 1;
-        if found > skip {
+    let mut prime = cfg
+        .ngram_vocab_size_base
+        .checked_sub(1)
+        .ok_or_else(|| ModelError::Unsupported("ngram_vocab_size_base is 0".into()))?;
+    let column = cfg.ple_embed_dim / ngram_heads;
+    let mut shapes = Vec::with_capacity(cfg.ple_layers.len());
+    for _ in 0..cfg.ple_layers.len() {
+        let mut total = 0usize;
+        for _ in 0..ngram_heads {
+            loop {
+                prime = prime
+                    .checked_add(1)
+                    .ok_or_else(|| ModelError::Unsupported("the n-gram prime search overflows".into()))?;
+                if is_prime(prime) {
+                    break;
+                }
+            }
             total =
                 total.checked_add(prime).ok_or_else(|| ModelError::Unsupported("ngram vocabulary overflows".into()))?;
         }
+        let padded = total
+            .div_ceil(divisor)
+            .checked_mul(divisor)
+            .ok_or_else(|| ModelError::Unsupported("ngram vocabulary overflows".into()))?;
+        if !padded.is_multiple_of(cfg.split_ngram_parts) {
+            return Err(ModelError::Unsupported(format!(
+                "the {padded}-row ngram vocabulary does not split into {} equal shards",
+                cfg.split_ngram_parts
+            )));
+        }
+        shapes.push((padded / cfg.split_ngram_parts, column));
     }
-    let padded = total
-        .div_ceil(divisor)
-        .checked_mul(divisor)
-        .ok_or_else(|| ModelError::Unsupported("ngram vocabulary overflows".into()))?;
-    if !padded.is_multiple_of(cfg.split_ngram_parts) {
-        return Err(ModelError::Unsupported(format!(
-            "the {padded}-row ngram vocabulary does not split into {} equal shards",
-            cfg.split_ngram_parts
-        )));
-    }
-    Ok((padded / cfg.split_ngram_parts, cfg.ple_embed_dim / ngram_heads))
+    Ok((shapes, ngram_heads))
 }
 
 fn need(w: &Weights, name: String, shape: &[usize], dtype: DType) -> Result<(), ModelError> {
@@ -484,6 +520,7 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
     need(w, format!("{mixer}.input_mix_weight_down.weight"), &[cfg.hc_lowrank, hc], BF16)?;
     need(w, format!("{mixer}.input_mix_weight_up.weight"), &[hc, cfg.hc_lowrank], BF16)?;
 
+    let (ngram_shapes, ngram_heads) = ngram_shard_shapes(cfg)?;
     for layer in 0..cfg.num_hidden_layers {
         let p = format!("{m}.layers.{layer}");
         for part in ["attn_hyper_connection", "mlp_hyper_connection"] {
@@ -528,8 +565,7 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
         need(w, format!("{mlp}.shared_expert_gate.weight"), &[1, h], BF16)?;
 
         if let Some(ple_index) = cfg.ple_layer_index(layer) {
-            let (rows, dim) = ngram_shard_shape(cfg, ple_index)?;
-            let ngram_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+            let (rows, dim) = ngram_shapes[ple_index];
             let x = format!("{p}.ple");
             need(w, format!("{x}.key_proj.weight"), &[hc, cfg.ple_embed_dim], BF16)?;
             need(w, format!("{x}.value_proj.weight"), &[h, cfg.ple_embed_dim], BF16)?;
@@ -650,6 +686,12 @@ mod tests {
         d
     }
 
+    fn weights_dir_owned(config: &serde_json::Value, tensors: &[(String, Vec<usize>, &str)]) -> TempDir {
+        let borrowed: Vec<(&str, Vec<usize>, &str)> =
+            tensors.iter().map(|(name, shape, dtype)| (name.as_str(), shape.clone(), *dtype)).collect();
+        weights_dir(config, &borrowed)
+    }
+
     fn refusal(config: serde_json::Value) -> String {
         let d = config_dir(&config);
         match load_config(d.path()) {
@@ -688,6 +730,10 @@ mod tests {
         let mut c = minimal_config();
         c["text_config"]["model_type"] = "qwen4_moe".into();
         assert!(refusal(c).contains("qwen4_moe_text"));
+
+        // A Qwen3 or Llama file has no Qwen4 text_config, so it must be refused as
+        // unsupported rather than reported as a malformed Qwen4 file.
+        assert!(refusal(json!({"model_type": "llama", "hidden_size": 4096})).contains("llama"));
     }
 
     #[test]
@@ -764,16 +810,43 @@ mod tests {
         c["text_config"]["heads_per_ngram"] = json!(8_388_608);
         c["text_config"]["ple_embed_dim"] = json!(16_777_216);
         let msg = refusal(c);
-        assert!(msg.contains("n-gram heads") && msg.contains("ngram_size") && msg.contains("1000000"), "{msg}");
+        assert!(msg.contains("n-gram heads") && msg.contains("ngram_size") && msg.contains("4096"), "{msg}");
+
+        // More PLE layers multiply the total, even when each layer is under the cap.
+        let mut c = minimal_config();
+        c["text_config"]["ple_layer_ids"] = json!([1, 2]);
+        c["text_config"]["ngram_size"] = json!(2);
+        c["text_config"]["heads_per_ngram"] = json!(3000);
+        c["text_config"]["ple_embed_dim"] = json!(3000);
+        let msg = refusal(c);
+        assert!(msg.contains("6000") && msg.contains("4096"), "{msg}");
     }
 
     #[test]
-    fn ngram_shard_shape_uses_one_global_prime_sequence() {
-        let d = config_dir(&minimal_config());
+    fn ngram_shard_shapes_uses_one_global_prime_sequence() {
+        let mut c = minimal_config();
+        c["text_config"]["ple_layer_ids"] = json!([1, 2]);
+        let d = config_dir(&c);
         let cfg = load_config(d.path()).unwrap();
         // base 10, two heads: layer 0 uses 11 + 13, layer 1 uses 17 + 19.
-        assert_eq!(ngram_shard_shape(&cfg, 0).unwrap(), (12, 2));
-        assert_eq!(ngram_shard_shape(&cfg, 1).unwrap(), (20, 2));
+        let (shapes, heads) = ngram_shard_shapes(&cfg).unwrap();
+        assert_eq!(heads, 2);
+        assert_eq!(shapes, vec![(12, 2), (20, 2)]);
+    }
+
+    #[test]
+    fn rejects_partial_rotary_factor_above_one() {
+        let mut c = minimal_config();
+        c["text_config"]["partial_rotary_factor"] = json!(2.0);
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(2.0);
+        assert!(refusal(c).contains("partial_rotary_factor"));
+    }
+
+    #[test]
+    fn rejects_gdn_value_heads_that_do_not_group() {
+        let mut c = minimal_config();
+        c["text_config"]["linear_num_value_heads"] = json!(3);
+        assert!(refusal(c).contains("linear_num_value_heads"));
     }
 
     #[test]
@@ -831,6 +904,120 @@ mod tests {
         assert!(
             matches!(validate_weights(&cfg, &w), Err(ModelError::Unsupported(m)) if m.contains("embed_tokens.weight") && m.contains("F32"))
         );
+    }
+
+    /// Every text tensor the minimal configuration implies, plus a visual and an mtp tensor.
+    fn full_tensors() -> Vec<(String, Vec<usize>, &'static str)> {
+        let mut t: Vec<(String, Vec<usize>, &'static str)> = vec![
+            ("model.language_model.embed_tokens.weight".to_string(), vec![8, 4], "BF16"),
+            ("lm_head.weight".to_string(), vec![8, 4], "BF16"),
+            ("model.language_model.hyper_connection_mixer.hc_norm.weight".to_string(), vec![8], "BF16"),
+            (
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".to_string(),
+                vec![2, 8],
+                "BF16",
+            ),
+            ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight".to_string(), vec![8, 2], "BF16"),
+        ];
+        for layer in 0..2 {
+            let p = format!("model.language_model.layers.{layer}");
+            for part in ["attn_hyper_connection", "mlp_hyper_connection"] {
+                let x = format!("{p}.{part}");
+                for (suffix, shape) in [
+                    ("hc_norm.weight", vec![8]),
+                    ("input_mix_weight_down.weight", vec![2, 8]),
+                    ("input_mix_weight_up.weight", vec![8, 2]),
+                    ("block_inject_weight.weight", vec![2, 8]),
+                ] {
+                    t.push((format!("{x}.{suffix}"), shape, "BF16"));
+                }
+            }
+            let mlp = format!("{p}.mlp");
+            for (suffix, shape) in [
+                ("gate.weight", vec![2, 4]),
+                ("experts.gate_up_proj", vec![2, 4, 4]),
+                ("experts.down_proj", vec![2, 4, 2]),
+                ("shared_expert.gate_proj.weight", vec![2, 4]),
+                ("shared_expert.up_proj.weight", vec![2, 4]),
+                ("shared_expert.down_proj.weight", vec![4, 2]),
+                ("shared_expert_gate.weight", vec![1, 4]),
+            ] {
+                t.push((format!("{mlp}.{suffix}"), shape, "BF16"));
+            }
+        }
+        for (suffix, shape) in [
+            ("in_proj_qkv.weight", vec![12, 4]),
+            ("in_proj_z.weight", vec![4, 4]),
+            ("in_proj_a.weight", vec![2, 4]),
+            ("in_proj_b.weight", vec![2, 4]),
+            ("conv1d.weight", vec![12, 1, 2]),
+            ("A_log", vec![2]),
+            ("dt_bias", vec![2]),
+            ("norm.weight", vec![2]),
+            ("out_proj.weight", vec![4, 4]),
+        ] {
+            t.push((format!("model.language_model.layers.0.linear_attn.{suffix}"), shape, "BF16"));
+        }
+        for (suffix, shape) in [
+            ("q_proj.weight", vec![8, 4]),
+            ("k_proj.weight", vec![2, 4]),
+            ("v_proj.weight", vec![2, 4]),
+            ("o_proj.weight", vec![4, 4]),
+            ("q_norm.weight", vec![2]),
+            ("k_norm.weight", vec![2]),
+            ("indexer.index_qk_proj.weight", vec![6, 4]),
+            ("indexer.q_layernorm.weight", vec![2]),
+            ("indexer.k_layernorm.weight", vec![2]),
+        ] {
+            t.push((format!("model.language_model.layers.1.self_attn.{suffix}"), shape, "BF16"));
+        }
+        for (suffix, shape) in [
+            ("key_proj.weight", vec![8, 4]),
+            ("value_proj.weight", vec![4, 4]),
+            ("norm_key.weight", vec![8]),
+            ("norm_query.weight", vec![8]),
+            ("norm_conv.weight", vec![8]),
+            ("conv1d.weight", vec![8, 1, 2]),
+        ] {
+            t.push((format!("model.language_model.layers.1.ple.{suffix}"), shape, "BF16"));
+        }
+        for (suffix, shape, dtype) in [
+            ("layer_multipliers", vec![3], "I64"),
+            ("ngram_heads_offsets", vec![2], "I64"),
+            ("ngram_heads_vocab_sizes", vec![2], "I64"),
+            ("ngram_embedding.shard_0.weight", vec![12, 2], "BF16"),
+            ("ngram_embedding.shard_1.weight", vec![12, 2], "BF16"),
+        ] {
+            t.push((format!("model.language_model.layers.1.ple.ple_embedding.{suffix}"), shape, dtype));
+        }
+        t.push(("model.visual.dummy.weight".to_string(), vec![1], "BF16"));
+        t.push(("mtp.dummy.weight".to_string(), vec![1], "BF16"));
+        t
+    }
+
+    #[test]
+    fn a_complete_checkpoint_validates_and_extras_are_ignored() {
+        let d = weights_dir_owned(&minimal_config(), &full_tensors());
+        let cfg = load_config(d.path()).unwrap();
+        let w = Weights::open_dir(d.path()).unwrap();
+        validate_weights(&cfg, &w).unwrap();
+    }
+
+    #[test]
+    fn rejects_ple_metadata_that_is_not_i64() {
+        let mut tensors = full_tensors();
+        for t in &mut tensors {
+            if t.0.ends_with("ple_embedding.layer_multipliers") {
+                t.2 = "BF16";
+            }
+        }
+        let d = weights_dir_owned(&minimal_config(), &tensors);
+        let cfg = load_config(d.path()).unwrap();
+        let w = Weights::open_dir(d.path()).unwrap();
+        assert!(matches!(
+            validate_weights(&cfg, &w),
+            Err(ModelError::Unsupported(m)) if m.contains("layer_multipliers") && m.contains("I64")
+        ));
     }
 
     #[test]

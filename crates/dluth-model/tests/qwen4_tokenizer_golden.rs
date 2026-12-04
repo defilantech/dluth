@@ -12,7 +12,7 @@ fn qwen4_readme_prompt_matches_published_token_ids() {
         return;
     };
     let tokenizer = Tokenizer::from_dir(Path::new(&dir)).unwrap();
-    // The literal closing tag is ordinary user text: one space, then `<think` and `>`.
+    // The user text ends with a literal `  <think>`: an ordinary `<`, `think` and `>`, not the added token.
     let user = concat!("Write a Python function to merge two sorted linked lists. ", "<think>");
     let ids = encode_tokens(&tokenizer, user, Qwen4Effort::High).unwrap();
     assert_eq!(
