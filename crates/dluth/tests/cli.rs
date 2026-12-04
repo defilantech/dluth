@@ -148,6 +148,45 @@ fn effort_is_refused_for_a_model_without_it() {
     assert_refused(&out, "--effort");
 }
 
+fn tiny_qwen4_dir() -> String {
+    format!("{}/../../tests/fixtures/tiny-qwen4", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn generates_from_the_tiny_qwen4_model_end_to_end() {
+    let run =
+        || dluth(&["generate", "--model", &tiny_qwen4_dir(), "--prompt", "hi", "--max-new", "6", "--max-seq", "128"]);
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.contains("prompt:") && stderr.contains("generated: 6 tokens"), "stderr: {stderr}");
+    assert!(out.stdout.ends_with(b"\n"));
+    assert_eq!(run().stdout, out.stdout, "greedy generation must be repeatable");
+}
+
+#[test]
+fn qwen4_effort_selects_the_prompt() {
+    let count = |effort: Option<&str>| {
+        let dir = tiny_qwen4_dir();
+        let mut args = vec!["generate", "--model", &dir, "--prompt", "hi", "--max-new", "1", "--max-seq", "128"];
+        if let Some(level) = effort {
+            args.extend_from_slice(&["--effort", level]);
+        }
+        let out = dluth(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        stderr
+            .split("prompt: ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .expect("a prompt token count")
+    };
+    // The effort line carries the level name, so "low" costs one byte fewer than "high".
+    assert_eq!(count(Some("high")), count(None), "high is the default");
+    assert_eq!(count(Some("low")) + 1, count(None), "the effort level reaches the prompt");
+}
+
 #[test]
 fn an_unknown_model_type_is_named() {
     let dir = std::env::temp_dir().join(format!("dluth-cli-kind-{}", std::process::id()));

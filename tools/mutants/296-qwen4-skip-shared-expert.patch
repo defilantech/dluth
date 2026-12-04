@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
+# Bug: the shared expert's output is left out of the MoE sum
+diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
+index 9630e1a7..313affae 100644
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -438,9 +438,6 @@ impl Qwen4Ops for CpuQwen4Ops {
+         let mut scale = [0.0f32; 1];
+         cpu::matvec_bf16(w.shared_expert_gate, 1, h, x, &mut scale);
+         let scale = cpu::sigmoid(scale[0]);
+-        for j in 0..h {
+-            out[j] += scale * shared_down[j];
+-        }
+         Ok(out)
+     }
+ 

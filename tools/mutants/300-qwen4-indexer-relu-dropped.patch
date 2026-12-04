@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
+# Bug: the indexer block score keeps negative dot products
+diff --git a/crates/dluth-kernels/src/qsa.rs b/crates/dluth-kernels/src/qsa.rs
+index 53dda9f2..beb4440b 100644
+--- a/crates/dluth-kernels/src/qsa.rs
++++ b/crates/dluth-kernels/src/qsa.rs
+@@ -483,9 +483,7 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
+             let mut sum = 0.0f32;
+             for h in 0..c.indexer_heads {
+                 let value = dot(&q_idx[h * idx_dim..(h + 1) * idx_dim], &block_key);
+-                if value > 0.0 {
+-                    sum += value;
+-                }
++                sum += value;
+             }
+             *score = sum / (idx_dim as f32).sqrt();
+         }

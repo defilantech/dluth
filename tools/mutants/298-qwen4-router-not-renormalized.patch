@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
+# Bug: the chosen router weights are not renormalized
+diff --git a/crates/dluth-kernels/src/router.rs b/crates/dluth-kernels/src/router.rs
+index 8e29491d..7fa81a89 100644
+--- a/crates/dluth-kernels/src/router.rs
++++ b/crates/dluth-kernels/src/router.rs
+@@ -50,7 +50,7 @@ pub fn softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+     order.truncate(k);
+     order.sort_unstable();
+     let chosen: f32 = order.iter().map(|&e| probabilities[e]).sum();
+-    order.into_iter().map(|e| (e, probabilities[e] / chosen)).collect()
++    order.into_iter().map(|e| (e, probabilities[e])).collect()
+ }
+ 
+ #[cfg(test)]

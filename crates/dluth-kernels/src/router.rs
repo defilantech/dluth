@@ -28,6 +28,31 @@ pub fn choose(logits: &[f32], bias: &[f32], k: usize, route_scale: f32) -> Vec<(
     order.into_iter().map(|e| (e, scores[e] / (total + 1e-20) * route_scale)).collect()
 }
 
+/// Chooses `k` experts for one token with Qwen4's rule: a softmax over every expert, the
+/// `k` highest probabilities, renormalized to sum to one. There is no bias and no scale.
+///
+/// Returns (expert, weight) pairs in ascending expert order.
+pub fn softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    assert!(
+        k >= 1 && k <= logits.len() && !logits.is_empty(),
+        "router::softmax_topk: {} logits, choosing {k}",
+        logits.len()
+    );
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probabilities: Vec<f32> = logits.iter().map(|&l| (l - max).exp()).collect();
+    let total: f32 = probabilities.iter().sum();
+    for p in &mut probabilities {
+        *p /= total;
+    }
+    let mut order: Vec<usize> = (0..probabilities.len()).collect();
+    // Highest first. The sort is stable, so equal probabilities keep index order.
+    order.sort_by(|&a, &b| probabilities[b].total_cmp(&probabilities[a]));
+    order.truncate(k);
+    order.sort_unstable();
+    let chosen: f32 = order.iter().map(|&e| probabilities[e]).sum();
+    order.into_iter().map(|e| (e, probabilities[e] / chosen)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +102,50 @@ mod tests {
     #[should_panic(expected = "router::choose")]
     fn more_experts_than_exist_is_a_bug() {
         choose(&[0.0, 1.0], &[0.0; 2], 3, 1.0);
+    }
+
+    #[test]
+    fn softmax_topk_renormalizes_the_chosen_weights() {
+        // Softmax of [0, 2, -1, 1]: the top two are experts 1 and 3.
+        let chosen = softmax_topk(&[0.0, 2.0, -1.0, 1.0], 2);
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), [1, 3]);
+        let e2 = 2.0f32.exp();
+        let e1 = 1.0f32.exp();
+        let total = 1.0 + e2 + (-1.0f32).exp() + e1;
+        let want = [e2 / total, e1 / total];
+        let sum = want[0] + want[1];
+        assert!((chosen[0].1 - want[0] / sum).abs() < 1e-6, "{chosen:?}");
+        assert!((chosen[1].1 - want[1] / sum).abs() < 1e-6, "{chosen:?}");
+        assert!((chosen[0].1 + chosen[1].1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softmax_topk_of_all_experts_keeps_every_expert() {
+        let chosen = softmax_topk(&[0.5, -0.5, 1.5], 3);
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!((chosen.iter().map(|c| c.1).sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softmax_topk_ties_go_to_the_lower_index() {
+        let chosen = softmax_topk(&[0.0, 0.0, 0.0, 0.0], 2);
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
+        assert!((chosen[0].1 - 0.5).abs() < 1e-6 && (chosen[1].1 - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn softmax_topk_survives_large_logits() {
+        // The shift by the maximum keeps the exponentials finite. The two smallest entries
+        // underflow to zero together, so the tie goes to the lower index.
+        let chosen = softmax_topk(&[1000.0, -1000.0, 0.0], 2);
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
+        assert!(chosen.iter().all(|c| c.1.is_finite()));
+        assert!((chosen[0].1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[should_panic(expected = "router::softmax_topk")]
+    fn softmax_topk_refuses_more_experts_than_exist() {
+        softmax_topk(&[0.0, 1.0], 3);
     }
 }

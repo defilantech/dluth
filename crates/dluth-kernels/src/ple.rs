@@ -181,6 +181,62 @@ pub struct Weights<'a> {
     pub conv: &'a [f32],
 }
 
+/// The per-token part of a PLE layer, shared by `layer` and `step`: gather the n-gram rows,
+/// project them to a key per stream and a shared value, gate the value by the normalized
+/// stream and normalized key, then normalize the gated value.
+#[allow(clippy::too_many_arguments)]
+fn features(
+    hidden: &[f32],
+    ids: &[usize],
+    shards: &[&[u8]],
+    rows_per_shard: usize,
+    w: &Weights,
+    hc: usize,
+    hidden_size: usize,
+    ple_dim: usize,
+    eps: f32,
+    gated: &mut [f32],
+    gated_normed: &mut [f32],
+) {
+    let hc_hidden = hc * hidden_size;
+    let heads = ids.len().max(1);
+    let width = ple_dim / heads;
+    let mut embedding = vec![0.0f32; ple_dim];
+    gather(shards, rows_per_shard, width, ids, &mut embedding);
+
+    let mut key = vec![0.0f32; hc_hidden];
+    let mut value = vec![0.0f32; hidden_size];
+    matvec(w.key_proj, hc_hidden, ple_dim, &embedding, &mut key);
+    matvec(w.value_proj, hidden_size, ple_dim, &embedding, &mut value);
+
+    let mut key_normed = vec![0.0f32; hc_hidden];
+    let mut query_normed = vec![0.0f32; hc_hidden];
+    grouped_rmsnorm_one_plus_w(key.as_slice(), w.norm_key, hc, hidden_size, eps, &mut key_normed);
+    grouped_rmsnorm_one_plus_w(hidden, w.norm_query, hc, hidden_size, eps, &mut query_normed);
+
+    let scale = 1.0 / (hidden_size as f32).sqrt();
+    for g in 0..hc {
+        let mut gate = 0.0f32;
+        for i in 0..hidden_size {
+            gate += key_normed[g * hidden_size + i] * query_normed[g * hidden_size + i];
+        }
+        gate *= scale;
+        let magnitude = gate.abs().max(1e-6).sqrt();
+        let signed = if gate > 0.0 {
+            magnitude
+        } else if gate < 0.0 {
+            -magnitude
+        } else {
+            0.0
+        };
+        let weight = sigmoid(signed);
+        for i in 0..hidden_size {
+            gated[g * hidden_size + i] = weight * value[i];
+        }
+    }
+    grouped_rmsnorm_one_plus_w(gated, w.norm_conv, hc, hidden_size, eps, gated_normed);
+}
+
 /// The PLE layer's contribution to the four-stream hidden state.
 #[allow(clippy::too_many_arguments)]
 pub fn layer(
@@ -221,91 +277,89 @@ pub fn layer(
         w.value_proj.len(),
         w.conv.len()
     );
-    let width = ple_dim / heads;
     let mut ids = vec![0usize; seq * heads];
     rows(tokens, n, &mut ids);
-    let mut embedding = vec![0.0f32; seq * ple_dim];
-    gather(shards, rows_per_shard, width, &ids, &mut embedding);
-
-    let mut key = vec![0.0f32; seq * hc_hidden];
-    let mut value = vec![0.0f32; seq * hidden_size];
-    for t in 0..seq {
-        matvec(
-            w.key_proj,
-            hc_hidden,
-            ple_dim,
-            &embedding[t * ple_dim..(t + 1) * ple_dim],
-            &mut key[t * hc_hidden..][..hc_hidden],
-        );
-        matvec(
-            w.value_proj,
-            hidden_size,
-            ple_dim,
-            &embedding[t * ple_dim..(t + 1) * ple_dim],
-            &mut value[t * hidden_size..][..hidden_size],
-        );
-    }
-
-    let mut key_normed = vec![0.0f32; seq * hc_hidden];
-    let mut query_normed = vec![0.0f32; seq * hc_hidden];
-    for t in 0..seq {
-        grouped_rmsnorm_one_plus_w(
-            &key[t * hc_hidden..(t + 1) * hc_hidden],
-            w.norm_key,
-            hc,
-            hidden_size,
-            eps,
-            &mut key_normed[t * hc_hidden..][..hc_hidden],
-        );
-        grouped_rmsnorm_one_plus_w(
-            &hidden[t * hc_hidden..(t + 1) * hc_hidden],
-            w.norm_query,
-            hc,
-            hidden_size,
-            eps,
-            &mut query_normed[t * hc_hidden..][..hc_hidden],
-        );
-    }
-
-    let scale = 1.0 / (hidden_size as f32).sqrt();
     let mut gated = vec![0.0f32; seq * hc_hidden];
-    for t in 0..seq {
-        for g in 0..hc {
-            let mut gate = 0.0f32;
-            for i in 0..hidden_size {
-                gate +=
-                    key_normed[t * hc_hidden + g * hidden_size + i] * query_normed[t * hc_hidden + g * hidden_size + i];
-            }
-            gate *= scale;
-            let magnitude = gate.abs().max(1e-6).sqrt();
-            let signed = if gate > 0.0 {
-                magnitude
-            } else if gate < 0.0 {
-                -magnitude
-            } else {
-                0.0
-            };
-            let weight = sigmoid(signed);
-            for i in 0..hidden_size {
-                gated[t * hc_hidden + g * hidden_size + i] = weight * value[t * hidden_size + i];
-            }
-        }
-    }
-
     let mut gated_normed = vec![0.0f32; seq * hc_hidden];
     for t in 0..seq {
-        grouped_rmsnorm_one_plus_w(
-            &gated[t * hc_hidden..(t + 1) * hc_hidden],
-            w.norm_conv,
+        features(
+            &hidden[t * hc_hidden..(t + 1) * hc_hidden],
+            &ids[t * heads..(t + 1) * heads],
+            shards,
+            rows_per_shard,
+            w,
             hc,
             hidden_size,
+            ple_dim,
             eps,
-            &mut gated_normed[t * hc_hidden..][..hc_hidden],
+            &mut gated[t * hc_hidden..(t + 1) * hc_hidden],
+            &mut gated_normed[t * hc_hidden..(t + 1) * hc_hidden],
         );
     }
     let mut convolved = vec![0.0f32; seq * hc_hidden];
     conv(&gated_normed, w.conv, hc_hidden, kernel, dilation, &mut convolved);
     for i in 0..seq * hc_hidden {
+        out[i] = gated[i] + convolved[i];
+    }
+}
+
+/// What a decode step remembers: the last `(kernel-1)*dilation` normalized gated values.
+pub struct ConvState {
+    /// `[hc*hidden, (kernel-1)*dilation]`, oldest first.
+    pub state: Vec<f32>,
+}
+
+/// One decode step of a PLE layer: the same arithmetic as `layer`, over the `window` ending
+/// at the current token, with the convolution reading and updating `conv`.
+#[allow(clippy::too_many_arguments)]
+pub fn step(
+    hidden: &[f32],
+    window: &[u32],
+    n: &Ngram,
+    shards: &[&[u8]],
+    rows_per_shard: usize,
+    w: &Weights,
+    hc: usize,
+    hidden_size: usize,
+    ple_dim: usize,
+    kernel: usize,
+    dilation: usize,
+    eps: f32,
+    conv: &mut ConvState,
+    out: &mut [f32],
+) {
+    let hc_hidden = hc * hidden_size;
+    let heads = n.heads();
+    assert!(
+        !window.is_empty() && ple_dim > 0 && heads > 0 && ple_dim.is_multiple_of(heads),
+        "ple::step: {ple_dim} columns for {heads} heads and {} tokens",
+        window.len()
+    );
+    assert!(
+        hidden.len() == hc_hidden
+            && out.len() == hc_hidden
+            && w.key_proj.len() == hc_hidden * ple_dim
+            && w.value_proj.len() == hidden_size * ple_dim
+            && w.norm_key.len() == hc_hidden
+            && w.norm_query.len() == hc_hidden
+            && w.norm_conv.len() == hc_hidden
+            && w.conv.len() == hc_hidden * kernel
+            && conv.state.len() == hc_hidden * (kernel - 1) * dilation,
+        "ple::step: hidden {}, out {}, conv {}, weights for {hc} streams of {hidden_size}",
+        hidden.len(),
+        out.len(),
+        conv.state.len()
+    );
+    assert!(window.len() <= n.size, "ple::step: a window of {} tokens for n-grams of {}", window.len(), n.size);
+    let mut ids = vec![0usize; window.len() * heads];
+    rows(window, n, &mut ids);
+    let last = &ids[(window.len() - 1) * heads..];
+    let mut gated = vec![0.0f32; hc_hidden];
+    let mut gated_normed = vec![0.0f32; hc_hidden];
+    features(hidden, last, shards, rows_per_shard, w, hc, hidden_size, ple_dim, eps, &mut gated, &mut gated_normed);
+    let mut convolved = vec![0.0f32; hc_hidden];
+    conv_step(&mut conv.state, &gated_normed, w.conv, hc_hidden, kernel, dilation, &mut convolved);
+    for i in 0..hc_hidden {
         out[i] = gated[i] + convolved[i];
     }
 }
@@ -466,5 +520,50 @@ mod tests {
         let mut got = vec![0.0f32; SEQ * HC * HIDDEN];
         layer(&hidden, &tokens, &n, &shards, ROWS_PER_SHARD, &w, HC, HIDDEN, PLE_DIM, 4, 3, 1e-6, &mut got);
         golden::close(&got, &want, 1e-5, "ple::layer");
+    }
+
+    #[test]
+    fn step_matches_layer() {
+        let g = &golden::doc()["ple"];
+        let (n, shards) = golden_ngram();
+        let tokens = golden::u32s(&g["tokens"]);
+        let hidden = golden::f32s(&g["hidden"]);
+        let key_proj = golden::f32s(&g["key_proj"]);
+        let value_proj = golden::f32s(&g["value_proj"]);
+        let norm_key = golden::f32s(&g["norm_key"]);
+        let norm_query = golden::f32s(&g["norm_query"]);
+        let norm_conv = golden::f32s(&g["norm_conv"]);
+        let conv_weight = golden::f32s(&g["conv"]);
+        let w = Weights {
+            key_proj: &key_proj,
+            value_proj: &value_proj,
+            norm_key: &norm_key,
+            norm_query: &norm_query,
+            norm_conv: &norm_conv,
+            conv: &conv_weight,
+        };
+        let want = golden::f32s(&g["output"]);
+        let mut conv = ConvState { state: vec![0.0f32; HC * HIDDEN * (4 - 1) * 3] };
+        let mut got = vec![0.0f32; SEQ * HC * HIDDEN];
+        for t in 0..SEQ {
+            let start = t.saturating_sub(n.size - 1);
+            step(
+                &hidden[t * HC * HIDDEN..(t + 1) * HC * HIDDEN],
+                &tokens[start..=t],
+                &n,
+                &shards,
+                ROWS_PER_SHARD,
+                &w,
+                HC,
+                HIDDEN,
+                PLE_DIM,
+                4,
+                3,
+                1e-6,
+                &mut conv,
+                &mut got[t * HC * HIDDEN..(t + 1) * HC * HIDDEN],
+            );
+        }
+        golden::close(&got, &want, 1e-5, "ple::step");
     }
 }

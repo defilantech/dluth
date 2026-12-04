@@ -1,18 +1,25 @@
-"""Generate the tiny Qwen4 fixture and the reference vectors for the CPU kernels.
+"""Generate the tiny Qwen4 fixture, its reference vectors, and the real-checkpoint golden.
 
 Test tooling only. Nothing here is part of the engine.
 
 Usage:
     python -I qwen4_ref.py <fixtures_dir>
+    python -I qwen4_ref.py greedy <model_dir> <fixtures_dir>
 
-<fixtures_dir> is tests/fixtures. The script writes tests/fixtures/tiny-qwen4/:
+The first form (also spelled `tiny`) writes tests/fixtures/tiny-qwen4/:
 config.json, tokenizer.json, model.safetensors and golden.json. It needs
 transformers 5.26.0 (the first release with `qwen4_moe`) and torch.
 
-The model is seeded, so running the script again reproduces every committed
-file. The golden vectors are recorded from the reference itself, never from
-the Rust formulas. Weights are rounded to BF16 once, then loaded back as f32,
-so the reference and the Rust kernels see exactly the same values.
+The second form records a short greedy run of the real BF16 Qwen4-35B-A3B
+checkpoint into tests/fixtures/qwen4-35b-a3b-greedy.json. It reads the text
+model only and needs the checkpoint directory. The reference is run in BF16,
+so the recording also carries how far the reference differs from itself
+between a whole-sequence pass and its own decode path.
+
+The tiny model is seeded, so running the script again reproduces every
+committed file. The golden vectors are recorded from the reference itself,
+never from the Rust formulas. Weights are rounded to BF16 once, then loaded
+back as f32, so the reference and the Rust kernels see exactly the same values.
 """
 import json
 import sys
@@ -21,6 +28,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import create_compression_mask
 import transformers.models.qwen4_moe.modeling_qwen4_moe as q4
 
@@ -33,6 +41,7 @@ EOS = 1
 # tiny-qwen3's tokenizer has 256 base ids and four added tokens (max id 259);
 # the fixture embedding covers every id the copied tokenizer can emit.
 VOCAB = 260
+TOP = 5
 
 
 def tiny_config() -> Qwen4MoeTextConfig:
@@ -44,7 +53,7 @@ def tiny_config() -> Qwen4MoeTextConfig:
         num_key_value_heads=2,
         head_dim=16,
         hidden_act="silu",
-        max_position_embeddings=64,
+        max_position_embeddings=128,
         rms_norm_eps=1e-6,
         tie_word_embeddings=False,
         attention_bias=False,
@@ -128,10 +137,7 @@ def flat(t: torch.Tensor) -> list:
     return [float(x) for x in t.detach().reshape(-1).to(torch.float32).tolist()]
 
 
-def main() -> None:
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python -I qwen4_ref.py <fixtures_dir>")
-    fixtures = Path(sys.argv[1]).resolve()
+def tiny(fixtures: Path) -> None:
     out_dir = fixtures / "tiny-qwen4"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -302,8 +308,138 @@ def main() -> None:
         "cases": cases,
     }
 
+    # Whole model: a 28-token prompt crossing indexer_budget=16, then eight greedy tokens.
+    # The EOS at position 9 exercises the PLE reset in the middle of the prompt.
+    prompt = [3, 5, 8, 2, 9, 4, 6, 7, 10, 1, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
+    generated, top = greedy_cached(lm, prompt, 8)
+    noise = self_check(lm, prompt + generated, len(prompt))
+    golden["model"] = {
+        "reference_self_difference": noise["top5"],
+        "cases": [
+            {
+                "prompt": f"{len(prompt)} ids",
+                "prompt_ids": prompt,
+                "generated_ids": generated,
+                "top5": top,
+            }
+        ],
+    }
+
     (out_dir / "golden.json").write_text(json.dumps(golden, indent=1) + "\n")
     print(f"wrote {out_dir}")
+
+
+def greedy_cached(lm, ids, max_new):
+    """Greedy decoding with the reference's own cache, recording its top five candidates."""
+    generated, top = [], []
+    with torch.no_grad():
+        cache = DynamicCache(config=lm.config)
+        out = lm(input_ids=torch.tensor([ids]), cache=cache, use_cache=True)
+        logits = out.logits[0, -1].float()
+        for step in range(max_new):
+            logprobs = torch.log_softmax(logits, -1)
+            values, indices = logprobs.topk(TOP)
+            if len(values) > 1 and float(values[0] - values[1]) < 1e-4:
+                raise SystemExit(f"near-tie at step {step}: margin {float(values[0] - values[1])}")
+            top.append({"ids": indices.tolist(), "logprobs": values.tolist()})
+            nxt = int(indices[0])
+            generated.append(nxt)
+            if step + 1 < max_new:
+                out = lm(input_ids=torch.tensor([[nxt]]), cache=cache, use_cache=True)
+                logits = out.logits[0, -1].float()
+    return generated, top
+
+
+def self_check(lm, ids, prompt_len):
+    """How far the reference is from itself over the generated part: the whole sequence
+    at once versus its own cached decode path. Reports the chosen token and the top five."""
+    with torch.no_grad():
+        whole = torch.log_softmax(lm(input_ids=torch.tensor([ids])).logits[0].float(), -1)
+        cache = DynamicCache(config=lm.config)
+        out = lm(input_ids=torch.tensor([ids[:prompt_len]]), cache=cache, use_cache=True)
+        rows = [out.logits[0, -1]]
+        for token in ids[prompt_len:-1]:
+            out = lm(input_ids=torch.tensor([[token]]), cache=cache, use_cache=True)
+            rows.append(out.logits[0, -1])
+        stepped = torch.log_softmax(torch.stack(rows).float(), -1)
+    whole = whole[prompt_len - 1 : len(ids) - 1]
+    top = whole.topk(TOP, -1).indices
+    chosen = top[:, :1]
+    return {
+        "top1": float((whole.gather(1, chosen) - stepped.gather(1, chosen)).abs().max()),
+        "top5": float((whole.gather(1, top) - stepped.gather(1, top)).abs().max()),
+    }
+
+
+def real_greedy(model_dir: Path, fixtures: Path) -> None:
+    """Record a short BF16 greedy run of the real checkpoint, text model only."""
+    import time
+
+    from transformers import AutoTokenizer
+
+    with open(model_dir / "config.json", encoding="utf-8") as f:
+        raw = json.load(f)
+    cfg = Qwen4MoeTextConfig(**raw["text_config"])
+    tok = AutoTokenizer.from_pretrained(
+        model_dir / "tokenizer-compat", local_files_only=True, trust_remote_code=False
+    )
+    started = time.time()
+    lm = Qwen4MoeForCausalLM.from_pretrained(
+        model_dir,
+        config=cfg,
+        dtype=torch.bfloat16,
+        local_files_only=True,
+        trust_remote_code=False,
+        key_mapping={"model.language_model.": "model."},
+    )
+    lm.eval()
+    print(f"loaded in {time.time() - started:.0f} s", file=sys.stderr, flush=True)
+
+    prompt = [248045, 846, 198, 3710, 369, 220, 17, 478, 220, 17, 30, 248046]
+    assert tok.decode(prompt).startswith("<|im_start|>user"), tok.decode(prompt)
+    started = time.time()
+    generated, top = greedy_cached(lm, prompt, 3)
+    noise = self_check(lm, prompt + generated, len(prompt))
+    print(
+        f"recorded {len(generated)} tokens in {time.time() - started:.0f} s, "
+        f"self-difference top1 {noise['top1']} top5 {noise['top5']}",
+        file=sys.stderr,
+        flush=True,
+    )
+    write(
+        fixtures / "qwen4-35b-a3b-greedy.json",
+        {
+            "model": "Qwen/Qwen4-35B-A3B",
+            "reference_dtype": "bfloat16",
+            "reference_self_check": noise,
+            "cases": [
+                {
+                    "prompt": "What is 2 + 2?",
+                    "prompt_ids": prompt,
+                    "generated_ids": generated,
+                    "generated_text": tok.decode(generated),
+                    "top5": top,
+                }
+            ],
+        },
+    )
+
+
+def write(path: Path, obj) -> None:
+    path.write_text(json.dumps(obj, indent=1) + "\n")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if len(args) == 1:
+        tiny(Path(args[0]).resolve())
+    elif len(args) == 3 and args[0] == "greedy":
+        real_greedy(Path(args[1]).resolve(), Path(args[2]).resolve())
+    else:
+        raise SystemExit(
+            "usage: python -I qwen4_ref.py <fixtures_dir>\n"
+            "       python -I qwen4_ref.py greedy <model_dir> <fixtures_dir>"
+        )
 
 
 if __name__ == "__main__":
