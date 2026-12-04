@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-kernels --lib gdn::tests::value_heads_expand
+# Bug: value head h reads key head h % heads_k instead of h / ratio.
+diff --git i/crates/dluth-kernels/src/gdn.rs w/crates/dluth-kernels/src/gdn.rs
+index 0475dc74..cdb40954 100644
+--- i/crates/dluth-kernels/src/gdn.rs
++++ w/crates/dluth-kernels/src/gdn.rs
+@@ -139,7 +139,7 @@ pub fn step(
+     l2norm_heads(k, d.heads_k, d.k_dim, 1.0, &mut kn);
+     let mut delta = vec![0.0f32; d.v_dim];
+     for h in 0..d.heads_v {
+-        let key_head = h / ratio;
++        let key_head = h % d.heads_k;
+         let decay = (-a_log[h].exp() * softplus(a[h] + dt_bias[h])).exp();
+         let beta = sigmoid(b[h]);
+         let base = h * d.k_dim * d.v_dim;

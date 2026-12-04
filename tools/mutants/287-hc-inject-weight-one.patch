@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-kernels --lib hyperconn::tests::inject_matches_reference
+# Bug: the injection weight is 1.0 instead of 2*sigmoid.
+diff --git i/crates/dluth-kernels/src/hyperconn.rs w/crates/dluth-kernels/src/hyperconn.rs
+index befad716..7c3346de 100644
+--- i/crates/dluth-kernels/src/hyperconn.rs
++++ w/crates/dluth-kernels/src/hyperconn.rs
+@@ -154,7 +154,7 @@ pub fn inject(
+     let mut logits = vec![0.0f32; d.hc];
+     matvec(block, d.hc, hc_hidden, normed, &mut logits);
+     for g in 0..d.hc {
+-        let weight = 2.0 * sigmoid(logits[g] / d.hc as f32);
++        let weight = 1.0;
+         for i in 0..d.hidden {
+             out[g * d.hidden + i] = hyper[g * d.hidden + i] + y[i] * weight;
+         }
