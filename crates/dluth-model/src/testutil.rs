@@ -162,7 +162,7 @@ impl TinyModel {
                         }
                     };
                     match elem {
-                        8 => data.extend_from_slice(&0i64.to_le_bytes()),
+                        8 => data.extend_from_slice(&1i64.to_le_bytes()),
                         4 => data.extend_from_slice(&value.to_le_bytes()),
                         2 => data.extend_from_slice(&dluth_core::f32_to_bf16(value).to_le_bytes()),
                         // One-byte types (packed 4-bit pairs, 8-bit floats, scale codes): zero.
@@ -342,7 +342,7 @@ impl TinyModel {
             "hidden_size": 32, "num_hidden_layers": 4,
             "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
-            "vocab_size": 64, "max_position_embeddings": 64,
+            "vocab_size": 260, "max_position_embeddings": 64,
             "bos_token_id": 1, "eos_token_id": 1,
             "rms_norm_eps": 1e-6, "attention_bias": false, "tie_word_embeddings": false,
             "hidden_act": "silu", "output_gate_type": "sigmoid", "mamba_ssm_dtype": "float32",
@@ -373,8 +373,8 @@ impl TinyModel {
         }
         let config = serde_json::json!({"model_type": "qwen4_moe", "text_config": text});
         let mut t: Vec<(String, Vec<usize>, &'static str)> = vec![
-            ("model.language_model.embed_tokens.weight".into(), vec![64, 32], "BF16"),
-            ("lm_head.weight".into(), vec![64, 32], "BF16"),
+            ("model.language_model.embed_tokens.weight".into(), vec![260, 32], "BF16"),
+            ("lm_head.weight".into(), vec![260, 32], "BF16"),
             ("model.language_model.hyper_connection_mixer.hc_norm.weight".into(), vec![128], "BF16"),
             ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight".into(), vec![8, 128], "BF16"),
             ("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight".into(), vec![128, 8], "BF16"),
@@ -470,7 +470,7 @@ mod tests {
     fn qwen4_writes_a_valid_directory() {
         let dir = TinyModel::qwen4().write();
         let cfg = crate::qwen4::config::load_config(dir.path()).unwrap();
-        assert_eq!((cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size), (32, 4, 64));
+        assert_eq!((cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size), (32, 4, 260));
         assert_eq!(cfg.ple_layers, [1]);
         let weights = crate::weights::Weights::open_dir(dir.path()).unwrap();
         crate::qwen4::config::validate_weights(&cfg, &weights).unwrap();

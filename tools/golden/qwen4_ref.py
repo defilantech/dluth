@@ -30,11 +30,14 @@ RATIO = 4
 BUDGET = 16
 SHARDS = 4
 EOS = 1
+# tiny-qwen3's tokenizer has 256 base ids and four added tokens (max id 259);
+# the fixture embedding covers every id the copied tokenizer can emit.
+VOCAB = 260
 
 
 def tiny_config() -> Qwen4MoeTextConfig:
     return Qwen4MoeTextConfig(
-        vocab_size=64,
+        vocab_size=VOCAB,
         hidden_size=32,
         num_hidden_layers=4,
         num_attention_heads=4,
@@ -144,6 +147,7 @@ def main() -> None:
     sd = lm.state_dict()
 
     (out_dir / "config.json").write_text(json.dumps(config_json(cfg), indent=1) + "\n")
+    # The tokenizer is reused from tiny-qwen3; its ids reach 259, so VOCAB is 260.
     template = fixtures / "tiny-qwen3" / "tokenizer.json"
     (out_dir / "tokenizer.json").write_text(template.read_text())
     save_file(fixture_weights(bf16), str(out_dir / "model.safetensors"))
@@ -232,7 +236,7 @@ def main() -> None:
 
     # Qwen sparse attention on layer 3, across the parity matrix.
     attn = lm.model.layers[3].self_attn
-    torch.manual_seed(34)
+    torch.manual_seed(36)
     base = torch.randn(1, SEQ, cfg.hidden_size)
     original = q4.select_compression_indices
     cases = []

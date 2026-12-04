@@ -437,6 +437,10 @@ mod tests {
             let seq = case["seq"].as_u64().expect("seq") as usize;
             let golden_blocks = case["blocks"].as_u64().expect("blocks") as usize;
             let blocks = seq / C.compress_ratio;
+            assert!(
+                golden_blocks == blocks || golden_blocks == blocks + 1,
+                "seq {seq}: {golden_blocks} golden blocks, {blocks} complete blocks"
+            );
             let input = golden::f32s(&case["input"]);
             let (q_idx, block_k) = indexer_inputs(&input, seq, &C, &w);
             let got_scores =

@@ -40,6 +40,7 @@ pub fn rows(tokens: &[u32], n: &Ngram, out: &mut [usize]) {
         tokens.len(),
         n.multipliers.len()
     );
+    assert!(n.vocab_sizes.iter().all(|&v| v > 0), "ple::rows: vocab sizes must be positive: {:?}", n.vocab_sizes);
     if tokens.is_empty() {
         return;
     }
@@ -371,6 +372,15 @@ mod tests {
                 "position {t} starts a new segment"
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "vocab sizes must be positive")]
+    fn rows_refuse_a_zero_vocab() {
+        let n =
+            Ngram { size: 3, heads_per_ngram: 4, eos: 1, vocab_sizes: &[0; 8], offsets: &[0; 8], multipliers: &[1; 3] };
+        let mut out = [0usize; 8];
+        rows(&[1], &n, &mut out);
     }
 
     #[test]

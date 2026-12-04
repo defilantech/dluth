@@ -17,7 +17,7 @@
    "LABEL_1": 1
   },
   "problem_type": null,
-  "vocab_size": 64,
+  "vocab_size": 260,
   "hidden_size": 32,
   "num_hidden_layers": 4,
   "num_attention_heads": 4,
