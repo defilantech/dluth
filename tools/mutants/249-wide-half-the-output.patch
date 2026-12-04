@@ -1,17 +1,19 @@
 # test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores
 # needs: gpu
-# Bug: every product covers only the first half of its vectors, so a sweep's output product
-# leaves the last half of the run's positions unwritten. The packing carries its own count now,
-# so a caller can no longer pass a smaller one; this is that same half-done product.
+# Bug: every product launches with only the first half of its vectors, so a sweep's second half
+# is computed from outputs that still hold the pool's bytes. The packing carries its own count
+# now, so a caller can no longer pass a smaller one; this is that same half-done product, with
+# the output sliced to the half so the launch is taken.
 diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
 --- i/crates/dluth-cuda/src/ops.rs
 +++ w/crates/dluth-cuda/src/ops.rs
-@@ -863,7 +863,7 @@
+@@ -864,7 +864,8 @@
          for &(buffer, offset, rows) in matrices {
              let y = self.vecs(n, rows)?;
              let w = Bf16Matrix { buffer: &buffer, offset, rows, cols };
 -            self.bf16_tiles.product(w, packed.run.buffer(), n, y.all()).map_err(failed)?;
-+            self.bf16_tiles.product(w, packed.run.buffer(), n.div_ceil(2), y.all()).map_err(failed)?;
++            let half = n.div_ceil(2);
++            self.bf16_tiles.product(w, packed.run.buffer(), half, y.part(0, half * rows)).map_err(failed)?;
              outs.push(y);
          }
          Ok(outs)

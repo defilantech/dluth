@@ -10,6 +10,7 @@ use dluth_model::inkling::{load_config, Inkling, Layer, Ops};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 fn tiny() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling")
@@ -18,6 +19,15 @@ fn tiny() -> PathBuf {
 fn tokens(count: usize) -> Vec<u32> {
     (0..count).map(|p| ((p * 37 + 11) % 256) as u32).collect()
 }
+
+/// Per kernel name and grid size: the time and the number of launches, as `CudaDevice` gathers
+/// them. `KernelTimes` itself is not reachable from here, because the crate keeps `device`
+/// private and exports only the device.
+type KernelTimes = std::collections::HashMap<(String, u32), (std::time::Duration, usize)>;
+
+/// The device, one test at a time: a probe times every launch and waits for the whole context,
+/// so it takes the write lock for its read, and every other test shares it.
+static GPU: RwLock<()> = RwLock::new(());
 
 /// The model's own bar: four times what the reference differs from itself by, as the golden
 /// tests hold it, and no tighter than the 0.02 a wide sweep's two-piece projections are
@@ -56,6 +66,7 @@ fn close_scores(got: &[f32], want: &[f32], tol: f32, what: &str) -> (f32, f32) {
 
 #[test]
 fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
+    let _shared = GPU.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tiny();
     let tol = tolerance();
     let cfg = load_config(&dir).unwrap();
@@ -121,6 +132,7 @@ fn a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score() {
 
 #[test]
 fn a_prompt_read_in_wide_sweeps_gives_the_same_text() {
+    let _shared = GPU.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tiny();
     let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
@@ -139,6 +151,7 @@ fn a_prompt_read_in_wide_sweeps_gives_the_same_text() {
 
 #[test]
 fn only_the_last_sixteen_positions_part_of_a_sweep_can_be_taken_back() {
+    let _shared = GPU.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tiny();
     let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
@@ -171,6 +184,7 @@ fn only_the_last_sixteen_positions_part_of_a_sweep_can_be_taken_back() {
 
 #[test]
 fn a_sweep_of_too_many_positions_is_refused() {
+    let _shared = GPU.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tiny();
     let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
@@ -184,26 +198,20 @@ fn a_sweep_of_too_many_positions_is_refused() {
     wide.feed(&tokens(20), 0).unwrap();
 }
 
-/// The attention stage of a long prompt, every kernel timed on its own: on the base tree the
-/// values, scores and softmax kernels of each part, here the fused kernel of each sweep, over
-/// 4,096 positions in sweeps of 1,024. Timing waits for the device after every launch, so run
-/// this probe on its own (by name, or with `--test-threads=1`): another real-model probe in the
-/// same binary shares the context and inflates these times. The bar belongs to the fused kernel,
-/// so the base tree prints its stage and asserts nothing.
-#[test]
-fn times_the_attention_stage() {
-    let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
-        eprintln!("skip: DLUTH_INKLING2_MINI not set");
-        return;
-    };
-    let dir = PathBuf::from(dir);
+/// The times of every kernel in one read of 4,096 positions in sweeps of 1,024, the real model,
+/// each kernel on its own, with the device to itself for the whole read. `None` when the model
+/// directory is not named in `DLUTH_INKLING2_MINI`.
+fn times_of_a_wide_read() -> Option<KernelTimes> {
+    let dir = PathBuf::from(std::env::var("DLUTH_INKLING2_MINI").ok()?);
+    // The model, the device and the guard live and drop together: the weights are gone before
+    // another test takes the device.
+    let _alone = GPU.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
     let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
-    // Token identities do not move the attention work: the same ids on both trees keep the
-    // two runs comparable.
+    // Token identities do not move this work: the same ids in every run keep it comparable.
     let text = tokens(4096);
     dev.time_kernels(true);
     for (i, chunk) in text.chunks(1024).enumerate() {
@@ -211,6 +219,19 @@ fn times_the_attention_stage() {
     }
     let times = dev.kernel_times();
     dev.time_kernels(false);
+    Some(times)
+}
+
+/// The attention stage of a long prompt, every kernel timed on its own: on the base tree the
+/// values, scores and softmax kernels of each part, here the fused kernel of each sweep, over
+/// 4,096 positions in sweeps of 1,024. The bar belongs to the fused kernel, so the base tree
+/// prints its stage and asserts nothing.
+#[test]
+fn times_the_attention_stage() {
+    let Some(times) = times_of_a_wide_read() else {
+        eprintln!("skip: DLUTH_INKLING2_MINI not set");
+        return;
+    };
     let mut stage = 0.0f64;
     let mut fused = false;
     let mut rows: Vec<(String, u32, f64, usize)> = Vec::new();
@@ -236,30 +257,14 @@ fn times_the_attention_stage() {
 
 /// The projection stage of a long prompt, every kernel timed on its own: the packing of each
 /// distinct input and the block-tiled products that read it, over 4,096 positions in sweeps of
-/// 1,024. Timing waits for the device after every launch, so run this probe on its own (by
-/// name, or with `--test-threads=1`): another real-model probe in the same binary shares the
-/// context and inflates these times. It prints its stage and asserts nothing but that both
-/// kernels were timed; the bar belongs to the shape the stage is given next.
+/// 1,024. It prints its stage and asserts nothing but that both kernels were timed; the bar
+/// belongs to the shape the stage is given next.
 #[test]
 fn times_the_projection_stage() {
-    let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
+    let Some(times) = times_of_a_wide_read() else {
         eprintln!("skip: DLUTH_INKLING2_MINI not set");
         return;
     };
-    let dir = PathBuf::from(dir);
-    let weights = Weights::open_dir(&dir).unwrap();
-    let dev = CudaDevice::open(0).expect("GPU");
-    let module = Module::load_embedded(&dev).unwrap();
-    let ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
-    let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
-    // The same ids as the attention stage's probe, so the two runs read the same work.
-    let text = tokens(4096);
-    dev.time_kernels(true);
-    for (i, chunk) in text.chunks(1024).enumerate() {
-        model.feed(chunk, i * 1024).unwrap();
-    }
-    let times = dev.kernel_times();
-    dev.time_kernels(false);
     let mut stage = 0.0f64;
     let mut rows: Vec<(String, u32, f64, usize)> = Vec::new();
     for ((name, blocks), (time, calls)) in &times {
@@ -286,6 +291,7 @@ fn times_the_projection_stage() {
 /// `undo` still measures the last part of the last sweep that succeeded.
 #[test]
 fn a_sweep_that_fails_leaves_the_pass_where_it_was() {
+    let _shared = GPU.read().unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tiny();
     let cfg = load_config(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");

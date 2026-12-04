@@ -156,8 +156,9 @@ impl Cut {
     }
 }
 
-/// The vectors of one input as the tensor cores read them, with the shape the packing was made
-/// for: the run of vectors, the columns of each, and how many of them there are.
+/// The packed form of one input, as the single `DeviceVec` the pool hands out for it, with the
+/// columns of each vector and how many vectors it packs. The vector's own count and width are
+/// not `(n, cols)`: it is one vector of `packed_bytes(cols, n)` bytes.
 struct PackedTiles {
     run: DeviceVec,
     cols: usize,
@@ -1108,7 +1109,17 @@ impl CudaOps<'_> {
         let n = cfg.conv_taps;
         let mut packed_here = None;
         let packed: &PackedTiles = match already_packed {
-            Some(packed) => packed,
+            Some(packed) => {
+                // The packing has to be of these very parts, at the hidden width: the matrices
+                // below declare the packing's columns, so a narrower one would read short rows.
+                if packed.cols != h || packed.n != total {
+                    return Err(ModelError::Device(format!(
+                        "a packing of {} columns for {} positions given to {h} columns for {total}",
+                        packed.cols, packed.n
+                    )));
+                }
+                packed
+            }
             None => {
                 let input = self.joined(parts, h)?;
                 packed_here = Some(self.pack_for_tiles(&input)?);
@@ -1750,7 +1761,7 @@ impl<'m> Ops for TimedOps<'m> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops, MAX_BATCH};
+    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops, PackedTiles, MAX_BATCH};
     use crate::wide::MAX_SWEEP;
     use dluth_model::inkling::{load_config, Layer};
     use std::path::Path;
@@ -1854,5 +1865,34 @@ mod tests {
         let narrow = ops.new_pass_for_sweep(&cfg, true, 4096, MAX_SWEEP).unwrap();
         assert!(narrow.pieces.is_none(), "a refused model's sweep pass keeps the pieces");
         assert_eq!(narrow.cap, cfg.window + MAX_BATCH - 1, "a refused model's pass keeps more rows than a batch");
+    }
+
+    /// A packing that is not of these parts, or not at the hidden width, is refused before any
+    /// key or value matrix reads it. No caller in the crate can make one today; the check is
+    /// what keeps a later one from multiplying short rows of `wk` or `wv`.
+    #[test]
+    fn a_packing_of_the_wrong_shape_is_refused_for_keys() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let cfg = load_config(&dir).unwrap();
+        let dev = CudaDevice::open(0).expect("GPU");
+        let module = Module::load_embedded(&dev).unwrap();
+        let mut ops = CudaOps::new(&dev, &module).unwrap();
+        let mut pass = ops.new_pass(&cfg, false, 64).unwrap();
+        let parts = sweep(&mut ops, &cfg);
+        let total: usize = parts.iter().map(DeviceVec::count).sum();
+        let width = cfg.kv_heads * cfg.head_dim;
+        // One packing of another width, and one of one position short: each refuses with its
+        // own shape in the message, so a weight error from another check cannot stand in for it.
+        let cases = [(cfg.hidden - 8, total), (cfg.hidden, total - 1)];
+        for (cols, n) in cases {
+            let packed = PackedTiles { run: ops.vec(64).unwrap(), cols, n };
+            let refused =
+                ops.key_or_value(&cfg, &mut pass, &Layer::empty(), true, &parts, total, width, 0, Some(&packed));
+            let Err(e) = refused else {
+                panic!("a packing of {cols} columns for {n} positions was taken");
+            };
+            let message = format!("{e:?}");
+            assert!(message.contains(&format!("{cols} columns for {n} positions")), "{message}");
+        }
     }
 }
