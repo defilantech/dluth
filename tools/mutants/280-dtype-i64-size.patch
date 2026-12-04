@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-core i64_safetensors_round_trip
+# Bug: I64 is given 4 bytes instead of 8.
+diff --git i/crates/dluth-core/src/dtype.rs w/crates/dluth-core/src/dtype.rs
+index abfeb816..aecf1fd8 100644
+--- i/crates/dluth-core/src/dtype.rs
++++ w/crates/dluth-core/src/dtype.rs
+@@ -19,7 +19,7 @@ impl DType {
+         match self {
+             DType::F32 | DType::I32 => 4,
+             DType::F16 | DType::BF16 => 2,
+-            DType::I64 => 8,
++            DType::I64 => 4,
+             DType::F8E4M3 | DType::U8 => 1,
+         }
+     }

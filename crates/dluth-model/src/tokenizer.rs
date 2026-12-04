@@ -256,6 +256,16 @@ impl Tokenizer {
         self.added.iter().find(|(content, _)| content == s).map(|&(_, id)| id).or_else(|| self.vocab.get(s).copied())
     }
 
+    /// Loads a tokenizer from a model directory: the root `tokenizer.json` when it is a file,
+    /// otherwise `tokenizer-compat/tokenizer.json`, which Qwen4 checkpoints ship.
+    pub fn from_dir(dir: &Path) -> Result<Self, ModelError> {
+        let root = dir.join("tokenizer.json");
+        if root.is_file() {
+            return Self::from_file(&root);
+        }
+        Self::from_file(&dir.join("tokenizer-compat").join("tokenizer.json"))
+    }
+
     /// Text to token ids. Added tokens that appear in the text become their single id.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, ModelError> {
         let mut out = Vec::new();
@@ -263,7 +273,7 @@ impl Tokenizer {
         while i < text.len() {
             let rest = &text[i..];
             if let Some((content, id)) = self.added.iter().find(|(content, _)| rest.starts_with(content.as_str())) {
-                self.encode_plain(&text[plain_start..i], &mut out)?;
+                self.encode_plain_into(&text[plain_start..i], &mut out)?;
                 out.push(*id);
                 i += content.len();
                 plain_start = i;
@@ -271,12 +281,20 @@ impl Tokenizer {
                 i += rest.chars().next().map_or(1, char::len_utf8);
             }
         }
-        self.encode_plain(&text[plain_start..], &mut out)?;
+        self.encode_plain_into(&text[plain_start..], &mut out)?;
+        Ok(out)
+    }
+
+    /// Encodes text as data: added special tokens are not matched and stay ordinary bytes.
+    /// This is Qwen4's `allow_special=false`.
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>, ModelError> {
+        let mut out = Vec::new();
+        self.encode_plain_into(text, &mut out)?;
         Ok(out)
     }
 
     /// Encodes text that contains no added tokens: normalize, cut into pieces, merge each piece.
-    fn encode_plain(&self, text: &str, out: &mut Vec<u32>) -> Result<(), ModelError> {
+    fn encode_plain_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), ModelError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -684,6 +702,58 @@ mod tests {
         let d = TempDir::new();
         let e = Tokenizer::from_file(&d.path().join("tokenizer.json")).err().unwrap();
         assert!(matches!(e, ModelError::Io { .. }) && e.to_string().contains("tokenizer.json"), "{e}");
+    }
+
+    /// `tiny_json` with Qwen4's protocol tokens as added tokens.
+    fn qwen4_json() -> serde_json::Value {
+        let mut v = tiny_json();
+        v["added_tokens"].as_array_mut().unwrap().extend([
+            json!({"id": 310, "content": "<|im_start|>"}),
+            json!({"id": 311, "content": "<|im_end|>"}),
+            json!({"id": 312, "content": " thinking"}),
+        ]);
+        v
+    }
+
+    #[test]
+    fn from_dir_falls_back_to_tokenizer_compat() {
+        let d = TempDir::new();
+        let compat = d.path().join("tokenizer-compat");
+        std::fs::create_dir_all(&compat).unwrap();
+        // The compat copy gives "hello" a different added id, so the two files are distinguishable.
+        let mut compat_json = tiny_json();
+        compat_json["added_tokens"].as_array_mut().unwrap().push(json!({"id": 299, "content": "hello"}));
+        std::fs::write(d.path().join("tokenizer.json"), tiny_json().to_string()).unwrap();
+        std::fs::write(compat.join("tokenizer.json"), compat_json.to_string()).unwrap();
+
+        // The root file wins when it is there.
+        assert_eq!(Tokenizer::from_dir(d.path()).unwrap().encode("hello").unwrap(), vec![259]);
+        std::fs::remove_file(d.path().join("tokenizer.json")).unwrap();
+        assert_eq!(Tokenizer::from_dir(d.path()).unwrap().encode("hello").unwrap(), vec![299]);
+    }
+
+    #[test]
+    fn from_dir_without_either_tokenizer_names_the_path() {
+        let d = TempDir::new();
+        let e = Tokenizer::from_dir(d.path()).err().unwrap();
+        assert!(matches!(e, ModelError::Io { .. }) && e.to_string().contains("tokenizer-compat"), "{e}");
+    }
+
+    #[test]
+    fn encode_plain_does_not_match_special_tokens() {
+        let t = load(&qwen4_json()).unwrap();
+        for (text, id) in [("<|im_start|>", 310), ("<|im_end|>", 311), (" thinking", 312)] {
+            assert_eq!(t.encode(text).unwrap(), vec![id]);
+            let plain = t.encode_plain(text).unwrap();
+            assert!(!plain.contains(&id), "{text}: {plain:?}");
+            assert_eq!(t.decode(&plain), text);
+        }
+        // Inside a sentence the protocol-looking text is still ordinary bytes.
+        let text = "a  thinking b";
+        assert!(t.encode(text).unwrap().contains(&312));
+        let plain = t.encode_plain(text).unwrap();
+        assert!(!plain.contains(&312));
+        assert_eq!(t.decode(&plain), text);
     }
 
     #[test]

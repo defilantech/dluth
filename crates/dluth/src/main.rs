@@ -105,6 +105,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
     // The model's own configuration says which model it is.
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
+    if kind == ModelKind::Qwen4Moe {
+        return Err(Failure::Refused("Qwen4 models are not wired into this command yet".into()));
+    }
     let weights = Weights::open_dir(&args.model).map_err(refused)?;
     let tokenizer = Tokenizer::from_file(&args.model.join("tokenizer.json")).map_err(refused)?;
     let (mut model, eos, prompt): (Box<dyn Generator + '_>, u32, String) = match kind {
@@ -124,6 +127,7 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             let model = InklingCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
             (Box::new(model), eos, single_turn(&args.prompt, effort))
         }
+        ModelKind::Qwen4Moe => return Err(Failure::Refused("Qwen4 models are not wired into this command yet".into())),
     };
     let prompt_ids = tokenizer.encode(&prompt).map_err(refused)?;
 

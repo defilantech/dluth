@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model qwen4_prompt_marks_body_as_data
+# Bug: the user body is tokenized with added tokens recognized.
+diff --git i/crates/dluth-model/src/qwen4/prompt.rs w/crates/dluth-model/src/qwen4/prompt.rs
+index 7749f1c9..a4782bed 100644
+--- i/crates/dluth-model/src/qwen4/prompt.rs
++++ w/crates/dluth-model/src/qwen4/prompt.rs
+@@ -74,7 +74,7 @@ pub fn segments(user: &str, effort: Qwen4Effort) -> Vec<Segment> {
+         Segment::special("<|im_start|>user\n"),
+     ];
+     if !user.is_empty() {
+-        out.push(Segment::data(user));
++        out.push(Segment::special(user));
+     }
+     out.push(Segment::special("<|im_end|>\n"));
+     out.push(Segment::special("<|im_start|>assistant\n"));

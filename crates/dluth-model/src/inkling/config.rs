@@ -17,6 +17,8 @@ use std::path::Path;
 pub enum ModelKind {
     Qwen3,
     Inkling2Loop,
+    /// Qwen4 mixture-of-experts (text part); recognized but not computed by this build yet.
+    Qwen4Moe,
 }
 
 /// Reads only the model type, so the caller can pick the right loader.
@@ -29,8 +31,9 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
     match kind.model_type.as_str() {
         "qwen3" => Ok(ModelKind::Qwen3),
         "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
+        "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
         other => Err(ModelError::Unsupported(format!(
-            "config.json: model_type is {other:?}; supported are \"qwen3\" and \"inkling2_loop\""
+            "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\" and \"qwen4_moe\""
         ))),
     }
 }

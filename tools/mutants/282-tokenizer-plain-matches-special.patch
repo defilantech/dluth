@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-model encode_plain_does_not_match_special_tokens
+# Bug: encode_plain matches added tokens instead of treating them as data.
+diff --git i/crates/dluth-model/src/tokenizer.rs w/crates/dluth-model/src/tokenizer.rs
+index 934d7823..5b82cbba 100644
+--- i/crates/dluth-model/src/tokenizer.rs
++++ w/crates/dluth-model/src/tokenizer.rs
+@@ -288,9 +288,7 @@ impl Tokenizer {
+     /// Encodes text as data: added special tokens are not matched and stay ordinary bytes.
+     /// This is Qwen4's `allow_special=false`.
+     pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>, ModelError> {
+-        let mut out = Vec::new();
+-        self.encode_plain_into(text, &mut out)?;
+-        Ok(out)
++        self.encode(text)
+     }
+ 
+     /// Encodes text that contains no added tokens: normalize, cut into pieces, merge each piece.

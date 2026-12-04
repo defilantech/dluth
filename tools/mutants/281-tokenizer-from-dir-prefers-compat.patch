@@ -1,0 +1,22 @@
+# test: cargo test -p dluth-model from_dir_falls_back_to_tokenizer_compat
+# Bug: from_dir tries tokenizer-compat/tokenizer.json before the root tokenizer.json.
+diff --git i/crates/dluth-model/src/tokenizer.rs w/crates/dluth-model/src/tokenizer.rs
+index 934d7823..9711cfa8 100644
+--- i/crates/dluth-model/src/tokenizer.rs
++++ w/crates/dluth-model/src/tokenizer.rs
+@@ -259,11 +259,11 @@ impl Tokenizer {
+     /// Loads a tokenizer from a model directory: the root `tokenizer.json` when it is a file,
+     /// otherwise `tokenizer-compat/tokenizer.json`, which Qwen4 checkpoints ship.
+     pub fn from_dir(dir: &Path) -> Result<Self, ModelError> {
+-        let root = dir.join("tokenizer.json");
+-        if root.is_file() {
+-            return Self::from_file(&root);
++        let compat = dir.join("tokenizer-compat").join("tokenizer.json");
++        if compat.is_file() {
++            return Self::from_file(&compat);
+         }
+-        Self::from_file(&dir.join("tokenizer-compat").join("tokenizer.json"))
++        Self::from_file(&dir.join("tokenizer.json"))
+     }
+ 
+     /// Text to token ids. Added tokens that appear in the text become their single id.
