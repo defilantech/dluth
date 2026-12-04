@@ -156,6 +156,14 @@ impl Cut {
     }
 }
 
+/// The vectors of one input as the tensor cores read them, with the shape the packing was made
+/// for: the columns of every vector, and how many vectors there are.
+struct PackedTiles {
+    vec: DeviceVec,
+    cols: usize,
+    n: usize,
+}
+
 /// What one application of a layer remembers between tokens, on the device.
 /// A pass's keys and values as two FP16 pieces, the fused sweep kernel's input: each `cap`
 /// rows of `stride` shorts, beside the float history the ordinary kernel reads.
@@ -825,29 +833,29 @@ impl CudaOps<'_> {
         Ok(outs)
     }
 
-    /// The `n` vectors of `x` packed as the tensor cores read them. The packing is of these
-    /// vectors alone; it may serve several matrices, and its buffer may be packed again once the
-    /// caller drops it, on the same stream, which is ordered after the kernels that read it.
-    fn pack_for_tiles(&mut self, x: &DeviceVec, n: usize) -> Result<DeviceVec, ModelError> {
-        let cols = x.width();
+    /// The vectors of `x` packed as the tensor cores read them, and the shape they were packed
+    /// for. The packing is of these vectors alone; it may serve several matrices, and its buffer
+    /// may be packed again once the caller drops it, on the same stream, which is ordered after
+    /// the kernels that read it.
+    fn pack_for_tiles(&mut self, x: &DeviceVec) -> Result<PackedTiles, ModelError> {
+        let (cols, n) = (x.width(), x.count());
         if !Bf16Tiles::takes(cols) {
             return Err(ModelError::Device(format!("a packing of {cols} columns")));
         }
-        let packed = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
-        self.bf16_tiles.pack(x.all(), cols, n, packed.buffer()).map_err(failed)?;
-        Ok(packed)
+        let vec = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
+        self.bf16_tiles.pack(x.all(), cols, n, vec.buffer()).map_err(failed)?;
+        Ok(PackedTiles { vec, cols, n })
     }
 
     /// Each of `matrices` (a device buffer, where the matrix starts in it, and its rows, the
-    /// columns being `cols`) times each of the `n` vectors packed in `packed`, on the tensor
+    /// columns being the packing's) times each of the vectors `packed` holds, on the tensor
     /// cores.
     fn products_from_packed(
         &mut self,
         matrices: &[(Buffer, usize, usize)],
-        packed: &DeviceVec,
-        cols: usize,
-        n: usize,
+        packed: &PackedTiles,
     ) -> Result<Vec<DeviceVec>, ModelError> {
+        let (cols, n) = (packed.cols, packed.n);
         if !Bf16Tiles::takes(cols) || matrices.is_empty() || matrices.iter().any(|&(_, _, rows)| rows == 0) {
             return Err(ModelError::Device(format!("a product of {cols} columns for {} matrices", matrices.len())));
         }
@@ -855,23 +863,21 @@ impl CudaOps<'_> {
         for &(buffer, offset, rows) in matrices {
             let y = self.vecs(n, rows)?;
             let w = Bf16Matrix { buffer: &buffer, offset, rows, cols };
-            self.bf16_tiles.product(w, packed.buffer(), n, y.all()).map_err(failed)?;
+            self.bf16_tiles.product(w, packed.vec.buffer(), n, y.all()).map_err(failed)?;
             outs.push(y);
         }
         Ok(outs)
     }
 
-    /// Each of `matrices` times each of the `n` vectors of `x`, on the tensor cores. `x` is
-    /// packed once and the packing serves every matrix.
+    /// Each of `matrices` times each of the vectors of `x`, on the tensor cores. `x` is packed
+    /// once and the packing serves every matrix.
     fn tiled_products(
         &mut self,
         matrices: &[(Buffer, usize, usize)],
         x: &DeviceVec,
-        n: usize,
     ) -> Result<Vec<DeviceVec>, ModelError> {
-        let cols = x.width();
-        let packed = self.pack_for_tiles(x, n)?;
-        self.products_from_packed(matrices, &packed, cols, n)
+        let packed = self.pack_for_tiles(x)?;
+        self.products_from_packed(matrices, &packed)
     }
 
     /// The expert sublayer for several batches that follow one another, as one step: an
@@ -974,8 +980,8 @@ impl CudaOps<'_> {
             offset += rows * h * 2;
         }
         // One packing of the query input serves the four matrices.
-        let packed_q = self.pack_for_tiles(&q_in, total)?;
-        let from_q = self.products_from_packed(&sizes, &packed_q, h, total)?;
+        let packed_q = self.pack_for_tiles(&q_in)?;
+        let from_q = self.products_from_packed(&sizes, &packed_q)?;
         drop(q_in);
 
         // Queries: learned scale per element, length limit per head, and the late factor of
@@ -1073,7 +1079,7 @@ impl CudaOps<'_> {
 
         // One product for the whole run, then back into the parts.
         let wo = self.weight(layer.wo)?;
-        let out = self.tiled_products(&[(wo, 0, h)], &attended, total)?;
+        let out = self.tiled_products(&[(wo, 0, h)], &attended)?;
         let out = self.parts_of(&out[0], q_parts, h)?;
         pass.pos = pos;
         Ok(out)
@@ -1096,16 +1102,16 @@ impl CudaOps<'_> {
         total: usize,
         width: usize,
         pos: usize,
-        already_packed: Option<&DeviceVec>,
+        already_packed: Option<&PackedTiles>,
     ) -> Result<DeviceVec, ModelError> {
         let (h, d, kv_heads) = (cfg.hidden, cfg.head_dim, cfg.kv_heads);
         let n = cfg.conv_taps;
         let mut packed_here = None;
-        let packed: &DeviceVec = match already_packed {
+        let packed: &PackedTiles = match already_packed {
             Some(packed) => packed,
             None => {
                 let input = self.joined(parts, h)?;
-                packed_here = Some(self.pack_for_tiles(&input, total)?);
+                packed_here = Some(self.pack_for_tiles(&input)?);
                 drop(input);
                 packed_here.as_ref().expect("packed above")
             }
@@ -1116,7 +1122,7 @@ impl CudaOps<'_> {
         if let KvConv::Dynamic { token_proj, .. } = conv {
             sizes.push((self.weight(token_proj)?, 0, kv_heads * n));
         }
-        let projected = self.products_from_packed(&sizes, packed, h, total)?;
+        let projected = self.products_from_packed(&sizes, packed)?;
         drop(packed_here);
         let ring = Floats::first(ring, ring_slots(n) * width);
         let out = self.vecs(total, width)?;

@@ -232,6 +232,49 @@ fn times_the_attention_stage() {
     }
 }
 
+/// The projection stage of a long prompt, every kernel timed on its own: the packing of each
+/// distinct input and the block-tiled products that read it, over 4,096 positions in sweeps of
+/// 1,024. It prints its stage and asserts nothing but that it measured something; the bar
+/// belongs to the shape the stage is given next.
+#[test]
+fn times_the_projection_stage() {
+    let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
+        eprintln!("skip: DLUTH_INKLING2_MINI not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
+    let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
+    // The same ids as the attention stage's probe, so the two runs read the same work.
+    let text: Vec<u32> = (0..4096).map(|p| ((p * 37 + 11) % 256) as u32).collect();
+    dev.time_kernels(true);
+    for (i, chunk) in text.chunks(1024).enumerate() {
+        model.feed(chunk, i * 1024).unwrap();
+    }
+    let times = dev.kernel_times();
+    dev.time_kernels(false);
+    let mut stage = 0.0f64;
+    let mut rows: Vec<(String, u32, f64, usize)> = Vec::new();
+    for ((name, blocks), (time, calls)) in &times {
+        if name != "bf16_pack" && name != "bf16_tiles" {
+            continue;
+        }
+        let ms = time.as_secs_f64() * 1000.0;
+        stage += ms;
+        rows.push((name.clone(), *blocks, ms, *calls));
+    }
+    rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (name, blocks, ms, calls) in &rows {
+        eprintln!("{name} in {blocks} blocks: {ms:.0} ms over {calls} launches");
+    }
+    eprintln!("the projection stage over 4,096 positions: {stage:.0} ms");
+    // A filter that matches no kernel would print an empty stage that reads as fast.
+    assert!(stage > 0.0, "no bf16_pack or bf16_tiles launch was timed");
+}
+
 /// A sweep that fails after the operations have been given it leaves the pass where it was:
 /// `undo` still measures the last part of the last sweep that succeeded.
 #[test]
