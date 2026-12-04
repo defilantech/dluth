@@ -96,6 +96,8 @@ struct RawRope {
     rope_theta: f32,
     mrope_interleaved: bool,
     mrope_section: Vec<usize>,
+    #[serde(default)]
+    partial_rotary_factor: Option<f32>,
 }
 
 fn default_rope_type() -> String {
@@ -258,6 +260,14 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
             return refuse(format!("{name} is {value}, it must be positive"));
         }
     }
+    if let Some(nested) = t.rope_parameters.partial_rotary_factor {
+        if nested != t.partial_rotary_factor {
+            return refuse(format!(
+                "rope_parameters.partial_rotary_factor is {nested} but text_config.partial_rotary_factor is {}",
+                t.partial_rotary_factor
+            ));
+        }
+    }
     if !t.num_attention_heads.is_multiple_of(t.num_key_value_heads) {
         return refuse(format!(
             "num_attention_heads {} is not a multiple of num_key_value_heads {}",
@@ -283,6 +293,12 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         ));
     }
     let ngram_heads = (t.ngram_size - 1) * t.heads_per_ngram;
+    if ngram_heads > 1_000_000 {
+        return refuse(format!(
+            "{ngram_heads} n-gram heads from ngram_size {} and heads_per_ngram {} exceed this engine's limit",
+            t.ngram_size, t.heads_per_ngram
+        ));
+    }
     if ngram_heads == 0 || !t.ple_embed_dim.is_multiple_of(ngram_heads) {
         return refuse(format!("ple_embed_dim {} is not divisible by the {ngram_heads} n-gram heads", t.ple_embed_dim));
     }
@@ -728,6 +744,22 @@ mod tests {
         let mut c = minimal_config();
         c["text_config"]["ple_embed_dim"] = json!(3);
         assert!(refusal(c).contains("ple_embed_dim"));
+    }
+
+    #[test]
+    fn rejects_an_absurd_number_of_ngram_heads() {
+        let mut c = minimal_config();
+        c["text_config"]["heads_per_ngram"] = json!(8_388_608);
+        c["text_config"]["ple_embed_dim"] = json!(16_777_216);
+        let msg = refusal(c);
+        assert!(msg.contains("n-gram heads") && msg.contains("ngram_size"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_conflicting_partial_rotary_factor() {
+        let mut c = minimal_config();
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+        assert!(refusal(c).contains("partial_rotary_factor"));
     }
 
     #[test]

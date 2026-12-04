@@ -33,7 +33,7 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
         "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
         "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
         other => Err(ModelError::Unsupported(format!(
-            "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\" and \"qwen4_moe\""
+            "config.json: model_type is {other:?}; supported are \"qwen3\" and \"inkling2_loop\", and \"qwen4_moe\" is recognized but not wired into a command yet"
         ))),
     }
 }
