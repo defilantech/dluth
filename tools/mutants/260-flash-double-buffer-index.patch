@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the next step's keys are staged over the current one.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..447a685 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -285,7 +285,7 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+         // flight for the next step.
+         stage(v_hi, v_lo, step, vhi, vlo);
+         cp_async_commit();
+-        stage(k_hi(1 - s), k_lo(1 - s), step + BF_BC, khi, klo);
++        stage(k_hi(s), k_lo(s), step + BF_BC, khi, klo);
+         cp_async_commit();
+ 
+         // The warp's 16 queries against the step's 16 keys: two pieces each, three pairs.

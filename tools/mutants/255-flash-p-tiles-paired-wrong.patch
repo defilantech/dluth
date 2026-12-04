@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the weights are packed with the adjacent tile's columns.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..cf9ad0c 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -426,7 +426,7 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+         unsigned pa_hi[4], pa_lo[4];
+ #pragma unroll
+         for (int kt = 0; kt < BF_BC / 16; ++kt) {
+-            pa_hi[0] = pack_f16x2(sc[2 * kt][0], sc[2 * kt][1]);
++            pa_hi[0] = pack_f16x2(sc[2 * kt][1], sc[2 * kt][0]);
+             pa_hi[1] = pack_f16x2(sc[2 * kt][2], sc[2 * kt][3]);
+             pa_hi[2] = pack_f16x2(sc[2 * kt + 1][0], sc[2 * kt + 1][1]);
+             pa_hi[3] = pack_f16x2(sc[2 * kt + 1][2], sc[2 * kt + 1][3]);

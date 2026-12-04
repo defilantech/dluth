@@ -2,7 +2,9 @@
 //! GPU tests; they need an NVIDIA GPU of the architecture the kernels were built for.
 
 use dluth_core::{Backend, Buffer};
-use dluth_cuda::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH, MAX_CONV_BATCH};
+use dluth_cuda::attention::{
+    piece_stride, Attention, Heads, History, Late, Pieces, Relative, Shorts, MAX_BATCH, MAX_CONV_BATCH,
+};
 use dluth_cuda::floats::Floats;
 use dluth_cuda::{CudaDevice, CudaError, Module};
 use dluth_kernels::{cpu, sconv, sinkattn};
@@ -34,6 +36,14 @@ fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
     let mut bytes = vec![0u8; n * 4];
     dev.download(buf, &mut bytes).unwrap();
     bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+/// The first `n` 16-bit elements of `buf`, as the floats each one holds.
+fn download_shorts(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
+    dev.synchronize().unwrap();
+    let mut bytes = vec![0u8; n * 2];
+    dev.download(buf, &mut bytes).unwrap();
+    bytes.as_chunks::<2>().0.iter().map(|c| dluth_core::f16_to_f32(u16::from_le_bytes(*c))).collect()
 }
 
 /// Every element within `ulps` roundings of the reference, relative to `size` (the sum of
@@ -391,6 +401,71 @@ fn spare_slots_let_a_convolution_take_tokens_back() {
 /// `sinkattn::attend` over the tokens a window of `window` shows that token. With `tiles` the
 /// scores and the weighted sums are the tensor cores' kernels, otherwise the ordinary ones.
 #[allow(clippy::too_many_arguments)]
+/// The FP16 nearest to a float, as the kernel takes it: ties to even, and a value past the
+/// largest FP16 taken as the largest.
+fn f16_near(x: f32) -> f32 {
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    dluth_core::f16_to_f32(dluth_core::f32_to_f16(x.clamp(-65504.0, 65504.0)))
+}
+
+/// What the fused kernel's operands hold: a float as the two FP16 values that add up to it,
+/// the nearest and the nearest to what it left over.
+fn to_pieces(values: &[f32]) -> Vec<f32> {
+    values
+        .iter()
+        .map(|&x| {
+            let hi = f16_near(x);
+            hi + f16_near(x - hi)
+        })
+        .collect()
+}
+
+/// Four planes of `cap` tokens of `kv_heads` heads of `stride` shorts: the two pieces of a
+/// history's keys, then the two of its values.
+fn planes(dev: &CudaDevice, dim: usize, kv_heads: usize, cap: usize) -> (Buffer, Buffer, Buffer, Buffer, usize) {
+    let stride = piece_stride(dim);
+    let n = cap * kv_heads * stride;
+    let alloc = |n: usize| dev.alloc(n.max(1) * 2).unwrap();
+    (alloc(n), alloc(n), alloc(n), alloc(n), stride)
+}
+
+/// The `Pieces` a history's planes hold, after `split_rows` has written them.
+fn pieces(planes: &(Buffer, Buffer, Buffer, Buffer, usize), kv_heads: usize, cap: usize) -> Pieces<'_> {
+    let (k_hi, k_lo, v_hi, v_lo, stride) = planes;
+    let n = cap * kv_heads * stride;
+    Pieces {
+        k_hi: Shorts::first(k_hi, n),
+        k_lo: Shorts::first(k_lo, n),
+        v_hi: Shorts::first(v_hi, n),
+        v_lo: Shorts::first(v_lo, n),
+        stride: *stride,
+    }
+}
+
+/// The first `len` shorts of a buffer, with the buffer's own lifetime.
+fn shorts(b: &Buffer, len: usize) -> Shorts<'_> {
+    Shorts::first(b, len)
+}
+
+/// The pieces of a whole history, split from the history's own float rows at their rows.
+fn split_history(
+    at: &Attention,
+    planes: &(Buffer, Buffer, Buffer, Buffer, usize),
+    keys: Floats,
+    values: Floats,
+    dim: usize,
+    kv_heads: usize,
+    cap: usize,
+) {
+    let stride = planes.4;
+    let n = cap * kv_heads * stride;
+    at.split_rows(keys, shorts(&planes.0, n), shorts(&planes.1, n), dim, kv_heads, stride, cap, 0, cap).unwrap();
+    at.split_rows(values, shorts(&planes.2, n), shorts(&planes.3, n), dim, kv_heads, stride, cap, 0, cap).unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
 fn attend_case(
     dev: &CudaDevice,
     at: &Attention,
@@ -410,10 +485,16 @@ fn attend_case(
     let d_table = upload(dev, &table);
     // Histories full of something else: a row not yet written must never be read.
     let (d_keys, d_values) = (upload(dev, &vec![7.0f32; cap * width]), upload(dev, &vec![7.0f32; cap * width]));
-    let alloc = |floats: usize| dev.alloc(MAX_BATCH * floats * 4).unwrap();
-    let (d_new_keys, d_new_values) = (alloc(width), alloc(width));
-    let (d_q, d_rel, d_sinks, d_out) = (alloc(heads * dim), alloc(heads * rel_dim), alloc(heads), alloc(heads * dim));
-    let d_weights = alloc(heads * (cap + 1));
+    let bmax = *batches.iter().max().expect("at least one batch");
+    let alloc = |floats: usize| dev.alloc(floats.max(1) * 4).unwrap();
+    let (d_new_keys, d_new_values) = (alloc(bmax * width), alloc(bmax * width));
+    let (d_q, d_rel, d_sinks, d_out) =
+        (alloc(bmax * heads * dim), alloc(bmax * heads * rel_dim), alloc(bmax * heads), alloc(bmax * heads * dim));
+    // One run per query per head, at most its window and one more, for the widest batch.
+    let d_weights = alloc(bmax * heads * (cap + 1));
+    // The table is the same for every call of the case, and the fused kernel rounds it once.
+    let rtable = if tiles { to_pieces(&table) } else { table.clone() };
+    let planes = planes(dev, dim, kv_heads, cap);
     let (mut all_keys, mut all_values): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let (mut pos, mut turn) = (0, 0);
     while pos < tokens {
@@ -429,11 +510,41 @@ fn attend_case(
         put(dev, &d_sinks, &sinks);
         all_keys.extend_from_slice(&keys);
         all_values.extend_from_slice(&values);
-        let history =
-            History { keys: Floats::first(&d_keys, cap * width), values: Floats::first(&d_values, cap * width), cap };
+        let (keys_at, values_at) = (Floats::first(&d_keys, cap * width), Floats::first(&d_values, cap * width));
         // The batch's keys and values go to rows pos % cap onwards, as the model does it.
-        at.store_rows(Floats::first(&d_new_keys, batch * width), history.keys, width, cap, pos, batch).unwrap();
-        at.store_rows(Floats::first(&d_new_values, batch * width), history.values, width, cap, pos, batch).unwrap();
+        at.store_rows(Floats::first(&d_new_keys, batch * width), keys_at, width, cap, pos, batch).unwrap();
+        at.store_rows(Floats::first(&d_new_values, batch * width), values_at, width, cap, pos, batch).unwrap();
+        // The fused path streams the same rows as two FP16 pieces, split once for the batch.
+        if tiles {
+            let stride = planes.4;
+            let n = cap * kv_heads * stride;
+            at.split_rows(
+                Floats::first(&d_new_keys, batch * width),
+                shorts(&planes.0, n),
+                shorts(&planes.1, n),
+                dim,
+                kv_heads,
+                stride,
+                cap,
+                pos,
+                batch,
+            )
+            .unwrap();
+            at.split_rows(
+                Floats::first(&d_new_values, batch * width),
+                shorts(&planes.2, n),
+                shorts(&planes.3, n),
+                dim,
+                kv_heads,
+                stride,
+                cap,
+                pos,
+                batch,
+            )
+            .unwrap();
+        }
+        let history =
+            History { keys: keys_at, values: values_at, cap, pieces: tiles.then(|| pieces(&planes, kv_heads, cap)) };
         let scratch = heads * Attention::attend_scratch(pos, window, batch);
 
         let out = Floats::first(&d_out, batch * heads * dim);
@@ -446,26 +557,35 @@ fn attend_case(
         let (sinks_at, weights) = (Floats::first(&d_sinks, batch * heads), Floats::first(&d_weights, scratch));
         let q_at = Floats::first(&d_q, batch * heads * dim);
         if tiles {
-            at.attend_tiles(shape, q_at, history, relative, sinks_at, weights, out, pos, window, batch).unwrap();
+            at.attend_tiles(shape, q_at, history, relative, sinks_at, out, pos, window, batch).unwrap();
         } else {
             at.attend(shape, q_at, history, relative, sinks_at, weights, out, pos, window, batch).unwrap();
         }
         let got = download(dev, &d_out, batch * heads * dim);
 
+        // The fused kernel takes each operand as two FP16 pieces. The reference gets the
+        // same values, so what is left between them is the order of the additions and the
+        // rounding of each weight the sums are made of.
+        let (rq, rrel) = if tiles { (to_pieces(&q), to_pieces(&rel)) } else { (q, rel) };
         for b in 0..batch {
             // The reference: the tokens this one sees, oldest first, and each head's bias by
             // distance. A later token of the batch is not among them.
             let at_pos = pos + b;
             let seen = window.map_or(at_pos + 1, |w| (at_pos + 1).min(w));
             let first = at_pos + 1 - seen;
-            let (keys, values) =
-                (&all_keys[first * width..(at_pos + 1) * width], &all_values[first * width..(at_pos + 1) * width]);
+            let raw_keys = &all_keys[first * width..(at_pos + 1) * width];
+            let raw_values = &all_values[first * width..(at_pos + 1) * width];
+            let (hkeys, hvalues) = if tiles {
+                (to_pieces(raw_keys), to_pieces(raw_values))
+            } else {
+                (raw_keys.to_vec(), raw_values.to_vec())
+            };
             let near = seen.min(reach);
             let mut bias = vec![0.0f32; heads * seen];
             let mut profile = vec![0.0f32; near];
-            let my_rel = &rel[b * heads * rel_dim..(b + 1) * heads * rel_dim];
+            let my_rel = &rrel[b * heads * rel_dim..(b + 1) * heads * rel_dim];
             for (head, row) in my_rel.chunks_exact(rel_dim).zip(bias.chunks_exact_mut(seen)) {
-                sinkattn::distance_profile(head, &table, reach, &mut profile);
+                sinkattn::distance_profile(head, &rtable, reach, &mut profile);
                 for (distance, &p) in profile.iter().enumerate() {
                     row[seen - 1 - distance] = p;
                 }
@@ -473,9 +593,9 @@ fn attend_case(
             let mut want = vec![0.0f32; heads * dim];
             sinkattn::attend(
                 sinkattn::Query {
-                    q: &q[b * heads * dim..(b + 1) * heads * dim],
-                    keys,
-                    values,
+                    q: &rq[b * heads * dim..(b + 1) * heads * dim],
+                    keys: &hkeys,
+                    values: &hvalues,
                     bias: &bias,
                     sinks: &sinks[b * heads..(b + 1) * heads],
                     heads,
@@ -487,16 +607,18 @@ fn attend_case(
             );
             // Weights sum to at most 1 and values are below 2 in size. The softmax's sum is
             // added in a different order on the device, which moves every weight by a few
-            // roundings of 1; the scores feeding it are sums of `dim` products of size about 1.
-            // The tensor cores' path takes both operands as three BF16 pieces and every
-            // product of a pair of them, so it differs from the reference only in the order
-            // of the additions: the same bound holds.
-            let bound = 64.0 * (dim as f32) * f32::EPSILON;
+            // roundings of 1; the scores feeding it are sums of `dim` products of size about
+            // 1, and the relative-position term is `rel_dim` more. The fused path takes each
+            // operand as two FP16 pieces, which count to about 22 bits, so what is left
+            // beyond the order of the additions is under a few of those roundings of the
+            // largest term.
+            let order = 64.0 * (dim as f32) * f32::EPSILON;
+            let bound = if tiles { order + 8.0 * 2f32.powi(-22) } else { order };
             for i in 0..want.len() {
                 let g = got[b * heads * dim + i];
                 assert!(
                     (g - want[i]).abs() <= bound,
-                    "{heads} heads, cap {cap}, window {window:?}, reach {reach}, token {at_pos} of a batch of {batch}: element {i}: {g} vs {}",
+                    "{heads} heads, cap {cap}, window {window:?}, reach {reach}, token {at_pos} of a batch of {batch}: element {i}: {g} vs {} (bound {bound})",
                     want[i]
                 );
             }
@@ -512,8 +634,9 @@ fn attention_matches_the_cpu_with_and_without_a_window() {
     let at = Attention::new(&dev, &module).unwrap();
     let shape = Heads { heads: 6, kv_heads: 2, dim: 8 };
     let mixed = [1usize, 3, 1, MAX_BATCH, 2, 5];
-    // Every case twice: the kernels that take the inputs as they are, and the tensor cores'
-    // for the scores and the weighted sums, at the same bar.
+    // Every case twice: the kernels that take the inputs as they are, and the fused kernel
+    // for the whole sweep, at the bounds their operand rounding allows. Only the fused path
+    // takes more than sixteen queries at once, so its wider cases are below.
     for tiles in [false, true] {
         // A layer that sees everything: the history is as long as the sequence. Reach shorter
         // than the sequence, so far tokens get no relative-position term; and longer. One token
@@ -531,7 +654,7 @@ fn attention_matches_the_cpu_with_and_without_a_window() {
         attend_case(&dev, &at, shape, (4, 7), (7 + MAX_BATCH - 1, Some(7)), 80, &[MAX_BATCH, 5, MAX_BATCH], tiles);
         // One head, one position of history: every token sees only itself.
         attend_case(&dev, &at, Heads { heads: 1, kv_heads: 1, dim: 4 }, (2, 3), (1, Some(1)), 4, &[1], tiles);
-        // The real shape of a head, at a few hundred tokens.
+        // The real shape of a head, at a few hundred tokens, in batches.
         attend_case(
             &dev,
             &at,
@@ -554,10 +677,53 @@ fn attention_matches_the_cpu_with_and_without_a_window() {
             tiles,
         );
     }
+    // Sweeps wider than one launch used to take, against the same reference: a sweep of 17
+    // and then the rest; one past the first tile of queries; a window whose history is
+    // `window + batch - 1`; a reach longer than the view; a relative-position vector wider
+    // than one tile of 16 rows; and a head whose columns are not a whole tile.
+    {
+        let tiles = true;
+        attend_case(
+            &dev,
+            &at,
+            Heads { heads: 24, kv_heads: 8, dim: 128 },
+            (16, 1024),
+            (300, None),
+            300,
+            &[40, 120],
+            tiles,
+        );
+        attend_case(&dev, &at, shape, (4, 5), (48, None), 20, &[17, 64], tiles);
+        attend_case(&dev, &at, shape, (4, 5), (7 + 64 - 1, Some(7)), 40, &[65], tiles);
+        attend_case(&dev, &at, shape, (4, 7), (8 + 64 - 1, Some(8)), 45, &[64, 1, 9], tiles);
+        attend_case(&dev, &at, shape, (4, 1024), (8 + 64 - 1, Some(8)), 45, &[64], tiles);
+        attend_case(&dev, &at, shape, (17, 5), (48, None), 20, &[17], tiles);
+        attend_case(
+            &dev,
+            &at,
+            Heads { heads: 4, kv_heads: 2, dim: 20 },
+            (4, 6),
+            (8 + 40 - 1, Some(8)),
+            30,
+            &[40],
+            tiles,
+        );
+        // The widest batch the device takes, in one sweep.
+        attend_case(
+            &dev,
+            &at,
+            Heads { heads: 2, kv_heads: 1, dim: 8 },
+            (4, 5),
+            (MAX_CONV_BATCH, None),
+            1024,
+            &[MAX_CONV_BATCH],
+            tiles,
+        );
+    }
 }
 
-/// A call that `attend` makes, with one thing wrong at a time: both paths must refuse the
-/// same inputs, and the tensor cores' path must refuse nothing the ordinary one takes.
+/// A call that `attend` makes, with one thing wrong at a time: the two paths must refuse
+/// the wrong inputs, and the sweep must take the wide batches it exists for.
 #[test]
 fn the_tiled_attention_refuses_what_the_ordinary_one_refuses() {
     let dev = CudaDevice::open(0).expect("GPU");
@@ -566,49 +732,398 @@ fn the_tiled_attention_refuses_what_the_ordinary_one_refuses() {
     let heads = Heads { heads: 6, kv_heads: 2, dim: 8 };
     let (cap, width) = (32, 2 * 8);
     let (d_keys, d_values) = (upload(&dev, &vec![0.0f32; cap * width]), upload(&dev, &vec![0.0f32; cap * width]));
-    let (d_q, d_rel) = (upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 8]), upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 4]));
-    let (d_table, d_sinks) = (upload(&dev, &[0.0f32; 4 * 5]), upload(&dev, &[0.0f32; MAX_BATCH * 6]));
+    let (d_q, d_rel) =
+        (upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 8]), upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 4]));
+    let (d_table, d_sinks) = (upload(&dev, &[0.0f32; 4 * 5]), upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6]));
+    // Only the ordinary path writes the weights, and only it is held to sixteen queries.
     let d_weights = upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * (cap + 1)]);
-    let d_out = upload(&dev, &vec![0.0f32; MAX_BATCH * 6 * 8]);
+    let d_out = upload(&dev, &vec![0.0f32; MAX_CONV_BATCH * 6 * 8]);
+    let p = planes(&dev, 8, 2, cap);
+    split_history(&at, &p, Floats::first(&d_keys, cap * width), Floats::first(&d_values, cap * width), 8, 2, cap);
     let call = |h: Heads, pos: usize, window: Option<usize>, batch: usize, rel_dim: usize, tiles: bool| {
         let shape = h;
-        let history =
-            History { keys: Floats::first(&d_keys, cap * width), values: Floats::first(&d_values, cap * width), cap };
+        let history = History {
+            keys: Floats::first(&d_keys, cap * width),
+            values: Floats::first(&d_values, cap * width),
+            cap,
+            pieces: Some(pieces(&p, 2, cap)),
+        };
         let relative = Relative {
             rel: Floats::first(&d_rel, batch * h.heads * rel_dim),
             table: Floats::first(&d_table, rel_dim * 5),
             rel_dim,
             reach: 5,
         };
-        let scratch = h.heads * Attention::attend_scratch(pos, window, batch);
-        let (sinks, weights) = (Floats::first(&d_sinks, batch * h.heads), Floats::first(&d_weights, scratch));
-        let out = Floats::first(&d_out, batch * h.heads * h.dim);
+        let (sinks, out) = (Floats::first(&d_sinks, batch * h.heads), Floats::first(&d_out, batch * h.heads * h.dim));
         let q = Floats::first(&d_q, batch * h.heads * h.dim);
         if tiles {
-            at.attend_tiles(shape, q, history, relative, sinks, weights, out, pos, window, batch)
+            at.attend_tiles(shape, q, history, relative, sinks, out, pos, window, batch)
         } else {
-            at.attend(shape, q, history, relative, sinks, weights, out, pos, window, batch)
+            let scratch = h.heads * Attention::attend_scratch(pos, window, batch);
+            at.attend(shape, q, history, relative, sinks, Floats::first(&d_weights, scratch), out, pos, window, batch)
         }
     };
-    // (shape, position, window, batch, relative columns, what is wrong)
-    type Call = (Heads, usize, Option<usize>, usize, usize, &'static str);
-    let bad: [Call; 6] = [
-        (heads, 0, None, 0, 4, "a batch of 0"),
-        (heads, 0, None, MAX_BATCH + 1, 4, "a batch of 17"),
-        (heads, 0, Some(0), 1, 4, "a window of 0"),
-        (Heads { heads: 3, kv_heads: 2, dim: 8 }, 0, None, 1, 4, "3 heads over 2"),
-        (Heads { heads: 6, kv_heads: 2, dim: 8 }, cap, None, 1, 4, "a position past the history"),
-        (heads, 0, None, 1, 0, "a relative table of no columns"),
+    // (shape, position, window, batch, relative columns, what is wrong, whether the sweep
+    // refuses it too)
+    type Call = (Heads, usize, Option<usize>, usize, usize, &'static str, bool);
+    let bad: [Call; 7] = [
+        (heads, 0, None, 0, 4, "a batch of 0", true),
+        (heads, 0, None, MAX_CONV_BATCH + 1, 4, "a batch of 1,025", true),
+        (heads, 0, Some(0), 1, 4, "a window of 0", true),
+        (Heads { heads: 3, kv_heads: 2, dim: 8 }, 0, None, 1, 4, "3 heads over 2", true),
+        (heads, cap, None, 1, 4, "a position past the history", true),
+        (heads, 0, None, 1, 0, "a relative table of no columns", true),
+        // The sweep is what a batch of more than sixteen exists for: the ordinary path
+        // refuses it, and the sweep takes it.
+        (heads, 0, None, MAX_BATCH + 1, 4, "a batch of 17", false),
     ];
-    for (h, pos, window, batch, rel_dim, what) in bad {
-        for tiles in [false, true] {
-            assert!(call(h, pos, window, batch, rel_dim, tiles).is_err(), "{what} taken with tiles {tiles}");
+    for (h, pos, window, batch, rel_dim, what, sweep) in bad {
+        assert!(call(h, pos, window, batch, rel_dim, false).is_err(), "{what} taken");
+        if sweep {
+            assert!(call(h, pos, window, batch, rel_dim, true).is_err(), "{what} taken by the sweep");
+        } else {
+            let r = call(h, pos, window, batch, rel_dim, true);
+            assert!(r.is_ok(), "{what} refused by the sweep: {r:?}");
         }
     }
     // And a batch of one at the first position of a long history is taken.
     assert!(call(heads, 0, Some(4), 1, 4, false).is_ok());
     assert!(call(heads, 0, Some(4), 1, 4, true).is_ok());
     dev.synchronize().unwrap();
+}
+
+/// The fused kernel takes a head of `FLASH_DIM` columns and a relative-position vector of
+/// `FLASH_REL` elements; past either it refuses rather than truncating. `ops.rs` tests that
+/// `wide` keeps such a model off the sweep path altogether.
+#[test]
+fn a_head_or_a_relative_vector_wider_than_the_fused_kernel_takes_is_refused() {
+    use dluth_cuda::attention::{FLASH_DIM, FLASH_REL};
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let try_both = |dim: usize, rel_dim: usize| {
+        let (heads, batch, cap) = (1usize, 2usize, 32usize);
+        let width = dim;
+        let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+        let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+        let d_q = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+        let d_rel = upload(&dev, &vec![0.0f32; batch * heads * rel_dim]);
+        let d_table = upload(&dev, &vec![0.0f32; rel_dim * 5]);
+        let d_sinks = upload(&dev, &vec![0.0f32; batch * heads]);
+        let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+        let p = planes(&dev, dim, 1, cap);
+        split_history(&at, &p, Floats::first(&d_keys, cap * width), Floats::first(&d_values, cap * width), dim, 1, cap);
+        at.attend_tiles(
+            Heads { heads, kv_heads: 1, dim },
+            Floats::first(&d_q, batch * heads * dim),
+            History {
+                keys: Floats::first(&d_keys, cap * width),
+                values: Floats::first(&d_values, cap * width),
+                cap,
+                pieces: Some(pieces(&p, 1, cap)),
+            },
+            Relative {
+                rel: Floats::first(&d_rel, batch * heads * rel_dim),
+                table: Floats::first(&d_table, rel_dim * 5),
+                rel_dim,
+                reach: 5,
+            },
+            Floats::first(&d_sinks, batch * heads),
+            Floats::first(&d_out, batch * heads * dim),
+            0,
+            None,
+            batch,
+        )
+    };
+    // At the limits it is taken.
+    assert!(try_both(FLASH_DIM, FLASH_REL).is_ok());
+    let e = try_both(FLASH_DIM + 1, 4).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("at most 128"), "{e}");
+    let e = try_both(8, FLASH_REL + 1).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("at most 32"), "{e}");
+}
+
+/// The pieces the fused kernel streams must start each run on a 16-byte boundary and keep a
+/// stride a 32-bit row index holds: either is refused before a launch.
+#[test]
+fn a_piece_run_the_copies_cannot_take_is_refused() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 8usize, 4usize, 1usize);
+    let width = kv_heads * dim;
+    let n = cap * kv_heads * piece_stride(dim);
+    let d_q = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_rel = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    // Each piece in a buffer of its own, so nothing but what this test sets can make two
+    // runs touch; a buffer has one short more than the run so `at: 1` is inside it.
+    let plane = || dev.alloc((n + 1) * 2).unwrap();
+    let (k_hi, k_lo, v_hi, v_lo) = (plane(), plane(), plane(), plane());
+    let take = |pieces: Pieces| {
+        at.attend_tiles(
+            Heads { heads, kv_heads, dim },
+            Floats::first(&d_q, batch * heads * dim),
+            History {
+                keys: Floats::first(&d_keys, cap * width),
+                values: Floats::first(&d_values, cap * width),
+                cap,
+                pieces: Some(pieces),
+            },
+            Relative {
+                rel: Floats::first(&d_rel, batch * heads),
+                table: Floats::first(&d_table, 1),
+                rel_dim: 1,
+                reach: 1,
+            },
+            Floats::first(&d_sinks, batch * heads),
+            Floats::first(&d_out, batch * heads * dim),
+            0,
+            None,
+            batch,
+        )
+    };
+    let good = Pieces {
+        k_hi: Shorts { buffer: &k_hi, at: 0, len: n },
+        k_lo: Shorts { buffer: &k_lo, at: 0, len: n },
+        v_hi: Shorts { buffer: &v_hi, at: 0, len: n },
+        v_lo: Shorts { buffer: &v_lo, at: 0, len: n },
+        stride: piece_stride(dim),
+    };
+    if let Err(e) = take(good) {
+        panic!("a run on a 16-byte boundary was refused: {e}");
+    }
+    // One short into its buffer is two bytes: not the start of a 16-byte chunk.
+    let misaligned = Pieces { k_hi: Shorts { buffer: &k_hi, at: 1, len: n }, ..good };
+    let e = take(misaligned).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("16-byte"), "{e}");
+    // A stride past 1 << 23 is past what the kernel's 32-bit row index holds.
+    let wide = Pieces { stride: (1 << 23) + 8, ..good };
+    let e = take(wide).unwrap_err();
+    assert!(matches!(e, CudaError::Refused(_)) && e.to_string().contains("piece stride"), "{e}");
+}
+
+/// A tile whose scores are far above every earlier tile's forces the online softmax to
+/// rescale the sums it has already made: without the rescale the early tiles keep a weight
+/// the new maximum has taken away.
+#[test]
+fn a_late_tile_that_raises_the_maximum_rescales_the_sums() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 4usize, 64usize, 40usize);
+    let width = kv_heads * dim;
+    // Every query is the same: one in the first column. Keys below 32 score -5 and the rest
+    // +20, so a query past 32 meets a tile that raises its maximum by 25.
+    let q = [1.0f32, 0.0, 0.0, 0.0].repeat(batch);
+    let mut keys = vec![0.0f32; batch * width];
+    let mut values = vec![0.0f32; batch * width];
+    for j in 0..batch {
+        keys[j * width] = if j < 32 { -10.0 } else { 40.0 };
+        values[j * width] = 1.0 + j as f32;
+    }
+    let (d_new_keys, d_new_values) = (upload(&dev, &keys), upload(&dev, &values));
+    let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+    at.store_rows(Floats::first(&d_new_keys, batch * width), Floats::first(&d_keys, cap * width), width, cap, 0, batch)
+        .unwrap();
+    at.store_rows(
+        Floats::first(&d_new_values, batch * width),
+        Floats::first(&d_values, cap * width),
+        width,
+        cap,
+        0,
+        batch,
+    )
+    .unwrap();
+    let d_q = upload(&dev, &q);
+    let d_rel = upload(&dev, &vec![0.0f32; batch]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![-1e30f32; batch]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let p = planes(&dev, dim, kv_heads, cap);
+    split_history(
+        &at,
+        &p,
+        Floats::first(&d_keys, cap * width),
+        Floats::first(&d_values, cap * width),
+        dim,
+        kv_heads,
+        cap,
+    );
+    let history = History {
+        keys: Floats::first(&d_keys, cap * width),
+        values: Floats::first(&d_values, cap * width),
+        cap,
+        pieces: Some(pieces(&p, 1, cap)),
+    };
+    let relative =
+        Relative { rel: Floats::first(&d_rel, batch), table: Floats::first(&d_table, 1), rel_dim: 1, reach: 1 };
+    at.attend_tiles(
+        Heads { heads, kv_heads, dim },
+        Floats::first(&d_q, batch * heads * dim),
+        history,
+        relative,
+        Floats::first(&d_sinks, batch),
+        Floats::first(&d_out, batch * heads * dim),
+        0,
+        None,
+        batch,
+    )
+    .unwrap();
+    let got = download(&dev, &d_out, batch * heads * dim);
+    let (rq, rkeys, rvalues) = (to_pieces(&q), to_pieces(&keys), to_pieces(&values));
+    let mut want = vec![0.0f32; heads * dim];
+    for b in 0..batch {
+        sinkattn::attend(
+            sinkattn::Query {
+                q: &rq[b * dim..(b + 1) * dim],
+                keys: &rkeys[..(b + 1) * width],
+                values: &rvalues[..(b + 1) * width],
+                bias: &vec![0.0f32; b + 1],
+                sinks: &[-1e30f32],
+                heads,
+                kv_heads,
+                head_dim: dim,
+                positions: b + 1,
+            },
+            &mut want,
+        );
+        let bound = 64.0 * (dim as f32) * f32::EPSILON + 8.0 * 2f32.powi(-22);
+        for i in 0..want.len() {
+            let g = got[b * dim + i];
+            assert!((g - want[i]).abs() <= bound, "query {b}, element {i}: {g} vs {} (bound {bound})", want[i]);
+        }
+    }
+}
+
+/// A key is masked where the query's view does not reach it, and a query's first tiles can be
+/// masked throughout. A sink of `-INFINITY` leaves such a tile with no maximum at all: it must
+/// add nothing, rather than a weight of one per masked key.
+#[test]
+fn a_masked_tile_behind_a_sink_of_minus_infinity_adds_nothing() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    // A window of 8 with a batch of 41: every query from the 24th on meets a whole tile of
+    // 16 keys older than its view before it meets its own.
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 4usize, 64usize, 41usize);
+    let width = kv_heads * dim;
+    let q = [1.0f32, 0.0, 0.0, 0.0].repeat(batch);
+    let keys = vec![0.0f32; batch * width];
+    let mut values = vec![0.0f32; batch * width];
+    for j in 0..batch {
+        values[j * width] = 1.0 + 0.01 * j as f32;
+    }
+    let (d_new_keys, d_new_values) = (upload(&dev, &keys), upload(&dev, &values));
+    let d_keys = upload(&dev, &vec![0.0f32; cap * width]);
+    let d_values = upload(&dev, &vec![0.0f32; cap * width]);
+    let keys_at = Floats::first(&d_keys, cap * width);
+    let values_at = Floats::first(&d_values, cap * width);
+    at.store_rows(Floats::first(&d_new_keys, batch * width), keys_at, width, cap, 0, batch).unwrap();
+    at.store_rows(Floats::first(&d_new_values, batch * width), values_at, width, cap, 0, batch).unwrap();
+    let d_q = upload(&dev, &q);
+    let d_rel = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![f32::NEG_INFINITY; batch * heads]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let p = planes(&dev, dim, kv_heads, cap);
+    let n = cap * kv_heads * piece_stride(dim);
+    // The rows of the batch, from the start of the history's buffers: `split_rows` takes
+    // `batch` rows, not the whole history.
+    let (key_rows, value_rows) = (Floats::first(&d_keys, batch * width), Floats::first(&d_values, batch * width));
+    at.split_rows(key_rows, shorts(&p.0, n), shorts(&p.1, n), dim, kv_heads, piece_stride(dim), cap, 0, batch).unwrap();
+    at.split_rows(value_rows, shorts(&p.2, n), shorts(&p.3, n), dim, kv_heads, piece_stride(dim), cap, 0, batch)
+        .unwrap();
+    at.attend_tiles(
+        Heads { heads, kv_heads, dim },
+        Floats::first(&d_q, batch * heads * dim),
+        History { keys: keys_at, values: values_at, cap, pieces: Some(pieces(&p, kv_heads, cap)) },
+        Relative { rel: Floats::first(&d_rel, batch * heads), table: Floats::first(&d_table, 1), rel_dim: 1, reach: 1 },
+        Floats::first(&d_sinks, batch * heads),
+        Floats::first(&d_out, batch * heads * dim),
+        0,
+        Some(8),
+        batch,
+    )
+    .unwrap();
+    let got = download(&dev, &d_out, batch * heads * dim);
+    let (rq, rkeys, rvalues) = (to_pieces(&q), to_pieces(&keys), to_pieces(&values));
+    let mut want = vec![0.0f32; heads * dim];
+    for b in 0..batch {
+        let seen = (b + 1).min(8);
+        let first = b + 1 - seen;
+        sinkattn::attend(
+            sinkattn::Query {
+                q: &rq[b * dim..(b + 1) * dim],
+                keys: &rkeys[first * width..(b + 1) * width],
+                values: &rvalues[first * width..(b + 1) * width],
+                bias: &vec![0.0f32; seen],
+                sinks: &[f32::NEG_INFINITY],
+                heads,
+                kv_heads,
+                head_dim: dim,
+                positions: seen,
+            },
+            &mut want,
+        );
+        let bound = 64.0 * (dim as f32) * f32::EPSILON + 8.0 * 2f32.powi(-22);
+        for i in 0..want.len() {
+            let g = got[b * dim + i];
+            assert!((g - want[i]).abs() <= bound, "query {b}, element {i}: {g} vs {} (bound {bound})", want[i]);
+        }
+    }
+}
+
+/// A sink that is not a number is a number the softmax cannot take: it stays one, as it does
+/// in the kernel that takes the inputs as they are and in the reference.
+#[test]
+fn a_sink_that_is_not_a_number_stays_one() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    let (heads, kv_heads, dim, cap, batch) = (1usize, 1usize, 4usize, 4usize, 2usize);
+    let width = kv_heads * dim;
+    let d_keys = upload(&dev, &vec![0.5f32; cap * width]);
+    let d_values = upload(&dev, &vec![1.0f32; cap * width]);
+    let d_q = upload(&dev, &vec![1.0f32; batch * heads * dim]);
+    let d_rel = upload(&dev, &vec![0.0f32; batch * heads]);
+    let d_table = upload(&dev, &[0.0f32]);
+    let d_sinks = upload(&dev, &vec![f32::NAN; batch * heads]);
+    let d_out = upload(&dev, &vec![0.0f32; batch * heads * dim]);
+    let p = planes(&dev, dim, kv_heads, cap);
+    split_history(
+        &at,
+        &p,
+        Floats::first(&d_keys, cap * width),
+        Floats::first(&d_values, cap * width),
+        dim,
+        kv_heads,
+        cap,
+    );
+    at.attend_tiles(
+        Heads { heads, kv_heads, dim },
+        Floats::first(&d_q, batch * heads * dim),
+        History {
+            keys: Floats::first(&d_keys, cap * width),
+            values: Floats::first(&d_values, cap * width),
+            cap,
+            pieces: Some(pieces(&p, kv_heads, cap)),
+        },
+        Relative { rel: Floats::first(&d_rel, batch * heads), table: Floats::first(&d_table, 1), rel_dim: 1, reach: 1 },
+        Floats::first(&d_sinks, batch * heads),
+        Floats::first(&d_out, batch * heads * dim),
+        0,
+        None,
+        batch,
+    )
+    .unwrap();
+    let got = download(&dev, &d_out, batch * heads * dim);
+    assert!(got.iter().all(|v| v.is_nan()), "a sink that is not a number gave {got:?}");
 }
 
 #[test]
@@ -717,7 +1232,7 @@ fn requests_that_would_leave_the_buffers_are_refused() {
     );
 
     let shape = Heads { heads: 4, kv_heads: 2, dim: 4 };
-    let history = |cap| History { keys: f(&a, cap * 8), values: f(&b, cap * 8), cap };
+    let history = |cap| History { keys: f(&a, cap * 8), values: f(&b, cap * 8), cap, pieces: None };
     let relative = Relative {
         rel: Floats { buffer: &c, at: 0, len: 8 },
         table: Floats { buffer: &c, at: 8, len: 6 },
@@ -756,4 +1271,91 @@ fn requests_that_would_leave_the_buffers_are_refused() {
     refused("a softmax over a run of one", at.softmax_runs(f(&a, 4), 4, 1));
     refused("a gate that is the values", at.sigmoid_mul(f(&a, 64), f(&a, 64)));
     refused("a gate shorter than the values", at.sigmoid_mul(f(&a, 64), f(&b, 60)));
+}
+
+/// The fused kernel's resources, as the compiler reports them: nothing spilled to local
+/// memory, and static shared memory inside the 48 KiB a block may ask for without opting
+/// in. Read from `ptxas` rather than from the driver, which would need a binding the crate
+/// does not carry.
+#[test]
+fn the_fused_kernel_fits_its_shared_memory_and_spills_nothing() {
+    let cuda = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".into());
+    let nvcc = format!("{cuda}/bin/nvcc");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("kernels/attention_tiles.cu");
+    let cubin = std::env::temp_dir().join(format!("attn-flash-{}.cubin", std::process::id()));
+    let (major, minor) = dluth_cuda::BUILT_FOR;
+    let report = std::process::Command::new(&nvcc)
+        .args(["-cubin", "-O3", "-Xptxas=-v", &format!("-arch=sm_{major}{minor}"), "-o"])
+        .arg(&cubin)
+        .arg(&source)
+        .output()
+        .unwrap_or_else(|e| panic!("could not run {nvcc}: {e}. Set CUDA_HOME to the CUDA toolkit directory."));
+    let log = String::from_utf8_lossy(&report.stderr);
+    // The assertions below panic: clear the cubin first so a failure leaves nothing behind.
+    let ok = report.status.success();
+    let _ = std::fs::remove_file(&cubin);
+    assert!(ok, "nvcc failed:\n{log}");
+    // What ptxas says about this kernel, from its own entry-function line to the next one.
+    let started = log
+        .find("Compiling entry function 'attn_flash_mma'")
+        .unwrap_or_else(|| panic!("ptxas did not compile attn_flash_mma:\n{log}"));
+    let after = &log[started + 1..];
+    let end = after.find("Compiling entry function '").map_or(log.len(), |i| started + 1 + i);
+    let mine = &log[started..end];
+    assert!(mine.contains("0 bytes stack frame"), "the fused kernel keeps a stack frame:\n{mine}");
+    assert!(
+        mine.contains("0 bytes spill stores") && mine.contains("0 bytes spill loads"),
+        "the fused kernel spills to local memory:\n{mine}"
+    );
+    let smem = mine
+        .split("bytes smem")
+        .next()
+        .and_then(|before| before.trim_end().rsplit(", ").next())
+        .and_then(|count| count.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("ptxas did not report the shared memory:\n{mine}"));
+    assert!(smem > 0 && smem <= 48 * 1024, "the fused kernel asks for {smem} bytes of static shared memory");
+}
+
+/// The split kernel's pieces add back to the float rows it read, at the rows given, with
+/// each head's padding columns left zero. The rows wrap around the end of the history.
+#[test]
+fn the_two_piece_split_adds_back_to_the_float_rows() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (module,) = kernels(&dev);
+    let at = Attention::new(&dev, &module).unwrap();
+    // A head narrower than the padded row, so the padding and each head's own row tell apart.
+    let (dim, kv_heads, cap, batch, pos) = (6usize, 2usize, 6usize, 4usize, 5usize);
+    let stride = piece_stride(dim);
+    let floats = |r: usize, h: usize, d: usize| ((r * 97 + h * 31 + d * 7) % 61) as f32 / 13.0 - 2.0;
+    let rows = |r: usize, h: usize, d: usize| floats(r, h, d);
+    let input: Vec<f32> =
+        (0..batch * kv_heads * dim).map(|i| rows(i / (kv_heads * dim), (i / dim) % kv_heads, i % dim)).collect();
+    let d_input = upload(&dev, &input);
+    let p = planes(&dev, dim, kv_heads, cap);
+    let n = cap * kv_heads * stride;
+    at.split_rows(
+        Floats::first(&d_input, input.len()),
+        shorts(&p.0, n),
+        shorts(&p.1, n),
+        dim,
+        kv_heads,
+        stride,
+        cap,
+        pos,
+        batch,
+    )
+    .unwrap();
+    let (hi, lo) = (download_shorts(&dev, &p.0, n), download_shorts(&dev, &p.1, n));
+    for token in 0..batch {
+        let row = (pos + token) % cap;
+        for head in 0..kv_heads {
+            let base = (row * kv_heads + head) * stride;
+            for d in 0..stride {
+                let x = if d < dim { rows(token, head, d) } else { 0.0 };
+                let want = f16_near(x) + f16_near(x - f16_near(x));
+                let got = hi[base + d] + lo[base + d];
+                assert!((got - want).abs() <= 1e-6, "token {token}, head {head}, column {d}: {got} vs {want}");
+            }
+        }
+    }
 }

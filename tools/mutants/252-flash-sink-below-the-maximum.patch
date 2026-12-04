@@ -1,0 +1,18 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: the running maximum does not start at the sink.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..2b8a152 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -231,8 +231,8 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+     // the last query of the batch is masked throughout and never written.
+     unsigned int row_b0 = rbase + group, row_b1 = row_b0 + 8;
+     float m_run[2], l_run[2] = {1.0f, 1.0f};
+-    m_run[0] = (row_b0 < batch) ? sinks[(size_t)row_b0 * heads + h] : 0.0f;
+-    m_run[1] = (row_b1 < batch) ? sinks[(size_t)row_b1 * heads + h] : 0.0f;
++    m_run[0] = -1e30f;
++    m_run[1] = -1e30f;
+     float o[BF_DT][4] = {};
+ 
+     // The keys, two stages, two pieces each; and the values, one stage, two pieces. A stage

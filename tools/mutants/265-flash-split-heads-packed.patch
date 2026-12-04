@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention the_two_piece_split_adds_back_to_the_float_rows
+# needs: gpu
+# Bug: the split packs a token's heads without the padded stride.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index e5101bc..acd5b0b 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -170,7 +170,7 @@ extern "C" __global__ void attn_split_rows(const float* rows, unsigned short* hi
+         unsigned long long r = i / per_row, rest = i % per_row;
+         unsigned int head = (unsigned int)(rest / stride), d = (unsigned int)(rest % stride);
+         float x = (d < dim) ? rows[(size_t)r * kv_heads * dim + (size_t)head * dim + d] : 0.0f;
+-        unsigned long long at = ((pos + r) % cap) * per_row + head * (unsigned long long)stride + d;
++        unsigned long long at = ((pos + r) % cap) * per_row + head * (unsigned long long)dim + d;
+         f16_two(x, &hi[at], &lo[at]);
+     }
+ }

@@ -18,7 +18,10 @@
 //! kernel has been given yet. A copy itself blocks until it is done (the driver's host
 //! copies are synchronous), so the host bytes it reads may be reused as soon as it returns.
 
-use crate::attention::{Attention, Heads, History, Late, Relative, MAX_BATCH, MAX_CONV_BATCH};
+use crate::attention::{
+    piece_stride, Attention, Heads, History, Late, Pieces, Relative, Shorts, FLASH_DIM, FLASH_REL, MAX_BATCH,
+    MAX_CONV_BATCH,
+};
 use crate::bf16_tiles::Bf16Tiles;
 use crate::blockmat::{BlockFormat, BlockMat, BlockMatrices, Job, JOB_VECTORS};
 use crate::device::CudaDevice;
@@ -154,6 +157,16 @@ impl Cut {
 }
 
 /// What one application of a layer remembers between tokens, on the device.
+/// A pass's keys and values as two FP16 pieces, the fused sweep kernel's input: each `cap`
+/// rows of `stride` shorts, beside the float history the ordinary kernel reads.
+struct PassPieces {
+    k_hi: Buffer,
+    k_lo: Buffer,
+    v_hi: Buffer,
+    v_lo: Buffer,
+    stride: usize,
+}
+
 pub struct DevicePass {
     keys: Buffer,
     values: Buffer,
@@ -166,6 +179,9 @@ pub struct DevicePass {
     v_ring: Buffer,
     attn_ring: Buffer,
     expert_ring: Buffer,
+    /// The keys and values as two FP16 pieces, for the fused sweep kernel; none for a pass
+    /// whose attention never leaves a batch.
+    pieces: Option<PassPieces>,
     /// The position of the first token of the batch being computed, set by the attention
     /// step, which comes first in a layer; the two convolutions after it read it.
     pos: usize,
@@ -180,7 +196,10 @@ impl Drop for DevicePass {
     fn drop(&mut self) {
         // Not freed here: a kernel that has not run yet may still read them. The operations
         // free them, after everything they started has finished.
-        let buffers = [self.keys, self.values, self.k_ring, self.v_ring, self.attn_ring, self.expert_ring];
+        let mut buffers = vec![self.keys, self.values, self.k_ring, self.v_ring, self.attn_ring, self.expert_ring];
+        if let Some(pieces) = self.pieces.take() {
+            buffers.extend([pieces.k_hi, pieces.k_lo, pieces.v_hi, pieces.v_lo]);
+        }
         self.returned.borrow_mut().extend(buffers);
     }
 }
@@ -204,8 +223,9 @@ pub struct OpsStats {
     pub attn_score_tiles: usize,
     /// Positions whose weighted sums ran on the tensor cores, counted as the scores are.
     pub attn_value_tiles: usize,
-    /// Calls that reached the tensor cores' scores and sums kernels: one for each part of a
-    /// sweep of more than one part, and none for a batch of sixteen or fewer.
+    /// Calls that reached the fused sweep kernel, which computes the scores, the softmax and
+    /// the weighted sums in one launch: one for each layer application of a sweep of more than
+    /// sixteen positions, and none for a batch of sixteen or fewer.
     pub attn_tiled_calls: u64,
 }
 
@@ -754,11 +774,16 @@ impl CudaOps<'_> {
     }
 
     /// Whether a sweep's attention can multiply its projections as one product for the whole
-    /// sweep: the hidden state it reads and a position's queries it writes must both be whole
-    /// tiles of 16 columns. A sweep of 16 positions or fewer does not go there whatever its
-    /// shape; that is the caller's rule, since generation is a part or less.
+    /// sweep and attend it in one kernel: the hidden state it reads and a position's queries
+    /// it writes must both be whole tiles of 16 columns, and a head and a relative-position
+    /// vector must be no wider than that kernel takes. A sweep of 16 positions or fewer does
+    /// not go there whatever its shape; that is the caller's rule, since generation is a part
+    /// or less.
     pub(crate) fn wide_attention_takes(cfg: &InklingConfig) -> bool {
-        Bf16Tiles::takes(cfg.hidden) && Bf16Tiles::takes(cfg.heads * cfg.head_dim)
+        Bf16Tiles::takes(cfg.hidden)
+            && Bf16Tiles::takes(cfg.heads * cfg.head_dim)
+            && cfg.head_dim <= FLASH_DIM
+            && cfg.rel_dim <= FLASH_REL
     }
 
     /// The parts of a sweep side by side as one run of vectors of `width` floats, position
@@ -881,14 +906,15 @@ impl CudaOps<'_> {
 
     /// Attention for several batches that follow one another, as one step: the six
     /// projections and the output product are multiplied for the whole run of positions on
-    /// the tensor cores, and the per-head steps and the two short convolutions run once over
-    /// it. Only the scores, the softmax and the weighted sums stay part by part, the scores
-    /// and the weighted sums a 16 by 16 tile at a time on the tensor cores.
+    /// the tensor cores, and so are the scores, the softmax and the weighted sums, in one
+    /// kernel for the whole run; the per-head steps and the two short convolutions run once
+    /// over it too.
     ///
-    /// The parts cannot be attended after all their rows are stored: a layer with a window
-    /// has `window + MAX_BATCH - 1` rows of history, so the rows of a sweep's last parts
-    /// would take rows its first queries still see. Each part's rows go in just before that
-    /// part attends, which leaves the history as part after part leaves it.
+    /// All of the sweep's rows can be stored before any of it attends: a pass built for a
+    /// sweep (`new_pass_for_sweep`) keeps `window + MAX_SWEEP - 1` rows of a local layer when
+    /// the fused kernel takes the model, so no row a query still sees is taken by a later
+    /// position of the same sweep. (A model it refuses keeps a batch's rows instead, and this
+    /// function is not called for one.)
     ///
     /// Gives what `attention` gives for each part, in order.
     pub(crate) fn attention_of_parts(
@@ -992,49 +1018,58 @@ impl CudaOps<'_> {
             .map_err(failed)?;
         let table = self.param(&layer.rel_table)?;
 
-        // The scores, the softmax and the weighted sums part by part, each part's rows stored
-        // just before it attends; the scores and the weighted sums are the tensor cores'
-        // kernels, a 16 by 16 tile at a time.
+        // All of the sweep's rows into the history, then the whole sweep attends in one
+        // kernel, then the whole sweep is gated. The pass has room for it: see the doc above.
         let (keys_all, values_all) =
             (Floats::first(&pass.keys, pass.cap * width), Floats::first(&pass.values, pass.cap * width));
+        self.attention.store_rows(keys.all(), keys_all, width, pass.cap, pos, total).map_err(failed)?;
+        self.attention.store_rows(values.all(), values_all, width, pass.cap, pos, total).map_err(failed)?;
+        // The two FP16 pieces of the same rows, once for the sweep: the fused kernel streams
+        // them rather than converting each block's keys and values again.
+        let pieces = pass.pieces.as_ref().ok_or_else(|| {
+            ModelError::Device("a sweep's attention needs the two-piece rows the wide pass keeps".into())
+        })?;
+        let stride = pieces.stride;
+        let shorts = pass.cap * kv_heads * stride;
+        let (k_hi, k_lo, v_hi, v_lo) = (
+            Shorts::first(&pieces.k_hi, shorts),
+            Shorts::first(&pieces.k_lo, shorts),
+            Shorts::first(&pieces.v_hi, shorts),
+            Shorts::first(&pieces.v_lo, shorts),
+        );
+        self.attention.split_rows(keys.all(), k_hi, k_lo, d, kv_heads, stride, pass.cap, pos, total).map_err(failed)?;
+        self.attention
+            .split_rows(values.all(), v_hi, v_lo, d, kv_heads, stride, pass.cap, pos, total)
+            .map_err(failed)?;
         let attended = self.vecs(total, q_width)?;
-        let mut at = 0;
-        for part in q_parts {
-            let (c, p) = (part.count(), pos + at);
-            for (rows, history) in
-                [(keys.part(at * width, c * width), keys_all), (values.part(at * width, c * width), values_all)]
-            {
-                self.attention.store_rows(rows, history, width, pass.cap, p, c).map_err(failed)?;
-            }
-            let weights = self.vec(heads * Attention::attend_scratch(p, pass.window, c))?;
-            let out = attended.part(at * q_width, c * q_width);
-            self.attention
-                .attend_tiles(
-                    Heads { heads, kv_heads, dim: d },
-                    from_q[0].part(at * q_width, c * q_width),
-                    History { keys: keys_all, values: values_all, cap: pass.cap },
-                    Relative {
-                        rel: from_q[2].part(at * rel_width, c * rel_width),
-                        table: Floats::first(&table, cfg.rel_dim * layer.reach),
-                        rel_dim: cfg.rel_dim,
-                        reach: layer.reach,
-                    },
-                    from_q[3].part(at * heads, c * heads),
-                    weights.all(),
-                    out,
-                    p,
-                    pass.window,
-                    c,
-                )
-                .map_err(failed)?;
-            self.stats.borrow_mut().attn_score_tiles += c;
-            self.stats.borrow_mut().attn_value_tiles += c;
-            let calls = self.attention.tiled_calls();
-            self.stats.borrow_mut().attn_tiled_calls = calls;
-            // The output is gated element by element by a function of the query input.
-            self.attention.sigmoid_mul(out, from_q[1].part(at * q_width, c * q_width)).map_err(failed)?;
-            at += c;
-        }
+        self.attention
+            .attend_tiles(
+                Heads { heads, kv_heads, dim: d },
+                from_q[0].all(),
+                History {
+                    keys: keys_all,
+                    values: values_all,
+                    cap: pass.cap,
+                    pieces: Some(Pieces { k_hi, k_lo, v_hi, v_lo, stride }),
+                },
+                Relative {
+                    rel: from_q[2].all(),
+                    table: Floats::first(&table, cfg.rel_dim * layer.reach),
+                    rel_dim: cfg.rel_dim,
+                    reach: layer.reach,
+                },
+                from_q[3].all(),
+                attended.all(),
+                pos,
+                pass.window,
+                total,
+            )
+            .map_err(failed)?;
+        self.stats.borrow_mut().attn_score_tiles += total;
+        self.stats.borrow_mut().attn_value_tiles += total;
+        self.stats.borrow_mut().attn_tiled_calls = self.attention.tiled_calls();
+        // The output is gated element by element by a function of the query input.
+        self.attention.sigmoid_mul(attended.all(), from_q[1].all()).map_err(failed)?;
 
         // One product for the whole run, then back into the parts.
         let wo = self.weight(layer.wo)?;
@@ -1174,19 +1209,37 @@ impl CudaOps<'_> {
     }
 }
 
-impl<'m> Ops for CudaOps<'m> {
-    type V = DeviceVec;
-    type Blend = DeviceBlend;
-    type Pass = DevicePass;
-
-    fn new_pass(&mut self, cfg: &InklingConfig, local: bool, max_seq: usize) -> Result<DevicePass, ModelError> {
+impl CudaOps<'_> {
+    /// A pass whose local layers keep `window + extra - 1` rows: as many more than the
+    /// window as the widest batch that will attend in one call needs, since the first token
+    /// of a batch still sees tokens whose rows, with only `window` of them, the batch's later
+    /// tokens would take. A layer that sees everything keeps one row per position.
+    fn new_pass_holding(
+        &mut self,
+        cfg: &InklingConfig,
+        local: bool,
+        max_seq: usize,
+        extra: usize,
+        pieces: bool,
+    ) -> Result<DevicePass, ModelError> {
         let (h, width, recent) = (cfg.hidden, cfg.kv_heads * cfg.head_dim, ring_slots(cfg.conv_taps));
         let window = local.then_some(cfg.window);
-        // A layer with a window needs the rows of the window, and more for a batch: the
-        // first token of a batch still sees tokens whose rows, with only `window` of them,
-        // the batch's later tokens would take.
-        let cap = window.map_or(max_seq, |w| (w + MAX_BATCH - 1).min(max_seq));
+        let cap = window.map_or(max_seq, |w| (w + extra - 1).min(max_seq));
         let alloc = |floats: usize| self.dev.alloc(floats.max(1) * 4).map_err(failed);
+        let alloc_short = |shorts: usize| self.dev.alloc((shorts.max(1)) * 2).map_err(failed);
+        let stride = piece_stride(cfg.head_dim);
+        let shorts = cap * cfg.kv_heads * stride;
+        let pieces = if pieces {
+            Some(PassPieces {
+                k_hi: alloc_short(shorts)?,
+                k_lo: alloc_short(shorts)?,
+                v_hi: alloc_short(shorts)?,
+                v_lo: alloc_short(shorts)?,
+                stride,
+            })
+        } else {
+            None
+        };
         Ok(DevicePass {
             keys: alloc(cap * width)?,
             values: alloc(cap * width)?,
@@ -1196,10 +1249,40 @@ impl<'m> Ops for CudaOps<'m> {
             v_ring: alloc(recent * width)?,
             attn_ring: alloc(recent * h)?,
             expert_ring: alloc(recent * h)?,
+            pieces,
             pos: 0,
             max_seq,
             returned: self.returned.clone(),
         })
+    }
+
+    /// A pass for a sweep of up to `max_sweep` positions: a local layer keeps the rows of the
+    /// window plus `max_sweep - 1` more, so that all of a sweep's rows can be stored before
+    /// any of it attends, and the pass keeps the two-piece copy of its rows that the fused
+    /// kernel streams. A model the fused kernel refuses never streams them: its sweeps attend
+    /// a batch at a time, so its pass keeps a batch's room and none of the pieces.
+    /// `new_pass` is this with `MAX_BATCH`, for the callers that attend sixteen positions or
+    /// fewer at a time.
+    pub(crate) fn new_pass_for_sweep(
+        &mut self,
+        cfg: &InklingConfig,
+        local: bool,
+        max_seq: usize,
+        max_sweep: usize,
+    ) -> Result<DevicePass, ModelError> {
+        let fused = Self::wide_attention_takes(cfg);
+        let extra = if fused { max_sweep } else { MAX_BATCH };
+        self.new_pass_holding(cfg, local, max_seq, extra, fused)
+    }
+}
+
+impl<'m> Ops for CudaOps<'m> {
+    type V = DeviceVec;
+    type Blend = DeviceBlend;
+    type Pass = DevicePass;
+
+    fn new_pass(&mut self, cfg: &InklingConfig, local: bool, max_seq: usize) -> Result<DevicePass, ModelError> {
+        self.new_pass_holding(cfg, local, max_seq, MAX_BATCH, false)
     }
 
     fn reset_pass(&mut self, pass: &mut DevicePass) -> Result<(), ModelError> {
@@ -1433,6 +1516,20 @@ impl<'m> Ops for CudaOps<'m> {
             self.attention.store_rows(key_rows, keys_all, width, pass.cap, pos, batch).map_err(failed)?;
             self.attention.store_rows(value_rows, values_all, width, pass.cap, pos, batch).map_err(failed)?;
         }
+        // A pass that keeps the two-piece copy of its rows gets them here too, where every
+        // row is stored: the fused sweep after an ordinary batch reads rows this path wrote.
+        if let Some(pieces) = pass.pieces.as_ref() {
+            let stride = pieces.stride;
+            let n = pass.cap * kv_heads * stride;
+            let (k_hi, k_lo) = (Shorts::first(&pieces.k_hi, n), Shorts::first(&pieces.k_lo, n));
+            let (v_hi, v_lo) = (Shorts::first(&pieces.v_hi, n), Shorts::first(&pieces.v_lo, n));
+            self.attention
+                .split_rows(key_rows, k_hi, k_lo, d, kv_heads, stride, pass.cap, pos, batch)
+                .map_err(failed)?;
+            self.attention
+                .split_rows(value_rows, v_hi, v_lo, d, kv_heads, stride, pass.cap, pos, batch)
+                .map_err(failed)?;
+        }
 
         // Relative position: each head turns a small vector into a preference per distance.
         let rel_scale = self.param(&layer.rel_scale)?;
@@ -1446,7 +1543,7 @@ impl<'m> Ops for CudaOps<'m> {
             .attend(
                 Heads { heads, kv_heads, dim: d },
                 q,
-                History { keys: keys_all, values: values_all, cap: pass.cap },
+                History { keys: keys_all, values: values_all, cap: pass.cap, pieces: None },
                 Relative {
                     rel,
                     table: Floats::first(&table, cfg.rel_dim * layer.reach),
@@ -1647,7 +1744,8 @@ impl<'m> Ops for TimedOps<'m> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops};
+    use super::{CudaDevice, CudaOps, DeviceVec, InklingConfig, Module, Ops, MAX_BATCH};
+    use crate::wide::MAX_SWEEP;
     use dluth_model::inkling::{load_config, Layer};
     use std::path::Path;
 
@@ -1717,5 +1815,38 @@ mod tests {
         cfg.hidden = 2304;
         (cfg.heads, cfg.head_dim) = (1, 8);
         assert!(!CudaOps::wide_attention_takes(&cfg), "8 queries per position is not a whole tile");
+        // And the fused kernel's own two limits. Sixteen heads of 129 columns is a whole
+        // tile of queries a position, so the head's width is the only thing that fails; the
+        // relative-position vector is tested at a width one past the kernel's too.
+        (cfg.heads, cfg.head_dim) = (16, 129);
+        assert!((cfg.heads * cfg.head_dim).is_multiple_of(16), "the width alone would have been taken");
+        assert!(!CudaOps::wide_attention_takes(&cfg), "a head of 129 columns is past the fused kernel's");
+        (cfg.heads, cfg.head_dim) = (24, 128);
+        cfg.rel_dim = 33;
+        assert!(!CudaOps::wide_attention_takes(&cfg), "33 relative columns are past the fused kernel's");
+        cfg.rel_dim = 32;
+        assert!(CudaOps::wide_attention_takes(&cfg), "the released model and the kernel's widest fits");
+    }
+
+    /// A pass built for a sweep keeps the two-piece copy and the rows a whole sweep needs
+    /// only where the fused kernel will stream them: a model it refuses attends a batch at a
+    /// time, so its sweep pass keeps no pieces and no more rows than a batch needs.
+    #[test]
+    fn a_sweep_pass_keeps_pieces_only_where_the_fused_kernel_runs() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-inkling");
+        let mut cfg = load_config(&dir).unwrap();
+        let dev = CudaDevice::open(0).expect("GPU");
+        let module = Module::load_embedded(&dev).unwrap();
+        let mut ops = CudaOps::new(&dev, &module).unwrap();
+        assert!(CudaOps::wide_attention_takes(&cfg), "the test model is a fused one");
+        let fused = ops.new_pass_for_sweep(&cfg, true, 4096, MAX_SWEEP).unwrap();
+        assert!(fused.pieces.is_some(), "a fused model's sweep pass keeps no pieces");
+        assert_eq!(fused.cap, cfg.window + MAX_SWEEP - 1, "a fused model's pass is short of a sweep's rows");
+        // Off a whole tile of sixteen columns, `wide` keeps the sweep off the fused kernel.
+        cfg.hidden = 40;
+        assert!(!CudaOps::wide_attention_takes(&cfg));
+        let narrow = ops.new_pass_for_sweep(&cfg, true, 4096, MAX_SWEEP).unwrap();
+        assert!(narrow.pieces.is_none(), "a refused model's sweep pass keeps the pieces");
+        assert_eq!(narrow.cap, cfg.window + MAX_BATCH - 1, "a refused model's pass keeps more rows than a batch");
     }
 }

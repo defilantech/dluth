@@ -8,6 +8,7 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::floats::Floats;
 use crate::module::{Kernel, Module};
+use dluth_core::Buffer;
 use std::ffi::c_void;
 
 fn refuse<T>(what: &str, why: String) -> Result<T, CudaError> {
@@ -41,11 +42,73 @@ pub const MAX_BATCH: usize = 16;
 /// before its batch, and `ring_store` keeps the newest `slots`.
 pub const MAX_CONV_BATCH: usize = 1024;
 
-/// Warps a block of the tiled scores' kernel has, each computing one 16 by 16 tile; and of
-/// the tiled sums' kernel, whose warps split one output tile's key tiles between them. The
-/// kernels' own AT_WARPS and AV_WARPS must be the same numbers.
-const SCORE_WARPS: usize = 4;
-const VALUE_WARPS: usize = 8;
+/// Warps a block of the fused sweep kernel has. The kernel's own BF_WARPS must be the same
+/// number. Four warps, one per 16 query rows: the keys and values of a step serve all of
+/// them, and the block still fits the 48 KiB of static shared memory a kernel may ask for.
+const FLASH_WARPS: usize = 4;
+/// The queries a block owns: a warp to each of the kernel's BF_ROWS = 16 of them.
+const FLASH_Q: usize = FLASH_WARPS * 16;
+
+/// `len` 16-bit elements starting `at` elements into `buffer`: the keys' and values' two
+/// pieces, which are half a float each.
+#[derive(Clone, Copy, Debug)]
+pub struct Shorts<'b> {
+    pub buffer: &'b Buffer,
+    pub at: usize,
+    pub len: usize,
+}
+
+impl<'b> Shorts<'b> {
+    /// The first `len` elements of `buffer`.
+    pub fn first(buffer: &'b Buffer, len: usize) -> Self {
+        Shorts { buffer, at: 0, len }
+    }
+
+    /// The device address of the first element.
+    pub(crate) fn address(&self) -> u64 {
+        self.buffer.handle + self.at as u64 * 2
+    }
+
+    /// Refuses a run that is empty, not `len` elements long, or not inside its buffer.
+    pub(crate) fn check(&self, dev: &CudaDevice, what: &str, len: usize) -> Result<(), CudaError> {
+        let have = dev.size_of(self.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+        if self.len != len || len == 0 || self.at > have / 2 || len > have / 2 - self.at {
+            return Err(CudaError::Refused(format!(
+                "{what}: {} elements at element {} of a buffer of {have} bytes, where {len} are needed",
+                self.len, self.at
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether two runs share any byte.
+    pub(crate) fn overlaps_short(&self, other: &Shorts) -> bool {
+        overlaps_bytes((self.buffer, self.at * 2, self.len * 2), (other.buffer, other.at * 2, other.len * 2))
+    }
+
+    /// Whether this run shares any byte with a run of floats.
+    pub(crate) fn overlaps_floats(&self, other: &Floats) -> bool {
+        overlaps_bytes((self.buffer, self.at * 2, self.len * 2), (other.buffer, other.at * 4, other.len * 4))
+    }
+}
+
+/// Whether two byte runs of the same buffer share any byte.
+pub(crate) fn overlaps_bytes(a: (&Buffer, usize, usize), b: (&Buffer, usize, usize)) -> bool {
+    a.0.handle == b.0.handle && a.1 < b.1 + b.2 && b.1 < a.1 + a.2
+}
+
+/// The stride a history's two-piece planes give one head's row of `dim` shorts: whole
+/// 16-byte chunks, so the kernel can stream it with 16-byte copies. Each head has its own
+/// padded row, so every head starts 16-byte aligned whatever `dim` is.
+pub fn piece_stride(dim: usize) -> usize {
+    dim.div_ceil(8) * 8
+}
+
+/// The widest head and the widest relative-position vector the fused sweep kernel takes, in
+/// columns and elements. A model past either keeps the kernels that take the inputs as they
+/// are, which have no such limit; `wide_attention_takes` keeps the sweep from reaching it.
+pub const FLASH_DIM: usize = 128;
+pub const FLASH_REL: usize = 32;
 
 /// Threads that share one element of attention's output, each summing every 16th token.
 const VALUE_SEGS: u32 = 16;
@@ -67,6 +130,21 @@ pub struct History<'b> {
     pub keys: Floats<'b>,
     pub values: Floats<'b>,
     pub cap: usize,
+    /// The two FP16 pieces of the same rows, which the fused kernel streams instead: each a
+    /// run of `cap * kv_heads * stride` shorts, the token at position p in row `p % cap`
+    /// again. The ordinary kernel reads the floats and wants none.
+    pub pieces: Option<Pieces<'b>>,
+}
+
+/// A history's keys and values as their two FP16 pieces: `kv_heads` rows of `stride` shorts
+/// per token, each head's row padded to a whole 16-byte chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct Pieces<'b> {
+    pub k_hi: Shorts<'b>,
+    pub k_lo: Shorts<'b>,
+    pub v_hi: Shorts<'b>,
+    pub v_lo: Shorts<'b>,
+    pub stride: usize,
 }
 
 /// The relative-position term: one vector of `rel_dim` per query token and head, and a
@@ -108,8 +186,10 @@ pub struct Attention<'m> {
     scores: Kernel<'m>,
     softmax: Kernel<'m>,
     values: Kernel<'m>,
-    scores_tiles: Kernel<'m>,
-    values_tiles: Kernel<'m>,
+    /// The scores, the softmax and the weighted sums of a whole sweep, in one kernel.
+    flash: Kernel<'m>,
+    /// The two FP16 pieces of a history's rows, written beside the float rows.
+    split: Kernel<'m>,
     sigmoid_mul: Kernel<'m>,
     /// Calls that reached the tensor cores' scores and sums kernels. Generation and batches
     /// of sixteen or fewer must leave it where it was.
@@ -129,8 +209,8 @@ impl<'m> Attention<'m> {
             scores: module.kernel("attn_scores")?,
             softmax: module.kernel("attn_softmax")?,
             values: module.kernel("attn_values")?,
-            scores_tiles: module.kernel("attn_scores_tiles")?,
-            values_tiles: module.kernel("attn_values_tiles")?,
+            flash: module.kernel("attn_flash_mma")?,
+            split: module.kernel("attn_split_rows")?,
             sigmoid_mul: module.kernel("sigmoid_mul")?,
             tiled_calls: std::cell::Cell::new(0),
         })
@@ -414,7 +494,8 @@ impl<'m> Attention<'m> {
     }
 
     /// The keys or values of a batch, `rows` (one row of `width` per token), go to their
-    /// rows of `history` (`cap` rows): the token at position p to row `p % cap`.
+    /// rows of `history` (`cap` rows): the token at position p to row `p % cap`. A sweep's
+    /// keys and values go in as one batch, so the batch is as wide as a sweep.
     pub fn store_rows(
         &self,
         rows: Floats,
@@ -426,7 +507,7 @@ impl<'m> Attention<'m> {
     ) -> Result<(), CudaError> {
         let what = "store_rows";
         // More tokens than rows would write one row twice in one launch.
-        if width == 0 || cap == 0 || batch == 0 || batch > MAX_BATCH || batch > cap || width > 1 << 24 {
+        if width == 0 || cap == 0 || batch == 0 || batch > MAX_CONV_BATCH || batch > cap || width > 1 << 24 {
             return refuse(what, format!("{batch} rows of {width} into a history of {cap}"));
         }
         rows.check(self.dev, what, batch * width)?;
@@ -443,9 +524,76 @@ impl<'m> Attention<'m> {
         unsafe { self.store_rows.launch((blocks((batch * width) as u64, 256)?, 1, 1), (256, 1, 1), &mut args) }
     }
 
-    /// What `attend` and `attend_tiles` require of their inputs, and the number of floats
-    /// each (query, head) has in `weights`. Both paths make the same refusals: a sweep's
-    /// parts must not reach a kernel the other path would have refused.
+    /// The two FP16 pieces of `rows`, written beside the float rows: for each token of the
+    /// batch, the piece nearest it and the piece nearest to what that left, at its row of
+    /// `cap` and its own columns of `stride`. The fused sweep kernel streams these instead of
+    /// converting every block's keys and values again, and the float rows stay for the
+    /// ordinary kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_rows(
+        &self,
+        rows: Floats,
+        hi: Shorts,
+        lo: Shorts,
+        dim: usize,
+        kv_heads: usize,
+        stride: usize,
+        cap: usize,
+        pos: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "split_rows";
+        if dim == 0
+            || kv_heads == 0
+            || cap == 0
+            || batch == 0
+            || batch > MAX_CONV_BATCH
+            || batch > cap
+            || dim > 1 << 23
+            || stride < dim
+            || !stride.is_multiple_of(8)
+            || stride > 1 << 23
+            || kv_heads > 1 << 16
+        {
+            return refuse(what, format!("{batch} rows of {kv_heads} heads of {dim} into {cap} rows of {stride}"));
+        }
+        rows.check(self.dev, what, batch * kv_heads * dim)?;
+        hi.check(self.dev, what, cap * kv_heads * stride)?;
+        lo.check(self.dev, what, cap * kv_heads * stride)?;
+        if hi.overlaps_floats(&rows) || lo.overlaps_floats(&rows) {
+            return refuse(what, "the rows are inside the pieces".into());
+        }
+        if hi.overlaps_short(&lo) {
+            return refuse(what, "the two pieces overlap".into());
+        }
+        let (mut pr, mut ph, mut pl) = (rows.address(), hi.address(), lo.address());
+        let (mut d, mut kh, mut st) = (dim as u32, kv_heads as u32, stride as u32);
+        let (mut c, mut p, mut b) = (cap as u64, pos as u64, batch as u32);
+        let mut args = [
+            ptr(&mut pr),
+            ptr(&mut ph),
+            ptr(&mut pl),
+            num(&mut d),
+            num(&mut kh),
+            num(&mut st),
+            big(&mut c),
+            big(&mut p),
+            num(&mut b),
+        ];
+        // SAFETY: the arguments match attn_split_rows(const float*, unsigned short*, unsigned
+        // short*, unsigned, unsigned, unsigned, unsigned long long, unsigned long long,
+        // unsigned). It reads batch * kv_heads * dim floats of `rows` and writes, for each
+        // token and head, one padded row of `stride` shorts per piece, into rows below `cap`,
+        // no row twice; all checked.
+        unsafe { self.split.launch((blocks((batch * kv_heads * stride) as u64, 256)?, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// What `attend` and `attend_tiles` require of their inputs. The two paths share the
+    /// shape, the position, the history and the extents they read; `attend` alone also
+    /// checks the scratch it writes the weights into, and alone caps the batch at
+    /// `MAX_BATCH`, since a sweep is the wider batch by design. `attend_tiles` refuses a head
+    /// or a relative-position vector wider than the fused kernel takes, which `wide` keeps
+    /// out of its reach.
     #[allow(clippy::too_many_arguments)]
     fn attend_checks(
         &self,
@@ -455,12 +603,12 @@ impl<'m> Attention<'m> {
         history: History,
         relative: Relative,
         sinks: Floats,
-        weights: Floats,
+        weights: Option<Floats>,
         out: Floats,
         pos: usize,
         window: Option<usize>,
         batch: usize,
-    ) -> Result<usize, CudaError> {
+    ) -> Result<(), CudaError> {
         let Heads { heads, kv_heads, dim } = shape;
         let Relative { rel, table, rel_dim, reach } = relative;
         if heads == 0
@@ -475,7 +623,7 @@ impl<'m> Attention<'m> {
         if rel_dim == 0 || reach == 0 || rel_dim > 1 << 16 || reach > u32::MAX as usize {
             return Err(CudaError::Refused(format!("{what}: a relative-position table of {rel_dim} by {reach}")));
         }
-        if batch == 0 || batch > MAX_BATCH || window == Some(0) {
+        if batch == 0 || window == Some(0) {
             return Err(CudaError::Refused(format!("{what}: a batch of {batch} with a window of {window:?}")));
         }
         // Every token the first query sees must still be in its row after the batch's own
@@ -487,25 +635,65 @@ impl<'m> Attention<'m> {
                 history.cap
             )));
         }
-        let stride = Self::attend_scratch(pos, window, batch) / batch;
         let (width, runs) = (kv_heads * dim, batch * heads);
         q.check(self.dev, what, runs * dim)?;
         out.check(self.dev, what, runs * dim)?;
         history.keys.check(self.dev, what, history.cap * width)?;
         history.values.check(self.dev, what, history.cap * width)?;
+        if let Some(pieces) = history.pieces {
+            let stride = pieces.stride;
+            if stride < dim || !stride.is_multiple_of(8) {
+                return refuse(what, format!("a piece stride of {stride} for heads of {dim}"));
+            }
+            // The kernel's row index is 32-bit, as `split_rows`' is.
+            if stride > 1 << 23 {
+                return refuse(what, format!("a piece stride of {stride}; the kernel takes at most {}", 1 << 23));
+            }
+            let runs = [&pieces.k_hi, &pieces.k_lo, &pieces.v_hi, &pieces.v_lo];
+            for run in runs {
+                // The copies take 16 bytes at a time from the start of each run.
+                if !run.address().is_multiple_of(16) {
+                    return refuse(
+                        what,
+                        format!("a piece run {} shorts into its buffer, not on a 16-byte boundary", run.at),
+                    );
+                }
+                run.check(self.dev, what, history.cap * kv_heads * stride)?;
+            }
+            for (i, a) in runs.iter().enumerate() {
+                for b in &runs[i + 1..] {
+                    if a.overlaps_short(b) {
+                        return refuse(what, "the pieces overlap each other".into());
+                    }
+                }
+                for read in [&q, &rel, &table, &sinks, &out, &history.keys, &history.values] {
+                    if a.overlaps_floats(read) {
+                        return refuse(what, "the pieces overlap an input".into());
+                    }
+                }
+            }
+        }
         rel.check(self.dev, what, runs * rel_dim)?;
         table.check(self.dev, what, rel_dim * reach)?;
         sinks.check(self.dev, what, runs)?;
-        weights.check(self.dev, what, runs * stride)?;
         for read in [&q, &history.keys, &history.values, &rel, &table, &sinks] {
-            if weights.overlaps(read) || out.overlaps(read) {
-                return Err(CudaError::Refused(format!("{what}: the scratch or the output overlaps an input")));
+            if out.overlaps(read) {
+                return Err(CudaError::Refused(format!("{what}: the output overlaps an input")));
             }
         }
-        if weights.overlaps(&out) {
-            return Err(CudaError::Refused(format!("{what}: the scratch overlaps the output")));
+        if let Some(weights) = weights {
+            let stride = Self::attend_scratch(pos, window, batch) / batch;
+            weights.check(self.dev, what, runs * stride)?;
+            for read in [&q, &history.keys, &history.values, &rel, &table, &sinks] {
+                if weights.overlaps(read) {
+                    return Err(CudaError::Refused(format!("{what}: the scratch overlaps an input")));
+                }
+            }
+            if weights.overlaps(&out) {
+                return Err(CudaError::Refused(format!("{what}: the scratch overlaps the output")));
+            }
         }
-        Ok(stride)
+        Ok(())
     }
 
     /// Attention for a batch of `batch` query tokens, the first at position `pos`, whose
@@ -534,7 +722,11 @@ impl<'m> Attention<'m> {
         let what = "attend";
         let Heads { heads, kv_heads, dim } = shape;
         let Relative { rel, table, rel_dim, reach } = relative;
-        let stride = self.attend_checks(what, shape, q, history, relative, sinks, weights, out, pos, window, batch)?;
+        if batch > MAX_BATCH {
+            return refuse(what, format!("a batch of {batch}; at most {MAX_BATCH}"));
+        }
+        self.attend_checks(what, shape, q, history, relative, sinks, Some(weights), out, pos, window, batch)?;
+        let stride = Self::attend_scratch(pos, window, batch) / batch;
         let runs = batch * heads;
 
         let (mut pq, mut pk, mut pv, mut pr, mut pt, mut ps, mut pw, mut po) = (
@@ -608,10 +800,17 @@ impl<'m> Attention<'m> {
 
     /// Attention for a batch of `batch` query tokens, the first at position `pos`, whose own
     /// keys and values are already in the history, its scores and its weighted sums computed
-    /// a 16 by 16 tile at a time on the tensor cores. Gives what `attend` gives: the same
-    /// runs of `weights` (`heads * attend_scratch(pos, window, batch)`, entry d the score of
-    /// the token d steps back and entry `seen` the sink), the same softmax over them, and the
-    /// same output, differing only in the order of the additions.
+    /// in one kernel: the softmax runs over the tiles of keys as they are read, its running
+    /// maximum and its running sum kept for each query, and no weight is written to any
+    /// buffer of the caller's. Gives what `attend` gives, differing only in the order of the
+    /// additions and in the FP16 rounding of the operands, which the tests hold to a bound
+    /// derived from that rounding.
+    ///
+    /// A head of more than `FLASH_DIM` columns or a relative-position vector of more than
+    /// `FLASH_REL` elements is refused here: the kernel takes one tile of columns and two of
+    /// rows. `wide_attention_takes` is false for such a model, so a sweep never reaches this.
+    /// A piece stride past `1 << 23`, or a run that does not start on a 16-byte boundary, is
+    /// refused too: the kernel indexes rows in 32 bits and copies whole 16-byte chunks.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_tiles(
         &self,
@@ -620,7 +819,6 @@ impl<'m> Attention<'m> {
         history: History,
         relative: Relative,
         sinks: Floats,
-        weights: Floats,
         out: Floats,
         pos: usize,
         window: Option<usize>,
@@ -629,46 +827,59 @@ impl<'m> Attention<'m> {
         let what = "attend";
         let Heads { heads, kv_heads, dim } = shape;
         let Relative { rel, table, rel_dim, reach } = relative;
-        let stride = self.attend_checks(what, shape, q, history, relative, sinks, weights, out, pos, window, batch)?;
-        let runs = batch * heads;
+        if dim > FLASH_DIM {
+            return refuse(what, format!("a head of {dim} columns; the fused kernel takes at most {FLASH_DIM}"));
+        }
+        if rel_dim > FLASH_REL {
+            return refuse(
+                what,
+                format!("a relative-position vector of {rel_dim}; the fused kernel takes at most {FLASH_REL}"),
+            );
+        }
+        if batch > MAX_CONV_BATCH {
+            return refuse(what, format!("a batch of {batch}; at most {MAX_CONV_BATCH}"));
+        }
+        self.attend_checks(what, shape, q, history, relative, sinks, None, out, pos, window, batch)?;
+        let pieces = history.pieces.ok_or_else(|| {
+            CudaError::Refused(format!(
+                "{what}: the fused kernel streams two-piece keys and values, and the history has none"
+            ))
+        })?;
 
-        // The tokens any query of the batch sees: `span` of them, from `start`. A query sees
-        // its own position and the newest `seen_first` tokens before it, so the oldest token
-        // any of them sees is `pos + 1 - seen_first` and the newest is the batch's last.
-        let seen_first = window.map_or(pos + 1, |w| (pos + 1).min(w));
-        let start = pos + 1 - seen_first;
-        let span = seen_first + batch - 1;
-        let tiles = span.div_ceil(16);
-        let groups = tiles.div_ceil(SCORE_WARPS);
-        let dtiles = dim.div_ceil(16);
-        if heads.saturating_mul(groups.max(dtiles)) > u32::MAX as usize {
-            return refuse(what, format!("{heads} heads in {groups} and {dtiles} groups of tiles"));
+        let q_tiles = batch.div_ceil(FLASH_Q);
+        if heads.saturating_mul(q_tiles) > u32::MAX as usize {
+            return refuse(what, format!("{heads} heads in {q_tiles} tiles of queries"));
         }
 
-        let (mut pq, mut pk, mut pv, mut pr, mut pt, mut ps, mut pw, mut po) = (
+        let (mut pq, mut pkh, mut pkl, mut pvh, mut pvl, mut pr, mut pt, mut ps, mut po) = (
             q.address(),
-            history.keys.address(),
-            history.values.address(),
+            pieces.k_hi.address(),
+            pieces.k_lo.address(),
+            pieces.v_hi.address(),
+            pieces.v_lo.address(),
             rel.address(),
             table.address(),
             sinks.address(),
-            weights.address(),
             out.address(),
         );
         let (mut h, mut kv, mut d, mut rd, mut rc) =
             (heads as u32, kv_heads as u32, dim as u32, rel_dim as u32, reach as u32);
-        let (mut p, mut win, mut cap, mut st) =
-            (pos as u64, window.map_or(0, |w| w as u64), history.cap as u64, stride as u64);
-        let (mut b, mut s0, mut sp) = (batch as u32, start as u64, span as u64);
+        let (mut p, mut win, mut cap) = (pos as u64, window.map_or(0, |w| w as u64), history.cap as u64);
+        // `unsigned int` in the kernel: `attend_checks` holds a piece stride to 1 << 23.
+        let mut st = pieces.stride as u32;
+        let mut b = batch as u32;
         let mut scale = 1.0 / (dim as f32).sqrt();
 
         let mut args = [
             ptr(&mut pq),
-            ptr(&mut pk),
+            ptr(&mut pkh),
+            ptr(&mut pkl),
+            ptr(&mut pvh),
+            ptr(&mut pvl),
             ptr(&mut pr),
             ptr(&mut pt),
             ptr(&mut ps),
-            ptr(&mut pw),
+            ptr(&mut po),
             num(&mut h),
             num(&mut kv),
             num(&mut d),
@@ -678,47 +889,18 @@ impl<'m> Attention<'m> {
             big(&mut p),
             big(&mut win),
             big(&mut cap),
-            big(&mut st),
+            num(&mut st),
             num(&mut b),
-            big(&mut s0),
-            big(&mut sp),
         ];
-        // SAFETY (the three launches): each argument list matches its kernel's parameters in
-        // order and type. attn_scores_tiles reads the queries' runs, the history's rows from
-        // `start` for `span` rows (rows below cap), the relative vectors, columns below
-        // `reach` of the table and the sinks, and writes into each (query, head) run of
-        // `stride` floats the entries below `seen` and the one at `seen`, no entry twice.
-        // attn_softmax rewrites those entries in place, one block of 256 threads per run.
-        // attn_values_tiles reads them and the values' rows and writes runs * dim floats to
-        // `out`. Every extent was checked above, and nothing written overlaps anything read.
-        // A block is SCORE_WARPS warps, as the kernel's AT_WARPS.
-        unsafe {
-            self.scores_tiles.launch(((heads * groups) as u32, 1, 1), (SCORE_WARPS as u32 * 32, 1, 1), &mut args)?
-        };
-        let mut args = [ptr(&mut pw), num(&mut h), big(&mut p), big(&mut win), big(&mut st), num(&mut b)];
-        unsafe { self.softmax.launch((runs as u32, 1, 1), (256, 1, 1), &mut args)? };
-        let mut args = [
-            ptr(&mut pw),
-            ptr(&mut pv),
-            ptr(&mut po),
-            num(&mut h),
-            num(&mut kv),
-            num(&mut d),
-            big(&mut p),
-            big(&mut win),
-            big(&mut cap),
-            big(&mut st),
-            num(&mut b),
-            big(&mut s0),
-            big(&mut sp),
-        ];
-        // A block is VALUE_WARPS warps, as the kernel's AV_WARPS, and one block per head's
-        // tile of 16 columns: its warps split that tile's key tiles.
-        unsafe {
-            self.values_tiles.launch(((heads * dtiles) as u32, 1, 1), (VALUE_WARPS as u32 * 32, 1, 1), &mut args)
-        }?;
-        // Only once all three launches have been taken: a failed launch is not a call that
-        // reached the kernels.
+        // SAFETY: the argument list matches attn_flash_mma's parameters in order and type. It
+        // reads the queries' runs, the pieces of the history's rows below `cap` for the
+        // tokens each query sees, the relative vectors, the table's columns below `reach`
+        // and the sinks, and writes runs * dim floats to `out`. Every extent was checked
+        // above, and nothing written overlaps anything read. A block is FLASH_WARPS warps,
+        // as the kernel's BF_WARPS, and one block per (head, tile of FLASH_Q queries).
+        unsafe { self.flash.launch(((heads * q_tiles) as u32, 1, 1), ((FLASH_WARPS * 32) as u32, 1, 1), &mut args)? };
+        // Only once the launch has been taken: a failed launch is not a call that reached
+        // the kernel.
         self.tiled_calls.set(self.tiled_calls.get() + 1);
         Ok(())
     }

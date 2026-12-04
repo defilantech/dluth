@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test attention attention_matches_the_cpu_with_and_without_a_window
+# needs: gpu
+# Bug: a key one step older than the query's view is scored.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..e210b02 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -364,7 +364,7 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+                 unsigned long long at_row = pos + rb;
+                 unsigned long long at_key = step + key;
+                 unsigned long long seen = tokens_seen(at_row, window);
+-                bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key < seen;
++                bool ok = rb < batch && at_key < end && at_key <= at_row && at_row - at_key <= seen;
+                 sc[nt][c] =
+                     ok ? sc[nt][c] * scale + rel_s[warp][row][row + (BF_BC - 1) - key] : -INFINITY;
+             }

@@ -59,17 +59,6 @@
 #define BFP_TILE 32
 #define BFP_COLUMNS 32
 
-// Two BF16 values that add up to a float, as `bf16_pieces` in common.cuh writes the first two
-// of its three: the nearest, and the nearest to what it left. The subtraction is exact; an
-// infinity leaves nothing for the second, and a value that is not a number is one in both.
-__device__ __forceinline__ void bft_two(float f, unsigned short* low, unsigned short* high) {
-    unsigned short near = bf16_nearest(f);
-    float taken = __uint_as_float((unsigned int)near << 16);
-    float left = (taken - taken == 0.0f || f != f) ? f - taken : 0.0f;
-    *low = near;
-    *high = bf16_nearest(left);
-}
-
 extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, unsigned int cols, unsigned int n) {
     // A tile of vectors against columns, carried through shared memory so that both the
     // read of x and the write of packed have a warp reading or writing side by side.
@@ -90,7 +79,7 @@ extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, uns
         unsigned int c = threadIdx.x;
         unsigned int vector = v0 + v;
         if (vector < n && c0 + c < cols) {
-            bft_two(x[(size_t)vector * cols + c0 + c], &tile[0][v][c], &tile[1][v][c]);
+            bf16_two(x[(size_t)vector * cols + c0 + c], &tile[0][v][c], &tile[1][v][c]);
         } else {
             tile[0][v][c] = 0;
             tile[1][v][c] = 0;

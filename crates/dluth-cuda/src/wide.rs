@@ -11,9 +11,9 @@
 //! to `MAX_BATCH` positions. Most operations run part after part, in order, which is what
 //! feeding the parts as batches of their own would do. Two run over the whole sweep: the
 //! expert step, where an expert that several positions chose is read once for all of them
-//! (`tiles`), and attention, whose projections, per-head steps and convolutions run once for
-//! a sweep of more than one part while its scores, its softmax and its values stay part by
-//! part (`CudaOps::attention_of_parts`).
+//! (`tiles`), and attention, whose projections, per-head steps, convolutions, scores,
+//! softmax and weighted sums all run once for a sweep of more than one part
+//! (`CudaOps::attention_of_parts`).
 //!
 //! The result is what feeding the parts one after another gives, closely but not to the
 //! last bit, wherever the tensor cores are used: the tiles take their inputs as a few 16-bit
@@ -113,7 +113,11 @@ impl<'m> Ops for WideOps<'m> {
     type Pass = WidePass;
 
     fn new_pass(&mut self, cfg: &InklingConfig, local: bool, max_seq: usize) -> Result<WidePass, ModelError> {
-        Ok(WidePass { inner: self.inner.new_pass(cfg, local, max_seq)?, pos: 0, last_part: 0 })
+        // A local layer keeps the rows its window plus a sweep's worth more, so a sweep's
+        // rows can all be stored before it attends. Generation reaches the same pass, and
+        // pays for the rows it does not use.
+        let inner = self.inner.new_pass_for_sweep(cfg, local, max_seq, MAX_SWEEP)?;
+        Ok(WidePass { inner, pos: 0, last_part: 0 })
     }
 
     fn reset_pass(&mut self, pass: &mut WidePass) -> Result<(), ModelError> {
@@ -239,7 +243,7 @@ impl<'m> Ops for WideOps<'m> {
         same_parts("attention", q, k)?;
         same_parts("attention", q, v)?;
         // A sweep of more than one part multiplies its projections, its per-head steps and
-        // its convolutions for the whole run, and attends part by part (see
+        // its convolutions for the whole run, and attends the whole run in one kernel (see
         // `attention_of_parts`). One part is a batch, and a step of generation is that or
         // less, so generation keeps the kernels that take the inputs as they are.
         let out = if q.parts().len() > 1 && CudaOps::wide_attention_takes(cfg) {

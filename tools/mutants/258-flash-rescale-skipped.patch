@@ -1,0 +1,18 @@
+# test: cargo test --release -p dluth-cuda --test attention a_late_tile_that_raises_the_maximum_rescales_the_sums
+# needs: gpu
+# Bug: the sums are not rescaled when a later tile raises the maximum.
+diff --git i/crates/dluth-cuda/kernels/attention_tiles.cu w/crates/dluth-cuda/kernels/attention_tiles.cu
+index 0e746fd..aa1cd07 100644
+--- i/crates/dluth-cuda/kernels/attention_tiles.cu
++++ w/crates/dluth-cuda/kernels/attention_tiles.cu
+@@ -393,10 +393,6 @@ extern "C" __global__ __launch_bounds__(BF_WARPS * 32) void attn_flash_mma(
+         }
+ #pragma unroll
+         for (int nd = 0; nd < BF_DT; ++nd) {
+-            o[nd][0] *= alpha[0];
+-            o[nd][1] *= alpha[0];
+-            o[nd][2] *= alpha[1];
+-            o[nd][3] *= alpha[1];
+         }
+         float rsum[2] = {};
+ #pragma unroll

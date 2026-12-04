@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test wide_sweeps_cuda a_wide_sweep_scores_close_to_what_sixteen_positions_at_a_time_score
+# needs: gpu
+# Bug: a batch of one part takes the fused kernel too.
+diff --git i/crates/dluth-cuda/src/wide.rs w/crates/dluth-cuda/src/wide.rs
+index 5d6b7f9..a553ef5 100644
+--- i/crates/dluth-cuda/src/wide.rs
++++ w/crates/dluth-cuda/src/wide.rs
+@@ -246,7 +246,7 @@ impl<'m> Ops for WideOps<'m> {
+         // its convolutions for the whole run, and attends the whole run in one kernel (see
+         // `attention_of_parts`). One part is a batch, and a step of generation is that or
+         // less, so generation keeps the kernels that take the inputs as they are.
+-        let out = if q.parts().len() > 1 && CudaOps::wide_attention_takes(cfg) {
++        let out = if CudaOps::wide_attention_takes(cfg) {
+             let parts = [q.parts(), k.parts(), v.parts()];
+             self.inner.attention_of_parts(cfg, layer, &mut pass.inner, parts, pos)?
+         } else {
