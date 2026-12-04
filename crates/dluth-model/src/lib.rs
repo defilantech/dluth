@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod inkling;
 pub mod qwen3;
+pub mod qwen4;
 pub mod safetensors;
 pub mod tokenizer;
 pub mod weights;

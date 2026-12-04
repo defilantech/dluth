@@ -273,6 +273,14 @@ mod tests {
     }
 
     #[test]
+    fn safetensors_reads_i64_metadata() {
+        let f = open(r#"{"a":{"dtype":"I64","shape":[2],"data_offsets":[0,16]}}"#, &[0; 16]).unwrap();
+        let t = &f.tensors()["a"];
+        assert_eq!((t.dtype, t.shape.clone()), (DType::I64, vec![2]));
+        assert_eq!(f.bytes("a").unwrap().len(), 16);
+    }
+
+    #[test]
     fn missing_tensor_is_named() {
         let f = open(r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#, &[7]).unwrap();
         assert!(matches!(f.bytes("b"), Err(ModelError::MissingTensor(n)) if n == "b"));

@@ -8,6 +8,8 @@ pub enum DType {
     BF16,
     F8E4M3,
     I32,
+    /// 64-bit signed integers, used by safetensors files for index and offset metadata.
+    I64,
     U8,
 }
 
@@ -17,6 +19,7 @@ impl DType {
         match self {
             DType::F32 | DType::I32 => 4,
             DType::F16 | DType::BF16 => 2,
+            DType::I64 => 8,
             DType::F8E4M3 | DType::U8 => 1,
         }
     }
@@ -29,6 +32,7 @@ impl DType {
             "BF16" => DType::BF16,
             "F8_E4M3" => DType::F8E4M3,
             "I32" => DType::I32,
+            "I64" => DType::I64,
             "U8" => DType::U8,
             _ => return None,
         })
@@ -297,9 +301,16 @@ mod tests {
     fn safetensors_names() {
         assert_eq!(DType::from_safetensors("BF16"), Some(DType::BF16));
         assert_eq!(DType::from_safetensors("F8_E4M3"), Some(DType::F8E4M3));
+        assert_eq!(DType::from_safetensors("I64"), Some(DType::I64));
         assert_eq!(DType::from_safetensors("Q4"), None);
         assert_eq!(DType::BF16.size_bytes(), 2);
         assert_eq!(DType::F32.size_bytes(), 4);
         assert_eq!(DType::U8.size_bytes(), 1);
+    }
+
+    #[test]
+    fn i64_safetensors_round_trip() {
+        assert_eq!(DType::from_safetensors("I64"), Some(DType::I64));
+        assert_eq!(DType::I64.size_bytes(), 8);
     }
 }
