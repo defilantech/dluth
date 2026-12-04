@@ -10,8 +10,8 @@ diff --git i/crates/dluth-cuda/src/ops.rs w/crates/dluth-cuda/src/ops.rs
          for &(buffer, offset, rows) in matrices {
              let y = self.vecs(n, rows)?;
              let w = Bf16Matrix { buffer: &buffer, offset, rows, cols };
--            self.bf16_tiles.product(w, packed.vec.buffer(), n, y.all()).map_err(failed)?;
-+            self.bf16_tiles.product(w, packed.vec.buffer(), n.div_ceil(2), y.all()).map_err(failed)?;
+-            self.bf16_tiles.product(w, packed.run.buffer(), n, y.all()).map_err(failed)?;
++            self.bf16_tiles.product(w, packed.run.buffer(), n.div_ceil(2), y.all()).map_err(failed)?;
              outs.push(y);
          }
          Ok(outs)

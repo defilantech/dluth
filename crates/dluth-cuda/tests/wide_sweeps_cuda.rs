@@ -186,8 +186,10 @@ fn a_sweep_of_too_many_positions_is_refused() {
 
 /// The attention stage of a long prompt, every kernel timed on its own: on the base tree the
 /// values, scores and softmax kernels of each part, here the fused kernel of each sweep, over
-/// 4,096 positions in sweeps of 1,024. The bar belongs to the fused kernel, so the base tree
-/// prints its stage and asserts nothing.
+/// 4,096 positions in sweeps of 1,024. Timing waits for the device after every launch, so run
+/// this probe on its own (by name, or with `--test-threads=1`): another real-model probe in the
+/// same binary shares the context and inflates these times. The bar belongs to the fused kernel,
+/// so the base tree prints its stage and asserts nothing.
 #[test]
 fn times_the_attention_stage() {
     let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
@@ -202,7 +204,7 @@ fn times_the_attention_stage() {
     let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
     // Token identities do not move the attention work: the same ids on both trees keep the
     // two runs comparable.
-    let text: Vec<u32> = (0..4096).map(|p| ((p * 37 + 11) % 256) as u32).collect();
+    let text = tokens(4096);
     dev.time_kernels(true);
     for (i, chunk) in text.chunks(1024).enumerate() {
         model.feed(chunk, i * 1024).unwrap();
@@ -234,8 +236,10 @@ fn times_the_attention_stage() {
 
 /// The projection stage of a long prompt, every kernel timed on its own: the packing of each
 /// distinct input and the block-tiled products that read it, over 4,096 positions in sweeps of
-/// 1,024. It prints its stage and asserts nothing but that it measured something; the bar
-/// belongs to the shape the stage is given next.
+/// 1,024. Timing waits for the device after every launch, so run this probe on its own (by
+/// name, or with `--test-threads=1`): another real-model probe in the same binary shares the
+/// context and inflates these times. It prints its stage and asserts nothing but that both
+/// kernels were timed; the bar belongs to the shape the stage is given next.
 #[test]
 fn times_the_projection_stage() {
     let Ok(dir) = std::env::var("DLUTH_INKLING2_MINI") else {
@@ -249,7 +253,7 @@ fn times_the_projection_stage() {
     let ops = WideOps::new(CudaOps::new(&dev, &module).unwrap());
     let mut model = Inkling::with_ops(load_config(&dir).unwrap(), &weights, 4096, ops).unwrap();
     // The same ids as the attention stage's probe, so the two runs read the same work.
-    let text: Vec<u32> = (0..4096).map(|p| ((p * 37 + 11) % 256) as u32).collect();
+    let text = tokens(4096);
     dev.time_kernels(true);
     for (i, chunk) in text.chunks(1024).enumerate() {
         model.feed(chunk, i * 1024).unwrap();
@@ -271,8 +275,11 @@ fn times_the_projection_stage() {
         eprintln!("{name} in {blocks} blocks: {ms:.0} ms over {calls} launches");
     }
     eprintln!("the projection stage over 4,096 positions: {stage:.0} ms");
-    // A filter that matches no kernel would print an empty stage that reads as fast.
-    assert!(stage > 0.0, "no bf16_pack or bf16_tiles launch was timed");
+    // A filter that finds one of the two and not the other would print a stage that reads as
+    // fast. Both names are required, so a kernel renamed by the shape's change fails here.
+    for name in ["bf16_pack", "bf16_tiles"] {
+        assert!(rows.iter().any(|r| r.0 == name), "{name} was not timed");
+    }
 }
 
 /// A sweep that fails after the operations have been given it leaves the pass where it was:

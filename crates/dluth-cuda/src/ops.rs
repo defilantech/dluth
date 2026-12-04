@@ -157,9 +157,9 @@ impl Cut {
 }
 
 /// The vectors of one input as the tensor cores read them, with the shape the packing was made
-/// for: the columns of every vector, and how many vectors there are.
+/// for: the run of vectors, the columns of each, and how many of them there are.
 struct PackedTiles {
-    vec: DeviceVec,
+    run: DeviceVec,
     cols: usize,
     n: usize,
 }
@@ -842,9 +842,9 @@ impl CudaOps<'_> {
         if !Bf16Tiles::takes(cols) {
             return Err(ModelError::Device(format!("a packing of {cols} columns")));
         }
-        let vec = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
-        self.bf16_tiles.pack(x.all(), cols, n, vec.buffer()).map_err(failed)?;
-        Ok(PackedTiles { vec, cols, n })
+        let run = self.vec(Bf16Tiles::packed_bytes(cols, n).div_ceil(4))?;
+        self.bf16_tiles.pack(x.all(), cols, n, run.buffer()).map_err(failed)?;
+        Ok(PackedTiles { run, cols, n })
     }
 
     /// Each of `matrices` (a device buffer, where the matrix starts in it, and its rows, the
@@ -863,7 +863,7 @@ impl CudaOps<'_> {
         for &(buffer, offset, rows) in matrices {
             let y = self.vecs(n, rows)?;
             let w = Bf16Matrix { buffer: &buffer, offset, rows, cols };
-            self.bf16_tiles.product(w, packed.vec.buffer(), n, y.all()).map_err(failed)?;
+            self.bf16_tiles.product(w, packed.run.buffer(), n, y.all()).map_err(failed)?;
             outs.push(y);
         }
         Ok(outs)
