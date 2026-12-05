@@ -99,6 +99,7 @@ impl<'m> Gdn<'m> {
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
     /// the ring holding the tokens before them: `out[b][c]` receives one value per channel.
+    #[allow(clippy::too_many_arguments)]
     pub fn conv(
         &self,
         state: &State,
@@ -219,6 +220,7 @@ impl<'m> Gdn<'m> {
 
     /// The gated root-mean-square normalization of `batch * heads` vectors of `v_dim`:
     /// `out = x / sqrt(mean(x^2) + eps) * weight * sigmoid(gate)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn gated_norm(
         &self,
         x: Floats,

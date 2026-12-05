@@ -73,6 +73,7 @@ impl<'m> Hyper<'m> {
 
     /// `out[g][i] = x[g][i] / sqrt(mean(x[g]^2) + eps) * (1 + w[g][i])` for each position and
     /// stream. `x` and `out` hold `batch` positions; `w` is one stream's worth, `hc * hidden`.
+    #[allow(clippy::too_many_arguments)]
     fn norm_into(
         &self,
         x: Floats,
@@ -105,6 +106,7 @@ impl<'m> Hyper<'m> {
 
     /// One row of a matrix product for every position, then `act`: 0 keeps the sum, 1 gives
     /// `silu(sum * scale)`, 2 gives `sigmoid(sum)`.
+    #[allow(clippy::too_many_arguments)]
     fn matvec_into(
         &self,
         w: Floats,
