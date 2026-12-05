@@ -42,10 +42,6 @@ fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
 
 /// One cell of the matrix: the shapes and the buffers both sides read.
 struct Case {
-    hc: usize,
-    hidden: usize,
-    lowrank: usize,
-    batch: usize,
     hyper: Vec<f32>,
     norm: Vec<f32>,
     down: Vec<f32>,
@@ -60,10 +56,6 @@ struct Case {
 fn case(hc: usize, hidden: usize, lowrank: usize, batch: usize, seed: u64) -> Case {
     let mut rng = Lcg(seed);
     Case {
-        hc,
-        hidden,
-        lowrank,
-        batch,
         hyper: rng.vec(batch * hc * hidden, 1.0),
         norm: rng.vec(hc * hidden, 0.5),
         down: rng.vec(lowrank * hc * hidden, 0.02),

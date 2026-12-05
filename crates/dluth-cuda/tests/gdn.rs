@@ -146,13 +146,12 @@ fn device(dev: &CudaDevice, kernels: &Gdn, c: &Case, chunk: usize) -> (Vec<f32>,
     let mut pos = 0u64;
     for t in (0..SEQ).step_by(chunk) {
         let len = (SEQ - t).min(chunk);
-        let run = |b: &Buffer, width: usize| slice(b, t * width, len * width);
         kernels
             .conv(
                 &state,
-                run(&dx, conv_dim),
+                slice(&dx, t * conv_dim, len * conv_dim),
                 Floats::first(&dw, conv_dim * d.kernel),
-                run(&dmixed, conv_dim),
+                slice(&dmixed, t * conv_dim, len * conv_dim),
                 d,
                 pos,
                 len,
@@ -161,21 +160,21 @@ fn device(dev: &CudaDevice, kernels: &Gdn, c: &Case, chunk: usize) -> (Vec<f32>,
         kernels
             .recurrent(
                 &state,
-                run(&dmixed, conv_dim),
-                run(&da, d.heads_v),
-                run(&db, d.heads_v),
+                slice(&dmixed, t * conv_dim, len * conv_dim),
+                slice(&da, t * d.heads_v, len * d.heads_v),
+                slice(&db, t * d.heads_v, len * d.heads_v),
                 Floats::first(&dal, d.heads_v),
                 Floats::first(&ddt, d.heads_v),
-                run(&dcore, value_dim),
+                slice(&dcore, t * value_dim, len * value_dim),
                 d,
             )
             .unwrap();
         kernels
             .gated_norm(
-                run(&dcore, value_dim),
-                run(&dz, value_dim),
+                slice(&dcore, t * value_dim, len * value_dim),
+                slice(&dz, t * value_dim, len * value_dim),
                 Floats::first(&dn, d.v_dim),
-                run(&dout, value_dim),
+                slice(&dout, t * value_dim, len * value_dim),
                 d.heads_v,
                 d.v_dim,
                 1e-6,
@@ -291,11 +290,10 @@ fn reset_reproduces_step_zero() {
     let dmixed = dev.alloc(conv_dim * 4).unwrap();
     let dcore = dev.alloc(value_dim * 4).unwrap();
     let run = |t: usize| {
-        let at = |b: &Buffer, width: usize| slice(b, t * width, width);
         kernels
             .conv(
                 &state,
-                at(&dx, conv_dim),
+                slice(&dx, t * conv_dim, conv_dim),
                 Floats::first(&dw, conv_dim * d.kernel),
                 Floats::first(&dmixed, conv_dim),
                 d,
@@ -307,8 +305,8 @@ fn reset_reproduces_step_zero() {
             .recurrent(
                 &state,
                 Floats::first(&dmixed, conv_dim),
-                at(&da, d.heads_v),
-                at(&db, d.heads_v),
+                slice(&da, t * d.heads_v, d.heads_v),
+                slice(&db, t * d.heads_v, d.heads_v),
                 Floats::first(&dal, d.heads_v),
                 Floats::first(&ddt, d.heads_v),
                 Floats::first(&dcore, value_dim),
