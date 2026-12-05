@@ -1,21 +1,10 @@
 # test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
 # Bug: the shared expert's output is left out of the MoE sum
 diff --git a/crates/dluth-kernels/src/moe.rs b/crates/dluth-kernels/src/moe.rs
-index c735052c..15643a71 100644
+index e1144a5b..bbf3c1ce 100644
 --- a/crates/dluth-kernels/src/moe.rs
 +++ b/crates/dluth-kernels/src/moe.rs
-@@ -63,6 +63,10 @@ pub fn step(x: &[f32], w: &Weights, d: Dims, top_k: usize) -> Vec<f32> {
- /// The same step with the router's choice given, so a caller that routes somewhere else can
- /// compare against this assembly.
- pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)]) -> Vec<f32> {
-+    assert!(
-+        chosen.iter().all(|&(expert, _)| expert < d.experts),
-+        "moe::step_with_routing: an expert outside the layer"
-+    );
-     let mut out = vec![0.0f32; d.hidden];
-     let mut gate_up = vec![0.0f32; 2 * d.intermediate];
-     let mut gated = vec![0.0f32; d.intermediate];
-@@ -88,7 +92,83 @@ pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)
+@@ -92,7 +92,7 @@ pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)
      cpu::matvec_bf16(w.shared_expert_gate, 1, d.hidden, x, &mut scale);
      let scale = cpu::sigmoid(scale[0]);
      for j in 0..d.hidden {
@@ -24,79 +13,3 @@ index c735052c..15643a71 100644
      }
      out
  }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use dluth_core::f32_to_bf16;
-+
-+    /// Two experts of one value per intermediate row, with every weight an exact small
-+    /// integer, so the expected values below are the only rounding in play.
-+    fn fixture() -> (Dims, Vec<u8>) {
-+        let d = Dims { hidden: 2, experts: 2, intermediate: 1, shared_intermediate: 1 };
-+        let bf16 = |v: f32| f32_to_bf16(v).to_le_bytes();
-+        let mut bytes = Vec::new();
-+        // gate: [2 experts, hidden 2]; expert 0 wins the router.
-+        for v in [1.0, 0.0, 0.0, 0.0] {
-+            bytes.extend_from_slice(&bf16(v));
-+        }
-+        // gate_up: [2 experts, 2 rows, hidden 2]; expert 0 has gate [1,0] and up [0,1].
-+        for v in [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
-+            bytes.extend_from_slice(&bf16(v));
-+        }
-+        // down: [2 experts, hidden 2, 1]; expert 0 has rows [2] and [3].
-+        for v in [2.0, 3.0, 0.0, 0.0] {
-+            bytes.extend_from_slice(&bf16(v));
-+        }
-+        // shared gate [1,0], up [0,1], down [2,3], expert gate [1,0].
-+        for v in [1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 1.0, 0.0] {
-+            bytes.extend_from_slice(&bf16(v));
-+        }
-+        (d, bytes)
-+    }
-+
-+    #[test]
-+    fn route_and_step_on_a_hand_computed_fixture() {
-+        let (d, bytes) = fixture();
-+        let at = |start: usize, len: usize| &bytes[start * 2..(start + len) * 2];
-+        // Layout of the bytes above, in values: gate 0..4, gate_up 4..12, down 12..16,
-+        // shared 16..24.
-+        let w = Weights {
-+            gate: at(0, 4),
-+            gate_up: at(4, 8),
-+            down: at(12, 4),
-+            shared_gate: at(16, 2),
-+            shared_up: at(18, 2),
-+            shared_down: at(20, 2),
-+            shared_expert_gate: at(22, 2),
-+        };
-+        let x = [1.0f32, 2.0];
-+        assert_eq!(route(&x, &w, d, 1), vec![(0, 1.0)]);
-+        let got = step(&x, &w, d, 1);
-+        // gate = 1, up = 2, silu(1) * 2 = 2 / (1 + e^-1); the routed and shared rows are both
-+        // 2 and 3 times that, and the shared expert's sigmoid is e / (1 + e) = 1 / (1 + e^-1).
-+        let s = 1.0f32 / (1.0 + (-1.0f32).exp());
-+        let g = 2.0 * s;
-+        let want = [2.0 * g + s * 2.0 * g, 3.0 * g + s * 3.0 * g];
-+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-+            assert!((a - b).abs() <= 1e-6 * (1.0 + b.abs()), "index {i}: {a} expected {b}");
-+        }
-+    }
-+
-+    #[test]
-+    #[should_panic(expected = "an expert outside the layer")]
-+    fn step_refuses_an_expert_outside_the_layer() {
-+        let (d, bytes) = fixture();
-+        let at = |start: usize, len: usize| &bytes[start * 2..(start + len) * 2];
-+        let w = Weights {
-+            gate: at(0, 4),
-+            gate_up: at(4, 8),
-+            down: at(12, 4),
-+            shared_gate: at(16, 2),
-+            shared_up: at(18, 2),
-+            shared_down: at(20, 2),
-+            shared_expert_gate: at(22, 2),
-+        };
-+        let _ = step_with_routing(&[1.0, 2.0], &w, d, &[(2, 1.0)]);
-+    }
-+}
