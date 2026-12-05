@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
 # Bug: the shared expert gate is used without its sigmoid
 diff --git a/crates/dluth-kernels/src/moe.rs b/crates/dluth-kernels/src/moe.rs
-index 02959eac..38487946 100644
+index c735052c..c7f43aad 100644
 --- a/crates/dluth-kernels/src/moe.rs
 +++ b/crates/dluth-kernels/src/moe.rs
-@@ -81,7 +81,7 @@ pub fn step(x: &[f32], w: &Weights, d: Dims, top_k: usize) -> Vec<f32> {
+@@ -86,7 +86,7 @@ pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)
      cpu::matvec_bf16(w.shared_down, d.hidden, d.shared_intermediate, &shared_gated, &mut shared_down);
      let mut scale = [0.0f32; 1];
      cpu::matvec_bf16(w.shared_expert_gate, 1, d.hidden, x, &mut scale);

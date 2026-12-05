@@ -195,6 +195,18 @@ fn want_tokens(p: &Parts, x: &[f32], n: usize) -> Vec<f32> {
     out
 }
 
+fn want_with(p: &Parts, x: &[f32], chosen: &[Vec<(u32, f32)>]) -> Vec<f32> {
+    let w = p.reference();
+    let h = p.dims.hidden;
+    let mut out = vec![0.0f32; chosen.len() * h];
+    for (t, list) in chosen.iter().enumerate() {
+        let list: Vec<(usize, f32)> = list.iter().map(|&(e, v)| (e as usize, v)).collect();
+        let row = moe::step_with_routing(&x[t * h..(t + 1) * h], &w, p.dims, &list);
+        out[t * h..(t + 1) * h].copy_from_slice(&row);
+    }
+    out
+}
+
 #[test]
 fn decode_matches_the_reference() {
     let dev = CudaDevice::open(0).expect("GPU");
@@ -268,7 +280,7 @@ fn expert_choices_match_the_reference() {
         let (dx, dout) = (upload(&dev, &x), dev.alloc(n * d.hidden * 4).unwrap());
         kernels.prefill(&w, Floats::first(&dx, n * d.hidden), &chosen, Floats::first(&dout, n * d.hidden)).unwrap();
         let got = download(&dev, &dout, n * d.hidden);
-        let want = want_tokens(&p, &x, n);
+        let want = want_with(&p, &x, &chosen);
         let worst = close(&got, &want, 5e-4, what);
         println!("prefill {what}: worst relative difference {worst}");
         dev.free(dx).unwrap();

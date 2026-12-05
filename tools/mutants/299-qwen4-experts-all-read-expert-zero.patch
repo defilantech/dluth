@@ -1,13 +1,13 @@
 # test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
 # Bug: every routed expert reads expert 0's gate and up weights
 diff --git a/crates/dluth-kernels/src/moe.rs b/crates/dluth-kernels/src/moe.rs
-index 02959eac..977a1d96 100644
+index c735052c..29182008 100644
 --- a/crates/dluth-kernels/src/moe.rs
 +++ b/crates/dluth-kernels/src/moe.rs
-@@ -63,7 +63,7 @@ pub fn step(x: &[f32], w: &Weights, d: Dims, top_k: usize) -> Vec<f32> {
+@@ -68,7 +68,7 @@ pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)
      let mut gated = vec![0.0f32; d.intermediate];
      let mut down = vec![0.0f32; d.hidden];
-     for (expert, weight) in chosen {
+     for &(expert, weight) in chosen {
 -        cpu::matvec_bf16(w.gate_up_of(expert, d), 2 * d.intermediate, d.hidden, x, &mut gate_up);
 +        cpu::matvec_bf16(w.gate_up_of(0, d), 2 * d.intermediate, d.hidden, x, &mut gate_up);
          cpu::silu_mul(&gate_up[..d.intermediate], &gate_up[d.intermediate..], &mut gated);

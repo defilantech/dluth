@@ -57,12 +57,17 @@ pub fn route(x: &[f32], w: &Weights, d: Dims, top_k: usize) -> Vec<(usize, f32)>
 /// The whole expert step for one token: the routed experts' weighted outputs plus the shared
 /// expert's, which is scaled by `sigmoid(shared_expert_gate . x)`.
 pub fn step(x: &[f32], w: &Weights, d: Dims, top_k: usize) -> Vec<f32> {
-    let chosen = route(x, w, d, top_k);
+    step_with_routing(x, w, d, &route(x, w, d, top_k))
+}
+
+/// The same step with the router's choice given, so a caller that routes somewhere else can
+/// compare against this assembly.
+pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)]) -> Vec<f32> {
     let mut out = vec![0.0f32; d.hidden];
     let mut gate_up = vec![0.0f32; 2 * d.intermediate];
     let mut gated = vec![0.0f32; d.intermediate];
     let mut down = vec![0.0f32; d.hidden];
-    for (expert, weight) in chosen {
+    for &(expert, weight) in chosen {
         cpu::matvec_bf16(w.gate_up_of(expert, d), 2 * d.intermediate, d.hidden, x, &mut gate_up);
         cpu::silu_mul(&gate_up[..d.intermediate], &gate_up[d.intermediate..], &mut gated);
         cpu::matvec_bf16(w.down_of(expert, d), d.hidden, d.intermediate, &gated, &mut down);
