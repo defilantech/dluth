@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn inject_matches_the_cpu
+# needs: gpu
+# Bug: the injection weight loses its factor of two.
+diff --git a/crates/dluth-cuda/kernels/hyperconn.cu b/crates/dluth-cuda/kernels/hyperconn.cu
+index 2f6a4e5f..778315a8 100644
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -93,6 +93,6 @@ extern "C" __global__ void hc_inject(const float* hyper, const float* y, const f
+     unsigned long long b = index / ((unsigned long long)hc * hidden);
+     unsigned int i = (unsigned int)(index % hidden);
+     unsigned int g = (unsigned int)(index / hidden % hc);
+-    float weight = 2.0f / (1.0f + expf(-logits[b * hc + g] / (float)hc));
++    float weight = 1.0f / (1.0f + expf(-logits[b * hc + g] / (float)hc));
+     out[index] = hyper[index] + y[b * hidden + i] * weight;
+ }

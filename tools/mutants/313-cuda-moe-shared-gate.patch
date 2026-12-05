@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test moe_bf16 shared_gate_matches_the_reference
+# needs: gpu
+# Bug: the shared expert's gate is used without its sigmoid.
+diff --git a/crates/dluth-cuda/kernels/moe_bf16.cu b/crates/dluth-cuda/kernels/moe_bf16.cu
+index 8d979c0c..216665b5 100644
+--- a/crates/dluth-cuda/kernels/moe_bf16.cu
++++ b/crates/dluth-cuda/kernels/moe_bf16.cu
+@@ -138,5 +138,5 @@ extern "C" __global__ void moe_scale_add(const float* scale, const float* down,
+     unsigned long long index = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+     if (index >= (unsigned long long)hidden * tokens) return;
+     unsigned long long t = index / hidden;
+-    out[index] += (1.0f / (1.0f + expf(-scale[t]))) * down[index];
++    out[index] += scale[t] * down[index];
+ }

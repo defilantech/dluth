@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test gdn gated_norm_matches_the_cpu
+# needs: gpu
+# Bug: the gated normalization applies the raw gate instead of its sigmoid.
+diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
+index 7d8c9929..19a66ca8 100644
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -61,7 +61,7 @@ extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, con
+     __syncthreads();
+     float inv = part[0];
+     for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x)
+-        o[i] = v[i] * inv * weight[i] / (1.0f + expf(-z[i]));
++        o[i] = v[i] * inv * weight[i];
+ }
+ 
+ // One value head's `k_dim x v_dim` state, stepped through the positions of a batch.
