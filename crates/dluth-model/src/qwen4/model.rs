@@ -240,15 +240,12 @@ impl Qwen4Ops for CpuQwen4Ops {
                 conv: try_vec(d.conv_dim() * (d.kernel - 1), "convolution history")?,
                 recurrent: try_vec(d.heads_v * d.k_dim * d.v_dim, "recurrent state")?,
             });
-            if cfg.ple_layer_index(layer).is_some() {
-                let channels = cfg.hc_count * cfg.hidden_size;
-                pass.ple = Some(ple::ConvState {
-                    state: try_vec(
-                        channels * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size,
-                        "PLE convolution history",
-                    )?,
-                });
-            }
+        }
+        if cfg.ple_layer_index(layer).is_some() {
+            let channels = cfg.hc_count * cfg.hidden_size;
+            pass.ple = Some(ple::ConvState {
+                state: try_vec(channels * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size, "PLE convolution history")?,
+            });
         }
         Ok(pass)
     }
@@ -473,7 +470,7 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     final_mixer: Mixer,
     layers: Vec<Layer<'w>>,
     passes: Vec<O::Pass>,
-    /// The last `ngram_size - 1` tokens before the current one.
+    /// The last `ngram_size - 1` tokens fed, which start the next token's window.
     history: Vec<u32>,
     last: Option<O::V>,
     cached: usize,
@@ -742,5 +739,29 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// The model's configuration.
     pub fn config(&self) -> &Qwen4Config {
         &self.cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ple_layer_on_a_full_attention_layer_reserves_its_window() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture.join("config.json")).unwrap()).unwrap();
+        let text = &mut json["text_config"];
+        let full =
+            text["layer_types"].as_array().unwrap().iter().position(|t| t == "full_attention").expect("a full layer")
+                + 1;
+        text["ple_layer_ids"] = serde_json::json!([full]);
+        let dir = crate::testutil::TempDir::new();
+        std::fs::write(dir.path().join("config.json"), json.to_string()).unwrap();
+        let cfg = crate::qwen4::load_config(dir.path()).unwrap();
+        let layer = full - 1;
+        assert!(cfg.is_full(layer) && cfg.ple_layer_index(layer).is_some());
+        let pass = CpuQwen4Ops.new_pass(&cfg, layer, 16).unwrap();
+        assert!(pass.ple.is_some(), "a PLE layer must reserve its convolution state whatever its attention");
     }
 }
