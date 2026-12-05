@@ -66,6 +66,8 @@ pub struct Qwen4Config {
     pub max_position_embeddings: usize,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
+    /// Whether the router renormalizes the chosen experts' softmax weights.
+    pub norm_topk_prob: bool,
 }
 
 impl Qwen4Config {
@@ -161,6 +163,12 @@ struct RawText {
     hidden_act: String,
     output_gate_type: String,
     mamba_ssm_dtype: String,
+    #[serde(default = "default_true")]
+    norm_topk_prob: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Reads `config.json` from a model directory and refuses anything that is not a Qwen4 text
@@ -179,9 +187,11 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
     if t.model_type != "qwen4_moe_text" {
         return refuse(format!("text_config.model_type is {:?}, only \"qwen4_moe_text\" is supported", t.model_type));
     }
-    for (name, on, wanted) in
-        [("attention_bias", t.attention_bias, false), ("tie_word_embeddings", t.tie_word_embeddings, false)]
-    {
+    for (name, on, wanted) in [
+        ("attention_bias", t.attention_bias, false),
+        ("tie_word_embeddings", t.tie_word_embeddings, false),
+        ("norm_topk_prob", t.norm_topk_prob, true),
+    ] {
         if on != wanted {
             return refuse(format!("{name} is {on}, only {wanted} is supported"));
         }
@@ -279,6 +289,16 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
     }
     if t.partial_rotary_factor > 1.0 {
         return refuse(format!("partial_rotary_factor is {}, it must be at most 1", t.partial_rotary_factor));
+    }
+    let rotary_dim = (t.head_dim as f32 * t.partial_rotary_factor) as usize;
+    if !rotary_dim.is_multiple_of(2) {
+        return refuse(format!(
+            "partial_rotary_factor {} of head_dim {} gives an odd rotary width {rotary_dim}",
+            t.partial_rotary_factor, t.head_dim
+        ));
+    }
+    if rotary_dim > t.indexer_head_dim {
+        return refuse(format!("the rotary width {rotary_dim} is wider than indexer_head_dim {}", t.indexer_head_dim));
     }
     if !t.num_attention_heads.is_multiple_of(t.num_key_value_heads) {
         return refuse(format!(
@@ -387,6 +407,7 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         max_position_embeddings: t.max_position_embeddings,
         bos_token_id: t.bos_token_id,
         eos_token_id: t.eos_token_id,
+        norm_topk_prob: t.norm_topk_prob,
     })
 }
 
@@ -411,7 +432,7 @@ fn is_prime(value: usize) -> bool {
 /// Shapes of the n-gram embedding shards, one per PLE layer: rows are the padded total
 /// vocabulary split evenly, columns are `ple_embed_dim / ngram_heads`. The primes are one
 /// ascending sequence across all layers. Returns the shapes and the head count per layer.
-fn ngram_shard_shapes(cfg: &Qwen4Config) -> Result<(Vec<(usize, usize)>, usize), ModelError> {
+pub(crate) fn ngram_shard_shapes(cfg: &Qwen4Config) -> Result<(Vec<(usize, usize)>, usize), ModelError> {
     let ngram_heads = cfg
         .ngram_size
         .checked_sub(1)
@@ -744,6 +765,7 @@ mod tests {
             ("hidden_act", json!("gelu"), "hidden_act"),
             ("output_gate_type", json!("none"), "output_gate_type"),
             ("mamba_ssm_dtype", json!("bfloat16"), "mamba_ssm_dtype"),
+            ("norm_topk_prob", json!(false), "norm_topk_prob"),
         ] {
             let mut c = minimal_config();
             c["text_config"][key] = value;
@@ -756,6 +778,20 @@ mod tests {
         let mut c = minimal_config();
         c["text_config"]["attention_bias"] = json!(true);
         assert!(refusal(c).contains("attention_bias"));
+    }
+
+    #[test]
+    fn rejects_an_odd_or_over_wide_rotary_width() {
+        let mut c = minimal_config();
+        c["text_config"]["partial_rotary_factor"] = json!(0.5);
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+        assert!(refusal(c).contains("odd rotary width"));
+
+        let mut c = minimal_config();
+        c["text_config"]["head_dim"] = json!(4);
+        c["text_config"]["partial_rotary_factor"] = json!(1.0);
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(1.0);
+        assert!(refusal(c).contains("indexer_head_dim"));
     }
 
     #[test]

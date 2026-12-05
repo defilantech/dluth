@@ -4,6 +4,8 @@ use dluth_model::config::load_config;
 use dluth_model::inkling::prompt::{single_turn, Effort};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
 use dluth_model::qwen3::Qwen3Cpu;
+use dluth_model::qwen4::prompt::Qwen4Effort;
+use dluth_model::qwen4::{self, Qwen4Cpu};
 use dluth_model::tokenizer::{qwen3_chat_prompt, Tokenizer};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -67,6 +69,18 @@ impl Generator for InklingCpu<'_> {
     }
 }
 
+impl Generator for Qwen4Cpu<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        self.generate_greedy_with(prompt, max_new, eos, on_token)
+    }
+}
+
 fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
     let (mut model, mut prompt, mut max_new, mut max_seq) = (None, None, 64usize, 4096usize);
     let mut effort = None;
@@ -103,34 +117,44 @@ fn classify(e: ModelError) -> Failure {
 
 fn generate(args: GenerateArgs) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
-    const QWEN4_REFUSAL: &str = "Qwen4 models are not wired into this command yet";
     // The model's own configuration says which model it is.
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
-    if kind == ModelKind::Qwen4Moe {
-        return Err(Failure::Refused(QWEN4_REFUSAL.into()));
-    }
     let weights = Weights::open_dir(&args.model).map_err(refused)?;
-    let tokenizer = Tokenizer::from_file(&args.model.join("tokenizer.json")).map_err(refused)?;
-    let (mut model, eos, prompt): (Box<dyn Generator + '_>, u32, String) = match kind {
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+    let (mut model, eos, prompt_ids, stops): (Box<dyn Generator + '_>, u32, Vec<u32>, Vec<u32>) = match kind {
         ModelKind::Qwen3 => {
             if args.effort.is_some() {
                 return Err(Failure::Refused("--effort is not an option of this model".into()));
             }
             let cfg = load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos_token_id;
+            let ids = tokenizer.encode(&qwen3_chat_prompt(&args.prompt)).map_err(refused)?;
             let model = Qwen3Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
-            (Box::new(model), eos, qwen3_chat_prompt(&args.prompt))
+            (Box::new(model), eos, ids, vec![eos])
         }
         ModelKind::Inkling2Loop => {
             let effort = Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos;
+            let ids = tokenizer.encode(&single_turn(&args.prompt, effort)).map_err(refused)?;
             let model = InklingCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
-            (Box::new(model), eos, single_turn(&args.prompt, effort))
+            (Box::new(model), eos, ids, vec![eos])
         }
-        ModelKind::Qwen4Moe => return Err(Failure::Refused(QWEN4_REFUSAL.into())),
+        ModelKind::Qwen4Moe => {
+            let effort = Qwen4Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
+            let cfg = qwen4::load_config(&args.model).map_err(refused)?;
+            // The reference stops on either end token: its generation config lists both.
+            let end = cfg.eos_token_id;
+            let eos = tokenizer.token_id("<|im_end|>").unwrap_or(end);
+            let ids = qwen4::prompt::encode_tokens(&tokenizer, &args.prompt, effort).map_err(refused)?;
+            let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+            let mut stops = vec![eos];
+            if end != eos {
+                stops.push(end);
+            }
+            (Box::new(model), eos, ids, stops)
+        }
     };
-    let prompt_ids = tokenizer.encode(&prompt).map_err(refused)?;
 
     let started = Instant::now();
     let mut first_token_at = None;
@@ -140,7 +164,7 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
     let generated = model
         .generate(&prompt_ids, args.max_new, eos, &mut |token| {
             first_token_at.get_or_insert_with(Instant::now);
-            if token == eos {
+            if stops.contains(&token) {
                 return;
             }
             text_ids.push(token);

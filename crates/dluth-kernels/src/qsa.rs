@@ -54,6 +54,38 @@ pub fn partial_rope_inplace(x: &mut [f32], heads: usize, head_dim: usize, rotary
     }
 }
 
+/// Selects the tokens one query attends to.
+///
+/// `scores` is `[blocks]`, where block `b` covers tokens `b*ratio..(b+1)*ratio`. The query at
+/// `t` may choose complete blocks that end before it, up to `group_budget` of them, and
+/// always keeps the trailing tokens `complete*ratio..=t`. Ties at the cutoff are broken by
+/// the lower block index; the golden generator asserts the cutoff is strict.
+pub fn select_for_query(t: usize, scores: &[f32], blocks: usize, ratio: usize, group_budget: usize) -> Vec<usize> {
+    assert!(
+        ratio > 0 && (blocks == 0 || scores.len() == blocks),
+        "qsa::select_for_query: {} scores for {blocks} blocks",
+        scores.len()
+    );
+    let complete = (t + 1) / ratio;
+    let mut candidates: Vec<usize> = (0..complete.min(blocks)).collect();
+    if blocks > 0 {
+        candidates.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    }
+    let take = group_budget.min(candidates.len());
+    let mut tokens = Vec::new();
+    for &b in &candidates[..take] {
+        for i in 0..ratio {
+            tokens.push(b * ratio + i);
+        }
+    }
+    for p in complete * ratio..=t {
+        tokens.push(p);
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
 /// Selects the tokens each query attends to.
 ///
 /// `scores` is `[seq, blocks]`, where block `b` covers tokens `b*ratio..(b+1)*ratio`. A
@@ -74,24 +106,11 @@ pub fn select_tokens(
         scores.len()
     );
     for t in 0..seq {
-        let complete = (t + 1) / ratio;
-        let mut candidates: Vec<usize> = (0..complete.min(blocks)).collect();
-        if blocks > 0 {
-            candidates.sort_by(|&a, &b| scores[t * blocks + b].total_cmp(&scores[t * blocks + a]).then(a.cmp(&b)));
-        }
-        let take = group_budget.min(candidates.len());
-        let mut tokens = Vec::new();
-        for &b in &candidates[..take] {
-            for i in 0..ratio {
-                tokens.push(b * ratio + i);
-            }
-        }
-        for p in complete * ratio..=t {
-            tokens.push(p);
-        }
-        tokens.sort_unstable();
-        tokens.dedup();
-        out[t] = tokens;
+        out[t] = if blocks == 0 {
+            select_for_query(t, &[], 0, ratio, group_budget)
+        } else {
+            select_for_query(t, &scores[t * blocks..(t + 1) * blocks], blocks, ratio, group_budget)
+        };
     }
 }
 
@@ -359,6 +378,148 @@ pub fn attention(hidden: &[f32], seq: usize, c: &Config, w: &Weights, out: &mut 
     }
 }
 
+/// What one full-attention layer remembers between tokens: the keys and values of the
+/// tokens it can see, and the raw indexer keys the block keys are averaged from.
+pub struct Decode {
+    /// `[max_seq, kv_heads*head_dim]`, after the key norm and rotation.
+    pub k: Vec<f32>,
+    /// The same layout, not normalized.
+    pub v: Vec<f32>,
+    /// `[max_seq, indexer_head_dim]`, before the block mean, norm and rotation.
+    pub idx_k: Vec<f32>,
+    /// How many positions hold real keys.
+    pub len: usize,
+}
+
+/// One token through a full-attention layer, appending its keys to `state`.
+///
+/// This is the decode form of `attention`: the same projections, norms, rotation, block
+/// keys and selection, with the earlier tokens taken from `state` instead of the batch.
+pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &Weights, out: &mut [f32]) {
+    let hd = c.head_dim;
+    assert!(c.kv_heads > 0 && hd > 0, "qsa::decode_step: {} key heads of width {hd}", c.kv_heads);
+    let q_width = c.heads * hd;
+    let kv_width = c.kv_heads * hd;
+    let idx_dim = c.indexer_head_dim;
+    let idx_q_width = c.indexer_heads * idx_dim;
+    let max_seq = state.k.len() / kv_width;
+    assert!(
+        c.hidden > 0
+            && c.heads > 0
+            && c.kv_heads > 0
+            && c.heads.is_multiple_of(c.kv_heads)
+            && c.indexer_heads > 0
+            && c.compress_ratio > 0
+            && c.budget >= c.compress_ratio
+            && c.budget.is_multiple_of(c.compress_ratio)
+            && hd > 0
+            && c.rotary_dim <= hd
+            && c.rotary_dim <= idx_dim
+            && x.len() == c.hidden
+            && out.len() == c.hidden
+            && pos == state.len
+            && pos < max_seq
+            && state.v.len() == state.k.len()
+            && state.idx_k.len() >= (pos + 1) * idx_dim
+            && w.q_proj.len() == 2 * q_width * c.hidden
+            && w.k_proj.len() == kv_width * c.hidden
+            && w.v_proj.len() == kv_width * c.hidden
+            && w.o_proj.len() == c.hidden * q_width
+            && w.q_norm.len() == hd
+            && w.k_norm.len() == hd
+            && w.index_qk_proj.len() == (idx_q_width + idx_dim) * c.hidden
+            && w.index_q_norm.len() == idx_dim
+            && w.index_k_norm.len() == idx_dim,
+        "qsa::decode_step: position {pos} of {max_seq}, {} state values for {} heads",
+        state.k.len(),
+        c.heads
+    );
+
+    let mut qg = vec![0.0f32; 2 * q_width];
+    matvec(w.q_proj, 2 * q_width, c.hidden, x, &mut qg);
+    let mut q = vec![0.0f32; q_width];
+    let mut gate = vec![0.0f32; q_width];
+    for h in 0..c.heads {
+        q[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
+        gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+    }
+    per_head_norm(&mut q, w.q_norm, c.heads, hd, c.eps);
+    partial_rope_inplace(&mut q, c.heads, hd, c.rotary_dim, pos, c.theta);
+
+    let mut k = vec![0.0f32; kv_width];
+    let mut v = vec![0.0f32; kv_width];
+    matvec(w.k_proj, kv_width, c.hidden, x, &mut k);
+    matvec(w.v_proj, kv_width, c.hidden, x, &mut v);
+    per_head_norm(&mut k, w.k_norm, c.kv_heads, hd, c.eps);
+    partial_rope_inplace(&mut k, c.kv_heads, hd, c.rotary_dim, pos, c.theta);
+    state.k[pos * kv_width..(pos + 1) * kv_width].copy_from_slice(&k);
+    state.v[pos * kv_width..(pos + 1) * kv_width].copy_from_slice(&v);
+
+    let mut qk_idx = vec![0.0f32; idx_q_width + idx_dim];
+    matvec(w.index_qk_proj, idx_q_width + idx_dim, c.hidden, x, &mut qk_idx);
+    let mut q_idx = qk_idx[..idx_q_width].to_vec();
+    let k_idx = &qk_idx[idx_q_width..];
+    per_head_norm(&mut q_idx, w.index_q_norm, c.indexer_heads, idx_dim, c.eps);
+    partial_rope_inplace(&mut q_idx, c.indexer_heads, idx_dim, c.rotary_dim, pos, c.theta);
+    state.idx_k[pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(k_idx);
+
+    let selected: Vec<usize> = if pos < c.budget {
+        (0..=pos).collect()
+    } else {
+        let blocks = (pos + 1) / c.compress_ratio;
+        let mut block_key = vec![0.0f32; idx_dim];
+        let mut scores = vec![0.0f32; blocks];
+        for (b, score) in scores.iter_mut().enumerate() {
+            block_key.fill(0.0);
+            for p in b * c.compress_ratio..(b + 1) * c.compress_ratio {
+                for (k, k_value) in block_key.iter_mut().zip(&state.idx_k[p * idx_dim..(p + 1) * idx_dim]) {
+                    *k += k_value;
+                }
+            }
+            for k in &mut block_key {
+                *k /= c.compress_ratio as f32;
+            }
+            per_head_norm(&mut block_key, w.index_k_norm, 1, idx_dim, c.eps);
+            partial_rope_inplace(&mut block_key, 1, idx_dim, c.rotary_dim, b * c.compress_ratio, c.theta);
+            let mut sum = 0.0f32;
+            for h in 0..c.indexer_heads {
+                let value = dot(&q_idx[h * idx_dim..(h + 1) * idx_dim], &block_key);
+                if value > 0.0 {
+                    sum += value;
+                }
+            }
+            *score = sum / (idx_dim as f32).sqrt();
+        }
+        select_for_query(pos, &scores, blocks, c.compress_ratio, c.budget / c.compress_ratio)
+    };
+    assert!(!selected.is_empty(), "qsa::decode_step: position {pos} selected no tokens");
+
+    let group = c.heads / c.kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut attended = vec![0.0f32; q_width];
+    let mut weights = vec![0.0f32; selected.len()];
+    for h in 0..c.heads {
+        let kv_head = h / group;
+        for (i, &p) in selected.iter().enumerate() {
+            let key = &state.k[p * kv_width + kv_head * hd..p * kv_width + (kv_head + 1) * hd];
+            weights[i] = dot(&q[h * hd..(h + 1) * hd], key) * scale;
+        }
+        softmax_inplace(&mut weights);
+        for d in 0..hd {
+            let mut sum = 0.0f32;
+            for (i, &p) in selected.iter().enumerate() {
+                sum += weights[i] * state.v[p * kv_width + kv_head * hd + d];
+            }
+            attended[h * hd + d] = sum;
+        }
+    }
+    for i in 0..q_width {
+        attended[i] *= sigmoid(gate[i]);
+    }
+    matvec(w.o_proj, c.hidden, q_width, &attended, out);
+    state.len = pos + 1;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,5 +708,48 @@ mod tests {
         let kept = &got[seq - 1];
         assert!(kept.contains(&(2 * C.compress_ratio)), "the first tied block is kept: {kept:?}");
         assert!(kept.contains(&(3 * C.compress_ratio)), "the second tied block is kept: {kept:?}");
+    }
+
+    #[test]
+    fn decode_step_matches_attention() {
+        let g = &golden::doc()["qsa"];
+        let (q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, index_qk_proj, index_q_norm, index_k_norm) = weights(g);
+        let w = Weights {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            o_proj: &o_proj,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            index_qk_proj: &index_qk_proj,
+            index_q_norm: &index_q_norm,
+            index_k_norm: &index_k_norm,
+        };
+        for case in g["cases"].as_array().expect("cases") {
+            let seq = case["seq"].as_u64().expect("seq") as usize;
+            let input = golden::f32s(&case["input"]);
+            let kv_width = C.kv_heads * C.head_dim;
+            let mut state = Decode {
+                k: vec![0.0f32; seq * kv_width],
+                v: vec![0.0f32; seq * kv_width],
+                idx_k: vec![0.0f32; seq * C.indexer_head_dim],
+                len: 0,
+            };
+            let mut step_out = vec![0.0f32; C.hidden];
+            for t in 0..seq {
+                decode_step(&mut state, &input[t * C.hidden..(t + 1) * C.hidden], t, &C, &w, &mut step_out);
+                let mut whole = vec![0.0f32; (t + 1) * C.hidden];
+                attention(&input[..(t + 1) * C.hidden], t + 1, &C, &w, &mut whole);
+                for i in 0..C.hidden {
+                    let want = whole[t * C.hidden + i];
+                    assert!(
+                        (step_out[i] - want).abs() < 1e-5,
+                        "seq {seq}, position {t}, value {i}: {} vs {want}",
+                        step_out[i]
+                    );
+                }
+            }
+            assert_eq!(state.len, seq);
+        }
     }
 }

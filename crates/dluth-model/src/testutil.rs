@@ -342,7 +342,7 @@ impl TinyModel {
             "hidden_size": 32, "num_hidden_layers": 4,
             "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
             "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
-            "vocab_size": 260, "max_position_embeddings": 64,
+            "vocab_size": 260, "max_position_embeddings": 128,
             "bos_token_id": 1, "eos_token_id": 1,
             "rms_norm_eps": 1e-6, "attention_bias": false, "tie_word_embeddings": false,
             "hidden_act": "silu", "output_gate_type": "sigmoid", "mamba_ssm_dtype": "float32",

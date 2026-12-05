@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
+# Bug: the attention scores are not scaled by 1/sqrt(head_dim)
+diff --git a/crates/dluth-kernels/src/qsa.rs b/crates/dluth-kernels/src/qsa.rs
+index 53dda9f2..ca103a0b 100644
+--- a/crates/dluth-kernels/src/qsa.rs
++++ b/crates/dluth-kernels/src/qsa.rs
+@@ -494,7 +494,7 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
+     assert!(!selected.is_empty(), "qsa::decode_step: position {pos} selected no tokens");
+ 
+     let group = c.heads / c.kv_heads;
+-    let scale = 1.0 / (hd as f32).sqrt();
++    let scale = 1.0;
+     let mut attended = vec![0.0f32; q_width];
+     let mut weights = vec![0.0f32; selected.len()];
+     for h in 0..c.heads {

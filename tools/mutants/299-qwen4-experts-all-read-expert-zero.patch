@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
+# Bug: every routed expert reads expert 0's gate and up weights
+diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
+index 9630e1a7..05b87af0 100644
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -417,7 +417,7 @@ impl Qwen4Ops for CpuQwen4Ops {
+         let mut gated = vec![0.0f32; i];
+         let mut down = vec![0.0f32; h];
+         for (expert, weight) in chosen {
+-            let up_slice = &w.gate_up[expert * 2 * i * h * 2..(expert + 1) * 2 * i * h * 2];
++            let up_slice = &w.gate_up[..2 * i * h * 2];
+             cpu::matvec_bf16(up_slice, 2 * i, h, x, &mut gate_up);
+             cpu::silu_mul(&gate_up[..i], &gate_up[i..], &mut gated);
+             let down_slice = &w.down[expert * h * i * 2..(expert + 1) * h * i * 2];
