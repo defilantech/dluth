@@ -34,6 +34,10 @@ fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
+fn slice(buffer: &Buffer, at: usize, len: usize) -> Floats<'_> {
+    Floats { buffer, at, len }
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
@@ -142,7 +146,7 @@ fn device(dev: &CudaDevice, kernels: &Gdn, c: &Case, chunk: usize) -> (Vec<f32>,
     let mut pos = 0u64;
     for t in (0..SEQ).step_by(chunk) {
         let len = (SEQ - t).min(chunk);
-        let run = |b: &Buffer, width: usize| Floats { buffer: b, at: t * width, len: len * width };
+        let run = |b: &Buffer, width: usize| slice(b, t * width, len * width);
         kernels
             .conv(
                 &state,
@@ -287,7 +291,7 @@ fn reset_reproduces_step_zero() {
     let dmixed = dev.alloc(conv_dim * 4).unwrap();
     let dcore = dev.alloc(value_dim * 4).unwrap();
     let run = |t: usize| {
-        let at = |b: &Buffer, width: usize| Floats { buffer: b, at: t * width, len: width };
+        let at = |b: &Buffer, width: usize| slice(b, t * width, width);
         kernels
             .conv(
                 &state,
@@ -463,7 +467,10 @@ fn refuses_bad_shapes() {
         kernels.gated_norm(f(&a, conv_dim), f(&a, conv_dim), f(&b, d.v_dim), f(&a, conv_dim), d.heads_v, d.v_dim, 1e-6),
     );
 
-    refused("a state of no kernel", kernels.zeros(Dims { kernel: 0, ..d }));
+    assert!(
+        matches!(kernels.zeros(Dims { kernel: 0, ..d }), Err(CudaError::Refused(_))),
+        "a state of no kernel was not refused"
+    );
     refused("resetting into a state of another layer", kernels.reset(&state, REAL));
 
     kernels.free(state).unwrap();

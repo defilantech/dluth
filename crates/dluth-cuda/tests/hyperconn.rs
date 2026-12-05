@@ -257,8 +257,9 @@ fn init_streams_repeats_the_embedding() {
     let got = download(&dev, &d_out, batch * hc * hidden);
     let mut want = vec![0.0f32; batch * hc * hidden];
     hyperconn::init_streams(&embedding[..hidden], hc, &mut want[..hc * hidden]);
+    let first = want[..hc * hidden].to_vec();
     for t in 1..batch {
-        want[t * hc * hidden..(t + 1) * hc * hidden].copy_from_slice(&want[..hc * hidden]);
+        want[t * hc * hidden..(t + 1) * hc * hidden].copy_from_slice(&first);
     }
     assert_eq!(got, want);
     dev.free(d_embedding).unwrap();

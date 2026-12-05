@@ -48,6 +48,10 @@ fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
+fn matrix(buffer: &Buffer, rows: usize, cols: usize) -> Bf16Matrix<'_> {
+    Bf16Matrix { buffer, offset: 0, rows, cols }
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) -> f32 {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     let mut worst = 0.0f32;
@@ -140,7 +144,6 @@ impl OnDevice {
     }
 
     fn weights(&self, d: Dims) -> Weights<'_> {
-        let matrix = |buffer: &'_ Buffer, rows: usize, cols: usize| Bf16Matrix { buffer, offset: 0, rows, cols };
         Weights {
             dims: d,
             gate: matrix(&self.gate, d.experts, d.hidden),
