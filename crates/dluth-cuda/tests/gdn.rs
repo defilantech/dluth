@@ -357,7 +357,12 @@ fn gated_norm_matches_the_cpu() {
             .unwrap();
         let got = download(&dev, &dout, batch * value_dim);
         let mut want = vec![0.0f32; batch * value_dim];
-        gdn::gated_norm(&x, &gate, &weight, d.heads_v, d.v_dim, 1e-6, &mut want);
+        for t in 0..batch {
+            let row = t * value_dim..(t + 1) * value_dim;
+            let mut one = vec![0.0f32; value_dim];
+            gdn::gated_norm(&x[row.clone()], &gate[row.clone()], &weight, d.heads_v, d.v_dim, 1e-6, &mut one);
+            want[row].copy_from_slice(&one);
+        }
         close(&got, &want, 1e-4, "gdn::gated_norm");
         for b in [dx, dg, dw, dout] {
             dev.free(b).unwrap();
