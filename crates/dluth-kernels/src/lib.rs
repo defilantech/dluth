@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod depthmix;
 pub mod gdn;
 pub mod hyperconn;
+pub mod moe;
 pub mod ple;
 pub mod qsa;
 pub mod router;
