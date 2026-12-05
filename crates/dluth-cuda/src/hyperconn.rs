@@ -119,10 +119,10 @@ impl<'m> Hyper<'m> {
         batch: usize,
     ) -> Result<(), CudaError> {
         let what = "hc_matvec";
-        if rows == 0 || cols == 0 || batch == 0 || batch > 1 << 16 || rows > u32::MAX as usize || act > 2 {
+        if rows == 0 || cols == 0 || batch == 0 || batch >= 1 << 16 || rows > u32::MAX as usize || act > 2 {
             return refuse(
                 what,
-                format!("{rows} by {cols} for {batch} positions, act {act}; at most {} positions", 1 << 16),
+                format!("{rows} by {cols} for {batch} positions, act {act}; at most {} positions", (1 << 16) - 1),
             );
         }
         w.check(self.dev, what, rows * cols)?;

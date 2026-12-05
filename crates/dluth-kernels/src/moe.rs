@@ -112,12 +112,13 @@ mod tests {
         for v in [1.0, 0.0, 0.0, 0.0] {
             bytes.extend_from_slice(&bf16(v));
         }
-        // gate_up: [2 experts, 2 rows, hidden 2]; expert 0 has gate [1,0] and up [0,1].
-        for v in [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0] {
+        // gate_up: [2 experts, 2 rows, hidden 2]; expert 0 has gate [1,0] and up [0,1],
+        // expert 1 has [1,1] and [1,1].
+        for v in [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0] {
             bytes.extend_from_slice(&bf16(v));
         }
-        // down: [2 experts, hidden 2, 1]; expert 0 has rows [2] and [3].
-        for v in [2.0, 3.0, 0.0, 0.0] {
+        // down: [2 experts, hidden 2, 1]; expert 0 has rows [2] and [3], expert 1 [1] and [1].
+        for v in [2.0, 3.0, 1.0, 1.0] {
             bytes.extend_from_slice(&bf16(v));
         }
         // shared gate [1,0], up [0,1], down [2,3], expert gate [1,0].
@@ -152,6 +153,21 @@ mod tests {
         let want = [2.0 * g + s * 2.0 * g, 3.0 * g + s * 3.0 * g];
         for (i, (a, b)) in got.iter().zip(&want).enumerate() {
             assert!((a - b).abs() <= 1e-6 * (1.0 + b.abs()), "index {i}: {a} expected {b}");
+        }
+
+        // Both experts: the routed sum uses each expert's own rows and the router's two
+        // renormalized weights.
+        let pairs = route(&x, &w, d, 2);
+        assert_eq!(pairs.iter().map(|p| p.0).collect::<Vec<_>>(), vec![0, 1]);
+        assert!((pairs[0].1 - s).abs() < 1e-6 && (pairs[1].1 - (1.0 - s)).abs() < 1e-6, "{pairs:?}");
+        let got = step(&x, &w, d, 2);
+        // Expert 1's gate and up are both 3, so its gated row is 3 * silu(3); its down rows are
+        // both 1. The shared expert is unchanged.
+        let g1 = 3.0 / (1.0 + (-3.0f32).exp()) * 3.0;
+        let (w0, w1) = (s, 1.0 - s);
+        let want = [w0 * 2.0 * g + w1 * g1 + s * 2.0 * g, w0 * 3.0 * g + w1 * g1 + s * 3.0 * g];
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() <= 1e-6 * (1.0 + b.abs()), "two experts, index {i}: {a} expected {b}");
         }
     }
 

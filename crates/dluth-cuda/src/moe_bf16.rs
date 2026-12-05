@@ -239,8 +239,8 @@ impl<'m> Moe<'m> {
     ) -> Result<(), CudaError> {
         let d = w.dims;
         let members = token.len();
-        if members == 0 || members > 1 << 16 {
-            return refuse("moe_bf16::prefill", format!("{members} list entries; at most {}", 1 << 16));
+        if members == 0 || members >= 1 << 16 {
+            return refuse("moe_bf16::prefill", format!("{members} list entries; at most {}", (1 << 16) - 1));
         }
         let (pt, pe, pw) = (self.upload_u32(token)?, self.upload_u32(expert)?, self.upload_f32(weight)?);
         let result = (|| {
@@ -289,8 +289,8 @@ impl<'m> Moe<'m> {
         tokens: usize,
     ) -> Result<(), CudaError> {
         let what = "moe_matvec";
-        if rows == 0 || cols == 0 || tokens == 0 || tokens > 1 << 16 || rows > u32::MAX as usize {
-            return refuse(what, format!("{rows} by {cols} for {tokens} tokens; at most {} tokens", 1 << 16));
+        if rows == 0 || cols == 0 || tokens == 0 || tokens >= 1 << 16 || rows > u32::MAX as usize {
+            return refuse(what, format!("{rows} by {cols} for {tokens} tokens; at most {} tokens", (1 << 16) - 1));
         }
         let have = self.dev.size_of(w.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
         let need = w.rows * w.cols * 2;
@@ -453,8 +453,8 @@ impl<'m> Moe<'m> {
         self.checked(w, what)?;
         let d = w.dims;
         let tokens = chosen.len();
-        if tokens == 0 || tokens > 1 << 16 {
-            return refuse(what, format!("{tokens} tokens; at most {}", 1 << 16));
+        if tokens == 0 || tokens >= 1 << 16 {
+            return refuse(what, format!("{tokens} tokens; at most {}", (1 << 16) - 1));
         }
         x.check(self.dev, what, tokens * d.hidden)?;
         out.check(self.dev, what, tokens * d.hidden)?;
