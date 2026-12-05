@@ -395,8 +395,9 @@ def real_greedy(model_dir: Path, fixtures: Path) -> None:
     lm.eval()
     print(f"loaded in {time.time() - started:.0f} s", file=sys.stderr, flush=True)
 
-    # The chat turn `dluth generate` encodes for "What is 2 + 2?" at high effort: the system
-    # effort line, the user turn, then the assistant header and an open think block.
+    # A full chat turn for "What is 2 + 2?" at high effort: the system effort line, the user
+    # turn, then the assistant header and an open think block. This tokenizer maps the opener
+    # to ordinary ids, so the recording is a forward-pass oracle, not the CLI's exact prompt.
     prompt = tok.encode(
         "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
         "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n"
