@@ -395,10 +395,20 @@ def real_greedy(model_dir: Path, fixtures: Path) -> None:
     lm.eval()
     print(f"loaded in {time.time() - started:.0f} s", file=sys.stderr, flush=True)
 
-    prompt = [248045, 846, 198, 3710, 369, 220, 17, 478, 220, 17, 30, 248046]
-    assert tok.decode(prompt).startswith("<|im_start|>user"), tok.decode(prompt)
+    # The chat turn `dluth generate` encodes for "What is 2 + 2?" at high effort: the system
+    # effort line, the user turn, then the assistant header and an open think block.
+    prompt = tok.encode(
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+        "<|im_start|>user\nWhat is 2 + 2?<|im_end|>\n"
+        "<|im_start|>assistant\n thinking",
+        add_special_tokens=False,
+    )
+    text = tok.decode(prompt)
+    assert text.startswith("<|im_start|>system\n") and "<|im_start|>assistant" in text, text
     started = time.time()
     generated, top = greedy_cached(lm, prompt, 3)
+    if all(token == 248046 for token in generated):
+        raise SystemExit(f"the recording generated only <|im_end|>: {generated}")
     noise = self_check(lm, prompt + generated, len(prompt))
     print(
         f"recorded {len(generated)} tokens in {time.time() - started:.0f} s, "

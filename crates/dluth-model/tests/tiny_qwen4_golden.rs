@@ -63,6 +63,14 @@ fn feed_matches_token_by_token() {
     assert_eq!(fed.next_position(), ids.len());
     let after_feed = fed.next_scores().unwrap();
 
+    // A second batch that continues the sequence must compute the same thing.
+    let cut = ids.len() / 2;
+    let mut split = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    split.feed(&ids[..cut], 0).unwrap();
+    split.feed(&ids[cut..], cut).unwrap();
+    assert_eq!(split.next_position(), ids.len());
+    assert_eq!(split.next_scores().unwrap(), after_feed, "a continuation batch must match one batch");
+
     let mut stepped = Qwen4Cpu::new(cfg, &weights, 64).unwrap();
     let mut after_step = Vec::new();
     for (pos, &token) in ids.iter().enumerate() {
@@ -111,6 +119,17 @@ fn capacity_is_refused_before_computing() {
     let s = capacity_message(model.generate_greedy_with(&long, 8, 10_000, |_| {}));
     assert!(s.contains("exceeds"), "{s}");
     assert!(matches!(model.feed(&[], 0), Err(ModelError::Capacity(_))));
+
+    let mut fresh = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    let s = capacity_message(fresh.next_scores());
+    assert!(s.contains("fed"), "{s}");
+    let outside = cfg.vocab_size as u32;
+    let s = capacity_message(fresh.forward_token(outside, 0));
+    assert!(s.contains(&outside.to_string()) && s.contains("vocabulary"), "{s}");
+    // A bad token anywhere in a batch must leave the sequence where it was.
+    let s = capacity_message(fresh.feed(&[3, outside], 0));
+    assert!(s.contains("vocabulary"), "{s}");
+    assert_eq!(fresh.next_position(), 0);
 }
 
 #[test]

@@ -290,6 +290,16 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
     if t.partial_rotary_factor > 1.0 {
         return refuse(format!("partial_rotary_factor is {}, it must be at most 1", t.partial_rotary_factor));
     }
+    let rotary_dim = (t.head_dim as f32 * t.partial_rotary_factor) as usize;
+    if !rotary_dim.is_multiple_of(2) {
+        return refuse(format!(
+            "partial_rotary_factor {} of head_dim {} gives an odd rotary width {rotary_dim}",
+            t.partial_rotary_factor, t.head_dim
+        ));
+    }
+    if rotary_dim > t.indexer_head_dim {
+        return refuse(format!("the rotary width {rotary_dim} is wider than indexer_head_dim {}", t.indexer_head_dim));
+    }
     if !t.num_attention_heads.is_multiple_of(t.num_key_value_heads) {
         return refuse(format!(
             "num_attention_heads {} is not a multiple of num_key_value_heads {}",
@@ -768,6 +778,20 @@ mod tests {
         let mut c = minimal_config();
         c["text_config"]["attention_bias"] = json!(true);
         assert!(refusal(c).contains("attention_bias"));
+    }
+
+    #[test]
+    fn rejects_an_odd_or_over_wide_rotary_width() {
+        let mut c = minimal_config();
+        c["text_config"]["partial_rotary_factor"] = json!(0.5);
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+        assert!(refusal(c).contains("odd rotary width"));
+
+        let mut c = minimal_config();
+        c["text_config"]["head_dim"] = json!(4);
+        c["text_config"]["partial_rotary_factor"] = json!(1.0);
+        c["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(1.0);
+        assert!(refusal(c).contains("indexer_head_dim"));
     }
 
     #[test]

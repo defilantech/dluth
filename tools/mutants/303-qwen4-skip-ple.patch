@@ -1,16 +1,16 @@
 # test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
 # Bug: the PLE layer is never applied
 diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
-index 9630e1a7..1d49c631 100644
+index 6d2cc245..c637e37c 100644
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -632,9 +632,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
-         for i in 0..layers.len() {
-             let layer = &layers[i];
-             let pass = &mut passes[i];
--            if let Some(ple) = &layer.ple {
--                ops.ple_step(cfg, ple, pass, history, &mut streams)?;
--            }
-             let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
-             let y = match &layer.attention {
-                 Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+@@ -672,9 +672,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+             for i in 0..layers.len() {
+                 let layer = &layers[i];
+                 let pass = &mut passes[i];
+-                if let Some(ple) = &layer.ple {
+-                    ops.ple_step(cfg, ple, pass, history, &mut streams)?;
+-                }
+                 let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
+                 let y = match &layer.attention {
+                     Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,

@@ -397,6 +397,7 @@ pub struct Decode {
 /// keys and selection, with the earlier tokens taken from `state` instead of the batch.
 pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &Weights, out: &mut [f32]) {
     let hd = c.head_dim;
+    assert!(c.kv_heads > 0 && hd > 0, "qsa::decode_step: {} key heads of width {hd}", c.kv_heads);
     let q_width = c.heads * hd;
     let kv_width = c.kv_heads * hd;
     let idx_dim = c.indexer_head_dim;

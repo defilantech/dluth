@@ -1,9 +1,9 @@
 //! The Qwen4 text forward pass, one token at a time, in `f32`.
 //!
 //! The pass is written once in terms of `Qwen4Ops`, so another backend can reuse the layer
-//! order and the state handling. `CpuQwen4Ops` is the reference: its operations read the
-//! large matrices as BF16 from `Weights` and compute in `f32`, while the small per-layer
-//! vectors are widened once when the model is opened.
+//! order and the state handling. `CpuQwen4Ops` is the reference: it keeps the embedding,
+//! unembedding, MoE and PLE shard matrices as BF16 bytes and widens the attention, GDN, PLE
+//! projections and mixer matrices to `f32` when the model is opened.
 
 use crate::error::ModelError;
 use crate::qwen4::config::{ngram_shard_shapes, validate_weights, Qwen4Config};
@@ -16,62 +16,62 @@ pub type Vec1 = Vec<f32>;
 
 /// A hyper-connection mixer, widened to `f32`. The final mixer has no block.
 pub struct Mixer {
-    norm: Vec<f32>,
-    down: Vec<f32>,
-    up: Vec<f32>,
-    block: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub down: Vec<f32>,
+    pub up: Vec<f32>,
+    pub block: Vec<f32>,
 }
 
 /// The Gated DeltaNet weights of one layer, widened to `f32`.
 pub struct GdnWeights {
-    in_qkv: Vec<f32>,
-    in_z: Vec<f32>,
-    in_b: Vec<f32>,
-    in_a: Vec<f32>,
-    conv: Vec<f32>,
-    a_log: Vec<f32>,
-    dt_bias: Vec<f32>,
-    norm: Vec<f32>,
-    out_proj: Vec<f32>,
+    pub in_qkv: Vec<f32>,
+    pub in_z: Vec<f32>,
+    pub in_b: Vec<f32>,
+    pub in_a: Vec<f32>,
+    pub conv: Vec<f32>,
+    pub a_log: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub out_proj: Vec<f32>,
 }
 
 /// The full-attention weights of one layer, widened to `f32`.
 pub struct QsaWeights {
-    q_proj: Vec<f32>,
-    k_proj: Vec<f32>,
-    v_proj: Vec<f32>,
-    o_proj: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    index_qk_proj: Vec<f32>,
-    index_q_norm: Vec<f32>,
-    index_k_norm: Vec<f32>,
+    pub q_proj: Vec<f32>,
+    pub k_proj: Vec<f32>,
+    pub v_proj: Vec<f32>,
+    pub o_proj: Vec<f32>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub index_qk_proj: Vec<f32>,
+    pub index_q_norm: Vec<f32>,
+    pub index_k_norm: Vec<f32>,
 }
 
 /// One PLE layer: widened projections and the raw BF16 shard table.
 pub struct PleWeights<'w> {
-    key_proj: Vec<f32>,
-    value_proj: Vec<f32>,
-    norm_key: Vec<f32>,
-    norm_query: Vec<f32>,
-    norm_conv: Vec<f32>,
-    conv: Vec<f32>,
-    shards: Vec<&'w [u8]>,
-    rows_per_shard: usize,
-    multipliers: Vec<i64>,
-    offsets: Vec<i64>,
-    vocab_sizes: Vec<i64>,
+    pub key_proj: Vec<f32>,
+    pub value_proj: Vec<f32>,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    pub conv: Vec<f32>,
+    pub shards: Vec<&'w [u8]>,
+    pub rows_per_shard: usize,
+    pub multipliers: Vec<i64>,
+    pub offsets: Vec<i64>,
+    pub vocab_sizes: Vec<i64>,
 }
 
 /// The mixture-of-experts weights of one layer, kept as stored BF16 bytes.
 pub struct Moe<'w> {
-    gate: &'w [u8],
-    gate_up: &'w [u8],
-    down: &'w [u8],
-    shared_gate: &'w [u8],
-    shared_up: &'w [u8],
-    shared_down: &'w [u8],
-    shared_expert_gate: &'w [u8],
+    pub gate: &'w [u8],
+    pub gate_up: &'w [u8],
+    pub down: &'w [u8],
+    pub shared_gate: &'w [u8],
+    pub shared_up: &'w [u8],
+    pub shared_down: &'w [u8],
+    pub shared_expert_gate: &'w [u8],
 }
 
 /// Which attention a layer uses, with its weights.
@@ -174,6 +174,42 @@ fn try_vec(len: usize, what: &str) -> Result<Vec<f32>, ModelError> {
     Ok(v)
 }
 
+/// The product of `values`, refused when it overflows.
+fn checked(values: &[usize], what: &str) -> Result<usize, ModelError> {
+    values
+        .iter()
+        .try_fold(1usize, |acc, &v| acc.checked_mul(v))
+        .ok_or_else(|| ModelError::Capacity(format!("the {what} does not fit in memory")))
+}
+
+/// Refuses PLE hash metadata that would index outside the shard table.
+fn check_ple_metadata(
+    layer: usize,
+    heads: usize,
+    ngram_size: usize,
+    rows: usize,
+    multipliers: &[i64],
+    offsets: &[i64],
+    vocab_sizes: &[i64],
+) -> Result<(), ModelError> {
+    if multipliers.len() != ngram_size || offsets.len() != heads || vocab_sizes.len() != heads {
+        return Err(ModelError::Format(format!(
+            "layer {layer}: PLE metadata has {} multipliers and {} offsets for {heads} heads of {ngram_size}-grams",
+            multipliers.len(),
+            offsets.len()
+        )));
+    }
+    for (h, (&offset, &vocab)) in offsets.iter().zip(vocab_sizes).enumerate() {
+        let end = offset.checked_add(vocab);
+        if vocab <= 0 || offset < 0 || end.is_none_or(|e| e as usize > rows) {
+            return Err(ModelError::Format(format!(
+                "layer {layer}: PLE head {h} covers {vocab} entries from row {offset} of {rows}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn widen(w: &Weights, name: &str) -> Result<Vec<f32>, ModelError> {
     Ok(w.bytes(name)?.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect())
 }
@@ -227,25 +263,24 @@ impl Qwen4Ops for CpuQwen4Ops {
         let mut pass = Pass { gdn: None, qsa: None, ple: None };
         if cfg.is_full(layer) {
             let c = qsa_config(cfg);
-            let kv_width = c.kv_heads * c.head_dim;
+            let kv_width = checked(&[c.kv_heads, c.head_dim], "QSA key width")?;
             pass.qsa = Some(qsa::Decode {
-                k: try_vec(max_seq * kv_width, "QSA keys")?,
-                v: try_vec(max_seq * kv_width, "QSA values")?,
-                idx_k: try_vec(max_seq * c.indexer_head_dim, "indexer keys")?,
+                k: try_vec(checked(&[max_seq, kv_width], "QSA keys")?, "QSA keys")?,
+                v: try_vec(checked(&[max_seq, kv_width], "QSA values")?, "QSA values")?,
+                idx_k: try_vec(checked(&[max_seq, c.indexer_head_dim], "indexer keys")?, "indexer keys")?,
                 len: 0,
             });
         } else {
             let d = gdn_dims(cfg);
             pass.gdn = Some(gdn::State {
-                conv: try_vec(d.conv_dim() * (d.kernel - 1), "convolution history")?,
-                recurrent: try_vec(d.heads_v * d.k_dim * d.v_dim, "recurrent state")?,
+                conv: try_vec(checked(&[d.conv_dim(), d.kernel - 1], "convolution history")?, "convolution history")?,
+                recurrent: try_vec(checked(&[d.heads_v, d.k_dim, d.v_dim], "recurrent state")?, "recurrent state")?,
             });
         }
         if cfg.ple_layer_index(layer).is_some() {
             let channels = cfg.hc_count * cfg.hidden_size;
-            pass.ple = Some(ple::ConvState {
-                state: try_vec(channels * (cfg.ple_conv_kernel_size - 1) * cfg.ngram_size, "PLE convolution history")?,
-            });
+            let window = checked(&[channels, cfg.ple_conv_kernel_size - 1, cfg.ngram_size], "PLE convolution history")?;
+            pass.ple = Some(ple::ConvState { state: try_vec(window, "PLE convolution history")? });
         }
         Ok(pass)
     }
@@ -498,7 +533,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             )));
         }
         validate_weights(&cfg, w)?;
-        let (shapes, _) = ngram_shard_shapes(&cfg)?;
+        let (shapes, heads) = ngram_shard_shapes(&cfg)?;
         let m = "model.language_model";
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -539,6 +574,13 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     for shard in 0..cfg.split_ngram_parts {
                         shards.push(w.bytes(&format!("{x}.ple_embedding.ngram_embedding.shard_{shard}.weight"))?);
                     }
+                    let multipliers = i64_values(w.bytes(&format!("{x}.ple_embedding.layer_multipliers"))?);
+                    let offsets = i64_values(w.bytes(&format!("{x}.ple_embedding.ngram_heads_offsets"))?);
+                    let vocab_sizes = i64_values(w.bytes(&format!("{x}.ple_embedding.ngram_heads_vocab_sizes"))?);
+                    let rows = rows_per_shard.checked_mul(cfg.split_ngram_parts).ok_or_else(|| {
+                        ModelError::Capacity(format!("layer {i}: the PLE table does not fit in memory"))
+                    })?;
+                    check_ple_metadata(i, heads, cfg.ngram_size, rows, &multipliers, &offsets, &vocab_sizes)?;
                     Some(PleWeights {
                         key_proj: widen(w, &format!("{x}.key_proj.weight"))?,
                         value_proj: widen(w, &format!("{x}.value_proj.weight"))?,
@@ -548,9 +590,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         conv: widen(w, &format!("{x}.conv1d.weight"))?,
                         shards,
                         rows_per_shard,
-                        multipliers: i64_values(w.bytes(&format!("{x}.ple_embedding.layer_multipliers"))?),
-                        offsets: i64_values(w.bytes(&format!("{x}.ple_embedding.ngram_heads_offsets"))?),
-                        vocab_sizes: i64_values(w.bytes(&format!("{x}.ple_embedding.ngram_heads_vocab_sizes"))?),
+                        multipliers,
+                        offsets,
+                        vocab_sizes,
                     })
                 }
             };
@@ -616,41 +658,59 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 self.cached
             )));
         }
-        let cfg = &self.cfg;
-        let embed = self.embed;
-        let final_mixer = &self.final_mixer;
-        let layers = &self.layers;
-        let passes = &mut self.passes;
-        let history = &mut self.history;
-        let ops = &mut self.ops;
+        let result = (|| -> Result<(), ModelError> {
+            let cfg = &self.cfg;
+            let embed = self.embed;
+            let final_mixer = &self.final_mixer;
+            let layers = &self.layers;
+            let passes = &mut self.passes;
+            let history = &mut self.history;
+            let ops = &mut self.ops;
 
-        history.push(token);
-        let mut streams = ops.embed(embed, token, cfg)?;
-        for i in 0..layers.len() {
-            let layer = &layers[i];
-            let pass = &mut passes[i];
-            if let Some(ple) = &layer.ple {
-                ops.ple_step(cfg, ple, pass, history, &mut streams)?;
+            history.push(token);
+            let mut streams = ops.embed(embed, token, cfg)?;
+            for i in 0..layers.len() {
+                let layer = &layers[i];
+                let pass = &mut passes[i];
+                if let Some(ple) = &layer.ple {
+                    ops.ple_step(cfg, ple, pass, history, &mut streams)?;
+                }
+                let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
+                let y = match &layer.attention {
+                    Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+                    Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
+                };
+                streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
+                let x = ops.hc_mix(cfg, &layer.mlp_mixer, &streams)?;
+                let y = ops.moe_step(cfg, &layer.moe, &x)?;
+                streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
             }
-            let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
-            let y = match &layer.attention {
-                Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
-                Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
-            };
-            streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
-            let x = ops.hc_mix(cfg, &layer.mlp_mixer, &streams)?;
-            let y = ops.moe_step(cfg, &layer.moe, &x)?;
-            streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
+            let last = ops.final_mix(cfg, final_mixer, &streams)?;
+            let keep = cfg.ngram_size.saturating_sub(1);
+            if history.len() > keep {
+                let drop = history.len() - keep;
+                history.drain(..drop);
+            }
+            self.last = Some(last);
+            self.cached = pos + 1;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.forget();
         }
-        let last = ops.final_mix(cfg, final_mixer, &streams)?;
-        let keep = cfg.ngram_size.saturating_sub(1);
-        if history.len() > keep {
-            let drop = history.len() - keep;
-            history.drain(..drop);
+        result
+    }
+
+    /// Forgets the sequence after a failed token: `ModelError::Device` says a half-finished
+    /// position must not be reused, and a half-finished pass must not be extended.
+    fn forget(&mut self) {
+        self.history.clear();
+        self.cached = 0;
+        self.last = None;
+        let (ops, passes) = (&mut self.ops, &mut self.passes);
+        for pass in passes.iter_mut() {
+            let _ = ops.reset_pass(pass);
         }
-        self.last = Some(last);
-        self.cached = pos + 1;
-        Ok(())
     }
 
     /// Scores every token of the vocabulary from the last hidden state.
@@ -672,6 +732,22 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 pos + tokens.len() - 1,
                 self.max_seq
             )));
+        }
+        // Reject the whole batch before any token advances, so a bad tail leaves the
+        // sequence where it was.
+        if pos != 0 && pos != self.cached {
+            return Err(ModelError::Capacity(format!(
+                "position {pos} is out of order: the next position is {}, and only position 0 starts over",
+                self.cached
+            )));
+        }
+        for &token in tokens {
+            if token as usize >= self.cfg.vocab_size {
+                return Err(ModelError::Capacity(format!(
+                    "token id {token} is outside the vocabulary of {}",
+                    self.cfg.vocab_size
+                )));
+            }
         }
         for (i, &token) in tokens.iter().enumerate() {
             self.advance(token, pos + i)?;
@@ -763,5 +839,18 @@ mod tests {
         assert!(cfg.is_full(layer) && cfg.ple_layer_index(layer).is_some());
         let pass = CpuQwen4Ops.new_pass(&cfg, layer, 16).unwrap();
         assert!(pass.ple.is_some(), "a PLE layer must reserve its convolution state whatever its attention");
+    }
+
+    #[test]
+    fn ple_metadata_outside_the_table_is_refused() {
+        let rows = 100;
+        assert!(check_ple_metadata(1, 2, 3, rows, &[1, 1, 1], &[0, 10], &[10, 90]).is_ok());
+        for (offsets, vocab_sizes) in
+            [(vec![0, 10], vec![10, 91]), (vec![0, -1], vec![10, 10]), (vec![0, 10], vec![0, 10])]
+        {
+            let e = check_ple_metadata(1, 2, 3, rows, &[1, 1, 1], &offsets, &vocab_sizes).unwrap_err();
+            assert!(matches!(e, ModelError::Format(_)), "{e:?}");
+        }
+        assert!(matches!(check_ple_metadata(1, 2, 3, rows, &[1, 1], &[0, 10], &[10, 90]), Err(ModelError::Format(_))));
     }
 }
