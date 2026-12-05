@@ -119,8 +119,11 @@ impl<'m> Hyper<'m> {
         batch: usize,
     ) -> Result<(), CudaError> {
         let what = "hc_matvec";
-        if rows == 0 || cols == 0 || batch == 0 || rows > u32::MAX as usize || act > 2 {
-            return refuse(what, format!("{rows} by {cols} for {batch} positions, act {act}"));
+        if rows == 0 || cols == 0 || batch == 0 || batch > 1 << 16 || rows > u32::MAX as usize || act > 2 {
+            return refuse(
+                what,
+                format!("{rows} by {cols} for {batch} positions, act {act}; at most {} positions", 1 << 16),
+            );
         }
         w.check(self.dev, what, rows * cols)?;
         x.check(self.dev, what, batch * cols)?;
@@ -202,9 +205,19 @@ impl<'m> Hyper<'m> {
         if hyper.overlaps(&out) {
             return refuse(what, "the output overlaps the streams".into());
         }
-        let normed = self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
-        let low = self.dev.alloc(batch * lowrank * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
-        let weights = self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let allocated = [
+            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
+            self.dev.alloc(batch * lowrank * 4).map_err(|e| CudaError::Refused(e.to_string())),
+            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
+        ];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [normed, low, weights] = allocated.map(|r| r.expect("checked above"));
         let result = (|| {
             self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
             self.matvec_into(
@@ -267,8 +280,18 @@ impl<'m> Hyper<'m> {
         if hyper.overlaps(&out) || y.overlaps(&out) {
             return refuse(what, "the output overlaps an input".into());
         }
-        let normed = self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
-        let logits = self.dev.alloc(batch * hc * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let allocated = [
+            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
+            self.dev.alloc(batch * hc * 4).map_err(|e| CudaError::Refused(e.to_string())),
+        ];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [normed, logits] = allocated.map(|r| r.expect("checked above"));
         let result = (|| {
             self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
             self.matvec_into(

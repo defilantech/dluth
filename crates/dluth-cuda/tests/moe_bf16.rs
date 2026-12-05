@@ -52,6 +52,22 @@ fn matrix(buffer: &Buffer, rows: usize, cols: usize) -> Bf16Matrix<'_> {
     Bf16Matrix { buffer, offset: 0, rows, cols }
 }
 
+/// What the test writes into the floats after the output, so a write past the end shows.
+const SENTINEL: f32 = 7.25;
+const TAIL: usize = 8;
+
+fn sentinel(dev: &CudaDevice, floats: usize) -> Buffer {
+    let bytes: Vec<u8> = vec![SENTINEL; floats + TAIL].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn tail_is_intact(dev: &CudaDevice, buf: &Buffer, floats: usize, what: &str) {
+    let all = download(dev, buf, floats + TAIL);
+    assert_eq!(&all[floats..], &[SENTINEL; TAIL], "{what} wrote past its output");
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) -> f32 {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     let mut worst = 0.0f32;
@@ -220,12 +236,14 @@ fn decode_matches_the_reference() {
         let mut rng = Lcg(600);
         let x = rng.vec(d.hidden, 1.0);
         let chosen = route_tokens(&p, &x, 1);
-        let (dx, dout) = (upload(&dev, &x), dev.alloc(d.hidden * 4).unwrap());
+        let (dx, dout) = (upload(&dev, &x), sentinel(&dev, d.hidden));
         kernels.decode(&w, Floats::first(&dx, d.hidden), &chosen[0], Floats::first(&dout, d.hidden)).unwrap();
         let got = download(&dev, &dout, d.hidden);
+        tail_is_intact(&dev, &dout, d.hidden, "moe::decode");
         let want = want_tokens(&p, &x, 1);
         let worst = close(&got, &want, 5e-4, "moe::decode");
         println!("decode {}: worst relative difference {worst}", d.hidden);
+        assert!(worst <= 1e-4, "moe::decode: worst relative difference {worst} is past 1e-4");
         // The router picked more than one expert, or this compares nothing.
         assert!(chosen[0].len() > 1);
         dev.free(dx).unwrap();
@@ -247,12 +265,14 @@ fn grouped_prefill_matches_the_reference() {
         for n in [4, 16, 64] {
             let x = rng.vec(n * d.hidden, 1.0);
             let chosen = route_tokens(&p, &x, n);
-            let (dx, dout) = (upload(&dev, &x), dev.alloc(n * d.hidden * 4).unwrap());
+            let (dx, dout) = (upload(&dev, &x), sentinel(&dev, n * d.hidden));
             kernels.prefill(&w, Floats::first(&dx, n * d.hidden), &chosen, Floats::first(&dout, n * d.hidden)).unwrap();
             let got = download(&dev, &dout, n * d.hidden);
+            tail_is_intact(&dev, &dout, n * d.hidden, "moe::prefill");
             let want = want_tokens(&p, &x, n);
             let worst = close(&got, &want, 5e-4, &format!("moe::prefill for {n} tokens"));
             println!("prefill {}: {n} tokens, worst relative difference {worst}", d.hidden);
+            assert!(worst <= 1e-4, "moe::prefill: worst relative difference {worst} is past 1e-4");
             dev.free(dx).unwrap();
             dev.free(dout).unwrap();
         }
@@ -277,12 +297,14 @@ fn expert_choices_match_the_reference() {
     let same = vec![vec![(3u32, 0.4), (6u32, 0.6)]; n];
     let disjoint: Vec<Vec<(u32, f32)>> = (0..n).map(|t| vec![(t as u32 % d.experts as u32, 1.0)]).collect();
     for (what, chosen) in [("one expert", same), ("disjoint experts", disjoint)] {
-        let (dx, dout) = (upload(&dev, &x), dev.alloc(n * d.hidden * 4).unwrap());
+        let (dx, dout) = (upload(&dev, &x), sentinel(&dev, n * d.hidden));
         kernels.prefill(&w, Floats::first(&dx, n * d.hidden), &chosen, Floats::first(&dout, n * d.hidden)).unwrap();
         let got = download(&dev, &dout, n * d.hidden);
+        tail_is_intact(&dev, &dout, n * d.hidden, what);
         let want = want_with(&p, &x, &chosen);
         let worst = close(&got, &want, 5e-4, what);
         println!("prefill {what}: worst relative difference {worst}");
+        assert!(worst <= 1e-4, "{what}: worst relative difference {worst} is past 1e-4");
         dev.free(dx).unwrap();
         dev.free(dout).unwrap();
     }
@@ -306,12 +328,14 @@ fn shared_gate_matches_the_reference() {
         let device = OnDevice::new(&dev, &p);
         let w = device.weights(d);
         let chosen = route_tokens(&p, &x, n);
-        let (dx, dout) = (upload(&dev, &x), dev.alloc(n * d.hidden * 4).unwrap());
+        let (dx, dout) = (upload(&dev, &x), sentinel(&dev, n * d.hidden));
         kernels.prefill(&w, Floats::first(&dx, n * d.hidden), &chosen, Floats::first(&dout, n * d.hidden)).unwrap();
         let got = download(&dev, &dout, n * d.hidden);
+        tail_is_intact(&dev, &dout, n * d.hidden, &format!("shared gate {what}"));
         let want = want_tokens(&p, &x, n);
         let worst = close(&got, &want, 5e-4, &format!("shared gate {what}"));
         println!("shared gate {what}: worst relative difference {worst}");
+        assert!(worst <= 1e-4, "shared gate {what}: worst relative difference {worst} is past 1e-4");
         dev.free(dx).unwrap();
         dev.free(dout).unwrap();
         device.free(&dev);

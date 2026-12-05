@@ -58,6 +58,8 @@ impl<'m> Gdn<'m> {
 
     /// The ring has `kernel - 1 + MAX_CHUNK` slots: the tokens before a chunk, plus room for
     /// the chunk itself, so one launch can write its own tokens back without a second pass.
+    /// The launch is race-free while `slots > batch + kernel - 2`, which `batch <= MAX_CHUNK`
+    /// and this slot count give.
     fn slots(d: Dims) -> usize {
         d.kernel - 1 + MAX_CHUNK
     }
@@ -67,11 +69,24 @@ impl<'m> Gdn<'m> {
         if d.kernel == 0 || d.k_dim == 0 || d.v_dim == 0 || d.heads_v == 0 {
             return refuse("gdn::zeros", format!("{} value heads of {} by {}", d.heads_v, d.k_dim, d.v_dim));
         }
-        let conv = self.dev.alloc(d.conv_dim() * Self::slots(d) * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
-        let recurrent =
-            self.dev.alloc(d.heads_v * d.k_dim * d.v_dim * 4).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let allocated = [
+            self.dev.alloc(d.conv_dim() * Self::slots(d) * 4).map_err(|e| CudaError::Refused(e.to_string())),
+            self.dev.alloc(d.heads_v * d.k_dim * d.v_dim * 4).map_err(|e| CudaError::Refused(e.to_string())),
+        ];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [conv, recurrent] = allocated.map(|r| r.expect("checked above"));
         let state = State { conv, recurrent };
-        self.reset(&state, d)?;
+        if let Err(e) = self.reset(&state, d) {
+            let _ = self.dev.free(state.conv);
+            let _ = self.dev.free(state.recurrent);
+            return Err(e);
+        }
         Ok(state)
     }
 
@@ -99,6 +114,11 @@ impl<'m> Gdn<'m> {
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
     /// the ring holding the tokens before them: `out[b][c]` receives one value per channel.
+    ///
+    /// `pos` is the absolute position of the first token of the batch in the sequence, and it
+    /// must advance by exactly `batch` on every call that shares this `State`; a first call
+    /// after `reset` uses 0. The ring is indexed by `pos`, so a mismatch reads the wrong
+    /// history with no error.
     #[allow(clippy::too_many_arguments)]
     pub fn conv(
         &self,

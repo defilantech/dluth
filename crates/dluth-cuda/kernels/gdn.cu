@@ -15,9 +15,11 @@ __device__ __forceinline__ float gdn_earlier(const float* current, const float* 
 // The causal convolution and SiLU for a batch of `batch` consecutive tokens, one thread per
 // channel:
 //     out[b][c] = silu(w[c][kernel - 1] * x[b][c] + sum over j < kernel - 1 of w[c][j] * x[t - j])
-// The ring holds the `kernel - 1` tokens before the batch; the batch's own tokens are put
-// there at the end. `slots` is at least `kernel - 1 + batch`, so no token of this launch
-// lands in a slot another token of this launch reads.
+// The ring holds the tokens before the batch; the batch's own tokens are put there at the
+// end. `slots` is at least `kernel - 1 + batch`, so no token of this launch lands in a slot
+// another token of this launch reads, and one launch is enough. Attention's `sconv_fixed`
+// writes only a batch of one in place and defers the rest to `ring_store`; here the slot
+// distance is what makes the write safe for every token.
 // CPU reference: gdn::conv_step, token after token.
 extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const float* weight, float* out,
                                          unsigned int channels, unsigned int kernel, unsigned long long pos,

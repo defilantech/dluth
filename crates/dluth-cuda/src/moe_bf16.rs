@@ -32,6 +32,15 @@ fn blocks(rows: usize) -> u32 {
     ((rows as u64 * SEGS as u64).div_ceil(256)) as u32
 }
 
+/// Whether a token's list names each expert once. Two entries for one expert would have two
+/// blocks add into the same output floats in one launch.
+fn distinct(list: &[(u32, f32)]) -> bool {
+    let mut ids: Vec<u32> = list.iter().map(|c| c.0).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len() == list.len()
+}
+
 /// One tensor with an expert on its slowest axis: `experts * rows * cols` BF16 values, each
 /// expert's slice `rows * cols` long.
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +153,16 @@ impl<'m> Moe<'m> {
         if d.hidden == 0 || d.experts == 0 || d.intermediate == 0 || d.shared_intermediate == 0 {
             return refuse(what, "a layer with a zero dimension".into());
         }
+        let have = self.dev.size_of(w.gate.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let need = w.gate.rows * w.gate.cols * 2;
+        if w.gate.rows != d.experts
+            || w.gate.cols != d.hidden
+            || !w.gate.offset.is_multiple_of(2)
+            || w.gate.offset > have
+            || need > have - w.gate.offset
+        {
+            return refuse(what, format!("{} by {} router rows at byte {}", w.gate.rows, w.gate.cols, w.gate.offset));
+        }
         if w.gate_up.experts != d.experts
             || w.gate_up.rows != 2 * d.intermediate
             || w.gate_up.cols != d.hidden
@@ -166,6 +185,44 @@ impl<'m> Moe<'m> {
         Ok(())
     }
 
+    /// The gate/up launch shared by `routed` and `decode`: one block per (row tile, list
+    /// entry) with the list already on the device, writing `intermediate` floats per entry.
+    fn gate_up_launch(
+        &self,
+        w: &Weights,
+        x: Floats,
+        token: &Buffer,
+        expert: &Buffer,
+        gated: &Buffer,
+        members: usize,
+    ) -> Result<(), CudaError> {
+        let d = w.dims;
+        let (mut pgw, mut px, mut ptok, mut pexp, mut pg) =
+            (w.gate_up.buffer.handle + w.gate_up.at as u64, x.address(), token.handle, expert.handle, gated.handle);
+        let (mut i, mut cols, mut n) = (d.intermediate as u32, d.hidden as u32, members as u32);
+        let mut stride = w.gate_up.per_expert() as u64;
+        let mut segs = SEGS;
+        let mut args = [
+            ptr(&mut pgw),
+            ptr(&mut px),
+            ptr(&mut ptok),
+            ptr(&mut pexp),
+            ptr(&mut pg),
+            num(&mut i),
+            num(&mut cols),
+            num(&mut n),
+            ptr(&mut stride),
+            num(&mut segs),
+        ];
+        // SAFETY: the arguments match moe_gate_up_swiglu(const unsigned short*, const float*,
+        // const unsigned int*, const unsigned int*, float*, unsigned, unsigned, unsigned,
+        // unsigned long long, unsigned). One block of 256 threads per (row tile, entry) reads
+        // two rows of the named expert, which `checked` bounded to experts * 2 * intermediate
+        // * hidden values, `cols` floats of the named token, and writes `intermediate` floats
+        // per entry into `gated`, which the caller sized for `members` entries.
+        unsafe { self.gate_up.launch((blocks(d.intermediate), members as u32, 1), (256, 1, 1), &mut args) }
+    }
+
     /// The routed experts' gate and up rows for one list, activated into `gated`, then their
     /// down rows weighted and added into their token's output. `gated` holds `intermediate`
     /// floats per entry.
@@ -182,36 +239,18 @@ impl<'m> Moe<'m> {
     ) -> Result<(), CudaError> {
         let d = w.dims;
         let members = token.len();
+        if members == 0 || members > 1 << 16 {
+            return refuse("moe_bf16::prefill", format!("{members} list entries; at most {}", 1 << 16));
+        }
         let (pt, pe, pw) = (self.upload_u32(token)?, self.upload_u32(expert)?, self.upload_f32(weight)?);
         let result = (|| {
-            let (mut pgw, mut px, mut ptok, mut pexp, mut pg) =
-                (w.gate_up.buffer.handle + w.gate_up.at as u64, x.address(), pt.handle, pe.handle, gated.handle);
-            let (mut i, mut cols, mut n) = (d.intermediate as u32, d.hidden as u32, members as u32);
-            let mut stride = w.gate_up.per_expert() as u64;
-            let mut segs = SEGS;
-            let mut args = [
-                ptr(&mut pgw),
-                ptr(&mut px),
-                ptr(&mut ptok),
-                ptr(&mut pexp),
-                ptr(&mut pg),
-                num(&mut i),
-                num(&mut cols),
-                num(&mut n),
-                ptr(&mut stride),
-                num(&mut segs),
-            ];
-            // SAFETY: the arguments match moe_gate_up_swiglu(const unsigned short*, const
-            // float*, const unsigned int*, const unsigned int*, float*, unsigned, unsigned,
-            // unsigned, unsigned long long, unsigned). One block of 256 threads per (row
-            // tile, entry) reads two rows of the named expert (checked to hold experts *
-            // 2 * intermediate * hidden values), `cols` floats of the named token, and writes
-            // `intermediate` floats per entry into `gated`, which holds members of them.
-            unsafe { self.gate_up.launch((blocks(d.intermediate), members as u32, 1), (256, 1, 1), &mut args)? };
+            self.gate_up_launch(w, x, &pt, &pe, gated, members)?;
 
-            let (mut pdw, mut po, mut pwh) = (w.down.buffer.handle + w.down.at as u64, out.address(), pw.handle);
+            let (mut pdw, mut pg, mut po, mut pwh, mut ptok, mut pexp) =
+                (w.down.buffer.handle + w.down.at as u64, gated.handle, out.address(), pw.handle, pt.handle, pe.handle);
             let (mut rows, mut cols, mut k) = (d.hidden as u32, d.intermediate as u32, members as u32);
             let mut stride = w.down.per_expert() as u64;
+            let mut segs = SEGS;
             let mut args = [
                 ptr(&mut pdw),
                 ptr(&mut pg),
@@ -250,8 +289,8 @@ impl<'m> Moe<'m> {
         tokens: usize,
     ) -> Result<(), CudaError> {
         let what = "moe_matvec";
-        if rows == 0 || cols == 0 || tokens == 0 || rows > u32::MAX as usize || tokens > u32::MAX as usize {
-            return refuse(what, format!("{rows} by {cols} for {tokens} tokens"));
+        if rows == 0 || cols == 0 || tokens == 0 || tokens > 1 << 16 || rows > u32::MAX as usize {
+            return refuse(what, format!("{rows} by {cols} for {tokens} tokens; at most {} tokens", 1 << 16));
         }
         let have = self.dev.size_of(w.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
         let need = w.rows * w.cols * 2;
@@ -295,10 +334,16 @@ impl<'m> Moe<'m> {
     fn shared(&self, w: &Weights, x: Floats, out: Floats, tokens: usize) -> Result<(), CudaError> {
         let d = w.dims;
         let si = d.shared_intermediate;
-        let gate = self.alloc(tokens * si)?;
-        let up = self.alloc(tokens * si)?;
-        let down = self.alloc(tokens * d.hidden)?;
-        let scale = self.alloc(tokens)?;
+        let allocated =
+            [self.alloc(tokens * si), self.alloc(tokens * si), self.alloc(tokens * d.hidden), self.alloc(tokens)];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [gate, up, down, scale] = allocated.map(|r| r.expect("checked above"));
         let result = (|| {
             self.matvec_into(w.shared_gate, x, Floats::first(&gate, tokens * si), si, d.hidden, tokens)?;
             self.matvec_into(w.shared_up, x, Floats::first(&up, tokens * si), si, d.hidden, tokens)?;
@@ -345,39 +390,38 @@ impl<'m> Moe<'m> {
         if chosen.iter().any(|c| c.0 as usize >= d.experts) {
             return refuse(what, "an expert is outside the layer".into());
         }
+        if !distinct(chosen) {
+            return refuse(what, "a token names the same expert twice".into());
+        }
         if x.overlaps(&out) {
             return refuse(what, "the output overlaps the input".into());
         }
         let token = vec![0u32; chosen.len()];
         let expert: Vec<u32> = chosen.iter().map(|c| c.0).collect();
         let weight: Vec<f32> = chosen.iter().map(|c| c.1).collect();
-        let gated = self.alloc(chosen.len() * d.intermediate)?;
-        let (pt, pe, pw) = (self.upload_u32(&token)?, self.upload_u32(&expert)?, self.upload_f32(&weight)?);
+        let allocated = [
+            self.alloc(chosen.len() * d.intermediate),
+            self.upload_u32(&token),
+            self.upload_u32(&expert),
+            self.upload_f32(&weight),
+        ];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [gated, pt, pe, pw] = allocated.map(|r| r.expect("checked above"));
         let result = (|| {
-            let (mut pgw, mut px, mut ptok, mut pexp, mut pg) =
-                (w.gate_up.buffer.handle + w.gate_up.at as u64, x.address(), pt.handle, pe.handle, gated.handle);
-            let (mut i, mut cols, mut n) = (d.intermediate as u32, d.hidden as u32, chosen.len() as u32);
-            let mut stride = w.gate_up.per_expert() as u64;
-            let mut segs = SEGS;
-            let mut args = [
-                ptr(&mut pgw),
-                ptr(&mut px),
-                ptr(&mut ptok),
-                ptr(&mut pexp),
-                ptr(&mut pg),
-                num(&mut i),
-                num(&mut cols),
-                num(&mut n),
-                ptr(&mut stride),
-                num(&mut segs),
-            ];
-            // SAFETY: as in `routed`: moe_gate_up_swiglu over the chosen experts of one token.
-            unsafe { self.gate_up.launch((blocks(d.intermediate), chosen.len() as u32, 1), (256, 1, 1), &mut args)? };
+            self.gate_up_launch(w, x, &pt, &pe, &gated, chosen.len())?;
+            let mut pexp = pe.handle;
 
             let (mut pdw, mut pgt, mut po, mut pwh) =
                 (w.down.buffer.handle + w.down.at as u64, gated.handle, out.address(), pw.handle);
             let (mut rows, mut cols, mut k) = (d.hidden as u32, d.intermediate as u32, chosen.len() as u32);
             let mut stride = w.down.per_expert() as u64;
+            let mut segs = SEGS;
             let mut args = [
                 ptr(&mut pdw),
                 ptr(&mut pgt),
@@ -409,8 +453,8 @@ impl<'m> Moe<'m> {
         self.checked(w, what)?;
         let d = w.dims;
         let tokens = chosen.len();
-        if tokens == 0 || tokens > u32::MAX as usize / 4 {
-            return refuse(what, format!("{tokens} tokens"));
+        if tokens == 0 || tokens > 1 << 16 {
+            return refuse(what, format!("{tokens} tokens; at most {}", 1 << 16));
         }
         x.check(self.dev, what, tokens * d.hidden)?;
         out.check(self.dev, what, tokens * d.hidden)?;
@@ -420,6 +464,9 @@ impl<'m> Moe<'m> {
         let members: usize = chosen.iter().map(Vec::len).sum();
         if chosen.iter().any(|list| list.is_empty() || list.len() > d.experts) {
             return refuse(what, "a token's expert list is empty or too long".into());
+        }
+        if chosen.iter().any(|list| !distinct(list)) {
+            return refuse(what, "a token names the same expert twice".into());
         }
         if chosen.iter().flatten().any(|c| c.0 as usize >= d.experts) {
             return refuse(what, "an expert is outside the layer".into());

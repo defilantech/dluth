@@ -33,6 +33,22 @@ fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
     bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
+/// What the test writes into the floats after the output, so a write past the end shows.
+const SENTINEL: f32 = 7.25;
+const TAIL: usize = 8;
+
+fn sentinel(dev: &CudaDevice, floats: usize) -> Buffer {
+    let bytes: Vec<u8> = vec![SENTINEL; floats + TAIL].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn tail_is_intact(dev: &CudaDevice, buf: &Buffer, floats: usize, what: &str) {
+    let all = download(dev, buf, floats + TAIL);
+    assert_eq!(&all[floats..], &[SENTINEL; TAIL], "{what} wrote past its output");
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
@@ -68,7 +84,10 @@ fn case(hc: usize, hidden: usize, lowrank: usize, batch: usize, seed: u64) -> Ca
     }
 }
 
-const CELLS: [(usize, usize, usize, usize); 4] = [(4, 32, 8, 1), (4, 32, 8, 17), (4, 2048, 256, 1), (4, 2048, 256, 64)];
+// The issue's four cells, plus a second stream count so an `hc == 4` hardcode would not
+// survive.
+const CELLS: [(usize, usize, usize, usize); 5] =
+    [(4, 32, 8, 1), (4, 32, 8, 17), (2, 32, 8, 3), (4, 2048, 256, 1), (4, 2048, 256, 64)];
 
 #[test]
 fn mix_matches_the_cpu() {
@@ -82,11 +101,7 @@ fn mix_matches_the_cpu() {
         let d_norm = upload(&dev, &c.norm);
         let d_down = upload(&dev, &c.down);
         let d_up = upload(&dev, &c.up);
-        // An output buffer with a tail the kernel must not touch: every float starts at the
-        // sentinel, the first batch * hidden are written, and the last eight are read back.
-        let d_out = dev.alloc((batch * hidden + 8) * 4).unwrap();
-        let sentinels: Vec<u8> = vec![7.25f32; batch * hidden + 8].iter().flat_map(|v| v.to_le_bytes()).collect();
-        dev.upload(&d_out, &sentinels).unwrap();
+        let d_out = sentinel(&dev, batch * hidden);
         hyper
             .mix(
                 Floats::first(&d_hyper, batch * hc * hidden),
@@ -117,8 +132,7 @@ fn mix_matches_the_cpu() {
             );
         }
         close(&got, &want, 1e-4, "hyperconn::mix");
-        let tail = download(&dev, &d_out, batch * hidden + 8);
-        assert_eq!(&tail[batch * hidden..], &[7.25f32; 8], "hyperconn::mix wrote past its output");
+        tail_is_intact(&dev, &d_out, batch * hidden, "hyperconn::mix");
         dev.free(d_hyper).unwrap();
         dev.free(d_norm).unwrap();
         dev.free(d_down).unwrap();
@@ -139,7 +153,7 @@ fn inject_matches_the_cpu() {
         let d_y = upload(&dev, &c.y);
         let d_norm = upload(&dev, &c.norm);
         let d_block = upload(&dev, &c.block);
-        let d_out = dev.alloc(batch * hc * hidden * 4).unwrap();
+        let d_out = sentinel(&dev, batch * hc * hidden);
         hyper
             .inject(
                 Floats::first(&d_hyper, batch * hc * hidden),
@@ -169,6 +183,7 @@ fn inject_matches_the_cpu() {
             );
         }
         close(&got, &want, 1e-4, "hyperconn::inject");
+        tail_is_intact(&dev, &d_out, batch * hc * hidden, "hyperconn::inject");
         dev.free(d_hyper).unwrap();
         dev.free(d_y).unwrap();
         dev.free(d_norm).unwrap();
@@ -189,7 +204,7 @@ fn final_mix_matches_the_cpu() {
         let d_norm = upload(&dev, &c.mixer_norm);
         let d_down = upload(&dev, &c.mixer_down);
         let d_up = upload(&dev, &c.mixer_up);
-        let d_out = dev.alloc(batch * hidden * 4).unwrap();
+        let d_out = sentinel(&dev, batch * hidden);
         hyper
             .final_mix(
                 Floats::first(&d_hyper, batch * hc * hidden),
@@ -220,6 +235,7 @@ fn final_mix_matches_the_cpu() {
             );
         }
         close(&got, &want, 1e-4, "hyperconn::final_mix");
+        tail_is_intact(&dev, &d_out, batch * hidden, "hyperconn::final_mix");
         dev.free(d_hyper).unwrap();
         dev.free(d_norm).unwrap();
         dev.free(d_down).unwrap();
@@ -267,26 +283,44 @@ fn refuses_bad_shapes_and_overlap() {
     let hyper = Hyper::new(&dev, &module).unwrap();
     let (a, b, c) = (dev.alloc(64 * 4).unwrap(), dev.alloc(64 * 4).unwrap(), dev.alloc(256 * 4).unwrap());
     let f = Floats::first;
-    let refused = |what: &str, r: Result<(), CudaError>| {
-        assert!(matches!(r, Err(CudaError::Refused(_))), "{what} was not refused")
+    let refused = |what: &str, names: &str, r: Result<(), CudaError>| match r {
+        Err(CudaError::Refused(message)) => {
+            assert!(message.contains(names), "{what} was refused with {message}, not by {names}")
+        }
+        _ => panic!("{what} was not refused"),
     };
     refused(
         "an output over the streams",
+        "hyperconn::mix",
         hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), Floats { buffer: &a, at: 0, len: 2 }, 4, 2, 2, 1, 1e-6),
     );
-    refused("a down matrix too short", hyper.mix(f(&a, 4), f(&b, 8), f(&b, 15), f(&b, 16), f(&c, 2), 4, 2, 2, 1, 1e-6));
-    refused("no low rank", hyper.mix(f(&a, 4), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 0, 1, 1e-6));
-    refused("a negative eps", hyper.mix(f(&a, 4), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 2, 1, -1.0));
+    refused(
+        "a down matrix too short",
+        "hc_matvec",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 15), f(&b, 16), f(&c, 2), 4, 2, 2, 1, 1e-6),
+    );
+    refused(
+        "no low rank",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 0, 1, 1e-6),
+    );
+    refused(
+        "a negative eps",
+        "hc_group_norm",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 2, 1, -1.0),
+    );
     refused(
         "an output over the streams",
+        "hyperconn::inject",
         hyper.inject(f(&a, 8), f(&b, 2), f(&b, 8), f(&b, 32), f(&a, 8), 4, 2, 1, 1e-6),
     );
     refused(
         "a block of the wrong shape",
+        "hc_matvec",
         hyper.inject(f(&a, 8), f(&b, 2), f(&b, 8), f(&b, 31), f(&c, 8), 4, 2, 1, 1e-6),
     );
-    refused("an output the streams do not divide", hyper.init_streams(f(&a, 5), f(&c, 21), 4, 1));
-    refused("an output over the embedding", hyper.init_streams(f(&a, 4), f(&a, 16), 4, 1));
+    refused("an output the streams do not divide", "hc_init_streams", hyper.init_streams(f(&a, 5), f(&c, 21), 4, 1));
+    refused("an output over the embedding", "hc_init_streams", hyper.init_streams(f(&a, 4), f(&a, 16), 4, 1));
     dev.free(a).unwrap();
     dev.free(b).unwrap();
     dev.free(c).unwrap();

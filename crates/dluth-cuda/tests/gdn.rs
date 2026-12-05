@@ -38,6 +38,23 @@ fn slice(buffer: &Buffer, at: usize, len: usize) -> Floats<'_> {
     Floats { buffer, at, len }
 }
 
+/// What the test writes into the floats after the output, so a write past the end shows.
+const SENTINEL: f32 = 7.25;
+const TAIL: usize = 8;
+
+/// A buffer for `floats` outputs with `TAIL` sentinel floats after them.
+fn sentinel(dev: &CudaDevice, floats: usize) -> Buffer {
+    let bytes: Vec<u8> = vec![SENTINEL; floats + TAIL].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn tail_is_intact(dev: &CudaDevice, buf: &Buffer, floats: usize, what: &str) {
+    let all = download(dev, buf, floats + TAIL);
+    assert_eq!(&all[floats..], &[SENTINEL; TAIL], "{what} wrote past its output");
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
@@ -47,7 +64,7 @@ fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
 
 const TINY: Dims = Dims { hidden: 32, heads_k: 2, heads_v: 4, k_dim: 8, v_dim: 8, kernel: 4 };
 const REAL: Dims = Dims { hidden: 2048, heads_k: 16, heads_v: 32, k_dim: 128, v_dim: 128, kernel: 4 };
-const SEQ: usize = 32;
+const SEQ: usize = 64;
 
 /// Everything both sides read, for one shape.
 struct Case {
@@ -142,7 +159,7 @@ fn device(dev: &CudaDevice, kernels: &Gdn, c: &Case, chunk: usize) -> (Vec<f32>,
     );
     let dmixed = dev.alloc(SEQ * conv_dim * 4).unwrap();
     let dcore = dev.alloc(SEQ * value_dim * 4).unwrap();
-    let dout = dev.alloc(SEQ * value_dim * 4).unwrap();
+    let dout = sentinel(dev, SEQ * value_dim);
     let mut pos = 0u64;
     for t in (0..SEQ).step_by(chunk) {
         let len = (SEQ - t).min(chunk);
@@ -183,12 +200,43 @@ fn device(dev: &CudaDevice, kernels: &Gdn, c: &Case, chunk: usize) -> (Vec<f32>,
         pos += len as u64;
     }
     let out = download(dev, &dout, SEQ * value_dim);
+    tail_is_intact(dev, &dout, SEQ * value_dim, "gdn decode");
     let state_values = download(dev, &state.recurrent, d.heads_v * d.k_dim * d.v_dim);
     kernels.free(state).unwrap();
     for b in [dx, dw, da, db, dal, ddt, dz, dn, dmixed, dcore, dout] {
         dev.free(b).unwrap();
     }
     (out, state_values)
+}
+
+fn run_conv(dev: &CudaDevice, kernels: &Gdn, d: Dims, x: &[f32], weight: &[f32], chunk: usize) -> Vec<f32> {
+    let conv_dim = d.conv_dim();
+    let (dx, dw) = (upload(dev, x), upload(dev, weight));
+    let dout = sentinel(dev, SEQ * conv_dim);
+    let state = kernels.zeros(d).unwrap();
+    let mut pos = 0u64;
+    for t in (0..SEQ).step_by(chunk) {
+        let len = (SEQ - t).min(chunk);
+        kernels
+            .conv(
+                &state,
+                slice(&dx, t * conv_dim, len * conv_dim),
+                Floats::first(&dw, conv_dim * d.kernel),
+                slice(&dout, t * conv_dim, len * conv_dim),
+                d,
+                pos,
+                len,
+            )
+            .unwrap();
+        pos += len as u64;
+    }
+    let got = download(dev, &dout, SEQ * conv_dim);
+    tail_is_intact(dev, &dout, SEQ * conv_dim, "gdn::conv_step");
+    kernels.free(state).unwrap();
+    dev.free(dx).unwrap();
+    dev.free(dw).unwrap();
+    dev.free(dout).unwrap();
+    got
 }
 
 #[test]
@@ -198,27 +246,6 @@ fn conv_matches_the_cpu() {
     let kernels = Gdn::new(&dev, &module).unwrap();
     for (case, d) in [Case::new(TINY, 11), Case::new(REAL, 12)].iter().zip([TINY, REAL]) {
         let conv_dim = d.conv_dim();
-        let dx = upload(&dev, &case.x);
-        let dw = upload(&dev, &case.weight);
-        let dout = dev.alloc(SEQ * conv_dim * 4).unwrap();
-        let state = kernels.zeros(d).unwrap();
-        let mut pos = 0u64;
-        for t in (0..SEQ).step_by(5) {
-            let len = (SEQ - t).min(5);
-            kernels
-                .conv(
-                    &state,
-                    Floats { buffer: &dx, at: t * conv_dim, len: len * conv_dim },
-                    Floats::first(&dw, conv_dim * d.kernel),
-                    Floats { buffer: &dout, at: t * conv_dim, len: len * conv_dim },
-                    d,
-                    pos,
-                    len,
-                )
-                .unwrap();
-            pos += len as u64;
-        }
-        let got = download(&dev, &dout, SEQ * conv_dim);
         let mut want = vec![0.0f32; SEQ * conv_dim];
         let mut history = vec![0.0f32; conv_dim * (d.kernel - 1)];
         for t in 0..SEQ {
@@ -231,11 +258,17 @@ fn conv_matches_the_cpu() {
                 &mut want[t * conv_dim..(t + 1) * conv_dim],
             );
         }
-        close(&got, &want, 1e-4, "gdn::conv_step");
-        kernels.free(state).unwrap();
-        dev.free(dx).unwrap();
-        dev.free(dw).unwrap();
-        dev.free(dout).unwrap();
+        // SEQ is longer than the ring, so the wraps happen and the position arithmetic is
+        // exercised. Chunks of 5 and 32 cover a partial and a whole ring.
+        for chunk in [5, 32] {
+            let got = run_conv(&dev, &kernels, d, &case.x, &case.weight, chunk);
+            close(&got, &want, 1e-4, &format!("gdn::conv_step in chunks of {chunk}"));
+        }
+        let single = run_conv(&dev, &kernels, d, &case.x, &case.weight, 1);
+        let chunked = run_conv(&dev, &kernels, d, &case.x, &case.weight, 32);
+        for (i, (a, b)) in single.iter().zip(&chunked).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "conv output {i}: {a} one at a time, {b} in a chunk");
+        }
     }
 }
 
@@ -356,6 +389,7 @@ fn gated_norm_matches_the_cpu() {
             )
             .unwrap();
         let got = download(&dev, &dout, batch * value_dim);
+        tail_is_intact(&dev, &dout, batch * value_dim, "gdn::gated_norm");
         let mut want = vec![0.0f32; batch * value_dim];
         for t in 0..batch {
             let row = t * value_dim..(t + 1) * value_dim;
@@ -397,6 +431,10 @@ fn refuses_bad_shapes() {
     refused(
         "a weight matrix of the wrong size",
         kernels.conv(&state, f(&a, conv_dim), f(&b, 3), f(&a, conv_dim), d, 0, 1),
+    );
+    refused(
+        "a recurrent step with no positions",
+        kernels.recurrent(&state, f(&a, 0), f(&a, 0), f(&a, 0), f(&b, 0), f(&b, 0), f(&a, 0), d),
     );
 
     let odd = Dims { heads_k: 3, heads_v: 4, ..d };
