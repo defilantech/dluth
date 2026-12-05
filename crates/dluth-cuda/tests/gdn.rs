@@ -376,7 +376,7 @@ fn gated_norm_matches_the_cpu() {
         let gate = rng.vec(batch * value_dim, 3.0);
         let weight = rng.vec(d.v_dim, 0.7);
         let (dx, dg, dw, dout) =
-            (upload(&dev, &x), upload(&dev, &gate), upload(&dev, &weight), dev.alloc(batch * value_dim * 4).unwrap());
+            (upload(&dev, &x), upload(&dev, &gate), upload(&dev, &weight), sentinel(&dev, batch * value_dim));
         kernels
             .gated_norm(
                 Floats::first(&dx, batch * value_dim),
