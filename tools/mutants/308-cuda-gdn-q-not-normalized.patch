@@ -2,10 +2,10 @@
 # needs: gpu
 # Bug: q keeps its scale instead of being L2 normalized per key head.
 diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
-index 7d8c9929..921172f6 100644
+index 86372dbe..7133a45d 100644
 --- a/crates/dluth-cuda/kernels/gdn.cu
 +++ b/crates/dluth-cuda/kernels/gdn.cu
-@@ -134,7 +134,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
+@@ -138,7 +138,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
          }
          __syncthreads();
          if (threadIdx.x < k_dim) {

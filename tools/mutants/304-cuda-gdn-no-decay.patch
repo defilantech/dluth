@@ -2,10 +2,10 @@
 # needs: gpu
 # Bug: the recurrent state does not decay, so an old state stays at full strength.
 diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
-index 7d8c9929..1f6f882f 100644
+index 86372dbe..8e9791e3 100644
 --- a/crates/dluth-cuda/kernels/gdn.cu
 +++ b/crates/dluth-cuda/kernels/gdn.cu
-@@ -137,7 +137,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
+@@ -141,7 +141,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
              qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x] * scratch[0][0];
              kn[threadIdx.x] = row[key_width + key_head * k_dim + threadIdx.x] * scratch[1][0];
          }

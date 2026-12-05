@@ -2,7 +2,7 @@
 # needs: gpu
 # Bug: the shared expert's gate is used without its sigmoid.
 diff --git a/crates/dluth-cuda/kernels/moe_bf16.cu b/crates/dluth-cuda/kernels/moe_bf16.cu
-index 8d979c0c..216665b5 100644
+index 251e8530..35d5019d 100644
 --- a/crates/dluth-cuda/kernels/moe_bf16.cu
 +++ b/crates/dluth-cuda/kernels/moe_bf16.cu
 @@ -138,5 +138,5 @@ extern "C" __global__ void moe_scale_add(const float* scale, const float* down,

@@ -2,7 +2,7 @@
 # needs: gpu
 # Bug: every routed expert reads expert 0's gate and up rows.
 diff --git a/crates/dluth-cuda/kernels/moe_bf16.cu b/crates/dluth-cuda/kernels/moe_bf16.cu
-index 8d979c0c..975a34b2 100644
+index 251e8530..291bab88 100644
 --- a/crates/dluth-cuda/kernels/moe_bf16.cu
 +++ b/crates/dluth-cuda/kernels/moe_bf16.cu
 @@ -32,7 +32,7 @@ extern "C" __global__ void moe_gate_up_swiglu(const unsigned short* w, const flo

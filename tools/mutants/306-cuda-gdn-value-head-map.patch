@@ -2,10 +2,10 @@
 # needs: gpu
 # Bug: a value head reads key head h % heads_k instead of h / (heads_v / heads_k).
 diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
-index 7d8c9929..4f0ff2e0 100644
+index 86372dbe..e66cce0b 100644
 --- a/crates/dluth-cuda/kernels/gdn.cu
 +++ b/crates/dluth-cuda/kernels/gdn.cu
-@@ -93,7 +93,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
+@@ -97,7 +97,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
      unsigned int h = blockIdx.x;
      unsigned int key_width = heads_k * k_dim;
      unsigned int value_dim = heads_v * v_dim;

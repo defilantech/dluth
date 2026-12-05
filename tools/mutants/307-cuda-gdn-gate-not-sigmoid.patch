@@ -2,10 +2,10 @@
 # needs: gpu
 # Bug: the gated normalization applies the raw gate instead of its sigmoid.
 diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
-index 7d8c9929..19a66ca8 100644
+index 86372dbe..2d6e0bbc 100644
 --- a/crates/dluth-cuda/kernels/gdn.cu
 +++ b/crates/dluth-cuda/kernels/gdn.cu
-@@ -61,7 +61,7 @@ extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, con
+@@ -65,7 +65,7 @@ extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, con
      __syncthreads();
      float inv = part[0];
      for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x)
