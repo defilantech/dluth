@@ -9,7 +9,7 @@ use crate::error::ModelError;
 use crate::qwen4::config::{ngram_shard_shapes, validate_weights, Qwen4Config};
 use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
-use dluth_kernels::{cpu, gdn, hyperconn, ple, qsa, router};
+use dluth_kernels::{cpu, gdn, hyperconn, moe, ple, qsa};
 
 /// One position's hidden state, or its hyper-connection streams.
 pub type Vec1 = Vec<f32>;
@@ -438,42 +438,22 @@ impl Qwen4Ops for CpuQwen4Ops {
     }
 
     fn moe_step(&mut self, cfg: &Qwen4Config, w: &Moe, x: &Vec1) -> Result<Vec1, ModelError> {
-        let (h, e, i) = (cfg.hidden_size, cfg.num_experts, cfg.moe_intermediate_size);
-        let si = cfg.shared_expert_intermediate_size;
-        let mut logits = vec![0.0f32; e];
-        cpu::matvec_bf16(w.gate, e, h, x, &mut logits);
-        let chosen = router::softmax_topk(&logits, cfg.num_experts_per_tok);
-
-        let mut out = vec![0.0f32; h];
-        let mut gate_up = vec![0.0f32; 2 * i];
-        let mut gated = vec![0.0f32; i];
-        let mut down = vec![0.0f32; h];
-        for (expert, weight) in chosen {
-            let up_slice = &w.gate_up[expert * 2 * i * h * 2..(expert + 1) * 2 * i * h * 2];
-            cpu::matvec_bf16(up_slice, 2 * i, h, x, &mut gate_up);
-            cpu::silu_mul(&gate_up[..i], &gate_up[i..], &mut gated);
-            let down_slice = &w.down[expert * h * i * 2..(expert + 1) * h * i * 2];
-            cpu::matvec_bf16(down_slice, h, i, &gated, &mut down);
-            for j in 0..h {
-                out[j] += weight * down[j];
-            }
-        }
-
-        let mut shared_gate = vec![0.0f32; si];
-        let mut shared_up = vec![0.0f32; si];
-        let mut shared_gated = vec![0.0f32; si];
-        let mut shared_down = vec![0.0f32; h];
-        cpu::matvec_bf16(w.shared_gate, si, h, x, &mut shared_gate);
-        cpu::matvec_bf16(w.shared_up, si, h, x, &mut shared_up);
-        cpu::silu_mul(&shared_gate, &shared_up, &mut shared_gated);
-        cpu::matvec_bf16(w.shared_down, h, si, &shared_gated, &mut shared_down);
-        let mut scale = [0.0f32; 1];
-        cpu::matvec_bf16(w.shared_expert_gate, 1, h, x, &mut scale);
-        let scale = cpu::sigmoid(scale[0]);
-        for j in 0..h {
-            out[j] += scale * shared_down[j];
-        }
-        Ok(out)
+        let dims = moe::Dims {
+            hidden: cfg.hidden_size,
+            experts: cfg.num_experts,
+            intermediate: cfg.moe_intermediate_size,
+            shared_intermediate: cfg.shared_expert_intermediate_size,
+        };
+        let weights = moe::Weights {
+            gate: w.gate,
+            gate_up: w.gate_up,
+            down: w.down,
+            shared_gate: w.shared_gate,
+            shared_up: w.shared_up,
+            shared_down: w.shared_down,
+            shared_expert_gate: w.shared_expert_gate,
+        };
+        Ok(moe::step(x, &weights, dims, cfg.num_experts_per_tok))
     }
 
     fn final_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &Vec1) -> Result<Vec1, ModelError> {

@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test gdn decode_matches_the_cpu
+# needs: gpu
+# Bug: q keeps its scale instead of being L2 normalized per key head.
+diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
+index 86372dbe..7133a45d 100644
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -138,7 +138,7 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
+         }
+         __syncthreads();
+         if (threadIdx.x < k_dim) {
+-            qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x] * scratch[0][0];
++            qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x];
+             kn[threadIdx.x] = row[key_width + key_head * k_dim + threadIdx.x] * scratch[1][0];
+         }
+         float decay = scalars[0];

@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn mix_matches_the_cpu
+# needs: gpu
+# Bug: the stream average divides by the hidden width instead of the stream count.
+diff --git a/crates/dluth-cuda/kernels/hyperconn.cu b/crates/dluth-cuda/kernels/hyperconn.cu
+index 2f6a4e5f..7bbe2670 100644
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -79,7 +79,7 @@ extern "C" __global__ void hc_mean(const float* weights, const float* normed, fl
+     const float* w = weights + b * hc * hidden;
+     float sum = 0.0f;
+     for (unsigned int g = 0; g < hc; ++g) sum += w[(size_t)g * hidden + i] * all[(size_t)g * hidden + i];
+-    out[index] = sum / (float)hc;
++    out[index] = sum / (float)hidden;
+ }
+ 
+ // A sublayer output written back into every stream:

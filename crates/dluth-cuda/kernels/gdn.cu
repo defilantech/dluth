@@ -1,0 +1,213 @@
+// Gated DeltaNet: a depthwise causal convolution over the q/k/v channels, then a delta-rule
+// recurrent state, then a gated normalization. The reference is `dluth_kernels::gdn`.
+
+// The token `lag` steps before position b of a batch whose first token is at `pos`, channel
+// c: from the batch itself if it is that recent, else from the ring of the preceding tokens
+// (the token at position p is in slot p % slots); zero before the start of the sequence.
+__device__ __forceinline__ float gdn_earlier(const float* current, const float* ring, unsigned int channels,
+                                             unsigned int slots, unsigned long long pos, unsigned int b,
+                                             unsigned int lag, unsigned int c) {
+    if (b >= lag) return current[(size_t)(b - lag) * channels + c];
+    unsigned long long at = pos + b;
+    return at >= lag ? ring[((at - lag) % slots) * channels + c] : 0.0f;
+}
+
+// The causal convolution and SiLU for a batch of `batch` consecutive tokens, one thread per
+// channel:
+//     out[b][c] = silu(w[c][kernel - 1] * x[b][c]
+//                      + sum over j < kernel - 1 of w[c][j] * x[t - (kernel - 1 - j)])
+// The ring holds the tokens before the batch; this launch writes the batch's own tokens
+// there at the end. Each thread finishes every read of its channel before it writes, so a
+// token of this launch cannot disturb another token's read. `slots` is the same count
+// whatever the batch, which is what lets one launch put the batch's tokens back.
+// Attention's `sconv_fixed` writes only a batch of one in place and defers the rest to
+// `ring_store`.
+// CPU reference: gdn::conv_step, token after token.
+extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const float* weight, float* out,
+                                         unsigned int channels, unsigned int kernel, unsigned long long pos,
+                                         unsigned int batch, unsigned int slots) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const float* w = weight + (size_t)c * kernel;
+    for (unsigned int b = 0; b < batch; ++b) {
+        float sum = w[kernel - 1] * x[(size_t)b * channels + c];
+        for (unsigned int j = 0; j + 1 < kernel; ++j)
+            sum += w[j] * gdn_earlier(x, ring, channels, slots, pos, b, kernel - 1 - j, c);
+        float v = sum;
+        out[(size_t)b * channels + c] = v / (1.0f + expf(-v));
+    }
+    for (unsigned int b = 0; b < batch; ++b)
+        ring[((pos + b) % slots) * channels + c] = x[(size_t)b * channels + c];
+}
+
+// The gated root-mean-square normalization of one head's `v_dim` values, with the stored
+// weight and the gate's sigmoid:
+//     out = x / sqrt(mean(x^2) + eps) * weight * sigmoid(gate)
+// One block per (position, value head). CPU reference: gdn::gated_norm.
+extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, const float* weight, float* out,
+                                          unsigned int heads, unsigned int v_dim, float eps, unsigned int batch) {
+    __shared__ float part[256];
+    unsigned int run = blockIdx.x;
+    unsigned int b = run / heads;
+    if (b >= batch) return;
+    unsigned int h = run % heads;
+    const float* v = x + ((size_t)b * heads + h) * v_dim;
+    const float* z = gate + ((size_t)b * heads + h) * v_dim;
+    float* o = out + ((size_t)b * heads + h) * v_dim;
+    float squares = 0.0f;
+    for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x) squares += v[i] * v[i];
+    part[threadIdx.x] = squares;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (unsigned int t = 1; t < blockDim.x; ++t) squares += part[t];
+        part[0] = 1.0f / sqrtf(squares / (float)v_dim + eps);
+    }
+    __syncthreads();
+    float inv = part[0];
+    for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x)
+        o[i] = v[i] * inv * weight[i] / (1.0f + expf(-z[i]));
+}
+
+// One value head's `k_dim x v_dim` state, stepped through the positions of a batch.
+//
+// The state is loaded once before the positions and stored once after them, and the block
+// owns one value head: warp `w` owns rows [16w, 16w + 16) and lane `l` owns columns l,
+// l + 32, l + 64, l + 96. It stays in registers for the whole launch, so a chunk of
+// positions and a sequence of single-token launches see the same values. `k_dim` and `v_dim` are at most 128.
+//
+// For value head h, key head h / (heads_v / heads_k): q and k are L2-normalized (q also
+// scaled by 1/sqrt(k_dim)), the state decays, the delta rule updates it, and the output is
+// the state read along q. CPU reference: gdn::step, position after position.
+#define GDN_WARPS 8
+#define GDN_ROWS 16
+#define GDN_COLS 4
+#define GDN_KDIM_MAX (GDN_WARPS * GDN_ROWS)
+#define GDN_VDIM_MAX (32 * GDN_COLS)
+
+extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a, const float* b,
+                                              const float* a_log, const float* dt_bias, float* state, float* out,
+                                              unsigned int heads_k, unsigned int heads_v, unsigned int k_dim,
+                                              unsigned int v_dim, unsigned int conv_dim, unsigned int positions) {
+    __shared__ float qn[GDN_KDIM_MAX];
+    __shared__ float kn[GDN_KDIM_MAX];
+    __shared__ float delta[GDN_VDIM_MAX];
+    __shared__ float part[GDN_WARPS][GDN_VDIM_MAX];
+    __shared__ float scratch[2][256];
+    __shared__ float scalars[2];
+    unsigned int h = blockIdx.x;
+    unsigned int key_width = heads_k * k_dim;
+    unsigned int value_dim = heads_v * v_dim;
+    unsigned int key_head = h / (heads_v / heads_k);
+    unsigned int warp = threadIdx.x / 32;
+    unsigned int lane = threadIdx.x % 32;
+    float* base = state + (size_t)h * k_dim * v_dim;
+
+    float s[GDN_ROWS][GDN_COLS];
+#pragma unroll
+    for (int r = 0; r < GDN_ROWS; ++r) {
+        unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) {
+            unsigned int dv = lane + 32 * c;
+            s[r][c] = (kk < k_dim && dv < v_dim) ? base[(size_t)kk * v_dim + dv] : 0.0f;
+        }
+    }
+
+    for (unsigned int p = 0; p < positions; ++p) {
+        const float* row = mixed + (size_t)p * conv_dim;
+        // The norms of this head's q and k, over k_dim values.
+        float q = threadIdx.x < k_dim ? row[key_head * k_dim + threadIdx.x] : 0.0f;
+        float k = threadIdx.x < k_dim ? row[key_width + key_head * k_dim + threadIdx.x] : 0.0f;
+        scratch[0][threadIdx.x] = q * q;
+        scratch[1][threadIdx.x] = k * k;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float qs = 0.0f, ks = 0.0f;
+            for (unsigned int t = 0; t < blockDim.x; ++t) {
+                qs += scratch[0][t];
+                ks += scratch[1][t];
+            }
+            float qscale = 1.0f / sqrtf(qs + 1e-6f) / sqrtf((float)k_dim);
+            float kscale = 1.0f / sqrtf(ks + 1e-6f);
+            scratch[0][0] = qscale;
+            scratch[1][0] = kscale;
+            float gate = a[(size_t)p * heads_v + h] + dt_bias[h];
+            float softplus = gate > 20.0f ? gate : logf(1.0f + expf(gate));
+            scalars[0] = expf(-expf(a_log[h]) * softplus);
+            scalars[1] = 1.0f / (1.0f + expf(-b[(size_t)p * heads_v + h]));
+        }
+        __syncthreads();
+        if (threadIdx.x < k_dim) {
+            qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x] * scratch[0][0];
+            kn[threadIdx.x] = row[key_width + key_head * k_dim + threadIdx.x] * scratch[1][0];
+        }
+        float decay = scalars[0];
+        float beta = scalars[1];
+        __syncthreads();
+
+        // Decay the state and project it onto k: the memory of this position.
+        float memory[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) memory[c] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) {
+                unsigned int dv = lane + 32 * c;
+                if (kk < k_dim && dv < v_dim) {
+                    s[r][c] *= decay;
+                    memory[c] += s[r][c] * kn[kk];
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = memory[c];
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
+            float v = row[2 * key_width + h * v_dim + threadIdx.x];
+            delta[threadIdx.x] = (v - total) * beta;
+        }
+        __syncthreads();
+
+        // The delta rule, then the read along q.
+        float value[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) value[c] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+            float kv = kk < k_dim ? kn[kk] : 0.0f;
+            float qv = kk < k_dim ? qn[kk] : 0.0f;
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) {
+                unsigned int dv = lane + 32 * c;
+                if (kk < k_dim && dv < v_dim) {
+                    s[r][c] += kv * delta[dv];
+                    value[c] += s[r][c] * qv;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = value[c];
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
+            out[(size_t)p * value_dim + h * v_dim + threadIdx.x] = total;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < GDN_ROWS; ++r) {
+        unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) {
+            unsigned int dv = lane + 32 * c;
+            if (kk < k_dim && dv < v_dim) base[(size_t)kk * v_dim + dv] = s[r][c];
+        }
+    }
+}

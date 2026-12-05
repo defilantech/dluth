@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test moe_bf16 decode_matches_the_reference
+# needs: gpu
+# Bug: every routed expert reads expert 0's gate and up rows.
+diff --git a/crates/dluth-cuda/kernels/moe_bf16.cu b/crates/dluth-cuda/kernels/moe_bf16.cu
+index 251e8530..291bab88 100644
+--- a/crates/dluth-cuda/kernels/moe_bf16.cu
++++ b/crates/dluth-cuda/kernels/moe_bf16.cu
+@@ -32,7 +32,7 @@ extern "C" __global__ void moe_gate_up_swiglu(const unsigned short* w, const flo
+     float gate = 0.0f, up = 0.0f;
+     if (row < intermediate) {
+         const float* xv = x + (size_t)token[m] * cols;
+-        const unsigned short* wg = w + (size_t)expert[m] * stride + (size_t)row * cols;
++        const unsigned short* wg = w + (size_t)row * cols;
+         const unsigned short* wu = wg + (size_t)intermediate * cols;
+         for (unsigned int c = begin; c < end; ++c) {
+             float value = xv[c];

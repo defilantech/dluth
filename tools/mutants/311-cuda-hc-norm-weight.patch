@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn mix_matches_the_cpu
+# needs: gpu
+# Bug: the normalization scales by the weight instead of one plus the weight.
+diff --git a/crates/dluth-cuda/kernels/hyperconn.cu b/crates/dluth-cuda/kernels/hyperconn.cu
+index 2f6a4e5f..95868232 100644
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -35,7 +35,7 @@ extern "C" __global__ void hc_group_norm(const float* x, const float* w, float*
+     }
+     __syncthreads();
+     float scale = part[0];
+-    for (unsigned int i = threadIdx.x; i < hidden; i += blockDim.x) o[i] = v[i] * scale * (1.0f + wg[i]);
++    for (unsigned int i = threadIdx.x; i < hidden; i += blockDim.x) o[i] = v[i] * scale * wg[i];
+ }
+ 
+ // One row of a matrix product for every position, `act` choosing the activation applied to

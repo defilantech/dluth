@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test gdn conv_matches_the_cpu
+# needs: gpu
+# Bug: a convolution tap is paired with the wrong lag, so the taps are read newest first.
+diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
+index 86372dbe..e83f6d6f 100644
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -32,7 +32,7 @@ extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const floa
+     for (unsigned int b = 0; b < batch; ++b) {
+         float sum = w[kernel - 1] * x[(size_t)b * channels + c];
+         for (unsigned int j = 0; j + 1 < kernel; ++j)
+-            sum += w[j] * gdn_earlier(x, ring, channels, slots, pos, b, kernel - 1 - j, c);
++            sum += w[j] * gdn_earlier(x, ring, channels, slots, pos, b, j + 1, c);
+         float v = sum;
+         out[(size_t)b * channels + c] = v / (1.0f + expf(-v));
+     }

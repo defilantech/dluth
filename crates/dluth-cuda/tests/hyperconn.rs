@@ -1,0 +1,333 @@
+//! Four-stream hyper-connections on the GPU against `dluth_kernels::hyperconn`.
+//! GPU tests; they need an NVIDIA GPU of the architecture the kernels were built for.
+
+use dluth_core::{Backend, Buffer};
+use dluth_cuda::floats::Floats;
+use dluth_cuda::hyperconn::Hyper;
+use dluth_cuda::{CudaDevice, CudaError, Module};
+use dluth_kernels::hyperconn;
+
+struct Lcg(u64);
+impl Lcg {
+    fn vec(&mut self, n: usize, size: f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * size
+            })
+            .collect()
+    }
+}
+
+fn upload(dev: &CudaDevice, values: &[f32]) -> Buffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
+    dev.synchronize().unwrap();
+    let mut bytes = vec![0u8; n * 4];
+    dev.download(buf, &mut bytes).unwrap();
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+/// What the test writes into the floats after the output, so a write past the end shows.
+const SENTINEL: f32 = 7.25;
+const TAIL: usize = 8;
+
+fn sentinel(dev: &CudaDevice, floats: usize) -> Buffer {
+    let bytes: Vec<u8> = vec![SENTINEL; floats + TAIL].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn tail_is_intact(dev: &CudaDevice, buf: &Buffer, floats: usize, what: &str) {
+    let all = download(dev, buf, floats + TAIL);
+    assert_eq!(&all[floats..], &[SENTINEL; TAIL], "{what} wrote past its output");
+}
+
+fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        assert!((a - b).abs() <= tol * 1.0f32.max(b.abs()), "{what}: index {i} is {a}, expected {b} (tolerance {tol})");
+    }
+}
+
+/// One cell of the matrix: the shapes and the buffers both sides read.
+struct Case {
+    hyper: Vec<f32>,
+    norm: Vec<f32>,
+    down: Vec<f32>,
+    up: Vec<f32>,
+    block: Vec<f32>,
+    y: Vec<f32>,
+    mixer_norm: Vec<f32>,
+    mixer_down: Vec<f32>,
+    mixer_up: Vec<f32>,
+}
+
+fn case(hc: usize, hidden: usize, lowrank: usize, batch: usize, seed: u64) -> Case {
+    let mut rng = Lcg(seed);
+    Case {
+        hyper: rng.vec(batch * hc * hidden, 1.0),
+        norm: rng.vec(hc * hidden, 0.5),
+        down: rng.vec(lowrank * hc * hidden, 0.02),
+        up: rng.vec(hc * hidden * lowrank, 0.05),
+        block: rng.vec(hc * hc * hidden, 0.02),
+        y: rng.vec(batch * hidden, 1.0),
+        mixer_norm: rng.vec(hc * hidden, 0.5),
+        mixer_down: rng.vec(lowrank * hc * hidden, 0.02),
+        mixer_up: rng.vec(hc * hidden * lowrank, 0.05),
+    }
+}
+
+// The issue's four cells, plus a second stream count so an `hc == 4` hardcode would not
+// survive.
+const CELLS: [(usize, usize, usize, usize); 5] =
+    [(4, 32, 8, 1), (4, 32, 8, 17), (2, 32, 8, 3), (4, 2048, 256, 1), (4, 2048, 256, 64)];
+
+#[test]
+fn mix_matches_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    for (cell, (hc, hidden, lowrank, batch)) in CELLS.iter().copied().enumerate() {
+        let c = case(hc, hidden, lowrank, batch, 100 + cell as u64);
+        let d = hyperconn::Dims { hc, hidden, lowrank };
+        let d_hyper = upload(&dev, &c.hyper);
+        let d_norm = upload(&dev, &c.norm);
+        let d_down = upload(&dev, &c.down);
+        let d_up = upload(&dev, &c.up);
+        let d_out = sentinel(&dev, batch * hidden);
+        hyper
+            .mix(
+                Floats::first(&d_hyper, batch * hc * hidden),
+                Floats::first(&d_norm, hc * hidden),
+                Floats::first(&d_down, lowrank * hc * hidden),
+                Floats::first(&d_up, hc * hidden * lowrank),
+                Floats::first(&d_out, batch * hidden),
+                hc,
+                hidden,
+                lowrank,
+                batch,
+                1e-6,
+            )
+            .unwrap();
+        let got = download(&dev, &d_out, batch * hidden);
+        let mut want = vec![0.0f32; batch * hidden];
+        let mut normed = vec![0.0f32; hc * hidden];
+        for t in 0..batch {
+            hyperconn::mix(
+                &c.hyper[t * hc * hidden..(t + 1) * hc * hidden],
+                &c.norm,
+                &c.down,
+                &c.up,
+                d,
+                1e-6,
+                &mut normed,
+                &mut want[t * hidden..(t + 1) * hidden],
+            );
+        }
+        close(&got, &want, 1e-4, "hyperconn::mix");
+        tail_is_intact(&dev, &d_out, batch * hidden, "hyperconn::mix");
+        dev.free(d_hyper).unwrap();
+        dev.free(d_norm).unwrap();
+        dev.free(d_down).unwrap();
+        dev.free(d_up).unwrap();
+        dev.free(d_out).unwrap();
+    }
+}
+
+#[test]
+fn inject_matches_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    for (cell, (hc, hidden, lowrank, batch)) in CELLS.iter().copied().enumerate() {
+        let c = case(hc, hidden, lowrank, batch, 200 + cell as u64);
+        let d = hyperconn::Dims { hc, hidden, lowrank };
+        let d_hyper = upload(&dev, &c.hyper);
+        let d_y = upload(&dev, &c.y);
+        let d_norm = upload(&dev, &c.norm);
+        let d_block = upload(&dev, &c.block);
+        let d_out = sentinel(&dev, batch * hc * hidden);
+        hyper
+            .inject(
+                Floats::first(&d_hyper, batch * hc * hidden),
+                Floats::first(&d_y, batch * hidden),
+                Floats::first(&d_norm, hc * hidden),
+                Floats::first(&d_block, hc * hc * hidden),
+                Floats::first(&d_out, batch * hc * hidden),
+                hc,
+                hidden,
+                batch,
+                1e-6,
+            )
+            .unwrap();
+        let got = download(&dev, &d_out, batch * hc * hidden);
+        let mut want = vec![0.0f32; batch * hc * hidden];
+        let mut normed = vec![0.0f32; hc * hidden];
+        for t in 0..batch {
+            hyperconn::inject(
+                &c.hyper[t * hc * hidden..(t + 1) * hc * hidden],
+                &c.y[t * hidden..(t + 1) * hidden],
+                &c.norm,
+                &c.block,
+                d,
+                1e-6,
+                &mut normed,
+                &mut want[t * hc * hidden..(t + 1) * hc * hidden],
+            );
+        }
+        close(&got, &want, 1e-4, "hyperconn::inject");
+        tail_is_intact(&dev, &d_out, batch * hc * hidden, "hyperconn::inject");
+        dev.free(d_hyper).unwrap();
+        dev.free(d_y).unwrap();
+        dev.free(d_norm).unwrap();
+        dev.free(d_block).unwrap();
+        dev.free(d_out).unwrap();
+    }
+}
+
+#[test]
+fn final_mix_matches_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    for (cell, (hc, hidden, lowrank, batch)) in CELLS.iter().copied().enumerate() {
+        let c = case(hc, hidden, lowrank, batch, 300 + cell as u64);
+        let d = hyperconn::Dims { hc, hidden, lowrank };
+        let d_hyper = upload(&dev, &c.hyper);
+        let d_norm = upload(&dev, &c.mixer_norm);
+        let d_down = upload(&dev, &c.mixer_down);
+        let d_up = upload(&dev, &c.mixer_up);
+        let d_out = sentinel(&dev, batch * hidden);
+        hyper
+            .final_mix(
+                Floats::first(&d_hyper, batch * hc * hidden),
+                Floats::first(&d_norm, hc * hidden),
+                Floats::first(&d_down, lowrank * hc * hidden),
+                Floats::first(&d_up, hc * hidden * lowrank),
+                Floats::first(&d_out, batch * hidden),
+                hc,
+                hidden,
+                lowrank,
+                batch,
+                1e-6,
+            )
+            .unwrap();
+        let got = download(&dev, &d_out, batch * hidden);
+        let mut want = vec![0.0f32; batch * hidden];
+        let mut normed = vec![0.0f32; hc * hidden];
+        for t in 0..batch {
+            hyperconn::final_mix(
+                &c.hyper[t * hc * hidden..(t + 1) * hc * hidden],
+                &c.mixer_norm,
+                &c.mixer_down,
+                &c.mixer_up,
+                d,
+                1e-6,
+                &mut normed,
+                &mut want[t * hidden..(t + 1) * hidden],
+            );
+        }
+        close(&got, &want, 1e-4, "hyperconn::final_mix");
+        tail_is_intact(&dev, &d_out, batch * hidden, "hyperconn::final_mix");
+        dev.free(d_hyper).unwrap();
+        dev.free(d_norm).unwrap();
+        dev.free(d_down).unwrap();
+        dev.free(d_up).unwrap();
+        dev.free(d_out).unwrap();
+    }
+}
+
+#[test]
+fn init_streams_repeats_the_embedding() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    let mut rng = Lcg(400);
+    let (hc, hidden, batch) = (4, 32, 3);
+    let embedding = rng.vec(batch * hidden, 1.0);
+    let d_embedding = upload(&dev, &embedding);
+    let d_out = sentinel(&dev, batch * hc * hidden);
+    hyper
+        .init_streams(
+            Floats::first(&d_embedding, batch * hidden),
+            Floats::first(&d_out, batch * hc * hidden),
+            hc,
+            batch,
+        )
+        .unwrap();
+    let got = download(&dev, &d_out, batch * hc * hidden);
+    tail_is_intact(&dev, &d_out, batch * hc * hidden, "hc_init_streams");
+    let mut want = vec![0.0f32; batch * hc * hidden];
+    for t in 0..batch {
+        hyperconn::init_streams(
+            &embedding[t * hidden..(t + 1) * hidden],
+            hc,
+            &mut want[t * hc * hidden..(t + 1) * hc * hidden],
+        );
+    }
+    assert_eq!(got, want);
+    dev.free(d_embedding).unwrap();
+    dev.free(d_out).unwrap();
+}
+
+#[test]
+fn refuses_bad_shapes_and_overlap() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    let (a, b, c) = (dev.alloc(64 * 4).unwrap(), dev.alloc(64 * 4).unwrap(), dev.alloc(256 * 4).unwrap());
+    let f = Floats::first;
+    let refused = |what: &str, names: &str, r: Result<(), CudaError>| match r {
+        Err(CudaError::Refused(message)) => {
+            assert!(message.contains(names), "{what} was refused with {message}, not by {names}")
+        }
+        _ => panic!("{what} was not refused"),
+    };
+    refused(
+        "an output over the streams",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), Floats { buffer: &a, at: 0, len: 2 }, 4, 2, 2, 1, 1e-6),
+    );
+    refused(
+        "a down matrix too short",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 15), f(&b, 16), f(&c, 2), 4, 2, 2, 1, 1e-6),
+    );
+    refused(
+        "an output over the down matrix",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&b, 2), 4, 2, 2, 1, 1e-6),
+    );
+    refused(
+        "no low rank",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 0, 1, 1e-6),
+    );
+    refused(
+        "a negative eps",
+        "hc_group_norm",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&c, 2), 4, 2, 2, 1, -1.0),
+    );
+    refused(
+        "an output over the streams",
+        "hyperconn::inject",
+        hyper.inject(f(&a, 8), f(&b, 2), f(&b, 8), f(&b, 32), f(&a, 8), 4, 2, 1, 1e-6),
+    );
+    refused(
+        "a block of the wrong shape",
+        "hyperconn::inject",
+        hyper.inject(f(&a, 8), f(&b, 2), f(&b, 8), f(&b, 31), f(&c, 8), 4, 2, 1, 1e-6),
+    );
+    refused("an output the streams do not divide", "hc_init_streams", hyper.init_streams(f(&a, 5), f(&c, 21), 4, 1));
+    refused("an output over the embedding", "hc_init_streams", hyper.init_streams(f(&a, 4), f(&a, 16), 4, 1));
+    dev.free(a).unwrap();
+    dev.free(b).unwrap();
+    dev.free(c).unwrap();
+}
