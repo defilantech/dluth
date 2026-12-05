@@ -64,6 +64,8 @@ fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
 
 const TINY: Dims = Dims { hidden: 32, heads_k: 2, heads_v: 4, k_dim: 8, v_dim: 8, kernel: 4 };
 const REAL: Dims = Dims { hidden: 2048, heads_k: 16, heads_v: 32, k_dim: 128, v_dim: 128, kernel: 4 };
+// Key and value widths differ, so a swap of the two would not cancel out.
+const ASYM: Dims = Dims { hidden: 32, heads_k: 2, heads_v: 4, k_dim: 16, v_dim: 8, kernel: 4 };
 const SEQ: usize = 64;
 
 /// Everything both sides read, for one shape.
@@ -277,7 +279,7 @@ fn decode_matches_the_cpu() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let kernels = Gdn::new(&dev, &module).unwrap();
-    for case in [Case::new(TINY, 21), Case::new(REAL, 22)] {
+    for case in [Case::new(TINY, 21), Case::new(ASYM, 23), Case::new(REAL, 22)] {
         let want = reference(&case);
         for chunk in [1, 5, 16, 32] {
             let (got, _) = device(&dev, &kernels, &case, chunk);
@@ -414,32 +416,73 @@ fn refuses_bad_shapes() {
     let state = kernels.zeros(d).unwrap();
     let half = Dims { heads_v: 2, ..d };
     let half_state = kernels.zeros(half).unwrap();
-    let (a, b) = (dev.alloc(conv_dim * (SEQ + 8) * 4).unwrap(), dev.alloc(conv_dim * 4).unwrap());
+    let (a, b, out) = (
+        dev.alloc(conv_dim * (SEQ + 8) * 4).unwrap(),
+        dev.alloc(conv_dim * d.kernel * 4).unwrap(),
+        sentinel(&dev, conv_dim),
+    );
     let f = Floats::first;
-    let refused = |what: &str, r: Result<(), CudaError>| {
-        assert!(matches!(r, Err(CudaError::Refused(_))), "{what} was not refused")
+    let refused = |what: &str, names: &str, r: Result<(), CudaError>| match r {
+        Err(CudaError::Refused(message)) => {
+            assert!(message.contains(names), "{what} was refused for the wrong reason: {message}")
+        }
+        other => panic!("{what} was not refused: {other:?}"),
     };
-    let conv =
-        |x: Floats, out: Floats, batch: usize| kernels.conv(&state, x, f(&b, conv_dim * d.kernel), out, d, 0, batch);
-    refused("no positions", conv(f(&a, conv_dim), f(&a, conv_dim), 0));
+    let conv = |x: Floats, weight: Floats, out: Floats, batch: usize| kernels.conv(&state, x, weight, out, d, 0, batch);
+    refused("no positions", "positions", conv(f(&a, conv_dim), f(&b, conv_dim * d.kernel), f(&out, conv_dim), 0));
     refused(
         "more positions than a launch takes",
-        conv(f(&a, (MAX_CHUNK + 1) * conv_dim), f(&a, (MAX_CHUNK + 1) * conv_dim), MAX_CHUNK + 1),
+        "positions",
+        conv(
+            f(&a, (MAX_CHUNK + 1) * conv_dim),
+            f(&b, conv_dim * d.kernel),
+            f(&out, (MAX_CHUNK + 1) * conv_dim),
+            MAX_CHUNK + 1,
+        ),
     );
-    refused("an input shorter than the batch", conv(f(&a, conv_dim), f(&a, 2 * conv_dim), 2));
-    refused("an output over the input", conv(f(&a, conv_dim), f(&a, conv_dim), 1));
+    refused(
+        "an input shorter than the batch",
+        "needed",
+        conv(f(&a, conv_dim), f(&b, conv_dim * d.kernel), f(&out, 2 * conv_dim), 2),
+    );
+    refused(
+        "an output over the input",
+        "overlaps",
+        conv(f(&a, conv_dim), f(&b, conv_dim * d.kernel), f(&a, conv_dim), 1),
+    );
     refused(
         "a weight matrix of the wrong size",
-        kernels.conv(&state, f(&a, conv_dim), f(&b, 3), f(&a, conv_dim), d, 0, 1),
+        "needed",
+        kernels.conv(&state, f(&a, conv_dim), f(&b, 3), f(&out, conv_dim), d, 0, 1),
+    );
+    refused(
+        "a weight over the output",
+        "overlaps",
+        kernels.conv(&state, f(&a, conv_dim), f(&b, conv_dim * d.kernel), f(&b, conv_dim), d, 0, 1),
+    );
+    refused(
+        "a ring over the output",
+        "overlaps",
+        kernels.conv(
+            &state,
+            f(&a, conv_dim),
+            f(&b, conv_dim * d.kernel),
+            Floats::first(&state.conv, conv_dim),
+            d,
+            0,
+            1,
+        ),
     );
     refused(
         "a recurrent step with no positions",
-        kernels.recurrent(&state, f(&a, 0), f(&a, 0), f(&a, 0), f(&b, 0), f(&b, 0), f(&a, 0), d),
+        "0 floats",
+        kernels.recurrent(&state, f(&a, 0), f(&a, 0), f(&a, 0), f(&b, 0), f(&b, 0), f(&out, 0), d),
     );
 
     let odd = Dims { heads_k: 3, heads_v: 4, ..d };
     refused(
         "value heads that do not divide",
+        "heads",
         kernels.recurrent(
             &state,
             f(&a, odd.conv_dim()),
@@ -447,13 +490,14 @@ fn refuses_bad_shapes() {
             f(&a, 4),
             f(&b, 4),
             f(&b, 4),
-            f(&a, odd.value_dim()),
+            f(&out, odd.value_dim()),
             odd,
         ),
     );
     let wide = Dims { k_dim: 129, v_dim: 8, ..d };
     refused(
         "a key dimension past the tile",
+        "heads",
         kernels.recurrent(
             &state,
             f(&a, wide.conv_dim()),
@@ -461,14 +505,43 @@ fn refuses_bad_shapes() {
             f(&a, 4),
             f(&b, 4),
             f(&b, 4),
-            f(&a, wide.value_dim()),
+            f(&out, wide.value_dim()),
             wide,
         ),
     );
     refused(
         "a state too small for the layer",
+        "needed",
         kernels.recurrent(
             &half_state,
+            f(&a, conv_dim),
+            f(&a, d.heads_v),
+            f(&a, d.heads_v),
+            f(&b, d.heads_v),
+            f(&b, d.heads_v),
+            f(&out, d.value_dim()),
+            d,
+        ),
+    );
+    refused(
+        "an output over the state",
+        "state overlaps",
+        kernels.recurrent(
+            &state,
+            f(&a, conv_dim),
+            f(&a, d.heads_v),
+            f(&a, d.heads_v),
+            f(&b, d.heads_v),
+            f(&b, d.heads_v),
+            Floats::first(&state.recurrent, d.value_dim()),
+            d,
+        ),
+    );
+    refused(
+        "an output over the mixed input",
+        "overlaps",
+        kernels.recurrent(
+            &state,
             f(&a, conv_dim),
             f(&a, d.heads_v),
             f(&a, d.heads_v),
@@ -481,11 +554,12 @@ fn refuses_bad_shapes() {
 
     refused(
         "a norm of the wrong width",
+        "needed",
         kernels.gated_norm(
             f(&a, conv_dim),
             f(&a, conv_dim),
             f(&b, d.v_dim - 1),
-            f(&a, conv_dim),
+            f(&out, conv_dim),
             d.heads_v,
             d.v_dim,
             1e-6,
@@ -493,11 +567,12 @@ fn refuses_bad_shapes() {
     );
     refused(
         "a vector the heads do not divide",
+        "heads",
         kernels.gated_norm(
             f(&a, conv_dim + 1),
             f(&a, conv_dim + 1),
             f(&b, d.v_dim),
-            f(&a, conv_dim + 1),
+            f(&out, conv_dim + 1),
             d.heads_v,
             d.v_dim,
             1e-6,
@@ -505,17 +580,23 @@ fn refuses_bad_shapes() {
     );
     refused(
         "an output over the input",
+        "overlaps",
         kernels.gated_norm(f(&a, conv_dim), f(&a, conv_dim), f(&b, d.v_dim), f(&a, conv_dim), d.heads_v, d.v_dim, 1e-6),
     );
 
-    assert!(
-        matches!(kernels.zeros(Dims { kernel: 0, ..d }), Err(CudaError::Refused(_))),
-        "a state of no kernel was not refused"
+    refused(
+        "a state of no kernel",
+        "kernel",
+        kernels.zeros(Dims { kernel: 0, ..d }).map(|s| {
+            kernels.free(s).unwrap();
+        }),
     );
-    refused("resetting into a state of another layer", kernels.reset(&state, REAL));
+    refused("resetting into a state of no kernel", "kernel", kernels.reset(&state, Dims { kernel: 0, ..d }));
+    refused("resetting into a state of another layer", "needed", kernels.reset(&state, REAL));
 
     kernels.free(state).unwrap();
     kernels.free(half_state).unwrap();
-    dev.free(a).unwrap();
-    dev.free(b).unwrap();
+    for buffer in [a, b, out] {
+        dev.free(buffer).unwrap();
+    }
 }

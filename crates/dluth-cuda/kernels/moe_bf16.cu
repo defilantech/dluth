@@ -16,8 +16,8 @@ extern "C" __global__ void moe_zero(float* out, unsigned long long n) {
 //     gated[m][i] = silu(w[e][i] . x[t]) * (w[e][intermediate + i] . x[t])
 // One block per (row tile, list entry); `segs` threads share a row and add their partial
 // sums by shuffles. Each launch reads only the slices of the experts its list names: the
-// stride of one expert's slice is `2 * intermediate * cols` BF16 values (four times that in
-// bytes).
+// stride of one expert's slice is `2 * intermediate * cols` BF16 values, `4 * intermediate *
+// cols` bytes.
 // CPU reference: moe::step's gate_up matvec and cpu::silu_mul, once per expert.
 extern "C" __global__ void moe_gate_up_swiglu(const unsigned short* w, const float* x, const unsigned int* token,
                                               const unsigned int* expert, float* gated, unsigned int intermediate,

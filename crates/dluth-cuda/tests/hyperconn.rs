@@ -253,7 +253,7 @@ fn init_streams_repeats_the_embedding() {
     let (hc, hidden, batch) = (4, 32, 3);
     let embedding = rng.vec(batch * hidden, 1.0);
     let d_embedding = upload(&dev, &embedding);
-    let d_out = dev.alloc(batch * hc * hidden * 4).unwrap();
+    let d_out = sentinel(&dev, batch * hc * hidden);
     hyper
         .init_streams(
             Floats::first(&d_embedding, batch * hidden),
@@ -263,6 +263,7 @@ fn init_streams_repeats_the_embedding() {
         )
         .unwrap();
     let got = download(&dev, &d_out, batch * hc * hidden);
+    tail_is_intact(&dev, &d_out, batch * hc * hidden, "hc_init_streams");
     let mut want = vec![0.0f32; batch * hc * hidden];
     for t in 0..batch {
         hyperconn::init_streams(
@@ -296,8 +297,13 @@ fn refuses_bad_shapes_and_overlap() {
     );
     refused(
         "a down matrix too short",
-        "hc_matvec",
+        "hyperconn::mix",
         hyper.mix(f(&a, 8), f(&b, 8), f(&b, 15), f(&b, 16), f(&c, 2), 4, 2, 2, 1, 1e-6),
+    );
+    refused(
+        "an output over the down matrix",
+        "hyperconn::mix",
+        hyper.mix(f(&a, 8), f(&b, 8), f(&b, 16), f(&b, 16), f(&b, 2), 4, 2, 2, 1, 1e-6),
     );
     refused(
         "no low rank",
@@ -316,7 +322,7 @@ fn refuses_bad_shapes_and_overlap() {
     );
     refused(
         "a block of the wrong shape",
-        "hc_matvec",
+        "hyperconn::inject",
         hyper.inject(f(&a, 8), f(&b, 2), f(&b, 8), f(&b, 31), f(&c, 8), 4, 2, 1, 1e-6),
     );
     refused("an output the streams do not divide", "hc_init_streams", hyper.init_streams(f(&a, 5), f(&c, 21), 4, 1));

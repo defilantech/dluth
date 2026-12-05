@@ -41,6 +41,20 @@ fn distinct(list: &[(u32, f32)]) -> bool {
     ids.len() == list.len()
 }
 
+/// Whether an output shares any byte with a matrix's bytes.
+fn overlaps_matrix(out: Floats, m: Bf16Matrix) -> bool {
+    out.buffer.handle == m.buffer.handle
+        && out.at * 4 < m.offset + m.rows * m.cols * 2
+        && m.offset < out.at * 4 + out.len * 4
+}
+
+/// Whether an output shares any byte with a stacked expert tensor's bytes.
+fn overlaps_stacked(out: Floats, stacked: &Stacked) -> bool {
+    out.buffer.handle == stacked.buffer.handle
+        && out.at * 4 < stacked.at + stacked.experts * stacked.per_expert() * 2
+        && stacked.at < out.at * 4 + out.len * 4
+}
+
 /// One tensor with an expert on its slowest axis: `experts * rows * cols` BF16 values, each
 /// expert's slice `rows * cols` long.
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +99,8 @@ impl<'b> Stacked<'b> {
 /// expert; the shared expert's are single matrices.
 pub struct Weights<'b> {
     pub dims: Dims,
-    /// `[experts, hidden]`: the router's rows.
+    /// `[experts, hidden]`: the router's rows. `Moe` validates them but does not read them;
+    /// routing happens in `dluth_kernels::moe::route`.
     pub gate: Bf16Matrix<'b>,
     /// `[experts, 2 * intermediate, hidden]`.
     pub gate_up: Stacked<'b>,
@@ -147,36 +162,36 @@ impl<'m> Moe<'m> {
         self.upload(&values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())
     }
 
-    /// Checks the two stacked tensors and the four shared matrices against `w.dims`.
+    /// Refuses a matrix whose shape is not `rows` by `cols`, whose offset is odd, or whose
+    /// bytes do not fit its buffer.
+    fn check_matrix(&self, what: &str, m: Bf16Matrix, rows: usize, cols: usize) -> Result<(), CudaError> {
+        let have = self.dev.size_of(m.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let need = m.rows * m.cols * 2;
+        if m.rows != rows || m.cols != cols || !m.offset.is_multiple_of(2) || m.offset > have || need > have - m.offset
+        {
+            return refuse(what, format!("{} by {} at byte {} for {rows} by {cols}", m.rows, m.cols, m.offset));
+        }
+        Ok(())
+    }
+
+    /// Checks the two stacked tensors and the five matrices against `w.dims`, before any
+    /// launch, so a refusal leaves the output untouched.
     fn checked(&self, w: &Weights, what: &str) -> Result<(), CudaError> {
         let d = w.dims;
         if d.hidden == 0 || d.experts == 0 || d.intermediate == 0 || d.shared_intermediate == 0 {
             return refuse(what, "a layer with a zero dimension".into());
         }
-        let have = self.dev.size_of(w.gate.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
-        let need = w.gate.rows * w.gate.cols * 2;
-        if w.gate.rows != d.experts
-            || w.gate.cols != d.hidden
-            || !w.gate.offset.is_multiple_of(2)
-            || w.gate.offset > have
-            || need > have - w.gate.offset
-        {
-            return refuse(what, format!("{} by {} router rows at byte {}", w.gate.rows, w.gate.cols, w.gate.offset));
-        }
+        self.check_matrix(what, w.gate, d.experts, d.hidden)?;
+        self.check_matrix(what, w.shared_gate, d.shared_intermediate, d.hidden)?;
+        self.check_matrix(what, w.shared_up, d.shared_intermediate, d.hidden)?;
+        self.check_matrix(what, w.shared_down, d.hidden, d.shared_intermediate)?;
+        self.check_matrix(what, w.shared_expert_gate, 1, d.hidden)?;
         if w.gate_up.experts != d.experts
             || w.gate_up.rows != 2 * d.intermediate
             || w.gate_up.cols != d.hidden
             || w.down.experts != d.experts
             || w.down.rows != d.hidden
             || w.down.cols != d.intermediate
-            || w.shared_gate.rows != d.shared_intermediate
-            || w.shared_gate.cols != d.hidden
-            || w.shared_up.rows != d.shared_intermediate
-            || w.shared_up.cols != d.hidden
-            || w.shared_down.rows != d.hidden
-            || w.shared_down.cols != d.shared_intermediate
-            || w.shared_expert_gate.rows != 1
-            || w.shared_expert_gate.cols != d.hidden
         {
             return refuse(what, "the weight shapes do not match the layer's dims".into());
         }
@@ -242,7 +257,15 @@ impl<'m> Moe<'m> {
         if members == 0 || members >= 1 << 16 {
             return refuse("moe_bf16::prefill", format!("{members} list entries; at most {}", (1 << 16) - 1));
         }
-        let (pt, pe, pw) = (self.upload_u32(token)?, self.upload_u32(expert)?, self.upload_f32(weight)?);
+        let allocated = [self.upload_u32(token), self.upload_u32(expert), self.upload_f32(weight)];
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buffer in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(why));
+        }
+        let [pt, pe, pw] = allocated.map(|r| r.expect("checked above"));
         let result = (|| {
             self.gate_up_launch(w, x, &pt, &pe, gated, members)?;
 
@@ -384,8 +407,11 @@ impl<'m> Moe<'m> {
         let d = w.dims;
         x.check(self.dev, what, d.hidden)?;
         out.check(self.dev, what, d.hidden)?;
-        if chosen.is_empty() || chosen.len() > d.experts {
-            return refuse(what, format!("{} chosen experts of {}", chosen.len(), d.experts));
+        if chosen.is_empty() || chosen.len() > d.experts || chosen.len() >= 1 << 16 {
+            return refuse(
+                what,
+                format!("{} chosen experts of {}; at most {}", chosen.len(), d.experts, (1 << 16) - 1),
+            );
         }
         if chosen.iter().any(|c| c.0 as usize >= d.experts) {
             return refuse(what, "an expert is outside the layer".into());
@@ -395,6 +421,16 @@ impl<'m> Moe<'m> {
         }
         if x.overlaps(&out) {
             return refuse(what, "the output overlaps the input".into());
+        }
+        if overlaps_stacked(out, &w.gate_up)
+            || overlaps_stacked(out, &w.down)
+            || overlaps_matrix(out, w.gate)
+            || overlaps_matrix(out, w.shared_gate)
+            || overlaps_matrix(out, w.shared_up)
+            || overlaps_matrix(out, w.shared_down)
+            || overlaps_matrix(out, w.shared_expert_gate)
+        {
+            return refuse(what, "the output overlaps a weight".into());
         }
         let token = vec![0u32; chosen.len()];
         let expert: Vec<u32> = chosen.iter().map(|c| c.0).collect();
@@ -461,7 +497,20 @@ impl<'m> Moe<'m> {
         if x.overlaps(&out) {
             return refuse(what, "the output overlaps the input".into());
         }
+        if overlaps_stacked(out, &w.gate_up)
+            || overlaps_stacked(out, &w.down)
+            || overlaps_matrix(out, w.gate)
+            || overlaps_matrix(out, w.shared_gate)
+            || overlaps_matrix(out, w.shared_up)
+            || overlaps_matrix(out, w.shared_down)
+            || overlaps_matrix(out, w.shared_expert_gate)
+        {
+            return refuse(what, "the output overlaps a weight".into());
+        }
         let members: usize = chosen.iter().map(Vec::len).sum();
+        if members >= 1 << 16 {
+            return refuse(what, format!("{members} list entries; at most {}", (1 << 16) - 1));
+        }
         if chosen.iter().any(|list| list.is_empty() || list.len() > d.experts) {
             return refuse(what, "a token's expert list is empty or too long".into());
         }
@@ -471,7 +520,16 @@ impl<'m> Moe<'m> {
         if chosen.iter().flatten().any(|c| c.0 as usize >= d.experts) {
             return refuse(what, "an expert is outside the layer".into());
         }
-        let gated = self.alloc(members.max(1) * d.intermediate)?;
+        let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
+        for (t, list) in chosen.iter().enumerate() {
+            for &(e, weight) in list {
+                groups.entry(e).or_default().push((t as u32, weight));
+            }
+        }
+        // `routed` runs one expert group at a time, so the gated rows are sized for the
+        // widest group rather than for every entry.
+        let widest = groups.values().map(Vec::len).max().unwrap_or(1);
+        let gated = self.alloc(widest * d.intermediate)?;
         let result = (|| {
             let (mut po, mut count) = (out.address(), (tokens * d.hidden) as u64);
             let mut args = [ptr(&mut po), ptr(&mut count)];
@@ -479,12 +537,6 @@ impl<'m> Moe<'m> {
             // tokens * hidden floats of `out`, checked above.
             unsafe { self.zero.launch((((tokens * d.hidden) as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args)? };
 
-            let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
-            for (t, list) in chosen.iter().enumerate() {
-                for &(e, weight) in list {
-                    groups.entry(e).or_default().push((t as u32, weight));
-                }
-            }
             let (mut token, mut expert, mut weight) = (Vec::new(), Vec::new(), Vec::new());
             for (e, list) in &groups {
                 token.clear();

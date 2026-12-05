@@ -32,7 +32,7 @@ fn real(p: &mut f32) -> *mut c_void {
 
 /// The rolling decode state on the device.
 pub struct State {
-    /// `[conv_dim, kernel - 1 + MAX_CHUNK]`, the convolution's ring.
+    /// The convolution's ring, slot-major `[kernel - 1 + MAX_CHUNK, conv_dim]`.
     pub conv: Buffer,
     /// `[heads_v, k_dim, v_dim]`.
     pub recurrent: Buffer,
@@ -56,19 +56,40 @@ impl<'m> Gdn<'m> {
         })
     }
 
-    /// The ring has `kernel - 1 + MAX_CHUNK` slots: the tokens before a chunk, plus room for
-    /// the chunk itself, so one launch can write its own tokens back without a second pass.
-    /// The launch is race-free while `slots > batch + kernel - 2`, which `batch <= MAX_CHUNK`
-    /// and this slot count give.
+    /// The ring has `kernel - 1 + MAX_CHUNK` slots, the same count whatever the chunk size:
+    /// the tokens before a chunk plus room for a whole one. A kernel of one would leave no
+    /// slots at all, and a fixed count keeps a chunk and a sequence of single steps on the
+    /// same layout.
     fn slots(d: Dims) -> usize {
         d.kernel - 1 + MAX_CHUNK
     }
 
+    /// Refuses a `Dims` the kernels cannot take: a zero dimension, value heads that do not
+    /// divide into key heads, or a state wider than one thread's register tile.
+    fn checked_dims(what: &str, d: Dims) -> Result<(), CudaError> {
+        if d.kernel == 0
+            || d.heads_k == 0
+            || d.heads_v == 0
+            || d.k_dim == 0
+            || d.v_dim == 0
+            || d.k_dim > 128
+            || d.v_dim > 128
+            || !d.heads_v.is_multiple_of(d.heads_k)
+        {
+            return refuse(
+                what,
+                format!(
+                    "{} key and {} value heads of {} by {}, kernel {}",
+                    d.heads_k, d.heads_v, d.k_dim, d.v_dim, d.kernel
+                ),
+            );
+        }
+        Ok(())
+    }
+
     /// Zeroed state buffers for a fresh sequence.
     pub fn zeros(&self, d: Dims) -> Result<State, CudaError> {
-        if d.kernel == 0 || d.k_dim == 0 || d.v_dim == 0 || d.heads_v == 0 {
-            return refuse("gdn::zeros", format!("{} value heads of {} by {}", d.heads_v, d.k_dim, d.v_dim));
-        }
+        Self::checked_dims("gdn::zeros", d)?;
         let allocated = [
             self.dev.alloc(d.conv_dim() * Self::slots(d) * 4).map_err(|e| CudaError::Refused(e.to_string())),
             self.dev.alloc(d.heads_v * d.k_dim * d.v_dim * 4).map_err(|e| CudaError::Refused(e.to_string())),
@@ -93,6 +114,7 @@ impl<'m> Gdn<'m> {
     /// Puts a state back to its value at the start of a sequence.
     pub fn reset(&self, state: &State, d: Dims) -> Result<(), CudaError> {
         let what = "gdn::reset";
+        Self::checked_dims(what, d)?;
         let conv = Floats::first(&state.conv, d.conv_dim() * Self::slots(d));
         conv.check(self.dev, what, d.conv_dim() * Self::slots(d))?;
         let recurrent = Floats::first(&state.recurrent, d.heads_v * d.k_dim * d.v_dim);
@@ -108,8 +130,10 @@ impl<'m> Gdn<'m> {
 
     /// Frees a state's buffers.
     pub fn free(&self, state: State) -> Result<(), CudaError> {
-        self.dev.free(state.conv).map_err(|e| CudaError::Refused(e.to_string()))?;
-        self.dev.free(state.recurrent).map_err(|e| CudaError::Refused(e.to_string()))
+        let conv = self.dev.free(state.conv).map_err(|e| CudaError::Refused(e.to_string()));
+        let recurrent = self.dev.free(state.recurrent).map_err(|e| CudaError::Refused(e.to_string()));
+        conv?;
+        recurrent
     }
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
@@ -131,18 +155,22 @@ impl<'m> Gdn<'m> {
         batch: usize,
     ) -> Result<(), CudaError> {
         let what = "gdn_conv_step";
+        Self::checked_dims(what, d)?;
         let channels = d.conv_dim();
-        if d.kernel == 0 || channels == 0 || batch == 0 || batch > MAX_CHUNK {
-            return refuse(what, format!("{} channels of kernel {} for {batch} positions", channels, d.kernel));
+        if batch == 0 || batch > MAX_CHUNK {
+            return refuse(what, format!("{} channels for {batch} positions", channels));
         }
         x.check(self.dev, what, batch * channels)?;
         weight.check(self.dev, what, channels * d.kernel)?;
         out.check(self.dev, what, batch * channels)?;
-        if x.overlaps(&out) {
-            return refuse(what, "the output overlaps the input".into());
+        if x.overlaps(&out) || weight.overlaps(&out) {
+            return refuse(what, "the output overlaps an input".into());
         }
         let ring = Floats::first(&state.conv, channels * Self::slots(d));
         ring.check(self.dev, what, channels * Self::slots(d))?;
+        if ring.overlaps(&x) || ring.overlaps(&weight) || ring.overlaps(&out) {
+            return refuse(what, "the ring overlaps an input or the output".into());
+        }
         let (mut px, mut pr, mut pw, mut po) = (x.address(), ring.address(), weight.address(), out.address());
         let (mut c, mut n, mut p, mut b, mut s) =
             (channels as u32, d.kernel as u32, pos, batch as u32, Self::slots(d) as u32);
@@ -180,17 +208,9 @@ impl<'m> Gdn<'m> {
         d: Dims,
     ) -> Result<(), CudaError> {
         let what = "gdn_recurrent_step";
+        Self::checked_dims(what, d)?;
         let channels = d.conv_dim();
         let value_dim = d.value_dim();
-        if channels == 0 || d.heads_k == 0 || d.heads_v == 0 || d.k_dim == 0 || d.v_dim == 0 {
-            return refuse(what, format!("{} value heads of {} by {}", d.heads_v, d.k_dim, d.v_dim));
-        }
-        if d.k_dim > 128 || d.v_dim > 128 || !d.heads_v.is_multiple_of(d.heads_k) {
-            return refuse(
-                what,
-                format!("{} key and {} value heads of {} by {}", d.heads_k, d.heads_v, d.k_dim, d.v_dim),
-            );
-        }
         if mixed.len == 0 || !mixed.len.is_multiple_of(channels) {
             return refuse(what, format!("{} floats for channels of {channels}", mixed.len));
         }
@@ -204,11 +224,25 @@ impl<'m> Gdn<'m> {
         b.check(self.dev, what, positions * d.heads_v)?;
         a_log.check(self.dev, what, d.heads_v)?;
         dt_bias.check(self.dev, what, d.heads_v)?;
-        if mixed.overlaps(&out) {
-            return refuse(what, "the output overlaps the input".into());
+        if mixed.overlaps(&out)
+            || a.overlaps(&out)
+            || b.overlaps(&out)
+            || a_log.overlaps(&out)
+            || dt_bias.overlaps(&out)
+        {
+            return refuse(what, "the output overlaps an input".into());
         }
         let recurrent = Floats::first(&state.recurrent, d.heads_v * d.k_dim * d.v_dim);
         recurrent.check(self.dev, what, d.heads_v * d.k_dim * d.v_dim)?;
+        if recurrent.overlaps(&mixed)
+            || recurrent.overlaps(&a)
+            || recurrent.overlaps(&b)
+            || recurrent.overlaps(&a_log)
+            || recurrent.overlaps(&dt_bias)
+            || recurrent.overlaps(&out)
+        {
+            return refuse(what, "the state overlaps an input or the output".into());
+        }
         let (mut pm, mut pa, mut pb, mut pl, mut pd) =
             (mixed.address(), a.address(), b.address(), a_log.address(), dt_bias.address());
         let (mut ps, mut po) = (recurrent.address(), out.address());

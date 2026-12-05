@@ -10,7 +10,7 @@ index 7d8c9929..19a66ca8 100644
      float inv = part[0];
      for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x)
 -        o[i] = v[i] * inv * weight[i] / (1.0f + expf(-z[i]));
-+        o[i] = v[i] * inv * weight[i];
++        o[i] = v[i] * inv * weight[i] * z[i];
  }
  
  // One value head's `k_dim x v_dim` state, stepped through the positions of a batch.

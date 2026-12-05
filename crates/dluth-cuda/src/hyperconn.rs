@@ -202,8 +202,11 @@ impl<'m> Hyper<'m> {
         }
         hyper.check(self.dev, what, batch * hc * hidden)?;
         out.check(self.dev, what, batch * hidden)?;
-        if hyper.overlaps(&out) {
-            return refuse(what, "the output overlaps the streams".into());
+        norm_weight.check(self.dev, what, hc * hidden)?;
+        down.check(self.dev, what, lowrank * hc * hidden)?;
+        up.check(self.dev, what, hc * hidden * lowrank)?;
+        if hyper.overlaps(&out) || norm_weight.overlaps(&out) || down.overlaps(&out) || up.overlaps(&out) {
+            return refuse(what, "the output overlaps an input".into());
         }
         let allocated = [
             self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
@@ -277,7 +280,9 @@ impl<'m> Hyper<'m> {
         hyper.check(self.dev, what, batch * hc * hidden)?;
         y.check(self.dev, what, batch * hidden)?;
         out.check(self.dev, what, batch * hc * hidden)?;
-        if hyper.overlaps(&out) || y.overlaps(&out) {
+        norm_weight.check(self.dev, what, hc * hidden)?;
+        block.check(self.dev, what, hc * hc * hidden)?;
+        if hyper.overlaps(&out) || y.overlaps(&out) || norm_weight.overlaps(&out) || block.overlaps(&out) {
             return refuse(what, "the output overlaps an input".into());
         }
         let allocated = [

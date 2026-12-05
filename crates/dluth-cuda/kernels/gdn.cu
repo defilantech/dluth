@@ -14,12 +14,14 @@ __device__ __forceinline__ float gdn_earlier(const float* current, const float* 
 
 // The causal convolution and SiLU for a batch of `batch` consecutive tokens, one thread per
 // channel:
-//     out[b][c] = silu(w[c][kernel - 1] * x[b][c] + sum over j < kernel - 1 of w[c][j] * x[t - j])
-// The ring holds the tokens before the batch; the batch's own tokens are put there at the
-// end. `slots` is at least `kernel - 1 + batch`, so no token of this launch lands in a slot
-// another token of this launch reads, and one launch is enough. Attention's `sconv_fixed`
-// writes only a batch of one in place and defers the rest to `ring_store`; here the slot
-// distance is what makes the write safe for every token.
+//     out[b][c] = silu(w[c][kernel - 1] * x[b][c]
+//                      + sum over j < kernel - 1 of w[c][j] * x[t - (kernel - 1 - j)])
+// The ring holds the tokens before the batch; this launch writes the batch's own tokens
+// there at the end. Each thread finishes every read of its channel before it writes, so a
+// token of this launch cannot disturb another token's read. `slots` is the same count
+// whatever the batch, which is what lets one launch put the batch's tokens back.
+// Attention's `sconv_fixed` writes only a batch of one in place and defers the rest to
+// `ring_store`.
 // CPU reference: gdn::conv_step, token after token.
 extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const float* weight, float* out,
                                          unsigned int channels, unsigned int kernel, unsigned long long pos,
@@ -68,10 +70,10 @@ extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, con
 
 // One value head's `k_dim x v_dim` state, stepped through the positions of a batch.
 //
-// The state row is read and written once per position, and the block owns one value head:
-// warp `w` owns rows [16w, 16w + 16) and lane `l` owns columns l, l + 32, l + 64, l + 96.
-// The state is in registers for the whole launch, so a chunk of positions and a sequence of
-// single-token launches see the same values. `k_dim` and `v_dim` are at most 128.
+// The state is loaded once before the positions and stored once after them, and the block
+// owns one value head: warp `w` owns rows [16w, 16w + 16) and lane `l` owns columns l,
+// l + 32, l + 64, l + 96. It stays in registers for the whole launch, so a chunk of
+// positions and a sequence of single-token launches see the same values. `k_dim` and `v_dim` are at most 128.
 //
 // For value head h, key head h / (heads_v / heads_k): q and k are L2-normalized (q also
 // scaled by 1/sqrt(k_dim)), the state decays, the delta rule updates it, and the output is

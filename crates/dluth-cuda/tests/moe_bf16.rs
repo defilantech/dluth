@@ -82,6 +82,8 @@ fn close(got: &[f32], want: &[f32], tol: f32, what: &str) -> f32 {
 
 const TINY: Dims = Dims { hidden: 32, experts: 8, intermediate: 16, shared_intermediate: 16 };
 const REAL: Dims = Dims { hidden: 2048, experts: 256, intermediate: 512, shared_intermediate: 512 };
+// The shared expert is wider than the routed one, so a swap of the two would not cancel.
+const ASYM: Dims = Dims { hidden: 32, experts: 8, intermediate: 16, shared_intermediate: 24 };
 const TINY_K: usize = 2;
 const REAL_K: usize = 8;
 
@@ -228,8 +230,7 @@ fn decode_matches_the_reference() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let kernels = Moe::new(&dev, &module).unwrap();
-    for (p, seed) in [Parts::new(TINY, 61), Parts::new(REAL, 62)].into_iter().zip([61u64, 62]) {
-        let _ = seed;
+    for p in [Parts::new(TINY, 61), Parts::new(ASYM, 63), Parts::new(REAL, 62)] {
         let d = p.dims;
         let device = OnDevice::new(&dev, &p);
         let w = device.weights(d);
@@ -321,10 +322,18 @@ fn shared_gate_matches_the_reference() {
     let d = TINY;
     let n = 4;
     let mut rng = Lcg(900);
-    let x = rng.vec(n * d.hidden, 1.0);
+    let mut x = rng.vec(n * d.hidden, 1.0);
+    // The gate reads one column, which every token holds positive, so its sign decides the
+    // sigmoid for every token instead of depending on that token's mean.
+    for t in 0..n {
+        x[t * d.hidden] = 1.0;
+    }
+    let mut ends = Vec::new();
     for (what, value) in [("closed", -1.0e4f32), ("open", 1.0e4f32)] {
         let mut p = Parts::new(d, 91);
-        p.shared_expert_gate = vec![value; d.hidden].iter().flat_map(|v| f32_to_bf16(*v).to_le_bytes()).collect();
+        let mut gate = vec![0.0f32; d.hidden];
+        gate[0] = value;
+        p.shared_expert_gate = gate.iter().flat_map(|v| f32_to_bf16(*v).to_le_bytes()).collect();
         let device = OnDevice::new(&dev, &p);
         let w = device.weights(d);
         let chosen = route_tokens(&p, &x, n);
@@ -339,7 +348,11 @@ fn shared_gate_matches_the_reference() {
         dev.free(dx).unwrap();
         dev.free(dout).unwrap();
         device.free(&dev);
+        ends.push((what, got));
     }
+    let (closed, open) = (ends[0].1.clone(), ends[1].1.clone());
+    let gap = closed.iter().zip(&open).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(gap > 1e-3, "the shared expert's gate changed nothing: {gap} between closed and open");
 }
 
 #[test]
@@ -368,6 +381,14 @@ fn refuses_bad_shapes() {
         kernels.prefill(&good, f(&a, d.hidden), &[vec![(d.experts as u32, 1.0)]], f(&b, d.hidden)),
     );
     refused("an output over the input", kernels.prefill(&good, f(&a, d.hidden), &chosen, f(&a, d.hidden)));
+    refused(
+        "a token naming one expert twice",
+        kernels.prefill(&good, f(&a, d.hidden), &[vec![(0, 1.0), (0, 0.5)]], f(&b, d.hidden)),
+    );
+    refused(
+        "an output over a shared weight",
+        kernels.prefill(&good, f(&a, d.hidden), &chosen, f(&device.shared_down, d.hidden)),
+    );
     refused("no chosen experts", kernels.decode(&good, f(&a, d.hidden), &[], f(&b, d.hidden)));
     refused(
         "more experts than the layer has",
@@ -376,6 +397,14 @@ fn refuses_bad_shapes() {
     refused(
         "an expert outside the layer",
         kernels.decode(&good, f(&a, d.hidden), &[(d.experts as u32, 1.0)], f(&b, d.hidden)),
+    );
+    refused(
+        "an output over a shared weight",
+        kernels.decode(&good, f(&a, d.hidden), &[(0, 1.0)], f(&device.shared_up, d.hidden)),
+    );
+    refused(
+        "a token naming one expert twice",
+        kernels.decode(&good, f(&a, d.hidden), &[(0, 1.0), (0, 0.5)], f(&b, d.hidden)),
     );
 
     let mut wrong =
@@ -391,8 +420,16 @@ fn refuses_bad_shapes() {
     w.down = wrong;
     refused("an expert stack at an odd byte", kernels.decode(&w, f(&a, d.hidden), &[(0, 1.0)], f(&b, d.hidden)));
     let mut w = device.weights(d);
-    w.shared_down = Bf16Matrix { buffer: &device.shared_down, offset: 0, rows: d.hidden, cols: d.intermediate - 1 };
-    refused("a shared matrix of the wrong shape", kernels.decode(&w, f(&a, d.hidden), &[(0, 1.0)], f(&b, d.hidden)));
+    w.shared_down =
+        Bf16Matrix { buffer: &device.shared_down, offset: 0, rows: d.hidden, cols: d.shared_intermediate - 1 };
+    let probe = sentinel(&dev, d.hidden);
+    refused(
+        "a shared matrix of the wrong shape",
+        kernels.decode(&w, f(&a, d.hidden), &[(0, 1.0)], f(&probe, d.hidden)),
+    );
+    let untouched = download(&dev, &probe, d.hidden + TAIL);
+    assert_eq!(untouched, vec![SENTINEL; d.hidden + TAIL], "a refused decode wrote into its output");
+    dev.free(probe).unwrap();
 
     device.free(&dev);
     dev.free(a).unwrap();
