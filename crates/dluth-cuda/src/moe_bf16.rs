@@ -323,7 +323,7 @@ impl<'m> Moe<'m> {
             // unsigned, unsigned). It reads `tokens` scales and tokens * hidden floats of the
             // shared expert's output and adds tokens * hidden floats into `out`, all
             // allocated or checked here.
-            unsafe { self.scale_add.launch(((tokens * d.hidden) as u32).div_ceil(256), (256, 1, 1), &mut args) }
+            unsafe { self.scale_add.launch((((tokens * d.hidden) as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
         })();
         for buffer in [gate, up, down, scale] {
             let _ = self.dev.free(buffer);
@@ -430,7 +430,7 @@ impl<'m> Moe<'m> {
             let mut args = [ptr(&mut po), ptr(&mut count)];
             // SAFETY: the arguments match moe_zero(float*, unsigned long long); it writes
             // tokens * hidden floats of `out`, checked above.
-            unsafe { self.zero.launch(((tokens * d.hidden) as u32).div_ceil(256), (256, 1, 1), &mut args)? };
+            unsafe { self.zero.launch((((tokens * d.hidden) as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args)? };
 
             let mut groups: BTreeMap<u32, Vec<(u32, f32)>> = BTreeMap::new();
             for (t, list) in chosen.iter().enumerate() {
