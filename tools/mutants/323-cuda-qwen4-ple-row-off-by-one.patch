@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda ple_pread_gather_matches_mmap_slice
+# needs: gpu
+# Bug: each gathered row is read one row further into its shard.
+--- i/crates/dluth-cuda/src/ple_io.rs
++++ w/crates/dluth-cuda/src/ple_io.rs
+@@ -396,7 +396,7 @@ impl PleIo {
+         let mut faulted = 0u64;
+         for (slot, &id) in ids.iter().enumerate() {
+             let shard = id / self.rows_per_shard;
+-            let shard_row = id % self.rows_per_shard;
++            let shard_row = (id + 1) % self.rows_per_shard;
+             let s = self
+                 .shards
+                 .get(shard)

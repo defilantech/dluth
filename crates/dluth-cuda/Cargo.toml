@@ -21,10 +21,13 @@ dluth-model = { version = "0.0.0", path = "../dluth-model" }
 dluth-kernels = { version = "0.0.0", path = "../dluth-kernels" }
 # The chat-completions server, for the program that serves a model from the GPU.
 dluth-serve = { version = "0.0.0", path = "../dluth-serve" }
-
-[dev-dependencies]
-# Reads the recorded runs of the reference implementation that the golden tests compare with.
+# Reads a checkpoint's index and shard headers, for the PLE table reader and the weight
+# manifest, and the recorded runs of the reference implementation that the golden tests
+# compare with.
 serde_json = "1.0.154"
+# posix_fadvise, so the page cache the PLE table and the weights leave behind can be given
+# back to the pool the device's own allocations draw on.
+libc = "0.2.191"
 
 [build-dependencies]
 # Generates Rust declarations for the CUDA driver API from NVIDIA's own header at build time,

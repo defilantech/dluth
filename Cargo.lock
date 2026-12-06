@@ -124,6 +124,7 @@ dependencies = [
  "dluth-kernels",
  "dluth-model",
  "dluth-serve",
+ "libc",
  "serde_json",
 ]
 
