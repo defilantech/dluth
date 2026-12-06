@@ -24,6 +24,7 @@ mod module;
 pub mod moe_bf16;
 pub mod ops;
 pub mod probe;
+pub mod qsa;
 pub mod small;
 pub mod tiles;
 pub mod wide;

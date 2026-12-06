@@ -1,0 +1,953 @@
+//! Qwen sparse attention on the GPU against `dluth_kernels::qsa`: the paged BF16 key and value
+//! store, the partial interleaved mRoPE, the sigmoid output gate, and the block indexer.
+//! GPU tests; they need an NVIDIA GPU of the architecture the kernels were built for.
+
+use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
+use dluth_cuda::floats::Floats;
+use dluth_cuda::matmat::Bf16Matrix;
+use dluth_cuda::qsa::{tokens_per_query, Cache, Config, Qsa, Weights, MAX_BATCH, PAGE_TOKENS, SLAB_BLOCKS};
+use dluth_cuda::{CudaDevice, CudaError, Module};
+use dluth_kernels::qsa;
+
+const TINY: Config = Config {
+    hidden: 32,
+    heads: 4,
+    kv_heads: 2,
+    head_dim: 16,
+    rotary_dim: 4,
+    theta: 10_000.0,
+    indexer_heads: 2,
+    indexer_head_dim: 8,
+    budget: 16,
+    compress_ratio: 4,
+    eps: 1e-6,
+};
+
+/// The checkpoint's own numbers: 30 linear and 10 full layers, so this is one of the ten.
+const REAL: Config = Config {
+    hidden: 2048,
+    heads: 16,
+    kv_heads: 2,
+    head_dim: 256,
+    rotary_dim: 64,
+    theta: 10_000_000.0,
+    indexer_heads: 4,
+    indexer_head_dim: 128,
+    budget: 2048,
+    compress_ratio: 4,
+    eps: 1e-6,
+};
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, size: f32) -> f32 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * size
+    }
+
+    fn vec(&mut self, n: usize, size: f32) -> Vec<f32> {
+        (0..n).map(|_| self.next(size)).collect()
+    }
+}
+
+fn upload(dev: &CudaDevice, values: &[f32]) -> Buffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn upload_u32(dev: &CudaDevice, values: &[u32]) -> Buffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn upload_bytes(dev: &CudaDevice, bytes: &[u8]) -> Buffer {
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, bytes).unwrap();
+    buf
+}
+
+fn download(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<f32> {
+    dev.synchronize().unwrap();
+    let mut bytes = vec![0u8; n * 4];
+    dev.download(buf, &mut bytes).unwrap();
+    bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+fn download_u32(dev: &CudaDevice, buf: &Buffer, n: usize) -> Vec<u32> {
+    dev.synchronize().unwrap();
+    let mut bytes = vec![0u8; n * 4];
+    dev.download(buf, &mut bytes).unwrap();
+    bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+}
+
+fn slice(buffer: &Buffer, at: usize, len: usize) -> Floats<'_> {
+    Floats { buffer, at, len }
+}
+
+/// What the test writes into the floats after the output, so a write past the end shows.
+const SENTINEL: f32 = 7.25;
+const TAIL: usize = 8;
+
+fn sentinel(dev: &CudaDevice, floats: usize) -> Buffer {
+    let bytes: Vec<u8> = vec![SENTINEL; floats + TAIL].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buf = dev.alloc(bytes.len()).unwrap();
+    dev.upload(&buf, &bytes).unwrap();
+    buf
+}
+
+fn tail_is_intact(dev: &CudaDevice, buf: &Buffer, floats: usize, what: &str) {
+    let all = download(dev, buf, floats + TAIL);
+    assert_eq!(&all[floats..], &[SENTINEL; TAIL], "{what} wrote past its output");
+}
+
+/// The worst relative difference between two runs of numbers.
+fn worst_relative(got: &[f32], want: &[f32]) -> (f32, usize) {
+    let mut worst = 0.0f32;
+    let mut at = 0usize;
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        let relative = (a - b).abs() / b.abs().max(1.0);
+        if !relative.is_finite() || relative > worst {
+            worst = relative;
+            at = i;
+        }
+    }
+    (worst, at)
+}
+
+fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
+    let (worst, at) = worst_relative(got, want);
+    assert!(
+        worst <= tol,
+        "{what}: index {at} is {} where the reference has {} (relative {worst}, over {tol})",
+        got[at],
+        want[at]
+    );
+}
+
+/// The largest absolute difference between two runs of numbers.
+fn max_abs(got: &[f32], want: &[f32]) -> f32 {
+    got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+}
+
+/// The GPU's own block selection, from the scores its indexer computed.
+fn gpu_selection(layer: &Qsa, dev: &CudaDevice, c: Config, seq: usize, scores: &[f32]) -> Vec<Vec<usize>> {
+    let blocks = seq / c.compress_ratio;
+    let list_len = tokens_per_query(c);
+    let scores_buf = upload(dev, scores);
+    let tokens_buf = upload_u32(dev, &vec![0u32; seq * list_len]);
+    layer.select(slice(&scores_buf, 0, seq * blocks), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
+    let raw = download_u32(dev, &tokens_buf, seq * list_len);
+    dev.free(scores_buf).unwrap();
+    dev.free(tokens_buf).unwrap();
+    (0..seq)
+        .map(|t| {
+            raw[t * list_len..(t + 1) * list_len]
+                .iter()
+                .copied()
+                .take_while(|v| *v != u32::MAX)
+                .map(|v| v as usize)
+                .collect()
+        })
+        .collect()
+}
+
+/// One projection matrix in both forms the two sides read: the values the CPU sees (already
+/// rounded to BF16, so the two sides differ only in how they accumulate) and the BF16 bytes.
+fn matrix(rng: &mut Lcg, rows: usize, cols: usize) -> (Vec<f32>, Vec<u8>) {
+    let size = 1.0 / (cols as f32).sqrt();
+    let mut widened = Vec::with_capacity(rows * cols);
+    let mut bytes = Vec::with_capacity(rows * cols * 2);
+    for _ in 0..rows * cols {
+        let bits = f32_to_bf16(rng.next(size));
+        widened.push(bf16_to_f32(bits));
+        bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    (widened, bytes)
+}
+
+/// Everything both sides read, for one shape.
+struct Fixture {
+    c: Config,
+    q_proj: Vec<f32>,
+    k_proj: Vec<f32>,
+    v_proj: Vec<f32>,
+    o_proj: Vec<f32>,
+    index_qk_proj: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    index_q_norm: Vec<f32>,
+    index_k_norm: Vec<f32>,
+    q_proj_d: Buffer,
+    k_proj_d: Buffer,
+    v_proj_d: Buffer,
+    o_proj_d: Buffer,
+    index_qk_proj_d: Buffer,
+    q_norm_d: Buffer,
+    k_norm_d: Buffer,
+    index_q_norm_d: Buffer,
+    index_k_norm_d: Buffer,
+}
+
+impl Fixture {
+    fn new(dev: &CudaDevice, c: Config, seed: u64) -> Self {
+        let mut rng = Lcg(seed);
+        let q_width = c.heads * c.head_dim;
+        let kv_width = c.kv_heads * c.head_dim;
+        let qk_width = (c.indexer_heads + 1) * c.indexer_head_dim;
+        let (q_proj, q_proj_b) = matrix(&mut rng, 2 * q_width, c.hidden);
+        let (k_proj, k_proj_b) = matrix(&mut rng, kv_width, c.hidden);
+        let (v_proj, v_proj_b) = matrix(&mut rng, kv_width, c.hidden);
+        let (o_proj, o_proj_b) = matrix(&mut rng, c.hidden, q_width);
+        let (index_qk_proj, index_qk_proj_b) = matrix(&mut rng, qk_width, c.hidden);
+        let q_norm = rng.vec(c.head_dim, 0.5);
+        let k_norm = rng.vec(c.head_dim, 0.5);
+        let index_q_norm = rng.vec(c.indexer_head_dim, 0.5);
+        let index_k_norm = rng.vec(c.indexer_head_dim, 0.5);
+        let q_proj_d = upload_bytes(dev, &q_proj_b);
+        let k_proj_d = upload_bytes(dev, &k_proj_b);
+        let v_proj_d = upload_bytes(dev, &v_proj_b);
+        let o_proj_d = upload_bytes(dev, &o_proj_b);
+        let index_qk_proj_d = upload_bytes(dev, &index_qk_proj_b);
+        let q_norm_d = upload(dev, &q_norm);
+        let k_norm_d = upload(dev, &k_norm);
+        let index_q_norm_d = upload(dev, &index_q_norm);
+        let index_k_norm_d = upload(dev, &index_k_norm);
+        Fixture {
+            c,
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            index_qk_proj,
+            q_norm,
+            k_norm,
+            index_q_norm,
+            index_k_norm,
+            q_proj_d,
+            k_proj_d,
+            v_proj_d,
+            o_proj_d,
+            index_qk_proj_d,
+            q_norm_d,
+            k_norm_d,
+            index_q_norm_d,
+            index_k_norm_d,
+        }
+    }
+
+    fn cpu(&self) -> qsa::Weights<'_> {
+        qsa::Weights {
+            q_proj: &self.q_proj,
+            k_proj: &self.k_proj,
+            v_proj: &self.v_proj,
+            o_proj: &self.o_proj,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            index_qk_proj: &self.index_qk_proj,
+            index_q_norm: &self.index_q_norm,
+            index_k_norm: &self.index_k_norm,
+        }
+    }
+
+    fn gpu(&self) -> Weights<'_> {
+        let c = self.c;
+        let q_width = c.heads * c.head_dim;
+        let kv_width = c.kv_heads * c.head_dim;
+        let qk_width = (c.indexer_heads + 1) * c.indexer_head_dim;
+        let m = |buffer, rows, cols| Bf16Matrix { buffer, offset: 0, rows, cols };
+        Weights {
+            q_proj: m(&self.q_proj_d, 2 * q_width, c.hidden),
+            k_proj: m(&self.k_proj_d, kv_width, c.hidden),
+            v_proj: m(&self.v_proj_d, kv_width, c.hidden),
+            o_proj: m(&self.o_proj_d, c.hidden, q_width),
+            index_qk_proj: m(&self.index_qk_proj_d, qk_width, c.hidden),
+            q_norm: &self.q_norm_d,
+            k_norm: &self.k_norm_d,
+            index_q_norm: &self.index_q_norm_d,
+            index_k_norm: &self.index_k_norm_d,
+        }
+    }
+
+    fn drop_device(self, dev: &CudaDevice) {
+        for buffer in [
+            self.q_proj_d,
+            self.k_proj_d,
+            self.v_proj_d,
+            self.o_proj_d,
+            self.index_qk_proj_d,
+            self.q_norm_d,
+            self.k_norm_d,
+            self.index_q_norm_d,
+            self.index_k_norm_d,
+        ] {
+            dev.free(buffer).unwrap();
+        }
+    }
+}
+
+/// The CPU's answer for the whole sequence, from the same widened weights.
+fn reference(f: &Fixture, input: &[f32], seq: usize) -> Vec<f32> {
+    let mut want = vec![0.0f32; seq * f.c.hidden];
+    qsa::attention(&input[..seq * f.c.hidden], seq, &f.c, &f.cpu(), &mut want);
+    want
+}
+
+/// Runs `seq` positions through the layer in `chunk`-sized calls and returns the output and
+/// the cache. `chunk == 1` is the decode path.
+fn prefill(
+    layer: &Qsa,
+    dev: &CudaDevice,
+    f: &Fixture,
+    input: &[f32],
+    seq: usize,
+    chunk: usize,
+    max_seq: usize,
+) -> (Vec<f32>, Cache) {
+    let c = f.c;
+    let mut cache = layer.cache(c, max_seq).unwrap();
+    let x_buf = upload(dev, &input[..seq * c.hidden]);
+    let out = sentinel(dev, seq * c.hidden);
+    let mut pos = 0;
+    while pos < seq {
+        let batch = chunk.min(seq - pos);
+        let weights = f.gpu();
+        layer
+            .step(
+                &mut cache,
+                slice(&x_buf, pos * c.hidden, batch * c.hidden),
+                &weights,
+                c,
+                pos,
+                batch,
+                slice(&out, pos * c.hidden, batch * c.hidden),
+            )
+            .unwrap();
+        pos += batch;
+    }
+    let got = download(dev, &out, seq * c.hidden);
+    tail_is_intact(dev, &out, seq * c.hidden, "qsa::step");
+    dev.free(out).unwrap();
+    dev.free(x_buf).unwrap();
+    (got, cache)
+}
+
+fn inputs(seed: u64, seq: usize, hidden: usize) -> Vec<f32> {
+    Lcg(seed).vec(seq * hidden, 1.0)
+}
+
+fn refuse(result: Result<(), CudaError>, needle: &str, what: &str) {
+    match result {
+        Ok(()) => panic!("{what}: accepted"),
+        Err(CudaError::Refused(message)) => {
+            assert!(message.contains(needle), "{what}: {message:?} does not mention {needle:?}")
+        }
+        Err(other) => panic!("{what}: refused with {other}"),
+    }
+}
+
+const LENGTHS: [usize; 10] = [1, 4, 16, 17, 256, 257, 512, 2048, 2053, 4096];
+
+/// Every cell of the parity matrix: both shapes against the CPU, over the length list.
+///
+/// The bar is `BF16_BAR` on each output component. The layer stores keys and values in BF16
+/// and the indexer's compressed keys in BF16, so an f32 reference cannot be met more closely;
+/// the per-kernel tests below pin each stored value to one BF16 step. Where a query is sparse,
+/// the two sides can pick a different block at the cutoff (the keys are BF16), so a token whose
+/// selections differ is counted rather than compared.
+const BF16_BAR: f32 = 2e-3;
+
+/// Compares the GPU's output with the CPU's over a whole sequence and returns how many queries
+/// the two sides selected different blocks for.
+///
+/// A dense sequence is compared everywhere. A sparse one can pick a different block at the
+/// cutoff, because the compressed keys are stored as BF16 and the reference's are `f32`; a
+/// token whose two selections differ is counted instead of compared, and a quarter of the
+/// sequence differing is the most that is allowed.
+#[allow(clippy::too_many_arguments)]
+fn compare_against_cpu(
+    layer: &Qsa,
+    dev: &CudaDevice,
+    f: &Fixture,
+    cache: &Cache,
+    input: &[f32],
+    want: &[f32],
+    got: &[f32],
+    seq: usize,
+    what: &str,
+) -> usize {
+    let c = f.c;
+    let dense = seq <= c.budget;
+    let selected = if dense {
+        None
+    } else {
+        let ratio = c.compress_ratio;
+        let blocks = seq / ratio;
+        let (q_idx, block_k) = qsa::indexer_inputs(input, seq, &c, &f.cpu());
+        let cpu_scores = qsa::indexer_scores(&q_idx, &block_k, seq, blocks, ratio, c.indexer_heads, c.indexer_head_dim);
+        let mut cpu_selection = vec![Vec::new(); seq];
+        qsa::select_tokens(&cpu_scores, seq, blocks, ratio, c.budget / ratio, &mut cpu_selection);
+        let x_buf = upload(dev, input);
+        let gpu_scores = layer.index_scores(slice(&x_buf, 0, seq * c.hidden), &f.gpu(), cache, c, 0, seq).unwrap();
+        dev.free(x_buf).unwrap();
+        let gpu_selection = gpu_selection(layer, dev, c, seq, &gpu_scores);
+        Some((cpu_selection, gpu_selection))
+    };
+    let mut flips = 0usize;
+    for t in 0..seq {
+        if let Some((cpu_selection, gpu_selection)) = &selected {
+            if cpu_selection[t] != gpu_selection[t] {
+                flips += 1;
+                continue;
+            }
+        }
+        let at = max_abs(&got[t * c.hidden..(t + 1) * c.hidden], &want[t * c.hidden..(t + 1) * c.hidden]);
+        assert!(at <= BF16_BAR, "{what}: token {t} differs by {at}, over {BF16_BAR} (dense {dense})");
+    }
+    if !dense {
+        assert!(flips * 4 <= seq, "{what}: {flips} of {seq} queries picked a different block, over a quarter");
+    }
+    flips
+}
+
+#[test]
+fn prefill_matches_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seed) in [("tiny", TINY, 7u64), ("real", REAL, 11)] {
+        let f = Fixture::new(&dev, c, seed);
+        for seq in LENGTHS {
+            let input = inputs(seed + seq as u64, seq, c.hidden);
+            let want = reference(&f, &input, seq);
+            let (got, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
+            let flips =
+                compare_against_cpu(&layer, &dev, &f, &cache, &input, &want, &got, seq, &format!("{name} seq {seq}"));
+            println!("{name} seq {seq}: ok, {flips} queries selected differently");
+            layer.free(cache).unwrap();
+        }
+        f.drop_device(&dev);
+    }
+}
+
+/// A sequence in chunks of `batch` and one token at a time give the same output and the same
+/// cache. `chunk == 1` is the decode path the model takes.
+#[test]
+fn steps_match_single_call() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seq, seed) in [("tiny", TINY, 257usize, 21u64), ("real", REAL, 2053, 23)] {
+        let f = Fixture::new(&dev, c, seed);
+        let input = inputs(seed, seq, c.hidden);
+        let (whole, whole_cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
+        let (steps, steps_cache) = prefill(&layer, &dev, &f, &input, seq, 1, seq);
+        assert_eq!(steps, whole, "{name}: one token at a time and one call disagree");
+        let (single_k, single_v) = layer.gathered_kv(&steps_cache, c, seq).unwrap();
+        layer.free(steps_cache).unwrap();
+        for chunk in [7usize, 16, 64] {
+            let (chunked, cache) = prefill(&layer, &dev, &f, &input, seq, chunk, seq);
+            assert_eq!(chunked, whole, "{name} seq {seq}: chunks of {chunk} and one call disagree");
+            let (k, v) = layer.gathered_kv(&cache, c, seq).unwrap();
+            assert_eq!(k, single_k, "{name} seq {seq}: chunks of {chunk} wrote different keys");
+            assert_eq!(v, single_v, "{name} seq {seq}: chunks of {chunk} wrote different values");
+            layer.free(cache).unwrap();
+        }
+        layer.free(whole_cache).unwrap();
+        f.drop_device(&dev);
+    }
+}
+
+/// The paged cache holds what the CPU's decode state holds, to BF16. The reference is
+/// `qsa::decode_step` one token at a time: its keys and values are the same numbers the pages
+/// carry, so a tail dimension the rope moved would show at once.
+#[test]
+fn kv_cache_matches_the_cpu_in_bf16() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seq, seed) in [("tiny", TINY, 257usize, 31u64), ("real", REAL, 257, 33)] {
+        let f = Fixture::new(&dev, c, seed);
+        let input = inputs(seed, seq, c.hidden);
+        let kv_width = c.kv_heads * c.head_dim;
+        let cpu_weights = f.cpu();
+        let mut state = qsa::Decode {
+            k: vec![0.0f32; seq * kv_width],
+            v: vec![0.0f32; seq * kv_width],
+            idx_k: vec![0.0f32; seq * c.indexer_head_dim],
+            len: 0,
+        };
+        let mut step_out = vec![0.0f32; c.hidden];
+        for t in 0..seq {
+            qsa::decode_step(&mut state, &input[t * c.hidden..(t + 1) * c.hidden], t, &c, &cpu_weights, &mut step_out);
+        }
+        let (_, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
+        let (k, v) = layer.gathered_kv(&cache, c, seq).unwrap();
+        // The projection is a different algorithm on each side, so a tail dimension that the
+        // rope does not touch still differs by that rounding: less than one BF16 step on the
+        // widened values. A dimension the rope did move would differ by the whole value.
+        let mut tail: Vec<f32> = Vec::new();
+        let mut tail_want: Vec<f32> = Vec::new();
+        let mut rotary: Vec<f32> = Vec::new();
+        let mut rotary_want: Vec<f32> = Vec::new();
+        let mut values: Vec<f32> = Vec::new();
+        let mut values_want: Vec<f32> = Vec::new();
+        for t in 0..seq {
+            for head in 0..c.kv_heads {
+                for d in 0..c.head_dim {
+                    let at = t * kv_width + head * c.head_dim + d;
+                    if d < c.rotary_dim {
+                        rotary.push(k[at]);
+                        rotary_want.push(state.k[at]);
+                    } else {
+                        tail.push(k[at]);
+                        tail_want.push(state.k[at]);
+                    }
+                    values.push(v[at]);
+                    values_want.push(state.v[at]);
+                }
+            }
+        }
+        close(&tail, &tail_want, 4e-3, &format!("{name} key tail"));
+        close(&rotary, &rotary_want, 5e-3, &format!("{name} key rotary dims"));
+        close(&values, &values_want, 4e-3, &format!("{name} values"));
+        // Every stored value is one a BF16 holds.
+        for value in k.iter().chain(v.iter()) {
+            assert_eq!(bf16_to_f32(f32_to_bf16(*value)), *value, "{name}: a stored value is not BF16");
+        }
+        let (tail_worst, _) = worst_relative(&tail, &tail_want);
+        println!("{name}: key tail worst relative {tail_worst}");
+        layer.free(cache).unwrap();
+        f.drop_device(&dev);
+    }
+}
+
+/// The compressed indexer blocks the GPU grew are the CPU's, and the scores the CPU computes
+/// from them select the same tokens through `Qsa::select`.
+#[test]
+fn indexer_keys_and_scores_match_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seq, seed) in [("tiny", TINY, 256usize, 101u64), ("real", REAL, 4096, 103)] {
+        let f = Fixture::new(&dev, c, seed);
+        let input = inputs(seed, seq, c.hidden);
+        let ratio = c.compress_ratio;
+        let blocks = seq / ratio;
+        let list_len = tokens_per_query(c);
+        let (q_idx, block_k) = qsa::indexer_inputs(&input, seq, &c, &f.cpu());
+        let scores = qsa::indexer_scores(&q_idx, &block_k, seq, blocks, ratio, c.indexer_heads, c.indexer_head_dim);
+
+        let (_, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
+        let keys = layer.gathered_block_keys(&cache, c, blocks).unwrap();
+        close(&keys, &block_k, 4e-3, &format!("{name} block keys"));
+        let x_buf = upload(&dev, &input);
+        let weights = f.gpu();
+        let got_scores = layer.index_scores(slice(&x_buf, 0, seq * c.hidden), &weights, &cache, c, 0, seq).unwrap();
+        // Only the cells the reference fills: a query scores the blocks that are complete at it.
+        let mut mine = Vec::new();
+        let mut theirs = Vec::new();
+        for t in 0..seq {
+            for b in 0..(t + 1) / ratio {
+                mine.push(got_scores[t * blocks + b]);
+                theirs.push(scores[t * blocks + b]);
+            }
+        }
+        let (worst, at) = worst_relative(&mine, &theirs);
+        println!("{name}: score worst relative {worst} at {at}");
+        // The GPU's scores against the CPU's formula on the GPU's own block keys: this isolates
+        // the score kernel from the one BF16 step its keys are rounded by.
+        let from_gpu_keys = qsa::indexer_scores(&q_idx, &keys, seq, blocks, ratio, c.indexer_heads, c.indexer_head_dim);
+        let mut mine2 = Vec::new();
+        let mut theirs2 = Vec::new();
+        for t in 0..seq {
+            for b in 0..(t + 1) / ratio {
+                mine2.push(got_scores[t * blocks + b]);
+                theirs2.push(from_gpu_keys[t * blocks + b]);
+            }
+        }
+        let (worst2, _) = worst_relative(&mine2, &theirs2);
+        println!("{name}: score against the CPU on the GPU's keys: worst {worst2}");
+        close(&mine2, &theirs2, 1e-4, &format!("{name} scores on the GPU's keys"));
+
+        // How often the BF16 block keys flip the top-K choice.
+        let mut want = vec![Vec::new(); seq];
+        qsa::select_tokens(&scores, seq, blocks, ratio, c.budget / ratio, &mut want);
+        let gpu_scores_buf = upload(&dev, &got_scores);
+        let gpu_tokens = upload_u32(&dev, &vec![0u32; seq * list_len]);
+        layer
+            .select(slice(&gpu_scores_buf, 0, seq * blocks), 0, seq, c, slice(&gpu_tokens, 0, seq * list_len))
+            .unwrap();
+        let gpu_rows = download_u32(&dev, &gpu_tokens, seq * list_len);
+        let mut flips = 0usize;
+        let mut first = None;
+        for t in 0..seq {
+            let row: Vec<usize> = gpu_rows[t * list_len..(t + 1) * list_len]
+                .iter()
+                .copied()
+                .take_while(|v| *v != u32::MAX)
+                .map(|v| v as usize)
+                .collect();
+            if row != want[t] {
+                flips += 1;
+                first.get_or_insert(t);
+            }
+        }
+        println!(
+            "{name}: {flips} of {seq} queries select differently ({:.2}%), first {:?}",
+            100.0 * flips as f32 / seq as f32,
+            first
+        );
+        dev.free(gpu_scores_buf).unwrap();
+        dev.free(gpu_tokens).unwrap();
+        dev.free(x_buf).unwrap();
+        layer.free(cache).unwrap();
+
+        let mut want = vec![Vec::new(); seq];
+        qsa::select_tokens(&scores, seq, blocks, ratio, c.budget / ratio, &mut want);
+        let scores_buf = upload(&dev, &scores);
+        let tokens_buf = upload_u32(&dev, &vec![0u32; seq * list_len]);
+        layer.select(slice(&scores_buf, 0, scores.len()), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
+        let got = download_u32(&dev, &tokens_buf, seq * list_len);
+        for t in 0..seq {
+            let row: Vec<usize> = got[t * list_len..(t + 1) * list_len]
+                .iter()
+                .copied()
+                .take_while(|v| *v != u32::MAX)
+                .map(|v| v as usize)
+                .collect();
+            assert_eq!(row, want[t], "{name}: query {t} from the CPU's own scores");
+        }
+        dev.free(scores_buf).unwrap();
+        dev.free(tokens_buf).unwrap();
+        f.drop_device(&dev);
+    }
+}
+
+/// 4096 tokens is exactly one slab; this crosses into the second, and the block keys of the
+/// second slab are the CPU's. The output parity of a sequence this long is `prefill_matches_the_cpu`'s
+/// job; a call takes at most `MAX_BATCH` positions, so what this pins is the growth.
+#[test]
+fn slab_growth_crosses_into_a_second_slab() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = TINY;
+    let seq = SLAB_BLOCKS * c.compress_ratio + 4;
+    let f = Fixture::new(&dev, c, 41);
+    let input = inputs(43, seq, c.hidden);
+    let (_, cache) = prefill(&layer, &dev, &f, &input, seq, 1024, seq);
+    assert_eq!(cache.pages(), seq.div_ceil(PAGE_TOKENS), "pages");
+    assert_eq!(cache.slabs(), 2, "slabs");
+    let blocks = seq / c.compress_ratio;
+    let block_keys = layer.gathered_block_keys(&cache, c, blocks).unwrap();
+    let (_, want_keys) = qsa::indexer_inputs(&input, seq, &c, &f.cpu());
+    close(&block_keys, &want_keys, 4e-3, "block keys across both slabs");
+    assert!(
+        block_keys[(SLAB_BLOCKS * c.indexer_head_dim)..].iter().any(|v| *v != 0.0),
+        "the second slab holds a block key"
+    );
+    layer.free(cache).unwrap();
+    f.drop_device(&dev);
+}
+
+/// Growing across pages, then resetting and running the same sequence again, gives the same
+/// cache and does not allocate a page twice or leak a buffer.
+#[test]
+fn page_growth_and_reset() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = TINY;
+    let seq = 600;
+    let before = dev.live_buffers();
+    let f = Fixture::new(&dev, c, 51);
+    let input = inputs(53, seq, c.hidden);
+
+    let mut cache = layer.cache(c, seq).unwrap();
+    let x_buf = upload(&dev, &input);
+    let out = sentinel(&dev, seq * c.hidden);
+    let mut first: Vec<f32> = Vec::new();
+    for round in 0..2 {
+        let mut pos = 0;
+        while pos < seq {
+            let batch = 64.min(seq - pos);
+            let weights = f.gpu();
+            layer
+                .step(
+                    &mut cache,
+                    slice(&x_buf, pos * c.hidden, batch * c.hidden),
+                    &weights,
+                    c,
+                    pos,
+                    batch,
+                    slice(&out, pos * c.hidden, batch * c.hidden),
+                )
+                .unwrap();
+            pos += batch;
+        }
+        let (k, v) = layer.gathered_kv(&cache, c, seq).unwrap();
+        let mut all = k;
+        all.extend_from_slice(&v);
+        if round == 0 {
+            first = all;
+            assert_eq!(cache.pages(), seq.div_ceil(PAGE_TOKENS), "pages after the first run");
+            assert_eq!(cache.written(), seq);
+            let pages = cache.pages();
+            layer.reset(&mut cache, c).unwrap();
+            assert_eq!(cache.written(), 0, "reset forgets the positions");
+            assert_eq!(cache.pages(), pages, "reset keeps the pages");
+        } else {
+            assert_eq!(all, first, "a reset and a re-run give the same cache");
+            assert_eq!(cache.pages(), seq.div_ceil(PAGE_TOKENS), "no page is allocated twice");
+        }
+    }
+    tail_is_intact(&dev, &out, seq * c.hidden, "qsa::step");
+    dev.free(out).unwrap();
+    dev.free(x_buf).unwrap();
+    layer.free(cache).unwrap();
+    f.drop_device(&dev);
+    assert_eq!(dev.live_buffers(), before, "every buffer was given back");
+}
+
+/// A cache for 512K positions that has seen 64 tokens holds the tokens' pages, not 512K of
+/// them: ten layers stay far below the ten gigabytes the pages alone would take.
+#[test]
+fn lazy_pages_keep_a_512k_cache_small() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = REAL;
+    let max_seq = 524_288;
+    let seq = 64;
+    let f = Fixture::new(&dev, c, 61);
+    let input = inputs(63, seq, c.hidden);
+    let x_buf = upload(&dev, &input[..seq * c.hidden]);
+    let out = sentinel(&dev, seq * c.hidden);
+    let mut caches = Vec::new();
+    for _ in 0..10 {
+        let mut cache = layer.cache(c, max_seq).unwrap();
+        let weights = f.gpu();
+        layer
+            .step(&mut cache, slice(&x_buf, 0, seq * c.hidden), &weights, c, 0, seq, slice(&out, 0, seq * c.hidden))
+            .unwrap();
+        assert_eq!(cache.pages(), 1, "one page for 64 tokens");
+        assert_eq!(cache.slabs(), 1, "one slab for 16 blocks");
+        caches.push(cache);
+    }
+    let total: usize = caches.iter().map(|cache| cache.allocated_bytes()).sum();
+    let pages_only = 10 * 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
+    assert_eq!(pages_only, 10 * 512 * 1024, "a page per layer is half a mebibyte");
+    assert!(total < 16 * 1024 * 1024, "{total} bytes for ten layers at 64 tokens");
+    assert!(total >= pages_only, "{total} bytes is less than the pages it must hold");
+    println!("ten layers at 64 tokens: {total} bytes");
+    for cache in caches {
+        layer.free(cache).unwrap();
+    }
+    dev.free(out).unwrap();
+    dev.free(x_buf).unwrap();
+    f.drop_device(&dev);
+}
+
+/// Every guard: a refused call is an error naming what is wrong, and it leaves the output
+/// alone.
+#[test]
+fn refuses_bad_calls() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = TINY;
+    let seq = 32;
+    let f = Fixture::new(&dev, c, 71);
+    let input = inputs(73, seq, c.hidden);
+    let x_buf = upload(&dev, &input);
+    let out = sentinel(&dev, seq * c.hidden);
+    let weights = f.gpu();
+    let x = slice(&x_buf, 0, seq * c.hidden);
+    let y = slice(&out, 0, seq * c.hidden);
+
+    let mut cache = layer.cache(c, seq).unwrap();
+    refuse(layer.step(&mut cache, x, &weights, c, 1, 4, y), "position 1 after 0 written", "a step out of order");
+    refuse(layer.step(&mut cache, x, &weights, c, 0, 0, y), "0 positions", "a batch of none");
+    refuse(layer.step(&mut cache, x, &weights, c, 0, MAX_BATCH + 1, y), "1 to 4096", "a batch past the cap");
+    refuse(
+        layer.step(&mut cache, slice(&x_buf, 0, seq * c.hidden - 1), &weights, c, 0, seq, y),
+        "floats",
+        "a short input",
+    );
+
+    let mut tight = layer.cache(c, 8).unwrap();
+    refuse(layer.step(&mut tight, x, &weights, c, 0, seq, y), "over a cache for 8", "a sequence past the cache");
+    layer.free(tight).unwrap();
+
+    let mut small = layer.cache(c, seq).unwrap();
+    refuse(
+        layer.step(&mut small, x, &weights, c, 0, seq, slice(&out, 0, seq * c.hidden - 4)),
+        "floats",
+        "a short output",
+    );
+    refuse(layer.step(&mut small, x, &weights, c, 0, seq, x), "overlaps the input", "the output over the input");
+    let after = download(&dev, &out, seq * c.hidden);
+    assert!(after.iter().all(|v| *v == SENTINEL), "a refused call wrote the output");
+
+    let mut bad = c;
+    bad.heads = 3;
+    refuse(layer.cache(bad, seq).map(|_| ()), "query heads over", "heads that do not divide");
+    let mut bad = c;
+    bad.budget = 15;
+    refuse(layer.cache(bad, seq).map(|_| ()), "budget of 15", "a budget off the ratio");
+    let mut bad = c;
+    bad.rotary_dim = 5;
+    refuse(layer.cache(bad, seq).map(|_| ()), "rotary width", "an odd rotary width");
+    let mut bad = c;
+    bad.head_dim = 512;
+    refuse(layer.cache(bad, seq).map(|_| ()), "heads of 512", "a head too wide");
+    let mut bad = c;
+    bad.indexer_head_dim = 512;
+    refuse(layer.cache(bad, seq).map(|_| ()), "heads of", "an indexer head too wide");
+    let mut bad = c;
+    bad.eps = f32::NAN;
+    refuse(layer.cache(bad, seq).map(|_| ()), "eps", "a nan epsilon");
+    let mut bad = c;
+    bad.theta = 0.0;
+    refuse(layer.cache(bad, seq).map(|_| ()), "theta", "a zero theta");
+    let mut bad = c;
+    bad.compress_ratio = 0;
+    refuse(layer.cache(bad, seq).map(|_| ()), "ratio 0", "a zero ratio");
+    refuse(layer.cache(c, 0).map(|_| ()), "0 positions", "a cache of no positions");
+
+    refuse(layer.gathered_kv(&cache, c, seq + 1).map(|_| ()), "tokens of 0 written", "gathering unwritten keys");
+    refuse(layer.gathered_block_keys(&cache, c, 1).map(|_| ()), "blocks of 0 complete", "gathering unwritten blocks");
+
+    let scores_buf = upload(&dev, &vec![0.0f32; seq * (seq / c.compress_ratio)]);
+    let tokens_buf = upload_u32(&dev, &vec![0u32; seq * tokens_per_query(c)]);
+    let scores = seq * (seq / c.compress_ratio);
+    let list = seq * tokens_per_query(c);
+    refuse(
+        layer.select(slice(&scores_buf, 0, scores - 1), 0, seq, c, slice(&tokens_buf, 0, list)),
+        "floats",
+        "a short score table",
+    );
+    refuse(
+        layer.select(slice(&scores_buf, 0, scores), 0, seq, c, slice(&tokens_buf, 0, list - 1)),
+        "floats",
+        "a short token list",
+    );
+    refuse(
+        layer.select(slice(&scores_buf, 0, scores), 0, 0, c, slice(&tokens_buf, 0, list)),
+        "0 queries",
+        "no queries to select for",
+    );
+    let shared = upload(&dev, &vec![0.0f32; list]);
+    refuse(
+        layer.select(slice(&shared, 0, scores), 0, seq, c, slice(&shared, 0, list)),
+        "overlaps",
+        "a token list over the scores",
+    );
+
+    let mut narrow = f.gpu();
+    narrow.q_proj.rows -= 1;
+    refuse(layer.step(&mut small, x, &narrow, c, 0, seq, y), "q_proj is", "a short q projection");
+
+    for buffer in [x_buf, out, scores_buf, tokens_buf, shared] {
+        dev.free(buffer).unwrap();
+    }
+    layer.free(small).unwrap();
+    layer.free(cache).unwrap();
+    f.drop_device(&dev);
+}
+
+/// The selection is the CPU's, over random scores.
+#[test]
+fn selection_matches_the_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seq, seed) in [("tiny", TINY, 96usize, 81u64), ("real", REAL, 4096, 83)] {
+        let ratio = c.compress_ratio;
+        let blocks = seq / ratio;
+        let group_budget = c.budget / ratio;
+        let list_len = tokens_per_query(c);
+        let mut rng = Lcg(seed);
+        let scores: Vec<f32> = rng.vec(seq * blocks, 1.0).iter().map(|v| v.abs()).collect();
+        let mut want = vec![Vec::new(); seq];
+        qsa::select_tokens(&scores, seq, blocks, ratio, group_budget, &mut want);
+        let scores_buf = upload(&dev, &scores);
+        let tokens_buf = upload_u32(&dev, &vec![0u32; seq * list_len]);
+        layer.select(slice(&scores_buf, 0, seq * blocks), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
+        let got = download_u32(&dev, &tokens_buf, seq * list_len);
+        for t in 0..seq {
+            let row: Vec<usize> = got[t * list_len..(t + 1) * list_len]
+                .iter()
+                .copied()
+                .take_while(|v| *v != u32::MAX)
+                .map(|v| v as usize)
+                .collect();
+            assert_eq!(row, want[t], "{name} seq {seq}: query {t}");
+        }
+        dev.free(scores_buf).unwrap();
+        dev.free(tokens_buf).unwrap();
+    }
+}
+
+/// Two blocks that score the same at the cutoff: the lower index is kept, and no more blocks
+/// are kept than the budget allows. Block 0 and 1 are clear of it, and every other block ties,
+/// so the cutoff always falls inside the tie.
+#[test]
+fn selection_is_deterministic_on_ties() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    for (name, c, seq) in [("tiny", TINY, 96usize), ("real", REAL, 4096)] {
+        let ratio = c.compress_ratio;
+        let blocks = seq / ratio;
+        let group_budget = c.budget / ratio;
+        let list_len = tokens_per_query(c);
+        assert!(blocks > group_budget + 2, "{name}: the tie must straddle the cutoff");
+        let mut scores = vec![0.0f32; seq * blocks];
+        for t in 0..seq {
+            for b in 0..blocks {
+                scores[t * blocks + b] = match b {
+                    0 => 10.0,
+                    1 => 9.0,
+                    _ => 5.0,
+                };
+            }
+        }
+        let mut want = vec![Vec::new(); seq];
+        qsa::select_tokens(&scores, seq, blocks, ratio, group_budget, &mut want);
+        let scores_buf = upload(&dev, &scores);
+        let tokens_buf = upload_u32(&dev, &vec![0u32; seq * list_len]);
+        layer.select(slice(&scores_buf, 0, seq * blocks), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
+        let got = download_u32(&dev, &tokens_buf, seq * list_len);
+        let mut past_cutoff = 0usize;
+        for t in 0..seq {
+            let row: Vec<usize> = got[t * list_len..(t + 1) * list_len]
+                .iter()
+                .copied()
+                .take_while(|v| *v != u32::MAX)
+                .map(|v| v as usize)
+                .collect();
+            assert_eq!(row, want[t], "{name}: query {t} on tied scores");
+            if (t + 1) / ratio > group_budget {
+                past_cutoff += 1;
+            }
+        }
+        assert!(past_cutoff > 0, "{name}: no query reached the cutoff");
+        // The tied blocks are kept from the low end: block 2 and block budget - 1 are in, and
+        // the first block the budget has no room for is out. Blocks are `ratio` tokens wide.
+        let last = &want[seq - 1];
+        assert!(
+            last.contains(&(2 * ratio)) && last.contains(&((group_budget - 1) * ratio)),
+            "{name}: the low tied blocks are kept: {last:?}"
+        );
+        assert!(!last.contains(&(group_budget * ratio)), "{name}: a higher tied block was kept: {last:?}");
+        dev.free(scores_buf).unwrap();
+        dev.free(tokens_buf).unwrap();
+    }
+}
