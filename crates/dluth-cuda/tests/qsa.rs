@@ -513,6 +513,9 @@ fn kv_cache_matches_the_cpu_in_bf16() {
                 }
             }
         }
+        // 2^-8: the step between two BF16 values, which is as close as a stored key can be to
+        // the reference's f32 one. The rotated dims add the sine's own rounding, hence the
+        // slightly wider bar.
         close(&tail, &tail_want, 4e-3, &format!("{name} key tail"));
         close(&rotary, &rotary_want, 5e-3, &format!("{name} key rotary dims"));
         close(&values, &values_want, 4e-3, &format!("{name} values"));
