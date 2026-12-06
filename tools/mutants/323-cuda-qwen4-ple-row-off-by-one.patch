@@ -3,7 +3,7 @@
 # Bug: each gathered row is read one row further into its shard.
 --- i/crates/dluth-cuda/src/ple_io.rs
 +++ w/crates/dluth-cuda/src/ple_io.rs
-@@ -338,7 +338,7 @@ impl PleIo {
+@@ -392,7 +392,7 @@ impl PleIo {
          let table = self.rows_per_shard * self.shards.len();
          for (slot, &id) in ids.iter().enumerate() {
              let shard = id / self.rows_per_shard;

@@ -3,7 +3,7 @@
 # Bug: the Gated DeltaNet step is given the beta projection where it wants the decay, and the reverse.
 --- i/crates/dluth-cuda/src/qwen4.rs
 +++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -571,8 +571,8 @@ impl<'m> CudaQwen4Ops<'m> {
+@@ -591,8 +591,8 @@ impl<'m> CudaQwen4Ops<'m> {
              .recurrent(
                  &self.states[state],
                  mixed.floats(),

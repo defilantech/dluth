@@ -3,7 +3,7 @@
 # Bug: the PLE layer's contribution is computed and then dropped instead of added to the streams.
 --- i/crates/dluth-cuda/src/qwen4.rs
 +++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -776,9 +776,6 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
+@@ -807,9 +807,6 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
              )?;
              let out = self.vec(channels)?;
              self.small.add(gated.floats(), convolved.floats(), out.floats()).map_err(failed)?;

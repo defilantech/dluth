@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_golden
+# needs: gpu
+# Bug: the convolution never advances its history, so every tap keeps reading the state the first tokens left.
+--- i/crates/dluth-cuda/kernels/qwen4_ple.cu
++++ w/crates/dluth-cuda/kernels/qwen4_ple.cu
+@@ -54,6 +54,5 @@ extern "C" __global__ void ple_conv_step(const float* x, float* state, const flo
+     for (unsigned int j = 0; j + 1 < kernel; ++j) sum += w[j] * s[j * dilation];
+     float v = sum;
+     out[c] = v / (1.0f + expf(-v));
+-    for (unsigned int t = 0; t + 1 < taps; ++t) s[t] = s[t + 1];
+     if (taps > 0) s[taps - 1] = x[c];
+ }
