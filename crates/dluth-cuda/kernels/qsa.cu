@@ -4,7 +4,8 @@
 
 #include "common.cuh"
 
-// The widest head these kernels take: one warp of 32 lanes holds eight elements each.
+// Elements of a head each lane holds, the head being `QSA_DIM_MAX` wide and a warp
+// `QSA_LANES` lanes.
 #define QSA_GROUP (QSA_DIM_MAX / QSA_LANES)
 
 // A BF16 bit pattern widened back to a float. `bf16_to_f32` on the host is the same shift.

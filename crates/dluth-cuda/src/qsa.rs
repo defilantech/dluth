@@ -56,17 +56,30 @@ pub fn tokens_per_query(c: Config) -> usize {
 /// Whether two configs describe the same layer. A cache sized for one shape must not be fed
 /// another: its pages would be written past their end.
 fn same(a: Config, b: Config) -> bool {
-    a.hidden == b.hidden
-        && a.heads == b.heads
-        && a.kv_heads == b.kv_heads
-        && a.head_dim == b.head_dim
-        && a.rotary_dim == b.rotary_dim
-        && a.theta.to_bits() == b.theta.to_bits()
-        && a.indexer_heads == b.indexer_heads
-        && a.indexer_head_dim == b.indexer_head_dim
-        && a.budget == b.budget
-        && a.compress_ratio == b.compress_ratio
-        && a.eps.to_bits() == b.eps.to_bits()
+    let Config {
+        hidden,
+        heads,
+        kv_heads,
+        head_dim,
+        rotary_dim,
+        theta,
+        indexer_heads,
+        indexer_head_dim,
+        budget,
+        compress_ratio,
+        eps,
+    } = a;
+    hidden == b.hidden
+        && heads == b.heads
+        && kv_heads == b.kv_heads
+        && head_dim == b.head_dim
+        && rotary_dim == b.rotary_dim
+        && theta.to_bits() == b.theta.to_bits()
+        && indexer_heads == b.indexer_heads
+        && indexer_head_dim == b.indexer_head_dim
+        && budget == b.budget
+        && compress_ratio == b.compress_ratio
+        && eps.to_bits() == b.eps.to_bits()
 }
 
 /// Refuses a cache made for another shape.
@@ -892,6 +905,7 @@ impl<'m> Qsa<'m> {
     ) -> Result<Vec<f32>, CudaError> {
         let what = "qsa::index_scores";
         checked(what, c)?;
+        cache_for(what, cache, c)?;
         w.checked(what, c)?;
         if batch == 0 || batch > MAX_BATCH {
             return refuse(what, format!("{batch} positions; 1 to {MAX_BATCH}"));

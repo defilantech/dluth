@@ -4,7 +4,6 @@
 
 #include "common.cuh"
 
-
 // A BF16 bit pattern widened back to a float.
 __device__ __forceinline__ float qsa_idx_f32(unsigned short bits) {
     return __uint_as_float((unsigned int)bits << 16);

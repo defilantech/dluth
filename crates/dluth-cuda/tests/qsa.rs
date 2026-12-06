@@ -136,7 +136,7 @@ fn close_keys(got: &[f32], want: &[f32], steps: f32, what: &str) {
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
         let bar = steps * bf16_step(*b) + NOISE;
         let over = (a - b).abs() - bar;
-        if over > worst {
+        if !over.is_finite() || over > worst {
             worst = over;
             at = i;
         }
@@ -595,7 +595,7 @@ fn indexer_keys_and_scores_match_the_cpu() {
 
         let (_, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
         let keys = layer.gathered_block_keys(&cache, c, blocks).unwrap();
-        close(&keys, &block_k, 4e-3, &format!("{name} block keys"));
+        close_keys(&keys, &block_k, 1.0, &format!("{name} block keys"));
         let x_buf = upload(&dev, &input);
         let weights = f.gpu();
         let got_scores = layer.index_scores(slice(&x_buf, 0, seq * c.hidden), &weights, &cache, c, 0, seq).unwrap();
@@ -697,7 +697,7 @@ fn slab_growth_crosses_into_a_second_slab() {
     let blocks = seq / c.compress_ratio;
     let block_keys = layer.gathered_block_keys(&cache, c, blocks).unwrap();
     let (_, want_keys) = qsa::indexer_inputs(&input, seq, &c, &f.cpu());
-    close(&block_keys, &want_keys, 4e-3, "block keys across both slabs");
+    close_keys(&block_keys, &want_keys, 1.0, "block keys across both slabs");
     assert!(
         block_keys[(SLAB_BLOCKS * c.indexer_head_dim)..].iter().any(|v| *v != 0.0),
         "the second slab holds a block key"
@@ -842,6 +842,16 @@ fn refuses_bad_calls() {
         "a short output",
     );
     refuse(layer.step(&mut small, x, &weights, c, 0, seq, x), "overlaps the input", "the output over the input");
+    let mut other = c;
+    other.head_dim = 8;
+    refuse(
+        layer.step(&mut small, x, &weights, other, 0, seq, y),
+        "config other than",
+        "a config the cache was not made for",
+    );
+    refuse(layer.gathered_kv(&small, other, 1).map(|_| ()), "config other than", "gathering keys for another config");
+    let probe = layer.index_scores(x, &weights, &small, other, 0, seq).map(|_| ());
+    refuse(probe, "config other than", "scoring for another config");
     let after = download(&dev, &out, seq * c.hidden);
     assert!(after.iter().all(|v| *v == SENTINEL), "a refused call wrote the output");
 
