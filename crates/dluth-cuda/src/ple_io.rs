@@ -1,0 +1,397 @@
+//! The Qwen4 PLE n-gram table, read a row at a time from the checkpoint's shard files.
+//!
+//! The table is the checkpoint's largest tensor group: with `split_ngram_parts` shards of
+//! BF16 rows it is tens of gigabytes, and a decode step touches about
+//! `(ngram_size - 1) * heads_per_ngram` rows of it. Faulting it through the weight mapping
+//! would leave all of it in the page cache, which on a GB10 draws on the same physical pool
+//! as the device's own allocations and competes with them. So the table is not mapped: the
+//! shard files are opened directly and each row is fetched with a positional read into a
+//! small staging buffer, then widened to `f32` for the device.
+//!
+//! The advice that keeps the page cache in bounds is `POSIX_FADV_DONTNEED`, which is
+//! advisory: it frees cached pages best effort, ignores partial pages (so only whole-file
+//! advice is used) and never frees a dirty one. The files are read-only here, so every page
+//! it is asked to drop is clean and reclaimable. On a kernel built without
+//! `CONFIG_ADVISE_SYSCALLS` the call is a no-op, which is why a failure is not an error.
+//!
+//! Small fixtures are mapped instead: below [`PleOpts::mapped_below`] bytes the cost of the
+//! page cache is nil and the mapping saves the file descriptors and the reads.
+
+use dluth_core::bf16_to_f32;
+use dluth_model::qwen4::config::Qwen4Config;
+use dluth_model::ModelError;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+const INDEX_FILE: &str = "model.safetensors.index.json";
+const SINGLE_FILE: &str = "model.safetensors";
+
+/// Far above any real header, the same cap the model loader uses.
+const MAX_HEADER: u64 = 100 * 1024 * 1024;
+
+/// How the table is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PleMode {
+    /// [`PleOpts::mapped_below`] decides.
+    Auto,
+    /// Positional reads into a staging row, for a table too large to keep mapped.
+    Positional,
+    /// The caller's own slices, widened row by row.
+    Mapped,
+}
+
+/// Limits and read mode for one PLE layer's table.
+#[derive(Clone, Copy, Debug)]
+pub struct PleOpts {
+    pub mode: PleMode,
+    /// A table smaller than this is read through the caller's slices.
+    pub mapped_below: u64,
+    /// Bytes read since the last page-cache advice.
+    pub advise_every: u64,
+}
+
+impl Default for PleOpts {
+    fn default() -> Self {
+        PleOpts { mode: PleMode::Auto, mapped_below: 64 << 20, advise_every: 4 << 30 }
+    }
+}
+
+/// One tensor of a shard header, as far as this reader needs it.
+struct Tensor {
+    dtype: String,
+    shape: Vec<u64>,
+    /// Byte offset relative to the shard's data section.
+    start: u64,
+    end: u64,
+}
+
+/// A shard file's header and where its data begins.
+struct Header {
+    data_start: u64,
+    tensors: BTreeMap<String, Tensor>,
+}
+
+/// A checkpoint's shard files, by the index's names, or the single file without an index.
+struct Shards {
+    /// Tensor name to the shard file that holds it. Empty when there is no index.
+    map: BTreeMap<String, String>,
+    files: Vec<String>,
+}
+
+impl Shards {
+    fn open(dir: &Path) -> Result<Self, ModelError> {
+        let path = dir.join(INDEX_FILE);
+        if !path.exists() {
+            return Ok(Shards { map: BTreeMap::new(), files: vec![SINGLE_FILE.to_string()] });
+        }
+        let text = std::fs::read(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+        let doc: Value =
+            serde_json::from_slice(&text).map_err(|e| ModelError::Format(format!("{}: {e}", path.display())))?;
+        let weight_map = doc["weight_map"]
+            .as_object()
+            .ok_or_else(|| ModelError::Format(format!("{}: no weight_map object", path.display())))?;
+        let mut map = BTreeMap::new();
+        let mut files = Vec::new();
+        for (name, file) in weight_map {
+            let file = file.as_str().ok_or_else(|| {
+                ModelError::Format(format!("{}: {name}: shard file name is not a string", path.display()))
+            })?;
+            // The index is untrusted input: a shard must be a file directly inside the
+            // model directory, the rule the model loader itself applies.
+            if file.is_empty() || file == "." || file == ".." || file.contains(['/', '\\']) {
+                return Err(ModelError::Format(format!(
+                    "{}: {name}: shard file name {file:?} must be a plain file name",
+                    path.display()
+                )));
+            }
+            if !files.iter().any(|f| f == file) {
+                files.push(file.to_string());
+            }
+            map.insert(name.clone(), file.to_string());
+        }
+        files.sort();
+        Ok(Shards { map, files })
+    }
+
+    fn file_of(&self, name: &str) -> Option<&str> {
+        if self.map.is_empty() {
+            Some(SINGLE_FILE)
+        } else {
+            self.map.get(name).map(String::as_str)
+        }
+    }
+
+    fn paths(&self, dir: &Path) -> Vec<PathBuf> {
+        self.files.iter().map(|f| dir.join(f)).collect()
+    }
+}
+
+/// The header of one shard file, with every tensor's extents checked against the file.
+fn open_header(path: &Path) -> Result<Header, ModelError> {
+    let io = |e| ModelError::Io { path: path.to_path_buf(), source: e };
+    let file = File::open(path).map_err(io)?;
+    let len = file.metadata().map_err(io)?.len();
+    if len < 8 {
+        return Err(ModelError::Format(format!("{}: {len} bytes is shorter than 8", path.display())));
+    }
+    let mut first = [0u8; 8];
+    file.read_exact_at(&mut first, 0).map_err(io)?;
+    let header_len = u64::from_le_bytes(first);
+    if header_len > MAX_HEADER || header_len > len - 8 {
+        return Err(ModelError::Format(format!(
+            "{}: header length {header_len} exceeds the file ({len} bytes) or the cap",
+            path.display()
+        )));
+    }
+    let mut text = vec![0u8; header_len as usize];
+    file.read_exact_at(&mut text, 8).map_err(io)?;
+    let doc: Value = serde_json::from_slice(&text)
+        .map_err(|e| ModelError::Format(format!("{}: header is not JSON: {e}", path.display())))?;
+    let object =
+        doc.as_object().ok_or_else(|| ModelError::Format(format!("{}: header is not an object", path.display())))?;
+    let data_start = 8 + header_len;
+    let data_len = len - data_start;
+    let mut tensors = BTreeMap::new();
+    for (name, entry) in object {
+        if name == "__metadata__" {
+            continue;
+        }
+        let bad = |what: &str| ModelError::Format(format!("{}: {name}: {what}", path.display()));
+        let dtype = entry["dtype"].as_str().ok_or_else(|| bad("no dtype"))?.to_string();
+        let shape: Vec<u64> = entry["shape"]
+            .as_array()
+            .ok_or_else(|| bad("no shape"))?
+            .iter()
+            .map(|d| d.as_u64().ok_or_else(|| bad("a shape dimension is not a count")))
+            .collect::<Result<_, _>>()?;
+        let offsets = entry["data_offsets"].as_array().ok_or_else(|| bad("no data_offsets"))?;
+        let start = offsets.first().and_then(Value::as_u64).ok_or_else(|| bad("no start offset"))?;
+        let end = offsets.get(1).and_then(Value::as_u64).ok_or_else(|| bad("no end offset"))?;
+        if start > end || end > data_len {
+            return Err(bad(&format!("offsets [{start}, {end}] are outside the {data_len} bytes of data")));
+        }
+        tensors.insert(name.clone(), Tensor { dtype, shape, start, end });
+    }
+    Ok(Header { data_start, tensors })
+}
+
+/// One shard's place in a file: where its first row starts.
+struct Shard {
+    file: usize,
+    /// Absolute byte offset of the shard's first row.
+    at: u64,
+}
+
+/// One PLE layer's table: the shard files and where each shard's rows live in them.
+pub struct PleIo {
+    files: Vec<(PathBuf, File)>,
+    shards: Vec<Shard>,
+    rows_per_shard: usize,
+    width: usize,
+    mode: PleMode,
+    advise_every: u64,
+    read: u64,
+    advices: usize,
+    /// One row's bytes, rewritten by every gather.
+    row: Vec<u8>,
+}
+
+impl PleIo {
+    /// Opens layer `layer`'s table. `Auto` reads through positional reads unless the whole
+    /// table is under [`PleOpts::mapped_below`] bytes, in which case the caller's slices
+    /// serve and this reader only knows the geometry.
+    pub fn open(dir: &Path, cfg: &Qwen4Config, layer: usize, opts: PleOpts) -> Result<Self, ModelError> {
+        if cfg.ple_layer_index(layer).is_none() {
+            return Err(ModelError::Unsupported(format!("layer {layer} has no PLE table")));
+        }
+        let heads = cfg
+            .ngram_size
+            .saturating_sub(1)
+            .checked_mul(cfg.heads_per_ngram)
+            .filter(|h| *h > 0)
+            .ok_or_else(|| ModelError::Unsupported("ngram_size and heads_per_ngram give no n-gram heads".into()))?;
+        if !cfg.ple_embed_dim.is_multiple_of(heads) {
+            return Err(ModelError::Unsupported(format!(
+                "ple_embed_dim {} is not divisible by {heads} n-gram heads",
+                cfg.ple_embed_dim
+            )));
+        }
+        let width = cfg.ple_embed_dim / heads;
+        let index = Shards::open(dir)?;
+        let mut headers: BTreeMap<String, Header> = BTreeMap::new();
+        let mut files: Vec<(PathBuf, File)> = Vec::new();
+        let mut shards = Vec::with_capacity(cfg.split_ngram_parts);
+        let mut rows_per_shard = None;
+        for s in 0..cfg.split_ngram_parts {
+            let name =
+                format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+            let file = index.file_of(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?.to_string();
+            if !headers.contains_key(&file) {
+                let path = dir.join(&file);
+                headers.insert(file.clone(), open_header(&path)?);
+            }
+            let (data_start, dtype, shape, start, end) = {
+                let header = &headers[&file];
+                let tensor = header.tensors.get(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                (header.data_start, tensor.dtype.clone(), tensor.shape.clone(), tensor.start, tensor.end)
+            };
+            if dtype != "BF16" {
+                return Err(ModelError::Unsupported(format!("{name}: dtype {dtype}, expected BF16")));
+            }
+            if shape.len() != 2 || shape[1] as usize != width {
+                return Err(ModelError::Format(format!(
+                    "{name}: shape {shape:?}, expected rows of {width} BF16 values"
+                )));
+            }
+            let rows = shape[0] as usize;
+            if rows == 0 {
+                return Err(ModelError::Format(format!("{name}: no rows")));
+            }
+            if end - start != (rows * width * 2) as u64 {
+                return Err(ModelError::Format(format!(
+                    "{name}: {} bytes for {rows} rows of {width} BF16 values",
+                    end - start
+                )));
+            }
+            match rows_per_shard {
+                None => rows_per_shard = Some(rows),
+                Some(r) if r == rows => {}
+                Some(r) => {
+                    return Err(ModelError::Format(format!("{name}: {rows} rows, where every other shard has {r}")));
+                }
+            }
+            let slot = match files.iter().position(|(p, _)| *p == dir.join(&file)) {
+                Some(i) => i,
+                None => {
+                    let path = dir.join(&file);
+                    let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                    files.push((path, handle));
+                    files.len() - 1
+                }
+            };
+            shards.push(Shard { file: slot, at: data_start + start });
+        }
+        let rows_per_shard = rows_per_shard.unwrap_or(0);
+        let total = (rows_per_shard * shards.len() * width * 2) as u64;
+        let mode = match opts.mode {
+            PleMode::Auto if total < opts.mapped_below => PleMode::Mapped,
+            PleMode::Auto => PleMode::Positional,
+            explicit => explicit,
+        };
+        Ok(PleIo {
+            files,
+            shards,
+            rows_per_shard,
+            width,
+            mode,
+            advise_every: opts.advise_every,
+            read: 0,
+            advices: 0,
+            row: vec![0u8; width * 2],
+        })
+    }
+
+    /// The shard files a checkpoint names, for page-cache advice after a weight upload.
+    pub fn shard_paths(dir: &Path) -> Result<Vec<PathBuf>, ModelError> {
+        Ok(Shards::open(dir)?.paths(dir))
+    }
+
+    pub fn mode(&self) -> PleMode {
+        self.mode
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn rows_per_shard(&self) -> usize {
+        self.rows_per_shard
+    }
+
+    /// Bytes read by positional reads since the last advice.
+    pub fn read_bytes(&self) -> u64 {
+        self.read
+    }
+
+    /// Files advised since this table was opened.
+    pub fn advices(&self) -> usize {
+        self.advices
+    }
+
+    /// Fills `out` with one row of `width` values per id, widened to `f32`.
+    pub fn gather(&mut self, ids: &[usize], out: &mut [f32]) -> Result<(), ModelError> {
+        if self.mode != PleMode::Positional {
+            return Err(ModelError::Device("a mapped PLE table is read through its slices".into()));
+        }
+        if out.len() != ids.len() * self.width {
+            return Err(ModelError::Capacity(format!(
+                "{} values for {} PLE rows of {}",
+                out.len(),
+                ids.len(),
+                self.width
+            )));
+        }
+        let row_bytes = self.width * 2;
+        let table = self.rows_per_shard * self.shards.len();
+        for (slot, &id) in ids.iter().enumerate() {
+            let shard = id / self.rows_per_shard;
+            let shard_row = id % self.rows_per_shard;
+            let s = self
+                .shards
+                .get(shard)
+                .ok_or_else(|| ModelError::Capacity(format!("PLE row {id} is outside the table of {table}")))?;
+            let at = s.at + (shard_row * row_bytes) as u64;
+            let (path, file) = &self.files[s.file];
+            file.read_exact_at(&mut self.row, at).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+            for i in 0..self.width {
+                out[slot * self.width + i] = bf16_to_f32(u16::from_le_bytes([self.row[2 * i], self.row[2 * i + 1]]));
+            }
+        }
+        self.read += (ids.len() * row_bytes) as u64;
+        Ok(())
+    }
+
+    /// Gives the page cache back once `advise_every` bytes have been read, and reports how
+    /// many files it asked about. Called after each gather; an advice that the kernel or the
+    /// filesystem does not support simply does not happen.
+    pub fn advise_if_due(&mut self) -> Result<usize, ModelError> {
+        if self.read < self.advise_every || self.advise_every == 0 {
+            return Ok(0);
+        }
+        let mut advised = 0;
+        for (_, file) in &self.files {
+            if advise_dont_need_file(file) {
+                advised += 1;
+            }
+        }
+        self.read = 0;
+        self.advices += advised;
+        Ok(advised)
+    }
+}
+
+/// Asks the kernel to drop a file's clean page cache. Opens the file for the call.
+pub fn advise_dont_need(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(file) => advise_dont_need_file(&file),
+        Err(_) => false,
+    }
+}
+
+/// Asks the kernel to drop the clean page cache of an open file. Whole-file advice is the
+/// only form that is page-aligned by construction: a partial page is ignored.
+fn advise_dont_need_file(_file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is owned by the caller's `File` and outlives the call;
+        // offset 0 with a length of 0 asks for the whole file, which starts on a page
+        // boundary, and the advice is advisory whatever it returns.
+        return unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 };
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
