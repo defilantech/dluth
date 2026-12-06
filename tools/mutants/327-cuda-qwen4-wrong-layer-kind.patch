@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_golden
+# needs: gpu
+# Bug: a layer is given the state of the other attention kind, so every step finds the wrong one.
+--- i/crates/dluth-cuda/src/qwen4.rs
++++ w/crates/dluth-cuda/src/qwen4.rs
+@@ -602,7 +602,7 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
+ 
+     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<CudaPass, ModelError> {
+         let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0, returned: self.returned.clone() };
+-        if cfg.is_full(layer) {
++        if !cfg.is_full(layer) {
+             let cache = self.qsa.cache(Self::config(cfg), max_seq).map_err(failed)?;
+             self.caches.push(cache);
+             pass.cache = Some((self.caches.len() - 1, Self::config(cfg)));
