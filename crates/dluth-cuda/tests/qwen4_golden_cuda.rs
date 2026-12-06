@@ -193,7 +193,8 @@ fn ple_pread_gather_matches_mmap_slice() {
         dluth_kernels::ple::gather(&shards, 3, 2, batch, &mut through_slices);
         assert_eq!(got, through_slices, "ids {batch:?} through the reference gather");
     }
-    assert_eq!(io.read_bytes(), ids.len() as u64 * 2 * 2);
+    // Three gathers of 1, 3 and 6 rows, four bytes each.
+    assert_eq!(io.read_bytes(), (1 + 3 + ids.len()) as u64 * 2 * 2);
 }
 
 #[test]
