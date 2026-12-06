@@ -13,6 +13,10 @@
 //! advice is used) and never frees a dirty one. The files are read-only here, so every page
 //! it is asked to drop is clean and reclaimable. On a kernel built without
 //! `CONFIG_ADVISE_SYSCALLS` the call is a no-op, which is why a failure is not an error.
+//! Its size is counted in faulted pages, not in the bytes asked for: one row of a few
+//! hundred bytes still faults a 4 KiB page, so a byte count would understate the cache by
+//! an order of magnitude. Each file is opened with `POSIX_FADV_RANDOM` so the kernel does
+//! not read ahead on reads that touch one random row.
 //!
 //! Small fixtures are mapped instead: below [`PleOpts::mapped_below`] bytes the cost of the
 //! page cache is nil and the mapping saves the file descriptors and the reads.
@@ -21,7 +25,7 @@ use dluth_core::bf16_to_f32;
 use dluth_model::qwen4::config::Qwen4Config;
 use dluth_model::ModelError;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -49,7 +53,7 @@ pub struct PleOpts {
     pub mode: PleMode,
     /// A table smaller than this is read through the caller's slices.
     pub mapped_below: u64,
-    /// Bytes read since the last page-cache advice.
+    /// Bytes of faulted file pages since the last page-cache advice.
     pub advise_every: u64,
 }
 
@@ -76,8 +80,9 @@ struct Header {
 
 /// A checkpoint's shard files, by the index's names, or the single file without an index.
 struct Shards {
-    /// Tensor name to the shard file that holds it. Empty when there is no index.
-    map: BTreeMap<String, String>,
+    /// Tensor name to the shard file that holds it. `None` when there is no index at all;
+    /// an index that names no tensors is `Some` of an empty map, and finds nothing.
+    map: Option<BTreeMap<String, String>>,
     files: Vec<String>,
 }
 
@@ -85,7 +90,7 @@ impl Shards {
     fn open(dir: &Path) -> Result<Self, ModelError> {
         let path = dir.join(INDEX_FILE);
         if !path.exists() {
-            return Ok(Shards { map: BTreeMap::new(), files: vec![SINGLE_FILE.to_string()] });
+            return Ok(Shards { map: None, files: vec![SINGLE_FILE.to_string()] });
         }
         let text = std::fs::read(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
         let doc: Value =
@@ -94,7 +99,7 @@ impl Shards {
             .as_object()
             .ok_or_else(|| ModelError::Format(format!("{}: no weight_map object", path.display())))?;
         let mut map = BTreeMap::new();
-        let mut files = Vec::new();
+        let mut files = BTreeSet::new();
         for (name, file) in weight_map {
             let file = file.as_str().ok_or_else(|| {
                 ModelError::Format(format!("{}: {name}: shard file name is not a string", path.display()))
@@ -107,20 +112,16 @@ impl Shards {
                     path.display()
                 )));
             }
-            if !files.iter().any(|f| f == file) {
-                files.push(file.to_string());
-            }
+            files.insert(file.to_string());
             map.insert(name.clone(), file.to_string());
         }
-        files.sort();
-        Ok(Shards { map, files })
+        Ok(Shards { map: Some(map), files: files.into_iter().collect() })
     }
 
     fn file_of(&self, name: &str) -> Option<&str> {
-        if self.map.is_empty() {
-            Some(SINGLE_FILE)
-        } else {
-            self.map.get(name).map(String::as_str)
+        match &self.map {
+            None => Some(SINGLE_FILE),
+            Some(map) => map.get(name).map(String::as_str),
         }
     }
 
@@ -168,8 +169,11 @@ fn open_header(path: &Path) -> Result<Header, ModelError> {
             .map(|d| d.as_u64().ok_or_else(|| bad("a shape dimension is not a count")))
             .collect::<Result<_, _>>()?;
         let offsets = entry["data_offsets"].as_array().ok_or_else(|| bad("no data_offsets"))?;
-        let start = offsets.first().and_then(Value::as_u64).ok_or_else(|| bad("no start offset"))?;
-        let end = offsets.get(1).and_then(Value::as_u64).ok_or_else(|| bad("no end offset"))?;
+        if offsets.len() != 2 {
+            return Err(bad(&format!("{} data offsets, expected a start and an end", offsets.len())));
+        }
+        let start = offsets[0].as_u64().ok_or_else(|| bad("no start offset"))?;
+        let end = offsets[1].as_u64().ok_or_else(|| bad("no end offset"))?;
         if start > end || end > data_len {
             return Err(bad(&format!("offsets [{start}, {end}] are outside the {data_len} bytes of data")));
         }
@@ -187,13 +191,18 @@ struct Shard {
 
 /// One PLE layer's table: the shard files and where each shard's rows live in them.
 pub struct PleIo {
+    /// The shard files, open for positional reads. Empty when the table is mapped.
     files: Vec<(PathBuf, File)>,
     shards: Vec<Shard>,
     rows_per_shard: usize,
     width: usize,
     mode: PleMode,
     advise_every: u64,
+    /// Payload bytes fetched by positional reads since the last advice.
     read: u64,
+    /// Bytes of file pages those reads faulted since the last advice.
+    pages: u64,
+    page_size: u64,
     advices: usize,
     /// One row's bytes, rewritten by every gather.
     row: Vec<u8>,
@@ -220,10 +229,12 @@ impl PleIo {
             )));
         }
         let width = cfg.ple_embed_dim / heads;
+        if cfg.split_ngram_parts == 0 {
+            return Err(ModelError::Unsupported("split_ngram_parts is zero: the PLE table has no shards".into()));
+        }
         let index = Shards::open(dir)?;
         let mut headers: BTreeMap<String, Header> = BTreeMap::new();
-        let mut files: Vec<(PathBuf, File)> = Vec::new();
-        let mut shards = Vec::with_capacity(cfg.split_ngram_parts);
+        let mut located: Vec<(String, u64)> = Vec::with_capacity(cfg.split_ngram_parts);
         let mut rows_per_shard = None;
         for s in 0..cfg.split_ngram_parts {
             let name =
@@ -241,16 +252,22 @@ impl PleIo {
             if dtype != "BF16" {
                 return Err(ModelError::Unsupported(format!("{name}: dtype {dtype}, expected BF16")));
             }
-            if shape.len() != 2 || shape[1] as usize != width {
+            if shape.len() != 2 || shape[1] != width as u64 {
                 return Err(ModelError::Format(format!(
                     "{name}: shape {shape:?}, expected rows of {width} BF16 values"
                 )));
             }
-            let rows = shape[0] as usize;
+            let rows = usize::try_from(shape[0])
+                .map_err(|_| ModelError::Format(format!("{name}: {} rows will not fit this machine", shape[0])))?;
             if rows == 0 {
                 return Err(ModelError::Format(format!("{name}: no rows")));
             }
-            if end - start != (rows * width * 2) as u64 {
+            let stored = rows
+                .checked_mul(width)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| ModelError::Format(format!("{name}: {rows} rows of {width} BF16 values")))?
+                as u64;
+            if end - start != stored {
                 return Err(ModelError::Format(format!(
                     "{name}: {} bytes for {rows} rows of {width} BF16 values",
                     end - start
@@ -263,24 +280,43 @@ impl PleIo {
                     return Err(ModelError::Format(format!("{name}: {rows} rows, where every other shard has {r}")));
                 }
             }
-            let slot = match files.iter().position(|(p, _)| *p == dir.join(&file)) {
-                Some(i) => i,
-                None => {
-                    let path = dir.join(&file);
-                    let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
-                    files.push((path, handle));
-                    files.len() - 1
-                }
-            };
-            shards.push(Shard { file: slot, at: data_start + start });
+            located.push((file, data_start + start));
         }
-        let rows_per_shard = rows_per_shard.unwrap_or(0);
-        let total = (rows_per_shard * shards.len() * width * 2) as u64;
+        let rows_per_shard =
+            rows_per_shard.ok_or_else(|| ModelError::Format("the PLE table named no shards".into()))?;
+        let total = rows_per_shard
+            .checked_mul(located.len())
+            .and_then(|v| v.checked_mul(width))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| ModelError::Capacity(format!("a PLE table of {rows_per_shard} rows is too large")))?
+            as u64;
         let mode = match opts.mode {
             PleMode::Auto if total < opts.mapped_below => PleMode::Mapped,
             PleMode::Auto => PleMode::Positional,
             explicit => explicit,
         };
+        // A mapped table is read through the caller's slices, so no descriptor is opened for
+        // it and none is held for the life of the model.
+        let mut files: Vec<(PathBuf, File)> = Vec::new();
+        let mut shards = Vec::with_capacity(located.len());
+        if mode == PleMode::Positional {
+            for (file, at) in located {
+                let path = dir.join(&file);
+                let slot = match files.iter().position(|(p, _)| *p == path) {
+                    Some(i) => i,
+                    None => {
+                        let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                        // Random reads of a few hundred bytes each: without this the kernel
+                        // reads ahead up to its maximum on every one of them and the page
+                        // cache grows by far more than the rows that were asked for.
+                        advise_random(&handle);
+                        files.push((path, handle));
+                        files.len() - 1
+                    }
+                };
+                shards.push(Shard { file: slot, at });
+            }
+        }
         Ok(PleIo {
             files,
             shards,
@@ -289,6 +325,8 @@ impl PleIo {
             mode,
             advise_every: opts.advise_every,
             read: 0,
+            pages: 0,
+            page_size: page_size(),
             advices: 0,
             row: vec![0u8; width * 2],
         })
@@ -314,6 +352,22 @@ impl PleIo {
     /// Bytes read by positional reads since the last advice.
     pub fn read_bytes(&self) -> u64 {
         self.read
+    }
+
+    /// Bytes of file pages those reads faulted since the last advice, which is what the page
+    /// cache actually holds.
+    pub fn page_bytes(&self) -> u64 {
+        self.pages
+    }
+
+    /// The page size the faulted-page count is charged in.
+    pub fn page_size(&self) -> u64 {
+        self.page_size
+    }
+
+    /// Shard files held open: every one of them in `Positional`, none in `Mapped`.
+    pub fn open_files(&self) -> usize {
+        self.files.len()
     }
 
     /// Files advised since this table was opened.
@@ -346,19 +400,29 @@ impl PleIo {
             let at = s.at + (shard_row * row_bytes) as u64;
             let (path, file) = &self.files[s.file];
             file.read_exact_at(&mut self.row, at).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+            // Each read faults the pages it touches, whatever their number, so the page
+            // cache grows by pages and not by the bytes asked for.
+            self.pages += self.faulted(at, row_bytes as u64);
             for i in 0..self.width {
                 out[slot * self.width + i] = bf16_to_f32(u16::from_le_bytes([self.row[2 * i], self.row[2 * i + 1]]));
             }
         }
-        self.read += (ids.len() * row_bytes) as u64;
+        self.read = self.read.saturating_add((ids.len() * row_bytes) as u64);
         Ok(())
     }
 
-    /// Gives the page cache back once `advise_every` bytes have been read, and reports how
-    /// many files it asked about. Called after each gather; an advice that the kernel or the
-    /// filesystem does not support simply does not happen.
+    /// The bytes of file pages one read of `len` at `at` faults, counted per read so two rows
+    /// that share a page are charged twice: an overcount only asks for the advice sooner.
+    fn faulted(&self, at: u64, len: u64) -> u64 {
+        let page = self.page_size;
+        (at % page + len).div_ceil(page) * page
+    }
+
+    /// Gives the page cache back once `advise_every` bytes of pages have been faulted, and
+    /// reports how many files it asked about. Called after each gather; an advice that the
+    /// kernel or the filesystem does not support simply does not happen.
     pub fn advise_if_due(&mut self) -> Result<usize, ModelError> {
-        if self.read < self.advise_every || self.advise_every == 0 {
+        if self.pages < self.advise_every || self.advise_every == 0 {
             return Ok(0);
         }
         let mut advised = 0;
@@ -368,9 +432,35 @@ impl PleIo {
             }
         }
         self.read = 0;
+        self.pages = 0;
         self.advices += advised;
         Ok(advised)
     }
+}
+
+/// The system's page size, or 4 KiB where it cannot be asked.
+fn page_size() -> u64 {
+    // SAFETY: `sysconf` with `_SC_PAGESIZE` reads a constant of the running system.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size > 0 {
+        size as u64
+    } else {
+        4096
+    }
+}
+
+/// Tells the kernel the file will be read in random order, so it does not read ahead.
+fn advise_random(_file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is owned by the caller's `File` and outlives the call;
+        // offset 0 with a length of 0 asks about the whole file, and the advice is advisory
+        // whatever it returns.
+        return unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) == 0 };
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Asks the kernel to drop a file's clean page cache. Opens the file for the call.

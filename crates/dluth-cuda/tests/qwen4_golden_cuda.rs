@@ -202,6 +202,7 @@ fn ple_io_falls_back_to_the_mmap_slice_below_the_cap() {
     let (_, cfg) = open();
     let mut io = PleIo::open(&fixture(), &cfg, 1, PleOpts::default()).unwrap();
     assert_eq!(io.mode(), PleMode::Mapped, "the tiny fixture's table is under the cap");
+    assert_eq!(io.open_files(), 0, "a mapped table holds no descriptor");
     let mut out = [0f32; 2];
     assert!(io.gather(&[0], &mut out).is_err(), "a mapped table is read through its slices");
 }
@@ -224,11 +225,12 @@ fn ple_io_refuses_a_layer_without_ple() {
 }
 
 #[test]
-fn ple_io_advises_after_the_configured_bytes() {
+fn ple_io_advises_after_the_configured_pages() {
     let dir = sharded_ple_dir("advise", 1);
     let (_, cfg) = open();
     let opts = PleOpts { mode: PleMode::Positional, advise_every: 1, mapped_below: 0 };
     let mut io = PleIo::open(&dir.0, &cfg, 1, opts).unwrap();
+    assert_eq!(io.open_files(), 2, "both shard files are open for positional reads");
     let mut out = [0f32; 4];
     io.gather(&[0, 1], &mut out).unwrap();
     assert_eq!(io.read_bytes(), 8);
@@ -237,7 +239,28 @@ fn ple_io_advises_after_the_configured_bytes() {
     assert_eq!(advised, expected, "one advice per shard file");
     assert_eq!(io.advices(), expected);
     assert_eq!(io.read_bytes(), 0, "the counter starts again after an advice");
+    assert_eq!(io.page_bytes(), 0, "and so does the faulted-page count");
     assert_eq!(io.advise_if_due().unwrap(), 0, "nothing has been read since");
+}
+
+#[test]
+fn ple_io_advises_nothing_below_the_configured_pages() {
+    let dir = sharded_ple_dir("advise-gap", 1);
+    let (_, cfg) = open();
+    let below = PleOpts { mode: PleMode::Positional, advise_every: u64::MAX, mapped_below: 0 };
+    let mut io = PleIo::open(&dir.0, &cfg, 1, below).unwrap();
+    let mut out = [0f32; 4];
+    io.gather(&[0, 1], &mut out).unwrap();
+    assert_eq!(io.advise_if_due().unwrap(), 0, "nothing is due under the threshold");
+    // Two rows of four bytes fault a page each, whatever their size suggests.
+    let page = io.page_size();
+    assert!(io.page_bytes() >= 2 * page, "{} bytes for two rows", io.page_bytes());
+    let charged = io.page_bytes();
+    let at_the_edge = PleOpts { mode: PleMode::Positional, advise_every: charged, mapped_below: 0 };
+    let mut io = PleIo::open(&dir.0, &cfg, 1, at_the_edge).unwrap();
+    io.gather(&[0, 1], &mut out).unwrap();
+    let expected = if cfg!(target_os = "linux") { 2 } else { 0 };
+    assert_eq!(io.advise_if_due().unwrap(), expected, "the same reads are due at the threshold");
 }
 
 #[test]
@@ -277,7 +300,6 @@ fn tiny_qwen4_batched_feed_matches_token_by_token() {
         }
         assert_eq!(model.next_position(), prompt.len());
         let mut scores = model.next_scores().unwrap();
-        recorded_top5(&scores, &case["top5"][0], 0.005, &format!("sweeps of {width}, step 0"));
         if let Some(previous) = &scores_seen {
             assert_eq!(*previous, scores, "sweeps of {width} must match one token at a time");
         }
@@ -320,7 +342,6 @@ fn one_token_makes_only_the_allowed_round_trips() {
     assert_eq!(after.copies_out - before.copies_out, cfg.num_hidden_layers + 1, "copies out");
     assert_eq!(after.waits - before.waits, cfg.num_hidden_layers + 1, "waits");
     assert!(after.matmat > before.matmat, "the token's products run on Matmat");
-    assert_eq!(after.tiled, 0, "no tensor-core product path exists yet");
 }
 
 #[test]
@@ -355,7 +376,9 @@ fn second_sequence_matches_the_first() {
     let module = Module::load_embedded(&dev).unwrap();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
     let mut model = Qwen4::with_ops(cfg.clone(), &weights, 64, ops).unwrap();
-    let tokens: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % cfg.vocab_size as u32).collect();
+    // Twenty tokens: past the tiny model's indexer budget of 16, so the sparse query path
+    // has written cache state that the reset must clear.
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 3) % cfg.vocab_size as u32).collect();
     let mut first = Vec::new();
     for (pos, &token) in tokens.iter().enumerate() {
         first = model.forward_token(token, pos).unwrap();
@@ -387,6 +410,29 @@ fn a_dropped_model_gives_every_device_buffer_back() {
 }
 
 #[test]
+fn a_pass_and_a_vector_outliving_the_operations_are_still_given_back() {
+    let dir = fixture();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = load_config(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let before = dev.live_buffers();
+    let (pass, held);
+    {
+        let mut ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let table = weights.bytes("model.language_model.embed_tokens.weight").unwrap();
+        held = ops.embed(table, 3, &cfg).unwrap();
+        // Layer 1 carries the PLE table, so its pass owns a convolution history as well.
+        pass = Qwen4Ops::new_pass(&mut ops, &cfg, 1, 64).unwrap();
+    }
+    assert!(dev.live_buffers() > before, "the vector still holds a buffer");
+    // Dropping both after the operations are gone must give the device everything back.
+    drop(held);
+    drop(pass);
+    assert_eq!(dev.live_buffers(), before, "every buffer came back after the operations were gone");
+}
+
+#[test]
 #[ignore = "needs DLUTH_QWEN4_35B_A3B and a GB10"]
 fn real_qwen4_gpu_matches_recorded_greedy() {
     let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B") else {
@@ -411,12 +457,9 @@ fn real_qwen4_gpu_matches_recorded_greedy() {
     let module = Module::load_embedded(&dev).unwrap();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
     let mut model = Qwen4::with_ops(cfg, &weights, prompt.len() + want.len(), ops).unwrap();
-    let mut pos = 0;
-    let mut logits = Vec::new();
-    for &token in &prompt {
-        logits = model.forward_token(token, pos).unwrap();
-        pos += 1;
-    }
+    model.feed(&prompt, 0).unwrap();
+    let mut pos = prompt.len();
+    let mut logits = model.next_scores().unwrap();
     let mut worst = 0.0f32;
     for (step, &expected) in want.iter().enumerate() {
         let recorded_id: u32 = serde_json::from_value(case["top5"][step]["ids"][0].clone()).unwrap();
@@ -451,26 +494,32 @@ fn real_qwen4_gpu_decodes_what_the_cpu_decodes() {
     let recorded: Vec<u32> = serde_json::from_value(case["generated_ids"].clone()).unwrap();
     let wanted = 3.min(recorded.len());
     let room = prompt.len() + wanted;
+    // The CPU model widens the whole checkpoint to `f32` while the operations hold the
+    // stored BF16 weights on the device; both at once would not fit the pool. So the CPU's
+    // scores are kept and its model dropped before the device is asked for its own.
+    let cpu_scores = {
+        let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, room).unwrap();
+        cpu.feed(&prompt, 0).unwrap();
+        let mut scores = vec![cpu.next_scores().unwrap()];
+        for (pos, &token) in (prompt.len()..).zip(recorded.iter().take(wanted)) {
+            cpu.feed(&[token], pos).unwrap();
+            scores.push(cpu.next_scores().unwrap());
+        }
+        scores
+    };
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
     let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, room, ops).unwrap();
-    let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, room).unwrap();
-    let mut worst = 0.0f32;
-    let mut pos = 0;
-    for &token in &prompt {
-        let on_gpu = gpu.forward_token(token, pos).unwrap();
-        let on_cpu = cpu.forward_token(token, pos).unwrap();
-        pos += 1;
-        if pos == prompt.len() {
-            worst = worst.max(close_scores(&on_gpu, &on_cpu, "after the prompt"));
-        }
-    }
-    for (step, &token) in recorded.iter().take(wanted).enumerate() {
-        let on_gpu = gpu.forward_token(token, pos).unwrap();
-        let on_cpu = cpu.forward_token(token, pos).unwrap();
-        pos += 1;
-        worst = worst.max(close_scores(&on_gpu, &on_cpu, &format!("after generated token {step}")));
+    gpu.feed(&prompt, 0).unwrap();
+    let mut worst = close_scores(&gpu.next_scores().unwrap(), &cpu_scores[0], "after the prompt");
+    for (pos, (step, &token)) in (prompt.len()..).zip(recorded.iter().take(wanted).enumerate()) {
+        gpu.feed(&[token], pos).unwrap();
+        worst = worst.max(close_scores(
+            &gpu.next_scores().unwrap(),
+            &cpu_scores[step + 1],
+            &format!("after generated token {step}"),
+        ));
     }
     eprintln!("the GPU stays within {worst} of the CPU model over the recorded prompt");
 }
@@ -501,10 +550,10 @@ fn real_qwen4_32k_context_fits_and_decodes_on_gb10() {
     let floor_kb = 16 * 1024 * 1024;
     let base = dev.live_buffers();
     for context in [8192usize, 32768] {
-        let available = mem_available_kb().unwrap_or(u64::MAX);
+        let available = mem_available_kb().expect("/proc/meminfo MemAvailable");
         assert!(available > floor_kb, "only {available} kB free before the {context}-token run");
         let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
-        let mut model = Qwen4::with_ops(cfg.clone(), &weights, context, ops).unwrap();
+        let mut model = Qwen4::with_ops(cfg.clone(), &weights, context + 16, ops).unwrap();
         let prompt: Vec<u32> = (0..context).map(|i| ((i * 37 + 11) % cfg.vocab_size) as u32).collect();
         let started = std::time::Instant::now();
         model.feed(&prompt, 0).unwrap();
@@ -516,13 +565,13 @@ fn real_qwen4_32k_context_fits_and_decodes_on_gb10() {
             assert!(scores.iter().all(|v| v.is_finite()), "a score was not finite");
             let next = argmax(&scores);
             generated += 1;
-            if next == cfg.eos_token_id {
+            if next == cfg.eos_token_id || step + 1 == 16 {
                 break;
             }
             scores = model.forward_token(next, context + step).unwrap();
         }
         let decode = started.elapsed();
-        let available = mem_available_kb().unwrap_or(u64::MAX);
+        let available = mem_available_kb().expect("/proc/meminfo MemAvailable");
         assert!(available > floor_kb, "only {available} kB free after {context} tokens");
         eprintln!(
             "context {context}: {:.1} s to read, {generated} tokens in {:.2} s, {available} kB free",

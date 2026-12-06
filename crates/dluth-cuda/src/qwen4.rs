@@ -3,8 +3,9 @@
 //! `CudaQwen4Ops` implements the model crate's `Qwen4Ops` trait. The pass stays the one
 //! written and checked on the CPU (`crates/dluth-model/src/qwen4/model.rs`); here each of its
 //! operations is a few kernel launches on values that never leave the device. The model
-//! calls one position at a time (`Qwen4::feed`), so every product is `Matmat`'s, for one
-//! vector.
+//! calls one position at a time (`Qwen4::feed`), so every product this file issues is
+//! `Matmat`'s, for one vector; the five QSA projections of a full layer are packed onto
+//! `Bf16Tiles` inside `qsa::step`, which is where that sublayer has always run them.
 //!
 //! A token's transfers are: its embedding row in, its PLE row in (on a PLE layer), the chosen
 //! experts' row lists in once per MoE layer (inside the expert wrapper), the router's scores
@@ -67,26 +68,33 @@ pub struct Stats {
     pub waits: usize,
     pub copies_in: usize,
     pub copies_out: usize,
-    /// Matrix products, all of them on `Matmat`.
+    /// Matrix products this backend started on `Matmat`.
     pub matmat: usize,
-    /// Products on the tensor cores. This backend has no such path, so it stays zero; the
-    /// counter is here so a test fails if a batched sweep path is ever added silently.
-    pub tiled: usize,
 }
 
-/// Device buffers that are free to be used again, by size.
-#[derive(Default)]
-struct Pool {
+/// Device buffers that are free to be used again, by size. It holds the device so that a
+/// buffer handed back after the operations are gone is still freed: a pooled buffer outlives
+/// the operations only if a value that borrowed one does.
+struct Pool<'m> {
     free: HashMap<usize, Vec<Buffer>>,
+    dev: &'m CudaDevice,
 }
 
-struct Slot {
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        for buffer in self.free.values().flatten() {
+            let _ = self.dev.free(*buffer);
+        }
+    }
+}
+
+struct Slot<'m> {
     buffer: Buffer,
     len: usize,
-    pool: Rc<RefCell<Pool>>,
+    pool: Rc<RefCell<Pool<'m>>>,
 }
 
-impl Drop for Slot {
+impl Drop for Slot<'_> {
     fn drop(&mut self) {
         // Back to the pool, not to the device: a kernel that has not run yet may still read
         // it, and whoever takes it next can only be a kernel started later or a copy made
@@ -98,9 +106,9 @@ impl Drop for Slot {
 /// A run of floats on the device. Cloning it shares the same values; nothing writes to a
 /// value after the operation that made it has been started.
 #[derive(Clone)]
-pub struct DevVec(Rc<Slot>);
+pub struct DevVec<'m>(Rc<Slot<'m>>);
 
-impl DevVec {
+impl<'m> DevVec<'m> {
     pub fn len(&self) -> usize {
         self.0.len
     }
@@ -128,25 +136,16 @@ pub struct CudaPass {
     /// convolution ring is indexed by the absolute position, and the trait's
     /// `linear_attention_step` is given none, so the pass counts its own.
     positions: usize,
-    /// Buffers this pass owns and hands back to the operations when it is dropped.
-    returned: Rc<RefCell<Vec<Buffer>>>,
 }
 
 /// A PLE layer's table, its convolution history and the shape it was opened for.
 struct PleState {
     io: PleIo,
-    /// `[hc * hidden, (ple_conv_kernel_size - 1) * ngram_size]`, oldest first.
-    conv: Buffer,
+    /// The index of this layer's convolution state in the operations' own list, so that the
+    /// buffer is freed even if the pass outlives the operations.
+    conv: usize,
     channels: usize,
     taps: usize,
-}
-
-impl Drop for CudaPass {
-    fn drop(&mut self) {
-        if let Some(ple) = self.ple.take() {
-            self.returned.borrow_mut().push(ple.conv);
-        }
-    }
 }
 
 /// The operations of a Qwen4 forward pass on a CUDA device.
@@ -170,22 +169,24 @@ pub struct CudaQwen4Ops<'m> {
     weight_bytes: usize,
     eager_bytes: usize,
     dir: PathBuf,
-    pool: Rc<RefCell<Pool>>,
-    returned: Rc<RefCell<Vec<Buffer>>>,
-    /// Key caches and recurrent states, by the index each pass carries. They live here so
-    /// that the operations, which own the only way to free them, can free them on drop.
+    pool: Rc<RefCell<Pool<'m>>>,
+    /// Key caches, recurrent states and PLE convolution histories, by the index each pass
+    /// carries. They live here so that the operations, which own the only way to free them,
+    /// free them on drop whatever order the model's fields go in.
     caches: Vec<qsa::Cache>,
     states: Vec<gdn::State>,
+    ple_convs: Vec<Buffer>,
     staging: Vec<u8>,
     stats: Rc<RefCell<Stats>>,
 }
 
-/// Every tensor the forward pass reads as stored BF16 bytes: the embedding, the unembedding
-/// and each layer's router, experts and shared expert. The PLE shards and the matrices the
-/// model widens are named by no list like this, and are uploaded when first used.
+/// Every tensor the forward pass reads from the device as stored BF16 bytes: the unembedding
+/// and each layer's router, experts and shared expert. The embedding row is read from the
+/// model's own bytes one token at a time, and the PLE shards and the matrices the model
+/// widens are uploaded when first used, so neither is named by a list like this.
 pub fn lm_tensor_names(cfg: &Qwen4Config) -> Vec<String> {
     let m = "model.language_model";
-    let mut names = vec![format!("{m}.embed_tokens.weight"), "lm_head.weight".to_string()];
+    let mut names = vec!["lm_head.weight".to_string()];
     for i in 0..cfg.num_hidden_layers {
         let p = format!("{m}.layers.{i}.mlp");
         names.push(format!("{p}.gate.weight"));
@@ -221,8 +222,8 @@ impl<'m> CudaQwen4Ops<'m> {
             small: Small::new(dev, module).map_err(failed)?,
             ple_gate: module.kernel("ple_gate").map_err(failed)?,
             ple_conv: module.kernel("ple_conv_step").map_err(failed)?,
-            // hyperconn keeps its own group norm private and `src/hyperconn.rs` is outside
-            // this change; the kernel is in the same image, so it is fetched by name.
+            // The same image holds hyperconn's group norm; hyperconn keeps it private, so it
+            // is fetched by name.
             group_norm: module.kernel("hc_group_norm").map_err(failed)?,
             weights: HashMap::new(),
             params: HashMap::new(),
@@ -230,10 +231,10 @@ impl<'m> CudaQwen4Ops<'m> {
             weight_bytes: 0,
             eager_bytes: 0,
             dir: dir.to_path_buf(),
-            pool: Rc::default(),
-            returned: Rc::default(),
+            pool: Rc::new(RefCell::new(Pool { free: HashMap::new(), dev })),
             caches: Vec::new(),
             states: Vec::new(),
+            ple_convs: Vec::new(),
             staging: Vec::new(),
             stats: Rc::default(),
         };
@@ -267,7 +268,10 @@ impl<'m> CudaQwen4Ops<'m> {
         for name in lm_tensor_names(cfg) {
             let bytes = w.bytes(&name)?;
             let buffer = self.dev.alloc(bytes.len()).map_err(failed)?;
-            self.dev.upload(&buffer, bytes).map_err(failed)?;
+            if let Err(e) = self.dev.upload(&buffer, bytes) {
+                let _ = self.dev.free(buffer);
+                return Err(failed(e));
+            }
             self.weights.insert(bytes.as_ptr() as usize, buffer);
             self.weight_bytes += bytes.len();
             self.eager_bytes += bytes.len();
@@ -276,7 +280,7 @@ impl<'m> CudaQwen4Ops<'m> {
     }
 
     /// `len` floats from the pool, contents unspecified.
-    fn vec(&self, len: usize) -> Result<DevVec, ModelError> {
+    fn vec(&self, len: usize) -> Result<DevVec<'m>, ModelError> {
         if len == 0 {
             return Err(ModelError::Device("an empty device vector".into()));
         }
@@ -331,7 +335,10 @@ impl<'m> CudaQwen4Ops<'m> {
             return Ok(buffer);
         }
         let buffer = self.dev.alloc(bytes.len()).map_err(failed)?;
-        self.dev.upload(&buffer, bytes).map_err(failed)?;
+        if let Err(e) = self.dev.upload(&buffer, bytes) {
+            let _ = self.dev.free(buffer);
+            return Err(failed(e));
+        }
         self.weights.insert(key, buffer);
         self.weight_bytes += bytes.len();
         Ok(buffer)
@@ -356,7 +363,10 @@ impl<'m> CudaQwen4Ops<'m> {
         let buffer = self.dev.alloc(values.len() * 4).map_err(failed)?;
         self.staging.clear();
         self.staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-        self.dev.upload(&buffer, &self.staging).map_err(failed)?;
+        if let Err(e) = self.dev.upload(&buffer, &self.staging) {
+            let _ = self.dev.free(buffer);
+            return Err(failed(e));
+        }
         self.params.insert(key, buffer);
         self.weight_bytes += buffer.bytes;
         Ok(buffer)
@@ -371,6 +381,13 @@ impl<'m> CudaQwen4Ops<'m> {
         }
         let key = values.as_ptr() as usize;
         if let Some(&buffer) = self.converted.get(&key) {
+            if buffer.bytes != values.len() * 2 {
+                return Err(ModelError::Device(format!(
+                    "a matrix of {} values was first used with {} bytes",
+                    values.len(),
+                    buffer.bytes
+                )));
+            }
             return Ok(buffer);
         }
         self.staging.clear();
@@ -379,14 +396,17 @@ impl<'m> CudaQwen4Ops<'m> {
             self.staging.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
         }
         let buffer = self.dev.alloc(self.staging.len()).map_err(failed)?;
-        self.dev.upload(&buffer, &self.staging).map_err(failed)?;
+        if let Err(e) = self.dev.upload(&buffer, &self.staging) {
+            let _ = self.dev.free(buffer);
+            return Err(failed(e));
+        }
         self.converted.insert(key, buffer);
         self.weight_bytes += buffer.bytes;
         Ok(buffer)
     }
 
     /// `y = w * x` for one vector, on `Matmat`.
-    fn product(&mut self, w: Buffer, rows: usize, cols: usize, x: &DevVec) -> Result<DevVec, ModelError> {
+    fn product(&mut self, w: Buffer, rows: usize, cols: usize, x: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
         let y = self.vec(rows)?;
         self.matmat
             .bf16(Bf16Matrix { buffer: &w, offset: 0, rows, cols }, x.buffer(), 1, y.buffer(), SEGS)
@@ -408,7 +428,7 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
         eps: f32,
     ) -> Result<(), ModelError> {
-        if hc == 0 || hidden == 0 || batch == 0 || !(0.0..=f32::MAX).contains(&eps) {
+        if hc == 0 || hidden == 0 || batch == 0 || eps < 0.0 || !eps.is_finite() {
             return Err(ModelError::Device(format!("{hc} streams of {hidden} for {batch} positions, eps {eps}")));
         }
         x.check(self.dev, "hc_group_norm", batch * hc * hidden).map_err(failed)?;
@@ -536,8 +556,8 @@ impl<'m> CudaQwen4Ops<'m> {
         w: &GdnWeights,
         state: usize,
         pos: usize,
-        x: &DevVec,
-    ) -> Result<DevVec, ModelError> {
+        x: &DevVec<'m>,
+    ) -> Result<DevVec<'m>, ModelError> {
         let d = Self::dims(cfg);
         let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
         let in_qkv = self.matrix(&w.in_qkv, conv_dim, cfg.hidden_size)?;
@@ -595,13 +615,13 @@ impl<'m> CudaQwen4Ops<'m> {
     }
 }
 
-impl Qwen4Ops for CudaQwen4Ops<'_> {
-    type V = DevVec;
-    type Streams = DevVec;
+impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+    type V = DevVec<'m>;
+    type Streams = DevVec<'m>;
     type Pass = CudaPass;
 
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<CudaPass, ModelError> {
-        let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0, returned: self.returned.clone() };
+        let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0 };
         if cfg.is_full(layer) {
             let cache = self.qsa.cache(Self::config(cfg), max_seq).map_err(failed)?;
             self.caches.push(cache);
@@ -620,7 +640,8 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
                 let _ = self.dev.free(conv);
                 return Err(failed(e));
             }
-            pass.ple = Some(PleState { io, conv, channels, taps });
+            self.ple_convs.push(conv);
+            pass.ple = Some(PleState { io, conv: self.ple_convs.len() - 1, channels, taps });
         }
         Ok(pass)
     }
@@ -633,19 +654,26 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
             self.gdn.reset(&self.states[i], dims).map_err(failed)?;
         }
         if let Some(ple) = pass.ple.as_ref() {
-            self.dev.upload(&ple.conv, &vec![0u8; ple.taps.max(1) * 4]).map_err(failed)?;
+            self.dev.upload(&self.ple_convs[ple.conv], &vec![0u8; ple.taps.max(1) * 4]).map_err(failed)?;
         }
         pass.positions = 0;
         Ok(())
     }
 
-    fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<DevVec, ModelError> {
+    fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<DevVec<'m>, ModelError> {
         let h = cfg.hidden_size;
-        let start = token as usize * h * 2;
-        let row = table.get(start..start + h * 2).ok_or_else(|| {
+        let row_bytes =
+            h.checked_mul(2).ok_or_else(|| ModelError::Capacity(format!("a row of {h} values is too wide")))?;
+        let start = (token as usize)
+            .checked_mul(row_bytes)
+            .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+        let row = table.get(start..end).ok_or_else(|| {
             ModelError::Capacity(format!(
                 "token {token} is outside the embedding table of {} rows",
-                table.len() / (h * 2)
+                table.len() / row_bytes
             ))
         })?;
         let mut values = Vec::with_capacity(h);
@@ -667,7 +695,7 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         w: &PleWeights<'_>,
         pass: &mut CudaPass,
         window: &[u32],
-        streams: &mut DevVec,
+        streams: &mut DevVec<'m>,
     ) -> Result<(), ModelError> {
         let Some(ple) = pass.ple.as_mut() else {
             return Err(ModelError::Device("a PLE layer has no convolution state".into()));
@@ -699,7 +727,7 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
             _ => ple.io.gather(last, &mut embedding)?,
         }
         ple.io.advise_if_due()?;
-        let (conv_state, channels) = (ple.conv, ple.channels);
+        let (conv_state, channels) = (self.ple_convs[ple.conv], ple.channels);
         let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
         let (kernel, dilation) = (cfg.ple_conv_kernel_size, cfg.ngram_size);
         let hc_hidden = hc * hidden;
@@ -788,7 +816,7 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         result
     }
 
-    fn hc_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &DevVec) -> Result<DevVec, ModelError> {
+    fn hc_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
         let (hc, hidden, lowrank) = (cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank);
         let norm = self.param(&mixer.norm)?;
         let down = self.param(&mixer.down)?;
@@ -815,9 +843,9 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         &mut self,
         cfg: &Qwen4Config,
         mixer: &Mixer,
-        streams: &DevVec,
-        y: &DevVec,
-    ) -> Result<DevVec, ModelError> {
+        streams: &DevVec<'m>,
+        y: &DevVec<'m>,
+    ) -> Result<DevVec<'m>, ModelError> {
         let (hc, hidden) = (cfg.hc_count, cfg.hidden_size);
         let norm = self.param(&mixer.norm)?;
         let block = self.param(&mixer.block)?;
@@ -843,8 +871,8 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         cfg: &Qwen4Config,
         w: &GdnWeights,
         pass: &mut CudaPass,
-        x: &DevVec,
-    ) -> Result<DevVec, ModelError> {
+        x: &DevVec<'m>,
+    ) -> Result<DevVec<'m>, ModelError> {
         let Some((state, _)) = pass.state else {
             return Err(ModelError::Device("a linear layer has no recurrent state".into()));
         };
@@ -855,16 +883,18 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
 
     fn full_attention_step(
         &mut self,
-        cfg: &Qwen4Config,
+        _cfg: &Qwen4Config,
         w: &QsaWeights,
         pass: &mut CudaPass,
-        x: &DevVec,
+        x: &DevVec<'m>,
         pos: usize,
-    ) -> Result<DevVec, ModelError> {
+    ) -> Result<DevVec<'m>, ModelError> {
         let Some((cache, config)) = pass.cache else {
             return Err(ModelError::Device("a full layer has no key cache".into()));
         };
-        let c = Self::config(cfg);
+        // The pass's own config is the one its cache was sized for; a different one here
+        // would size the products against the wrong shapes.
+        let c = config;
         let q_width = c.heads * c.head_dim;
         let kv_width = c.kv_heads * c.head_dim;
         let idx_width = c.indexer_heads * c.indexer_head_dim;
@@ -898,7 +928,7 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         Ok(out)
     }
 
-    fn moe_step(&mut self, cfg: &Qwen4Config, w: &MoeWeights, x: &DevVec) -> Result<DevVec, ModelError> {
+    fn moe_step(&mut self, cfg: &Qwen4Config, w: &MoeWeights, x: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
         let dims = moe_ref::Dims {
             hidden: cfg.hidden_size,
             experts: cfg.num_experts,
@@ -958,11 +988,11 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
         Ok(out)
     }
 
-    fn final_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &DevVec) -> Result<DevVec, ModelError> {
+    fn final_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
         self.hc_mix(cfg, mixer, streams)
     }
 
-    fn lm_head(&mut self, cfg: &Qwen4Config, unembed: &[u8], x: &DevVec) -> Result<Vec<f32>, ModelError> {
+    fn lm_head(&mut self, cfg: &Qwen4Config, unembed: &[u8], x: &DevVec<'m>) -> Result<Vec<f32>, ModelError> {
         let unembed = self.on_device(unembed)?;
         let out = self.product(unembed, cfg.vocab_size, cfg.hidden_size, x)?;
         self.fetch(out.buffer(), cfg.vocab_size)
@@ -979,16 +1009,15 @@ impl Drop for CudaQwen4Ops<'_> {
         for state in states {
             let _ = self.gdn.free(state);
         }
-        let returned = std::mem::take(&mut *self.returned.borrow_mut());
-        let pooled = std::mem::take(&mut *self.pool.borrow_mut()).free.into_values().flatten();
+        // The pool frees what is idle in it when the last value that borrowed a buffer is
+        // gone, so its buffers are not listed here.
         let buffers: Vec<Buffer> = self
             .weights
             .values()
             .copied()
             .chain(self.params.values().copied())
             .chain(self.converted.values().copied())
-            .chain(returned)
-            .chain(pooled)
+            .chain(std::mem::take(&mut self.ple_convs))
             .collect();
         for buffer in buffers {
             let _ = self.dev.free(buffer);
