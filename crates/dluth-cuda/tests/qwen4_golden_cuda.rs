@@ -252,15 +252,21 @@ fn ple_io_advises_nothing_below_the_configured_pages() {
     let mut out = [0f32; 4];
     io.gather(&[0, 1], &mut out).unwrap();
     assert_eq!(io.advise_if_due().unwrap(), 0, "nothing is due under the threshold");
+    assert!(io.page_bytes() > 0, "nothing was due, so the count stands");
     // Two rows of four bytes fault a page each, whatever their size suggests.
     let page = io.page_size();
     assert!(io.page_bytes() >= 2 * page, "{} bytes for two rows", io.page_bytes());
+    // The counters can only be cleared by crossing the threshold, and clearing them is what
+    // the advice does whether or not the kernel supports it. Counted in payload bytes, the
+    // same two rows are eight and this threshold would never be reached.
     let charged = io.page_bytes();
     let at_the_edge = PleOpts { mode: PleMode::Positional, advise_every: charged, mapped_below: 0 };
     let mut io = PleIo::open(&dir.0, &cfg, 1, at_the_edge).unwrap();
     io.gather(&[0, 1], &mut out).unwrap();
-    let expected = if cfg!(target_os = "linux") { 2 } else { 0 };
-    assert_eq!(io.advise_if_due().unwrap(), expected, "the same reads are due at the threshold");
+    assert_eq!(io.page_bytes(), charged, "the same reads charge the same pages");
+    io.advise_if_due().unwrap();
+    assert_eq!(io.page_bytes(), 0, "the threshold was reached, so the count starts again");
+    assert_eq!(io.read_bytes(), 0, "and so does the payload count");
 }
 
 #[test]
