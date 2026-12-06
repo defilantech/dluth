@@ -1,0 +1,40 @@
+# test: cargo test --release -p dluth-cuda --test qsa selection_is_deterministic_on_ties
+# needs: gpu
+# Bug: the blocks tied at the cutoff are taken from the high end, so the higher index wins.
+diff --git i/crates/dluth-cuda/kernels/qsa_indexer.cu w/crates/dluth-cuda/kernels/qsa_indexer.cu
+index e8d91e69..c0821e0c 100644
+--- i/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ w/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -171,6 +171,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
+     __shared__ unsigned int offsets[256];
+     __shared__ unsigned int ties[256];
+     __shared__ unsigned int tie_offsets[256];
++    __shared__ unsigned int tie_total;
+     __shared__ unsigned int wanted;
+     unsigned int t = blockIdx.x;
+     unsigned long long p = pos + t;
+@@ -247,10 +248,14 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
+             tie_run += ties[i];
+         }
+         above = running;
++        tie_total = tie_run;
+         wanted = group_budget - running;
+     }
+     __syncthreads();
+-    unsigned int at = offsets[threadIdx.x] + (tie_offsets[threadIdx.x] < wanted ? tie_offsets[threadIdx.x] : wanted);
++    unsigned int skip = tie_total - wanted;
++    unsigned int before = tie_offsets[threadIdx.x] > skip ? tie_offsets[threadIdx.x] - skip : 0;
++    if (before > wanted) before = wanted;
++    unsigned int at = offsets[threadIdx.x] + before;
+     unsigned int tie_seen = tie_offsets[threadIdx.x];
+     for (unsigned long long b = start; b < end; ++b) {
+         unsigned int key = __float_as_uint(scores[(size_t)t * blocks + b]);
+@@ -258,7 +263,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
+             for (unsigned int j = 0; j < ratio; ++j) out[at * ratio + j] = (unsigned int)(b * ratio + j);
+             ++at;
+         } else if (key == prefix) {
+-            if (tie_seen < wanted) {
++            if (tie_seen >= skip) {
+                 for (unsigned int j = 0; j < ratio; ++j) out[at * ratio + j] = (unsigned int)(b * ratio + j);
+                 ++at;
+             }

@@ -1,0 +1,18 @@
+# test: cargo test --release -p dluth-cuda --test qsa prefill_matches_the_cpu
+# needs: gpu
+# Bug: the query and key are not rotated, so every position looks like position zero.
+diff --git i/crates/dluth-cuda/kernels/qsa.cu w/crates/dluth-cuda/kernels/qsa.cu
+index bda491d8..34172ecf 100644
+--- i/crates/dluth-cuda/kernels/qsa.cu
++++ w/crates/dluth-cuda/kernels/qsa.cu
+@@ -23,8 +23,8 @@ __device__ __forceinline__ void qsa_angle(unsigned int i, unsigned int rotary_di
+                                           unsigned long long pos, float* sn, float* cs) {
+     float frequency = 1.0f / powf(theta, (2.0f * (float)i) / (float)rotary_dim);
+     float angle = (float)pos * frequency;
+-    *sn = sinf(angle);
+-    *cs = cosf(angle);
++    *sn = 0.0f;
++    *cs = 1.0f;
+ }
+ 
+ // `part[0]` becomes `1 / sqrt(mean(x^2) + eps)` for the `dim` values of `x`. Every thread of
