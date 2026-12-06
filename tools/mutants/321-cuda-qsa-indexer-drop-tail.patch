@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa selection_matches_the_cpu
+# needs: gpu
+# Bug: the trailing tokens of the incomplete block are not attended.
+--- i/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ w/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -275,7 +275,7 @@
+ 
+     // Exactly the budget of blocks was kept, so the trailing run starts after them.
+     unsigned int written = group_budget * ratio;
+-    unsigned long long trailing = (p + 1) - complete * ratio;
++    unsigned long long trailing = 0;
+     if (threadIdx.x == 0) {
+         for (unsigned long long i = 0; i < trailing; ++i) out[written + i] = (unsigned int)(complete * ratio + i);
+     }

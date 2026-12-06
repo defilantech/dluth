@@ -1,8 +1,9 @@
 #pragma once
 
-// The rules two or more kernel files share: how many tokens a position sees, and how a
-// float becomes the two 16-bit floats that add up to it. Included by attention.cu,
-// bf16_tiles.cu and attention_tiles.cu, so each rule has one definition in the image.
+// The rules two or more kernel files share: how many tokens a position sees, how a float
+// becomes the two 16-bit floats that add up to it, and the widest sparse-attention head.
+// Included by attention.cu, bf16_tiles.cu, attention_tiles.cu, qsa.cu and
+// qsa_indexer.cu, so each rule has one definition in the image.
 
 // How many tokens, the newest included, the token at position `pos` may look at: all of
 // them, or the last `window` when the layer has a window (window 0 means none).
@@ -33,3 +34,8 @@ __device__ __forceinline__ void bf16_two(float f, unsigned short* hi, unsigned s
     *hi = near;
     *lo = bf16_nearest(left);
 }
+
+// The widest head the two Qwen sparse-attention kernels take, and the lanes of the warp
+// that holds one. Both files share them because the build puts every kernel in one image.
+#define QSA_DIM_MAX 256
+#define QSA_LANES 32

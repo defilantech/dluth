@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test qsa prefill_matches_the_cpu
+# needs: gpu
+# Bug: the key is not scaled by its own root mean square, only by 1 + weight.
+diff --git i/crates/dluth-cuda/kernels/qsa.cu w/crates/dluth-cuda/kernels/qsa.cu
+index bda491d8..62680e55 100644
+--- i/crates/dluth-cuda/kernels/qsa.cu
++++ w/crates/dluth-cuda/kernels/qsa.cu
+@@ -90,7 +90,7 @@ extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, c
+     unsigned int kv_head = blockIdx.x;
+     unsigned int t = blockIdx.y;
+     const float* src = k_raw + ((size_t)t * kv_heads + kv_head) * dim;
+-    float inv = qsa_rms_inv(src, dim, eps, part);
++    float inv = 1.0f;
+     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
+     __syncthreads();
+     unsigned int half = rotary_dim / 2;
