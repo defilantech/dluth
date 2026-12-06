@@ -3,7 +3,7 @@
 # Bug: a layer is given the state of the other attention kind, so every step finds the wrong one.
 --- i/crates/dluth-cuda/src/qwen4.rs
 +++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -622,7 +622,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+@@ -657,7 +657,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
  
      fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<CudaPass, ModelError> {
          let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0 };

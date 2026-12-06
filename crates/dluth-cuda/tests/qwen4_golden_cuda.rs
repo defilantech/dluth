@@ -258,13 +258,22 @@ fn ple_io_advises_nothing_below_the_configured_pages() {
     assert!(io.page_bytes() >= 2 * page, "{} bytes for two rows", io.page_bytes());
     // The counters can only be cleared by crossing the threshold, and clearing them is what
     // the advice does whether or not the kernel supports it. Counted in payload bytes, the
-    // same two rows are eight and this threshold would never be reached.
+    // same two rows are eight, so a threshold set from `page_bytes()` is unreachable for them.
     let charged = io.page_bytes();
+    // One page more must not clear them: this pins the boundary itself, where a threshold of
+    // `u64::MAX` only pins that nothing is due far above it.
+    let above = PleOpts { mode: PleMode::Positional, advise_every: charged + 1, mapped_below: 0 };
+    let mut io = PleIo::open(&dir.0, &cfg, 1, above).unwrap();
+    io.gather(&[0, 1], &mut out).unwrap();
+    assert_eq!(io.advise_if_due().unwrap(), 0, "one short of the threshold is not due");
+    assert_eq!(io.page_bytes(), charged, "and the count stands");
     let at_the_edge = PleOpts { mode: PleMode::Positional, advise_every: charged, mapped_below: 0 };
     let mut io = PleIo::open(&dir.0, &cfg, 1, at_the_edge).unwrap();
     io.gather(&[0, 1], &mut out).unwrap();
     assert_eq!(io.page_bytes(), charged, "the same reads charge the same pages");
-    io.advise_if_due().unwrap();
+    let advised = io.advise_if_due().unwrap();
+    let expected = if cfg!(target_os = "linux") { 2 } else { 0 };
+    assert_eq!(advised, expected, "one advice per shard file");
     assert_eq!(io.page_bytes(), 0, "the threshold was reached, so the count starts again");
     assert_eq!(io.read_bytes(), 0, "and so does the payload count");
 }
@@ -423,16 +432,19 @@ fn a_pass_and_a_vector_outliving_the_operations_are_still_given_back() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let before = dev.live_buffers();
-    let (pass, held);
+    let (held, pass, inside);
     {
         let mut ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
         let table = weights.bytes("model.language_model.embed_tokens.weight").unwrap();
         held = ops.embed(table, 3, &cfg).unwrap();
         // Layer 1 carries the PLE table, so its pass owns a convolution history as well.
         pass = Qwen4Ops::new_pass(&mut ops, &cfg, 1, 64).unwrap();
+        inside = dev.live_buffers();
     }
-    assert!(dev.live_buffers() > before, "the vector still holds a buffer");
-    // Dropping both after the operations are gone must give the device everything back.
+    let after = dev.live_buffers();
+    assert!(inside > after, "the operations' weights and the pass's state went with them");
+    assert!(after > before, "only the vector's buffer is left");
+    // Dropping the vector after the operations are gone must still give its buffer back.
     drop(held);
     drop(pass);
     assert_eq!(dev.live_buffers(), before, "every buffer came back after the operations were gone");
@@ -493,18 +505,20 @@ fn real_qwen4_gpu_decodes_what_the_cpu_decodes() {
     let dir = PathBuf::from(dir);
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/qwen4-35b-a3b-greedy.json");
     let golden: Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
-    let weights = Weights::open_dir(&dir).unwrap();
     let cfg = load_config(&dir).unwrap();
     let case = &golden["cases"][0];
     let prompt: Vec<u32> = serde_json::from_value(case["prompt_ids"].clone()).unwrap();
     let recorded: Vec<u32> = serde_json::from_value(case["generated_ids"].clone()).unwrap();
     let wanted = 3.min(recorded.len());
     let room = prompt.len() + wanted;
-    // The CPU model widens the whole checkpoint to `f32` while the operations hold the
-    // stored BF16 weights on the device; both at once would not fit the pool. So the CPU's
-    // scores are kept and its model dropped before the device is asked for its own.
+    // The CPU model widens the whole checkpoint to `f32` while the operations hold the stored
+    // BF16 weights on the device; both at once would not fit the pool. So the CPU's scores are
+    // kept and its model dropped before the device is asked for its own, and the checkpoint is
+    // mapped twice rather than once: a mapping the CPU pass read through would keep its pages
+    // resident for the GPU pass, where dropping the mapping gives them back.
     let cpu_scores = {
-        let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, room).unwrap();
+        let cpu_weights = Weights::open_dir(&dir).unwrap();
+        let mut cpu = Qwen4Cpu::new(cfg.clone(), &cpu_weights, room).unwrap();
         cpu.feed(&prompt, 0).unwrap();
         let mut scores = vec![cpu.next_scores().unwrap()];
         for (pos, &token) in (prompt.len()..).zip(recorded.iter().take(wanted)) {
@@ -513,6 +527,7 @@ fn real_qwen4_gpu_decodes_what_the_cpu_decodes() {
         }
         scores
     };
+    let weights = Weights::open_dir(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
@@ -558,9 +573,17 @@ fn real_qwen4_32k_context_fits_and_decodes_on_gb10() {
     for context in [8192usize, 32768] {
         let available = mem_available_kb().expect("/proc/meminfo MemAvailable");
         assert!(available > floor_kb, "only {available} kB free before the {context}-token run");
+        let room = context + 16;
+        assert!(
+            room <= cfg.max_position_embeddings,
+            "a {context}-token run needs a cache of {room}, past the model's limit of {}",
+            cfg.max_position_embeddings
+        );
         let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
-        let mut model = Qwen4::with_ops(cfg.clone(), &weights, context + 16, ops).unwrap();
+        let mut model = Qwen4::with_ops(cfg.clone(), &weights, room, ops).unwrap();
         let prompt: Vec<u32> = (0..context).map(|i| ((i * 37 + 11) % cfg.vocab_size) as u32).collect();
+        // The prefill advances one token at a time, so both contexts together are 40,960
+        // tokens at decode speed. Expect tens of minutes on the GB10, not seconds.
         let started = std::time::Instant::now();
         model.feed(&prompt, 0).unwrap();
         let prefill = started.elapsed();

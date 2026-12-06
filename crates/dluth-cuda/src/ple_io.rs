@@ -222,6 +222,9 @@ impl PleIo {
             .checked_mul(cfg.heads_per_ngram)
             .filter(|h| *h > 0)
             .ok_or_else(|| ModelError::Unsupported("ngram_size and heads_per_ngram give no n-gram heads".into()))?;
+        if cfg.ple_embed_dim == 0 {
+            return Err(ModelError::Unsupported("ple_embed_dim is zero: the PLE rows are empty".into()));
+        }
         if !cfg.ple_embed_dim.is_multiple_of(heads) {
             return Err(ModelError::Unsupported(format!(
                 "ple_embed_dim {} is not divisible by {heads} n-gram heads",
@@ -390,6 +393,7 @@ impl PleIo {
         }
         let row_bytes = self.width * 2;
         let table = self.rows_per_shard * self.shards.len();
+        let mut faulted = 0u64;
         for (slot, &id) in ids.iter().enumerate() {
             let shard = id / self.rows_per_shard;
             let shard_row = id % self.rows_per_shard;
@@ -402,20 +406,16 @@ impl PleIo {
             file.read_exact_at(&mut self.row, at).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
             // Each read faults the pages it touches, whatever their number, so the page
             // cache grows by pages and not by the bytes asked for.
-            self.pages += self.faulted(at, row_bytes as u64);
+            faulted = faulted.saturating_add(faulted_pages(at, row_bytes as u64, self.page_size));
             for i in 0..self.width {
                 out[slot * self.width + i] = bf16_to_f32(u16::from_le_bytes([self.row[2 * i], self.row[2 * i + 1]]));
             }
         }
+        // Both counters move only once every row has been read, so a failed read does not
+        // leave them disagreeing about the same gather.
         self.read = self.read.saturating_add((ids.len() * row_bytes) as u64);
+        self.pages = self.pages.saturating_add(faulted);
         Ok(())
-    }
-
-    /// The bytes of file pages one read of `len` at `at` faults, counted per read so two rows
-    /// that share a page are charged twice: an overcount only asks for the advice sooner.
-    fn faulted(&self, at: u64, len: u64) -> u64 {
-        let page = self.page_size;
-        (at % page + len).div_ceil(page) * page
     }
 
     /// Gives the page cache back once `advise_every` bytes of pages have been faulted, and
@@ -438,8 +438,18 @@ impl PleIo {
     }
 }
 
+/// The bytes of file pages one read of `len` at `at` faults. Counted per read, so two rows
+/// that share a page are charged twice: an overcount only asks for the advice sooner, where
+/// counting payload bytes underestimates the cache by an order of magnitude.
+fn faulted_pages(at: u64, len: u64, page: u64) -> u64 {
+    if len == 0 || page == 0 {
+        return 0;
+    }
+    (at % page + len).div_ceil(page) * page
+}
+
 /// The system's page size, or 4 KiB where it cannot be asked.
-fn page_size() -> u64 {
+pub(crate) fn page_size() -> u64 {
     // SAFETY: `sysconf` with `_SC_PAGESIZE` reads a constant of the running system.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if size > 0 {
@@ -484,4 +494,26 @@ fn advise_dont_need_file(_file: &File) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faulted_pages_counts_the_pages_a_read_touches() {
+        let page = 4096;
+        // A row inside one page costs that page, wherever it starts.
+        assert_eq!(faulted_pages(0, 4, page), page);
+        assert_eq!(faulted_pages(1234, 4, page), page);
+        // A row straddling a page boundary costs both pages.
+        assert_eq!(faulted_pages(4094, 4, page), 2 * page);
+        // A read larger than a page costs every page it covers.
+        assert_eq!(faulted_pages(0, 4096, page), page);
+        assert_eq!(faulted_pages(0, 4097, page), 2 * page);
+        assert_eq!(faulted_pages(4000, 5000, page), 3 * page);
+        // Nothing read, nothing charged.
+        assert_eq!(faulted_pages(4000, 0, page), 0);
+        assert_eq!(faulted_pages(4000, 4, 0), 0);
+    }
 }

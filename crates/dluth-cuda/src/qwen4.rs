@@ -13,11 +13,12 @@
 //! back at `lm_head`. Everything else, including every layer's state, stays on the device
 //! between launches.
 //!
-//! Weights are copied once. The matrices the model keeps as stored BF16 bytes (the
-//! embeddings, the experts, `lm_head`) are uploaded from the checkpoint's mapping when the
-//! operations are made, in model order, and the page cache they left behind is given back at
-//! the end of that pass: on a GB10 the page cache and the device's allocations draw on the
-//! same memory. The matrices the model widened to `f32` (the attention, GDN, PLE and mixer
+//! Weights are copied once. The matrices the model keeps as stored BF16 bytes (the experts and
+//! `lm_head`) are uploaded from the checkpoint's mapping when the operations are made, in
+//! model order, and the pages they were read through are given back as each one lands,
+//! followed by the page cache at the end of the pass: on a GB10 the page cache and the
+//! device's allocations draw on the same memory. The embedding is not uploaded: the model
+//! hands `embed` its own bytes and only one row is converted per token. The matrices the model widened to `f32` (the attention, GDN, PLE and mixer
 //! weights) are re-encoded to BF16 the first time an operation is given them; the widening
 //! was exact (`bf16_to_f32`), so the re-encoding is too. A pointer is the key, so a weight
 //! handed over twice is copied once.
@@ -82,6 +83,7 @@ struct Pool<'m> {
 
 impl Drop for Pool<'_> {
     fn drop(&mut self) {
+        let _ = self.dev.synchronize();
         for buffer in self.free.values().flatten() {
             let _ = self.dev.free(*buffer);
         }
@@ -102,6 +104,31 @@ impl Drop for Slot<'_> {
         self.pool.borrow_mut().free.entry(self.buffer.bytes).or_default().push(self.buffer);
     }
 }
+
+/// Gives back the file pages a slice of the checkpoint's mapping was read through.
+///
+/// `posix_fadvise(DONTNEED)` skips pages that are mapped into a process's page tables, and
+/// reading through the weight mapping is exactly what leaves them mapped, so the advice alone
+/// frees nothing. `madvise(MADV_DONTNEED)` unmaps the same range, after which the advice can
+/// drop the pages. The mapping is read-only, so its bytes are unchanged and the next read
+/// faults the same content back from the file.
+#[cfg(target_os = "linux")]
+fn release_mapped_pages(bytes: &[u8]) {
+    let page = crate::ple_io::page_size() as usize;
+    let start = bytes.as_ptr() as usize & !(page - 1);
+    // Round the end down, so the range never reaches past the mapping's last page.
+    let end = (bytes.as_ptr() as usize + bytes.len()) & !(page - 1);
+    if end > start {
+        // SAFETY: the range lies inside the model's read-only mapping of a checkpoint shard,
+        // which outlives this call, and the call only asks for its pages to be given back.
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_mapped_pages(_bytes: &[u8]) {}
 
 /// A run of floats on the device. Cloning it shares the same values; nothing writes to a
 /// value after the operation that made it has been started.
@@ -267,14 +294,24 @@ impl<'m> CudaQwen4Ops<'m> {
     fn upload_manifest(&mut self, w: &Weights, cfg: &Qwen4Config) -> Result<(), ModelError> {
         for name in lm_tensor_names(cfg) {
             let bytes = w.bytes(&name)?;
+            let key = bytes.as_ptr() as usize;
+            // Two manifest tensors that start at the same byte would share one key, and the
+            // second copy would be shadowed by the first and never freed.
+            if let Some(existing) = self.weights.get(&key) {
+                if existing.bytes == bytes.len() {
+                    continue;
+                }
+                return Err(ModelError::Format(format!("{name} starts where a tensor of another size starts")));
+            }
             let buffer = self.dev.alloc(bytes.len()).map_err(failed)?;
             if let Err(e) = self.dev.upload(&buffer, bytes) {
                 let _ = self.dev.free(buffer);
                 return Err(failed(e));
             }
-            self.weights.insert(bytes.as_ptr() as usize, buffer);
+            self.weights.insert(key, buffer);
             self.weight_bytes += bytes.len();
             self.eager_bytes += bytes.len();
+            release_mapped_pages(bytes);
         }
         Ok(())
     }
@@ -294,19 +331,16 @@ impl<'m> CudaQwen4Ops<'m> {
         Ok(DevVec(Rc::new(Slot { buffer, len, pool: self.pool.clone() })))
     }
 
-    /// Copies floats into a freshly allocated buffer and returns it, counted as a copy in.
-    /// The caller frees it: a fresh buffer that no kernel has been given can be written
-    /// without waiting for the device first.
-    fn upload_floats(&mut self, values: &[f32]) -> Result<Buffer, ModelError> {
-        let buffer = self.dev.alloc(values.len() * 4).map_err(failed)?;
+    /// Copies floats into a pooled buffer and returns it, counted as a copy in. The buffer is
+    /// a pooled one, so a token neither allocates nor frees device memory, and the copy runs
+    /// in order behind every kernel already started on the same stream.
+    fn upload_floats(&mut self, values: &[f32]) -> Result<DevVec<'m>, ModelError> {
+        let out = self.vec(values.len())?;
         self.staging.clear();
         self.staging.extend(values.iter().flat_map(|v| v.to_le_bytes()));
         self.stats.borrow_mut().copies_in += 1;
-        if let Err(e) = self.dev.upload(&buffer, &self.staging) {
-            let _ = self.dev.free(buffer);
-            return Err(failed(e));
-        }
-        Ok(buffer)
+        self.dev.upload(out.buffer(), &self.staging).map_err(failed)?;
+        Ok(out)
     }
 
     /// Waits for the device and copies `len` floats back, counted as a copy out.
@@ -341,6 +375,7 @@ impl<'m> CudaQwen4Ops<'m> {
         }
         self.weights.insert(key, buffer);
         self.weight_bytes += bytes.len();
+        release_mapped_pages(bytes);
         Ok(buffer)
     }
 
@@ -682,10 +717,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         }
         let embedding = self.upload_floats(&values)?;
         let out = self.vec(cfg.hc_count * h)?;
-        let result =
-            self.hyper.init_streams(Floats::first(&embedding, h), out.floats(), cfg.hc_count, 1).map_err(failed);
-        let _ = self.dev.free(embedding);
-        result?;
+        self.hyper.init_streams(Floats::first(embedding.buffer(), h), out.floats(), cfg.hc_count, 1).map_err(failed)?;
         Ok(out)
     }
 
@@ -731,7 +763,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
         let (kernel, dilation) = (cfg.ple_conv_kernel_size, cfg.ngram_size);
         let hc_hidden = hc * hidden;
-        let embedding = self.upload_floats(&embedding)?;
+        let uploaded = self.upload_floats(&embedding)?;
         let result = (|| -> Result<(), ModelError> {
             let key_proj = self.matrix(&w.key_proj, hc_hidden, ple_dim)?;
             let value_proj = self.matrix(&w.value_proj, hidden, ple_dim)?;
@@ -744,7 +776,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             self.matmat
                 .bf16(
                     Bf16Matrix { buffer: &key_proj, offset: 0, rows: hc_hidden, cols: ple_dim },
-                    &embedding,
+                    uploaded.buffer(),
                     1,
                     key.buffer(),
                     SEGS,
@@ -754,7 +786,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             self.matmat
                 .bf16(
                     Bf16Matrix { buffer: &value_proj, offset: 0, rows: hidden, cols: ple_dim },
-                    &embedding,
+                    uploaded.buffer(),
                     1,
                     value.buffer(),
                     SEGS,
@@ -812,7 +844,6 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             *streams = sum;
             Ok(())
         })();
-        let _ = self.dev.free(embedding);
         result
     }
 
@@ -1001,6 +1032,9 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
 
 impl Drop for CudaQwen4Ops<'_> {
     fn drop(&mut self) {
+        // Nothing is freed that a queued kernel may still read, whether or not the driver
+        // synchronizes a free.
+        let _ = self.dev.synchronize();
         let caches = std::mem::take(&mut self.caches);
         for cache in caches {
             let _ = self.qsa.free(cache);

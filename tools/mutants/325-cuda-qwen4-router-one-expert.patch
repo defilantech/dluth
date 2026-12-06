@@ -3,7 +3,7 @@
 # Bug: the router keeps one expert instead of the configured number.
 --- i/crates/dluth-cuda/src/qwen4.rs
 +++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -945,7 +945,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+@@ -976,7 +976,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
          let logits = self.product(gate, cfg.num_experts, cfg.hidden_size, x)?;
          let scores = self.fetch(logits.buffer(), cfg.num_experts)?;
          let chosen: Vec<(u32, f32)> =

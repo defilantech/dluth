@@ -3,12 +3,12 @@
 # Bug: the PLE convolution is launched with no dilation, so it reads the three tokens before this one instead of every third one.
 --- i/crates/dluth-cuda/src/qwen4.rs
 +++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -729,7 +729,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+@@ -761,7 +761,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
          ple.io.advise_if_due()?;
          let (conv_state, channels) = (self.ple_convs[ple.conv], ple.channels);
          let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
 -        let (kernel, dilation) = (cfg.ple_conv_kernel_size, cfg.ngram_size);
 +        let (kernel, dilation) = (cfg.ple_conv_kernel_size, 1);
          let hc_hidden = hc * hidden;
-         let embedding = self.upload_floats(&embedding)?;
+         let uploaded = self.upload_floats(&embedding)?;
          let result = (|| -> Result<(), ModelError> {
