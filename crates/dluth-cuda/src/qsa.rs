@@ -133,6 +133,21 @@ fn checked(what: &str, c: Config) -> Result<(), CudaError> {
     if !c.eps.is_finite() || c.eps < 0.0 || !c.theta.is_finite() || c.theta <= 0.0 {
         return refuse(what, format!("eps {} and theta {}", c.eps, c.theta));
     }
+    if !Bf16Tiles::takes(c.hidden) || !Bf16Tiles::takes(c.heads * c.head_dim) {
+        return refuse(
+            what,
+            format!("hidden {} and a query width of {}, which need whole tiles of 16", c.hidden, c.heads * c.head_dim),
+        );
+    }
+    if c.compress_ratio > PAGE_TOKENS || !PAGE_TOKENS.is_multiple_of(c.compress_ratio) {
+        return refuse(what, format!("a page of {PAGE_TOKENS} tokens over a ratio of {}", c.compress_ratio));
+    }
+    if [c.hidden, c.heads, c.kv_heads, c.indexer_heads, c.budget, c.compress_ratio]
+        .iter()
+        .any(|v| *v > u32::MAX as usize)
+    {
+        return refuse(what, "a count the kernels' 32-bit arguments cannot hold".into());
+    }
     Ok(())
 }
 
@@ -171,6 +186,25 @@ impl Weights<'_> {
         for (m, rows, cols, name) in shapes {
             if m.rows != rows || m.cols != cols {
                 return refuse(what, format!("{name} is {} by {}, expected {rows} by {cols}", m.rows, m.cols));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every matrix lies inside a live buffer of this device, on a 32-byte boundary.
+    /// `Bf16Tiles::product` checks the one it is about to use; this refuses them all before a
+    /// call allocates or launches anything.
+    fn check_buffers(&self, dev: &CudaDevice, what: &str) -> Result<(), CudaError> {
+        let names = ["q_proj", "k_proj", "v_proj", "o_proj", "index_qk_proj"];
+        for (m, name) in [self.q_proj, self.k_proj, self.v_proj, self.o_proj, self.index_qk_proj].into_iter().zip(names)
+        {
+            let have = dev.size_of(m.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+            let bytes = m.rows * m.cols * 2;
+            if m.offset > have || bytes > have - m.offset || !(m.buffer.handle + m.offset as u64).is_multiple_of(32) {
+                return refuse(
+                    what,
+                    format!("{name} of {bytes} bytes at byte {} of a buffer of {have} bytes", m.offset),
+                );
             }
         }
         Ok(())
@@ -361,36 +395,65 @@ impl<'m> Qsa<'m> {
         if pages > cache.max_pages {
             return refuse(what, format!("{upto} positions over a cache for {}", cache.max_seq));
         }
-        let page_bytes = 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
-        let mut grew = false;
-        while cache.pages.len() < pages {
-            let page = self.alloc(page_bytes)?;
-            cache.pages.push(page);
-            cache.pointers.push(page.handle);
-            cache.bytes += page_bytes;
-            grew = true;
-        }
         let blocks = upto / c.compress_ratio;
         let slabs = blocks.div_ceil(SLAB_BLOCKS);
         if slabs > cache.max_slabs {
             return refuse(what, format!("{blocks} blocks over a cache for {}", cache.max_seq));
         }
+        if pages <= cache.pages.len() && slabs <= cache.slabs.len() {
+            return Ok(());
+        }
+        let page_bytes = 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
         let slab_bytes = SLAB_BLOCKS * c.indexer_head_dim * 2;
-        while cache.slabs.len() < slabs {
-            let slab = self.alloc(slab_bytes)?;
-            cache.slabs.push(slab);
-            cache.slab_pointers.push(slab.handle);
-            cache.bytes += slab_bytes;
-            grew = true;
+        let mut new_pages = Vec::new();
+        while cache.pages.len() + new_pages.len() < pages {
+            match self.alloc(page_bytes) {
+                Ok(page) => new_pages.push(page),
+                Err(e) => {
+                    for page in new_pages {
+                        let _ = self.dev.free(page);
+                    }
+                    return Err(e);
+                }
+            }
         }
-        if grew && !cache.pointers.is_empty() {
-            let raw: Vec<u8> = cache.pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
-            self.dev.upload(&cache.table, &raw).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let mut new_slabs = Vec::new();
+        while cache.slabs.len() + new_slabs.len() < slabs {
+            match self.alloc(slab_bytes) {
+                Ok(slab) => new_slabs.push(slab),
+                Err(e) => {
+                    for buffer in new_pages.into_iter().chain(new_slabs) {
+                        let _ = self.dev.free(buffer);
+                    }
+                    return Err(e);
+                }
+            }
         }
-        if grew && !cache.slab_pointers.is_empty() {
-            let raw: Vec<u8> = cache.slab_pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
-            self.dev.upload(&cache.slab_table, &raw).map_err(|e| CudaError::Refused(e.to_string()))?;
+        // The tables are uploaded before any new buffer joins the cache, so a failure here
+        // leaves the cache exactly as it was: its tables still match its pages.
+        let mut pointers = cache.pointers.clone();
+        pointers.extend(new_pages.iter().map(|page| page.handle));
+        let raw: Vec<u8> = pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
+        if let Err(e) = self.dev.upload(&cache.table, &raw) {
+            for buffer in new_pages.into_iter().chain(new_slabs) {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(e.to_string()));
         }
+        let mut slab_pointers = cache.slab_pointers.clone();
+        slab_pointers.extend(new_slabs.iter().map(|slab| slab.handle));
+        let raw: Vec<u8> = slab_pointers.iter().flat_map(|p| p.to_le_bytes()).collect();
+        if let Err(e) = self.dev.upload(&cache.slab_table, &raw) {
+            for buffer in new_pages.into_iter().chain(new_slabs) {
+                let _ = self.dev.free(buffer);
+            }
+            return Err(CudaError::Refused(e.to_string()));
+        }
+        cache.bytes += new_pages.len() * page_bytes + new_slabs.len() * slab_bytes;
+        cache.pages.extend(new_pages);
+        cache.pointers = pointers;
+        cache.slabs.extend(new_slabs);
+        cache.slab_pointers = slab_pointers;
         Ok(())
     }
 
@@ -550,10 +613,13 @@ impl<'m> Qsa<'m> {
     pub fn select(&self, scores: Floats, pos: usize, batch: usize, c: Config, tokens: Floats) -> Result<(), CudaError> {
         let what = "qsa::select";
         checked(what, c)?;
-        if batch == 0 || batch > MAX_BATCH || pos + batch > 1 << 22 {
+        let Some(end) = pos.checked_add(batch) else {
+            return refuse(what, format!("{batch} queries at {pos}"));
+        };
+        if batch == 0 || batch > MAX_BATCH || end > 1 << 22 {
             return refuse(what, format!("{batch} queries at {pos}"));
         }
-        let blocks = (pos + batch) / c.compress_ratio;
+        let blocks = end / c.compress_ratio;
         let list_len = tokens_per_query(c);
         if blocks > 0 {
             scores.check(self.dev, what, batch * blocks)?;
@@ -586,14 +652,18 @@ impl<'m> Qsa<'m> {
         checked(what, c)?;
         cache_for(what, cache, c)?;
         w.checked(what, c)?;
+        w.check_buffers(self.dev, what)?;
         if batch == 0 || batch > MAX_BATCH {
             return refuse(what, format!("{batch} positions; 1 to {MAX_BATCH}"));
         }
+        let Some(end) = pos.checked_add(batch) else {
+            return refuse(what, format!("{batch} positions at {pos}"));
+        };
         if pos != cache.written {
             return refuse(what, format!("position {pos} after {} written", cache.written));
         }
-        if pos + batch > cache.max_seq {
-            return refuse(what, format!("positions {pos}..{} over a cache for {}", pos + batch, cache.max_seq));
+        if end > cache.max_seq {
+            return refuse(what, format!("positions {pos}..{end} over a cache for {}", cache.max_seq));
         }
         x.check(self.dev, what, batch * c.hidden)?;
         out.check(self.dev, what, batch * c.hidden)?;
@@ -605,12 +675,15 @@ impl<'m> Qsa<'m> {
         if x.overlaps(&out) {
             return refuse(what, "the output overlaps the input".into());
         }
+        if out.buffer.handle == w.o_proj.buffer.handle {
+            return refuse(what, "the output is in the o_proj buffer".into());
+        }
         Floats::first(w.q_norm, c.head_dim).check(self.dev, what, c.head_dim)?;
         Floats::first(w.k_norm, c.head_dim).check(self.dev, what, c.head_dim)?;
         Floats::first(w.index_q_norm, c.indexer_head_dim).check(self.dev, what, c.indexer_head_dim)?;
         Floats::first(w.index_k_norm, c.indexer_head_dim).check(self.dev, what, c.indexer_head_dim)?;
 
-        self.grow(cache, c, pos + batch)?;
+        self.grow(cache, c, end)?;
 
         let heads = c.heads;
         let hd = c.head_dim;
@@ -622,7 +695,7 @@ impl<'m> Qsa<'m> {
         let kv_width = kv * hd;
         let idx_width = idx_heads * idx_dim;
         let qk_width = (idx_heads + 1) * idx_dim;
-        let blocks = (pos + batch) / ratio;
+        let blocks = end / ratio;
         let list_len = tokens_per_query(c);
 
         let mut scratch = Scratch::new(self.dev);
@@ -675,7 +748,7 @@ impl<'m> Qsa<'m> {
         let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
         self.index_compress(Floats::first(&qk_buf, batch * qk_width), index_k_norm, cache, c, pos, batch)?;
 
-        let sparse = pos + batch > c.budget;
+        let sparse = end > c.budget;
         if sparse {
             let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
             self.normalize_index_q(
@@ -721,7 +794,7 @@ impl<'m> Qsa<'m> {
         self.tiles.pack(Floats::first(&attended_buf, batch * q_width), q_width, batch, &packed_out)?;
         self.tiles.product(w.o_proj, &packed_out, batch, out)?;
 
-        cache.written = pos + batch;
+        cache.written = end;
         Ok(())
     }
 
@@ -907,17 +980,22 @@ impl<'m> Qsa<'m> {
         checked(what, c)?;
         cache_for(what, cache, c)?;
         w.checked(what, c)?;
+        w.check_buffers(self.dev, what)?;
         if batch == 0 || batch > MAX_BATCH {
             return refuse(what, format!("{batch} positions; 1 to {MAX_BATCH}"));
         }
-        let blocks = (pos + batch) / c.compress_ratio;
+        let Some(end) = pos.checked_add(batch) else {
+            return refuse(what, format!("{batch} positions at {pos}"));
+        };
+        if end > cache.written {
+            return refuse(what, format!("positions {pos}..{end} over {} written", cache.written));
+        }
+        hidden.check(self.dev, what, batch * c.hidden)?;
+        Floats::first(w.index_q_norm, c.indexer_head_dim).check(self.dev, what, c.indexer_head_dim)?;
+        let blocks = end / c.compress_ratio;
         if blocks == 0 {
             return Ok(Vec::new());
         }
-        if pos + batch > cache.written {
-            return refuse(what, format!("{batch} positions at {pos} over {} written", cache.written));
-        }
-        hidden.check(self.dev, what, batch * c.hidden)?;
         let qk_width = (c.indexer_heads + 1) * c.indexer_head_dim;
         let idx_width = c.indexer_heads * c.indexer_head_dim;
         let mut scratch = Scratch::new(self.dev);

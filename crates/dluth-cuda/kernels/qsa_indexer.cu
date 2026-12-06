@@ -9,6 +9,13 @@ __device__ __forceinline__ float qsa_idx_f32(unsigned short bits) {
     return __uint_as_float((unsigned int)bits << 16);
 }
 
+// A non-negative score's bit pattern orders it as its value does, except for negative zero,
+// whose sign bit puts it above every positive score. It is folded onto positive zero.
+__device__ __forceinline__ unsigned int qsa_score_key(float score) {
+    unsigned int key = __float_as_uint(score);
+    return key == 0x80000000u ? 0u : key;
+}
+
 __device__ __forceinline__ void qsa_idx_angle(unsigned int i, unsigned int rotary_dim, float theta,
                                               unsigned long long pos, float* sn, float* cs) {
     float frequency = 1.0f / powf(theta, (2.0f * (float)i) / (float)rotary_dim);
@@ -144,6 +151,10 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
         }
         if (lane == 0) scores[(size_t)t * blocks + b] = sum * scale;
     }
+    // The blocks after the last complete one are not scored by the reference, and the caller
+    // reads the whole row back, so they are zeroed here rather than left as stale bytes.
+    for (unsigned long long b = complete + lane; b < blocks; b += QSA_LANES)
+        scores[(size_t)t * blocks + b] = 0.0f;
 }
 
 // The tokens each query attends to: the complete blocks with the highest scores, up to
@@ -185,8 +196,8 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
         if (threadIdx.x < 256) hist[threadIdx.x] = 0;
         __syncthreads();
         unsigned int mask = shift >= 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (unsigned int b = threadIdx.x; b < complete; b += blockDim.x) {
-            unsigned int key = __float_as_uint(scores[(size_t)t * blocks + b]);
+        for (unsigned long long b = threadIdx.x; b < complete; b += blockDim.x) {
+            unsigned int key = qsa_score_key(scores[(size_t)t * blocks + b]);
             if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 0xffu], 1);
         }
         __syncthreads();
@@ -223,7 +234,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
     unsigned int high = 0;
     unsigned int tied = 0;
     for (unsigned long long b = start; b < end; ++b) {
-        unsigned int key = __float_as_uint(scores[(size_t)t * blocks + b]);
+        unsigned int key = qsa_score_key(scores[(size_t)t * blocks + b]);
         if (key > prefix) ++high;
         else if (key == prefix) ++tied;
     }
@@ -248,7 +259,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
     unsigned int at = offsets[threadIdx.x] + (tie_offsets[threadIdx.x] < wanted ? tie_offsets[threadIdx.x] : wanted);
     unsigned int tie_seen = tie_offsets[threadIdx.x];
     for (unsigned long long b = start; b < end; ++b) {
-        unsigned int key = __float_as_uint(scores[(size_t)t * blocks + b]);
+        unsigned int key = qsa_score_key(scores[(size_t)t * blocks + b]);
         if (key > prefix) {
             for (unsigned int j = 0; j < ratio; ++j) out[at * ratio + j] = (unsigned int)(b * ratio + j);
             ++at;
@@ -264,7 +275,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
 
     // Exactly the budget of blocks was kept, so the trailing run starts after them.
     unsigned int written = group_budget * ratio;
-    unsigned long long trailing = p - complete * ratio + 1;
+    unsigned long long trailing = (p + 1) - complete * ratio;
     if (threadIdx.x == 0) {
         for (unsigned long long i = 0; i < trailing; ++i) out[written + i] = (unsigned int)(complete * ratio + i);
     }

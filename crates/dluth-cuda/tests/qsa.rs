@@ -160,9 +160,17 @@ fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     );
 }
 
-/// The largest absolute difference between two runs of numbers.
+/// The largest absolute difference between two runs of numbers. A NaN or an infinity on
+/// either side is returned as it is, because `f32::max` would drop it and let it pass.
 fn max_abs(got: &[f32], want: &[f32]) -> f32 {
-    got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+    let mut worst = 0.0f32;
+    for (a, b) in got.iter().zip(want) {
+        let d = (a - b).abs();
+        if !d.is_finite() || d > worst {
+            worst = d;
+        }
+    }
+    worst
 }
 
 /// The GPU's own block selection, from the scores its indexer computed.
@@ -445,7 +453,13 @@ fn compare_against_cpu(
         assert!(at <= BF16_BAR, "{what}: token {t} differs by {at}, over {BF16_BAR} (dense {dense})");
     }
     if !dense {
-        assert!(flips * 4 <= seq, "{what}: {flips} of {seq} queries picked a different block, over a quarter");
+        // Only a query whose complete blocks exceed the budget has a cutoff to sit on; the
+        // dense ones select the same prefix on both sides and can never differ.
+        let sparse = (0..seq).filter(|t| (t + 1) / c.compress_ratio > c.budget / c.compress_ratio).count().max(1);
+        assert!(
+            flips * 4 <= sparse,
+            "{what}: {flips} of {sparse} sparse queries picked a different block, over a quarter"
+        );
     }
     flips
 }
@@ -484,6 +498,9 @@ fn steps_match_single_call() {
         let (steps, steps_cache) = prefill(&layer, &dev, &f, &input, seq, 1, seq);
         assert_eq!(steps, whole, "{name}: one token at a time and one call disagree");
         let (single_k, single_v) = layer.gathered_kv(&steps_cache, c, seq).unwrap();
+        let (whole_k, whole_v) = layer.gathered_kv(&whole_cache, c, seq).unwrap();
+        assert_eq!(whole_k, single_k, "{name}: one token at a time and one call wrote different keys");
+        assert_eq!(whole_v, single_v, "{name}: one token at a time and one call wrote different values");
         let blocks = seq / c.compress_ratio;
         let single_blocks = layer.gathered_block_keys(&steps_cache, c, blocks).unwrap();
         assert_eq!(
@@ -562,9 +579,10 @@ fn kv_cache_matches_the_cpu_in_bf16() {
         }
         // One BF16 step is as close as a stored key can be to the reference's f32 one: the two
         // sides accumulate the projection differently, so a value sitting near a step boundary
-        // can round the other way. A rotated dimension adds the sine's own rounding.
+        // can round the other way. A rotated dimension is the same store after the rope, so it
+        // takes the same step.
         close_keys(&tail, &tail_want, 1.0, &format!("{name} key tail"));
-        close_keys(&rotary, &rotary_want, 2.0, &format!("{name} key rotary dims"));
+        close_keys(&rotary, &rotary_want, 1.0, &format!("{name} key rotary dims"));
         close_keys(&values, &values_want, 1.0, &format!("{name} values"));
         // Every stored value is one a BF16 holds.
         for value in k.iter().chain(v.iter()) {
@@ -606,6 +624,13 @@ fn indexer_keys_and_scores_match_the_cpu() {
             for b in 0..(t + 1) / ratio {
                 mine.push(got_scores[t * blocks + b]);
                 theirs.push(scores[t * blocks + b]);
+            }
+            for b in (t + 1) / ratio..blocks {
+                assert_eq!(
+                    got_scores[t * blocks + b],
+                    0.0,
+                    "{name}: query {t} scored block {b}, which is not complete at it"
+                );
             }
         }
         let (worst, at) = worst_relative(&mine, &theirs);
@@ -714,7 +739,8 @@ fn page_growth_and_reset() {
     let module = Module::load_embedded(&dev).unwrap();
     let layer = Qsa::new(&dev, &module).unwrap();
     let c = TINY;
-    let seq = 600;
+    // 601 leaves a partial block in the staging buffer, so the reset has to clear that too.
+    let seq = 601;
     let before = dev.live_buffers();
     let f = Fixture::new(&dev, c, 51);
     let input = inputs(53, seq, c.hidden);
@@ -723,6 +749,8 @@ fn page_growth_and_reset() {
     let x_buf = upload(&dev, &input);
     let out = sentinel(&dev, seq * c.hidden);
     let mut first: Vec<f32> = Vec::new();
+    let mut first_out: Vec<f32> = Vec::new();
+    let mut first_blocks: Vec<f32> = Vec::new();
     for round in 0..2 {
         let mut pos = 0;
         while pos < seq {
@@ -744,9 +772,14 @@ fn page_growth_and_reset() {
         let (k, v) = layer.gathered_kv(&cache, c, seq).unwrap();
         let mut all = k;
         all.extend_from_slice(&v);
+        let blocks = layer.gathered_block_keys(&cache, c, seq / c.compress_ratio).unwrap();
+        let out_now = download(&dev, &out, seq * c.hidden);
         if round == 0 {
             first = all;
+            first_out = out_now;
+            first_blocks = blocks;
             assert_eq!(cache.pages(), seq.div_ceil(PAGE_TOKENS), "pages after the first run");
+            assert_eq!(cache.slabs(), 1, "one slab for 150 blocks");
             assert_eq!(cache.written(), seq);
             let pages = cache.pages();
             layer.reset(&mut cache, c).unwrap();
@@ -754,6 +787,8 @@ fn page_growth_and_reset() {
             assert_eq!(cache.pages(), pages, "reset keeps the pages");
         } else {
             assert_eq!(all, first, "a reset and a re-run give the same cache");
+            assert_eq!(out_now, first_out, "a reset and a re-run give the same output");
+            assert_eq!(blocks, first_blocks, "a reset and a re-run give the same block keys");
             assert_eq!(cache.pages(), seq.div_ceil(PAGE_TOKENS), "no page is allocated twice");
         }
     }
@@ -852,8 +887,15 @@ fn refuses_bad_calls() {
     refuse(layer.gathered_kv(&small, other, 1).map(|_| ()), "config other than", "gathering keys for another config");
     let probe = layer.index_scores(x, &weights, &small, other, 0, seq).map(|_| ());
     refuse(probe, "config other than", "scoring for another config");
-    let after = download(&dev, &out, seq * c.hidden);
-    assert!(after.iter().all(|v| *v == SENTINEL), "a refused call wrote the output");
+    refuse(
+        layer.index_scores(x, &weights, &small, c, 0, 2).map(|_| ()),
+        "over 0 written",
+        "scoring positions never written",
+    );
+    let mut misaligned = f.gpu();
+    misaligned.o_proj.offset = 2;
+    refuse(layer.step(&mut small, x, &misaligned, c, 0, seq, y), "o_proj of", "a misaligned o_proj");
+    assert_eq!(small.pages(), 0, "a refused call allocated a page");
 
     let mut bad = c;
     bad.heads = 3;
@@ -879,6 +921,13 @@ fn refuses_bad_calls() {
     let mut bad = c;
     bad.compress_ratio = 0;
     refuse(layer.cache(bad, seq).map(|_| ()), "ratio 0", "a zero ratio");
+    let mut bad = c;
+    bad.hidden = 40;
+    refuse(layer.cache(bad, seq).map(|_| ()), "whole tiles of 16", "a hidden that is not a whole tile");
+    let mut bad = c;
+    bad.compress_ratio = 3;
+    bad.budget = 12;
+    refuse(layer.cache(bad, seq).map(|_| ()), "a page of 256", "a ratio a page does not divide");
     refuse(layer.cache(c, 0).map(|_| ()), "0 positions", "a cache of no positions");
 
     refuse(layer.gathered_kv(&cache, c, seq + 1).map(|_| ()), "tokens of 0 written", "gathering unwritten keys");
@@ -913,6 +962,8 @@ fn refuses_bad_calls() {
     let mut narrow = f.gpu();
     narrow.q_proj.rows -= 1;
     refuse(layer.step(&mut small, x, &narrow, c, 0, seq, y), "q_proj is", "a short q projection");
+    let after = download(&dev, &out, seq * c.hidden);
+    assert!(after.iter().all(|v| *v == SENTINEL), "a refused call wrote the output");
 
     for buffer in [x_buf, out, scores_buf, tokens_buf, shared] {
         dev.free(buffer).unwrap();
@@ -953,6 +1004,44 @@ fn selection_matches_the_cpu() {
         dev.free(scores_buf).unwrap();
         dev.free(tokens_buf).unwrap();
     }
+}
+
+/// A negative zero is not negative, but its bit pattern has the sign bit set: read as an
+/// unsigned integer it would sort above every positive score and be picked first.
+#[test]
+fn a_negative_zero_ranks_as_a_zero() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = TINY;
+    let seq = 40;
+    let ratio = c.compress_ratio;
+    let blocks = seq / ratio;
+    let list_len = tokens_per_query(c);
+    let mut scores = vec![1.0f32; seq * blocks];
+    for t in 0..seq {
+        scores[t * blocks] = f32::from_bits(0x8000_0000);
+    }
+    let mut want = vec![Vec::new(); seq];
+    qsa::select_tokens(&scores, seq, blocks, ratio, c.budget / ratio, &mut want);
+    let scores_buf = upload(&dev, &scores);
+    let tokens_buf = upload_u32(&dev, &vec![0u32; seq * list_len]);
+    layer.select(slice(&scores_buf, 0, seq * blocks), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
+    let got = download_u32(&dev, &tokens_buf, seq * list_len);
+    for t in 0..seq {
+        let row: Vec<usize> = got[t * list_len..(t + 1) * list_len]
+            .iter()
+            .copied()
+            .take_while(|v| *v != u32::MAX)
+            .map(|v| v as usize)
+            .collect();
+        assert_eq!(row, want[t], "query {t}");
+        if (t + 1) / ratio > c.budget / ratio {
+            assert!(!row.contains(&0), "query {t} picked the negative zero over a positive score");
+        }
+    }
+    dev.free(scores_buf).unwrap();
+    dev.free(tokens_buf).unwrap();
 }
 
 /// Two blocks that score the same at the cutoff: the lower index is kept, and no more blocks
