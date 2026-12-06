@@ -6,10 +6,10 @@
 //! calls one position at a time (`Qwen4::feed`), so every product is `Matmat`'s, for one
 //! vector.
 //!
-//! A token's only trips to the host are: its embedding row in, its PLE row in (on a PLE
-//! layer), the router's scores back once per layer so the experts can be chosen on the host,
-//! and the vocabulary's scores back at `lm_head`. Those are the only times the host waits
-//! for the device; everything else, including every layer's state, stays on the device
+//! A token's transfers are: its embedding row in, its PLE row in (on a PLE layer), the chosen
+//! experts' row lists in once per MoE layer (inside the expert wrapper), the router's scores
+//! back once per layer so the experts can be chosen on the host, and the vocabulary's scores
+//! back at `lm_head`. Everything else, including every layer's state, stays on the device
 //! between launches.
 //!
 //! Weights are copied once. The matrices the model keeps as stored BF16 bytes (the
@@ -685,6 +685,9 @@ impl Qwen4Ops for CudaQwen4Ops<'_> {
             offsets: &w.offsets,
             multipliers: &w.multipliers,
         };
+        if window.is_empty() {
+            return Err(ModelError::Device("a PLE layer was stepped with no window".into()));
+        }
         let mut ids = vec![0usize; window.len() * heads];
         ple::rows(window, &n, &mut ids);
         let last = &ids[(window.len() - 1) * heads..];

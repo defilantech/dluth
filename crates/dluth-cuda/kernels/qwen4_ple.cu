@@ -39,7 +39,7 @@ extern "C" __global__ void ple_gate(const float* key, const float* query, const 
 
 // The causal convolution over one token with its dilation, and SiLU, one thread per channel:
 //     out[c] = silu(w[c][kernel - 1] * x[c]
-//                   + sum over j < kernel - 1 of w[c][j] * state[c][(kernel - 1) * dilation + j * dilation])
+//                   + sum over j < kernel - 1 of w[c][j] * state[c][j * dilation])
 // `state` is `[channels, (kernel - 1) * dilation]`, oldest first. This launch writes the
 // token into its own channel's history after every read of that channel, so no other
 // thread's read can be disturbed. CPU reference: ple::conv_step.

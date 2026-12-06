@@ -27,7 +27,7 @@ dluth-serve = { version = "0.0.0", path = "../dluth-serve" }
 serde_json = "1.0.154"
 # posix_fadvise, so the page cache the PLE table and the weights leave behind can be given
 # back to the pool the device's own allocations draw on.
-libc = "0.2"
+libc = "0.2.191"
 
 [build-dependencies]
 # Generates Rust declarations for the CUDA driver API from NVIDIA's own header at build time,
