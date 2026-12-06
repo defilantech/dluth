@@ -4,8 +4,6 @@
 
 #include "common.cuh"
 
-#define QSA_DIM_MAX 256
-#define QSA_LANES 32
 
 // A BF16 bit pattern widened back to a float.
 __device__ __forceinline__ float qsa_idx_f32(unsigned short bits) {
@@ -43,7 +41,6 @@ extern "C" __global__ void qsa_index_q(const float* qk, const float* weight, flo
     }
     __syncthreads();
     float inv = part[0];
-    __syncthreads();
     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
     __syncthreads();
     unsigned int half = rotary_dim / 2;
@@ -100,7 +97,6 @@ extern "C" __global__ void qsa_index_compress(const float* qk, const float* weig
         }
         __syncthreads();
         float inv = part[0];
-        __syncthreads();
         for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * inv * (1.0f + weight[d]);
         __syncthreads();
         unsigned int half = rotary_dim / 2;

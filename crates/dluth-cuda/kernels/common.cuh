@@ -33,3 +33,8 @@ __device__ __forceinline__ void bf16_two(float f, unsigned short* hi, unsigned s
     *hi = near;
     *lo = bf16_nearest(left);
 }
+
+// The widest head the Qwen sparse-attention kernels take: one warp of 32 lanes holds eight
+// values of it each. Both of those files take part in one image, so the width lives here.
+#define QSA_DIM_MAX 256
+#define QSA_LANES 32

@@ -53,6 +53,31 @@ pub fn tokens_per_query(c: Config) -> usize {
     (c.budget / c.compress_ratio) * c.compress_ratio + c.compress_ratio
 }
 
+/// Whether two configs describe the same layer. A cache sized for one shape must not be fed
+/// another: its pages would be written past their end.
+fn same(a: Config, b: Config) -> bool {
+    a.hidden == b.hidden
+        && a.heads == b.heads
+        && a.kv_heads == b.kv_heads
+        && a.head_dim == b.head_dim
+        && a.rotary_dim == b.rotary_dim
+        && a.theta.to_bits() == b.theta.to_bits()
+        && a.indexer_heads == b.indexer_heads
+        && a.indexer_head_dim == b.indexer_head_dim
+        && a.budget == b.budget
+        && a.compress_ratio == b.compress_ratio
+        && a.eps.to_bits() == b.eps.to_bits()
+}
+
+/// Refuses a cache made for another shape.
+fn cache_for(what: &str, cache: &Cache, c: Config) -> Result<(), CudaError> {
+    if same(cache.config, c) {
+        Ok(())
+    } else {
+        refuse(what, "a config other than the one the cache was made for".into())
+    }
+}
+
 /// Whether an output shares any byte with a BF16 matrix.
 fn overlaps_matrix(out: Floats, m: Bf16Matrix) -> bool {
     out.buffer.handle == m.buffer.handle
@@ -152,6 +177,7 @@ pub struct Cache {
     slab_pointers: Vec<u64>,
     /// The raw index keys of the block being filled, `[compress_ratio, indexer_head_dim]`.
     staging: Buffer,
+    config: Config,
     max_seq: usize,
     max_pages: usize,
     max_slabs: usize,
@@ -284,6 +310,7 @@ impl<'m> Qsa<'m> {
             slab_table,
             slab_pointers: Vec::new(),
             staging,
+            config: c,
             max_seq,
             max_pages,
             max_slabs,
@@ -296,6 +323,7 @@ impl<'m> Qsa<'m> {
     pub fn reset(&self, cache: &mut Cache, c: Config) -> Result<(), CudaError> {
         let what = "qsa::reset";
         checked(what, c)?;
+        cache_for(what, cache, c)?;
         let zeros = vec![0u8; c.compress_ratio * c.indexer_head_dim * 4];
         self.dev.upload(&cache.staging, &zeros).map_err(|e| CudaError::Refused(e.to_string()))?;
         cache.written = 0;
@@ -370,9 +398,10 @@ impl<'m> Qsa<'m> {
         pos: usize,
         batch: usize,
     ) -> Result<(), CudaError> {
-        let what = "qsa_prep_q";
         let q_norm = Floats::first(w.q_norm, c.head_dim);
-        q_norm.check(self.dev, what, c.head_dim)?;
+        q_norm.check(self.dev, "qsa_prep_q", c.head_dim)?;
+        let k_norm = Floats::first(w.k_norm, c.head_dim);
+        k_norm.check(self.dev, "qsa_prep_kv", c.head_dim)?;
         let mut pqg = qg.address();
         let mut pqn = q_norm.address();
         let mut pq = q.address();
@@ -400,9 +429,6 @@ impl<'m> Qsa<'m> {
         // and writes head_dim to each output, all checked by the caller.
         unsafe { self.prep_q.launch((c.heads as u32, batch as u32, 1), (256, 1, 1), &mut args)? };
 
-        let what = "qsa_prep_kv";
-        let k_norm = Floats::first(w.k_norm, c.head_dim);
-        k_norm.check(self.dev, what, c.head_dim)?;
         let mut pk_raw = k_raw.address();
         let mut pv_raw = v_raw.address();
         let mut pkn = k_norm.address();
@@ -423,9 +449,9 @@ impl<'m> Qsa<'m> {
             ptr(&mut at),
         ];
         // SAFETY: the arguments match qsa_prep_kv(const float*, const float*, const float*,
-        // float*, float*, unsigned x2, unsigned, unsigned, float, float, unsigned long long).
-        // One block of 256 threads per (key head, token) reads head_dim floats of each input
-        // and writes head_dim to each output, all checked by the caller.
+        // float*, float*, unsigned x3, float x2, unsigned long long). One block of 256 threads
+        // per (key head, token) reads head_dim floats of each input and writes head_dim to each
+        // output, all checked by the caller.
         unsafe { self.prep_kv.launch((c.kv_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
     }
 
@@ -504,6 +530,10 @@ impl<'m> Qsa<'m> {
     /// `scores` is `[batch, blocks]` with `blocks = (pos + batch) / compress_ratio` and is only
     /// read by queries whose complete blocks exceed the budget; `tokens` receives
     /// `tokens_per_query(c)` indices per query, ascending and padded with `u32::MAX`.
+    ///
+    /// The scores must not be negative: the cutoff is a radix selection over their bit
+    /// patterns, which orders non-negative floats as their values and does not order the rest.
+    /// The indexer's own scores are sums of clamped head scores, so they never are.
     pub fn select(&self, scores: Floats, pos: usize, batch: usize, c: Config, tokens: Floats) -> Result<(), CudaError> {
         let what = "qsa::select";
         checked(what, c)?;
@@ -541,6 +571,7 @@ impl<'m> Qsa<'m> {
     ) -> Result<(), CudaError> {
         let what = "qsa::step";
         checked(what, c)?;
+        cache_for(what, cache, c)?;
         w.checked(what, c)?;
         if batch == 0 || batch > MAX_BATCH {
             return refuse(what, format!("{batch} positions; 1 to {MAX_BATCH}"));
@@ -909,6 +940,7 @@ impl<'m> Qsa<'m> {
     pub fn gathered_kv(&self, cache: &Cache, c: Config, tokens: usize) -> Result<(Vec<f32>, Vec<f32>), CudaError> {
         let what = "qsa::gathered_kv";
         checked(what, c)?;
+        cache_for(what, cache, c)?;
         if tokens == 0 || tokens > cache.written {
             return refuse(what, format!("{tokens} tokens of {} written", cache.written));
         }
@@ -944,6 +976,7 @@ impl<'m> Qsa<'m> {
     pub fn gathered_block_keys(&self, cache: &Cache, c: Config, blocks: usize) -> Result<Vec<f32>, CudaError> {
         let what = "qsa::gathered_block_keys";
         checked(what, c)?;
+        cache_for(what, cache, c)?;
         let done = cache.written / c.compress_ratio;
         if blocks == 0 || blocks > done {
             return refuse(what, format!("{blocks} blocks of {done} complete"));

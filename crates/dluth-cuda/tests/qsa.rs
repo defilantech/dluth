@@ -119,6 +119,36 @@ fn worst_relative(got: &[f32], want: &[f32]) -> (f32, usize) {
     (worst, at)
 }
 
+/// The distance to the next BF16 value above `x`: one step of the grid `x` is stored on.
+fn bf16_step(x: f32) -> f32 {
+    let bits = f32_to_bf16(x);
+    (bf16_to_f32(bits.saturating_add(1)) - bf16_to_f32(bits)).abs().max(f32::MIN_POSITIVE)
+}
+
+/// Compares a stored key with the CPU's. Two things part them: the BF16 grid, which is one
+/// step of the value's own magnitude, and the projection, whose absolute error does not shrink
+/// as the value approaches zero. Both are in the bar, so a key that is tiny because two large
+/// terms cancelled is not judged more harshly than the arithmetic allows.
+fn close_keys(got: &[f32], want: &[f32], steps: f32, what: &str) {
+    const NOISE: f32 = 1e-5;
+    assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
+    let (mut worst, mut at) = (0.0f32, 0usize);
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        let bar = steps * bf16_step(*b) + NOISE;
+        let over = (a - b).abs() - bar;
+        if over > worst {
+            worst = over;
+            at = i;
+        }
+    }
+    assert!(
+        worst <= 0.0,
+        "{what}: index {at} is {} where the reference has {}, past {steps} BF16 steps plus {NOISE}",
+        got[at],
+        want[at]
+    );
+}
+
 fn close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: {} values, expected {}", got.len(), want.len());
     let (worst, at) = worst_relative(got, want);
@@ -337,6 +367,11 @@ fn prefill(
     (got, cache)
 }
 
+/// The compressed block keys a finished cache holds, widened back to `f32`.
+fn block_keys_of(layer: &Qsa, cache: &Cache, c: Config, seq: usize) -> Vec<f32> {
+    layer.gathered_block_keys(cache, c, seq / c.compress_ratio).unwrap()
+}
+
 fn inputs(seed: u64, seq: usize, hidden: usize) -> Vec<f32> {
     Lcg(seed).vec(seq * hidden, 1.0)
 }
@@ -449,6 +484,13 @@ fn steps_match_single_call() {
         let (steps, steps_cache) = prefill(&layer, &dev, &f, &input, seq, 1, seq);
         assert_eq!(steps, whole, "{name}: one token at a time and one call disagree");
         let (single_k, single_v) = layer.gathered_kv(&steps_cache, c, seq).unwrap();
+        let blocks = seq / c.compress_ratio;
+        let single_blocks = layer.gathered_block_keys(&steps_cache, c, blocks).unwrap();
+        assert_eq!(
+            single_blocks,
+            block_keys_of(&layer, &whole_cache, c, seq),
+            "{name}: the two one-call forms disagree"
+        );
         layer.free(steps_cache).unwrap();
         for chunk in [7usize, 16, 64] {
             let (chunked, cache) = prefill(&layer, &dev, &f, &input, seq, chunk, seq);
@@ -456,6 +498,11 @@ fn steps_match_single_call() {
             let (k, v) = layer.gathered_kv(&cache, c, seq).unwrap();
             assert_eq!(k, single_k, "{name} seq {seq}: chunks of {chunk} wrote different keys");
             assert_eq!(v, single_v, "{name} seq {seq}: chunks of {chunk} wrote different values");
+            assert_eq!(
+                block_keys_of(&layer, &cache, c, seq),
+                single_blocks,
+                "{name} seq {seq}: chunks of {chunk} wrote different block keys"
+            );
             layer.free(cache).unwrap();
         }
         layer.free(whole_cache).unwrap();
@@ -513,18 +560,18 @@ fn kv_cache_matches_the_cpu_in_bf16() {
                 }
             }
         }
-        // 2^-8: the step between two BF16 values, which is as close as a stored key can be to
-        // the reference's f32 one. The rotated dims add the sine's own rounding, hence the
-        // slightly wider bar.
-        close(&tail, &tail_want, 4e-3, &format!("{name} key tail"));
-        close(&rotary, &rotary_want, 5e-3, &format!("{name} key rotary dims"));
-        close(&values, &values_want, 4e-3, &format!("{name} values"));
+        // One BF16 step is as close as a stored key can be to the reference's f32 one: the two
+        // sides accumulate the projection differently, so a value sitting near a step boundary
+        // can round the other way. A rotated dimension adds the sine's own rounding.
+        close_keys(&tail, &tail_want, 1.0, &format!("{name} key tail"));
+        close_keys(&rotary, &rotary_want, 2.0, &format!("{name} key rotary dims"));
+        close_keys(&values, &values_want, 1.0, &format!("{name} values"));
         // Every stored value is one a BF16 holds.
         for value in k.iter().chain(v.iter()) {
             assert_eq!(bf16_to_f32(f32_to_bf16(*value)), *value, "{name}: a stored value is not BF16");
         }
-        let (tail_worst, _) = worst_relative(&tail, &tail_want);
-        println!("{name}: key tail worst relative {tail_worst}");
+        let tail_worst = tail.iter().zip(&tail_want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("{name}: key tail at most {tail_worst} from the reference");
         layer.free(cache).unwrap();
         f.drop_device(&dev);
     }
@@ -929,6 +976,7 @@ fn selection_is_deterministic_on_ties() {
         layer.select(slice(&scores_buf, 0, seq * blocks), 0, seq, c, slice(&tokens_buf, 0, seq * list_len)).unwrap();
         let got = download_u32(&dev, &tokens_buf, seq * list_len);
         let mut past_cutoff = 0usize;
+        let mut last_row = Vec::new();
         for t in 0..seq {
             let row: Vec<usize> = got[t * list_len..(t + 1) * list_len]
                 .iter()
@@ -940,11 +988,15 @@ fn selection_is_deterministic_on_ties() {
             if (t + 1) / ratio > group_budget {
                 past_cutoff += 1;
             }
+            if t + 1 == seq {
+                last_row = row;
+            }
         }
         assert!(past_cutoff > 0, "{name}: no query reached the cutoff");
         // The tied blocks are kept from the low end: block 2 and block budget - 1 are in, and
-        // the first block the budget has no room for is out. Blocks are `ratio` tokens wide.
-        let last = &want[seq - 1];
+        // the first block the budget has no room for is out. Blocks are `ratio` tokens wide,
+        // and this reads the GPU's own row, not the reference's.
+        let last = &last_row;
         assert!(
             last.contains(&(2 * ratio)) && last.contains(&((group_budget - 1) * ratio)),
             "{name}: the low tied blocks are kept: {last:?}"

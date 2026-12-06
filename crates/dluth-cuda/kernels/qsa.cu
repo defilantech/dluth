@@ -5,8 +5,6 @@
 #include "common.cuh"
 
 // The widest head these kernels take: one warp of 32 lanes holds eight elements each.
-#define QSA_DIM_MAX 256
-#define QSA_LANES 32
 #define QSA_GROUP (QSA_DIM_MAX / QSA_LANES)
 
 // A BF16 bit pattern widened back to a float. `bf16_to_f32` on the host is the same shift.
@@ -40,9 +38,7 @@ __device__ __forceinline__ float qsa_rms_inv(const float* x, unsigned int dim, f
         part[0] = 1.0f / sqrtf(total / (float)dim + eps);
     }
     __syncthreads();
-    float inv = part[0];
-    __syncthreads();
-    return inv;
+    return part[0];
 }
 
 // Splits the `q_proj` output of one (token, head) into the query and its gate, normalizes the
