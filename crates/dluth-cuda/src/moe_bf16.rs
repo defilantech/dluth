@@ -337,7 +337,7 @@ impl<'m> Moe<'m> {
         unsafe { self.matvec.launch((blocks(rows), tokens as u32, 1), (256, 1, 1), &mut args) }
     }
 
-    fn silu_mul(&self, gate: Floats, up: Floats, out: Floats) -> Result<(), CudaError> {
+    pub fn silu_mul(&self, gate: Floats, up: Floats, out: Floats) -> Result<(), CudaError> {
         let what = "moe_silu_mul";
         let n = out.len;
         gate.check(self.dev, what, n)?;
@@ -350,6 +350,30 @@ impl<'m> Moe<'m> {
         // unsigned long long); it reads n floats of each input and writes n of `out`, all
         // checked.
         unsafe { self.silu.launch(((n as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Adds `sigmoid(scale[t]) * down[t]` into `out[t]` for `tokens` rows of `hidden`.
+    pub fn scale_add(
+        &self,
+        scale: Floats,
+        down: Floats,
+        out: Floats,
+        hidden: usize,
+        tokens: usize,
+    ) -> Result<(), CudaError> {
+        let what = "moe_scale_add";
+        if hidden == 0 || tokens == 0 || tokens >= 1 << 16 {
+            return refuse(what, format!("{tokens} tokens of {hidden}"));
+        }
+        scale.check(self.dev, what, tokens)?;
+        down.check(self.dev, what, tokens * hidden)?;
+        out.check(self.dev, what, tokens * hidden)?;
+        let (mut ps, mut pd, mut po, mut h, mut n) =
+            (scale.address(), down.address(), out.address(), hidden as u32, tokens as u32);
+        let mut args = [ptr(&mut ps), ptr(&mut pd), ptr(&mut po), num(&mut h), num(&mut n)];
+        // SAFETY: the arguments match moe_scale_add(const float*, const float*, float*,
+        // unsigned, unsigned). All extents were checked above.
+        unsafe { self.scale_add.launch((((tokens * hidden) as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
     }
 
     /// The shared expert added to every token's output: its gate and up rows activated, its

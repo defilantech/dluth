@@ -27,8 +27,9 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
 - **Qwen4-35B-A3B** (text input only, no images or tool calling): a hybrid Gated DeltaNet and sparse-attention
   mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 or in
   NVIDIA ModelOpt mixed precision (NVFP4 routed experts with FP8 PLE and BF16 core weights) on the CPU and
-  on the GB10 with a paged BF16 key and value store, device-side top-k routing, and a bounded-RSS or resident
-  PLE reader.
+  on the GB10 with a paged BF16 key and value store, FP8-E4M3 indexer keys, chunked WY Gated DeltaNet
+  prefill, batched prompt sweeps, single-turn state snapshots, device-side top-k routing, and a bounded-RSS
+  or resident PLE reader.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -37,9 +38,11 @@ model checks several per sweep of the weights, it generates 30 to 39 tokens per 
 text, and the text is the same as without. Qwen4-35B-A3B in BF16 (sequential prefill baseline before chunked
 DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty context, 7.1 generated and 8.5
 prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
-With ModelOpt NVFP4 routed experts, resident FP8 PLE and device-side top-k routing, it holds 23.4 GB of device
-weights and serves at 19.5 generated and 25.2 prompt tokens per second at empty context and 8.3 generated and
-10.7 prompt tokens per second at 8K context.
+With ModelOpt NVFP4 routed experts, resident FP8 PLE, chunked WY Gated DeltaNet prefill, parallel FP8-E4M3
+indexer scans, and 256-token batched sweeps (default context 262,144 tokens, 524,288 verified), it holds
+23.4 GB of device weights and serves at 18.4 generated and 144.6 prompt tokens per second at empty context,
+10.9 generated and 179.6 prompt tokens per second at 8K context (43.80 s first token), and 10.5 generated and
+176.9 prompt tokens per second at 32K context (180.83 s first token).
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -59,12 +62,12 @@ whole, `GET /v1/models` and `GET /health`.
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 32768 (Qwen4) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4) |
 | `--name <name>` | the name the model is listed under | the directory's name |
 | `--guesses <n>` | guessed tokens checked per sweep; 0 for none (Inkling) | 2 with the draft head, else 4 |
 | `--head on\|off` | use the checkpoint's draft head as the guesser, where it has one (GPU only, Inkling) | on |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU (Inkling) |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
@@ -83,8 +86,9 @@ What to know before relying on it:
   `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
 - The server keeps the conversation it answered last. A request that continues it (the same messages, the
   reply as it was given, apart from spaces around it, then more) only reads the new messages; `usage.prompt_tokens_details.cached_tokens`
-  says how many tokens were not read again. For Qwen4, a request that diverges from live state, fails, or
-  loses the client resets the Gated DeltaNet and attention state cleanly before the next request.
+  says how many tokens were not read again. For Qwen4, a committed turn-boundary snapshot restores Gated
+  DeltaNet, conv1d, PLE, and sparse-attention state on continuation, and any divergence, failure, or client
+  disconnect drops the snapshot and resets the state cleanly before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

@@ -450,3 +450,104 @@ fn qwen4_engine_refuses_prompt_exceeding_context() {
     let (_, _, _, usage) = ask_split(&mut engine, &request(vec![user("hi")], 4, 0.0, 0));
     assert_eq!(usage.completion_tokens, 4);
 }
+
+#[test]
+fn qwen4_snapshot_restore_after_corrupted_state_matches_clean_continuation() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let mut model = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+
+    // Feed 19 tokens (not a multiple of compress_ratio = 4, crossing QSA budget = 16).
+    let turn1: Vec<u32> = (0..19).map(|i| ((i * 7 + 3) % cfg.vocab_size) as u32).collect();
+    let turn2: Vec<u32> = (0..15).map(|i| ((i * 11 + 5) % cfg.vocab_size) as u32).collect();
+    let garbage: Vec<u32> = (0..12).map(|i| ((i * 13 + 9) % cfg.vocab_size) as u32).collect();
+
+    model.feed(&turn1, 0).unwrap();
+    let snap = model.snapshot().unwrap();
+    assert_eq!(snap.position(), turn1.len());
+
+    // Reference continuation directly from turn 1.
+    model.feed(&turn2, turn1.len()).unwrap();
+    let want = model.next_scores().unwrap();
+
+    // Corrupt live GDN, PLE, and QSA state by feeding a completely different branch.
+    model.feed(&garbage, turn1.len() + turn2.len()).unwrap();
+    assert_eq!(model.next_position(), turn1.len() + turn2.len() + garbage.len());
+
+    // Restoring the snapshot must reproduce turn 2 bit-for-bit.
+    model.restore(&snap).unwrap();
+    assert_eq!(model.next_position(), turn1.len());
+    model.feed(&turn2, turn1.len()).unwrap();
+    let got = model.next_scores().unwrap();
+    assert_eq!(got, want, "restored Qwen4Cpu snapshot must match clean continuation bit-for-bit");
+}
+
+#[test]
+fn qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let make = || Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default());
+
+    let first = vec![user("hello")];
+    let effort = Effort::High;
+    let prompt = qwen4::encode_chat(&tokenizer, &first, qwen4_effort(effort)).unwrap();
+    let im_end = tokenizer.token_id("<|im_end|>").unwrap();
+
+    // Find a seed whose turn-1 reply ends naturally with `<|im_end|>` so a turn snapshot is saved.
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    let (seed, reply_tokens) = (0u64..2000)
+        .find_map(|seed| {
+            let (toks, _, _) = direct_qwen4(
+                &mut plain,
+                &tokenizer,
+                &prompt,
+                32,
+                Sampling { temperature: 1.0, top_p: 1.0, seed },
+                true,
+            );
+            (toks.last() == Some(&im_end)).then_some((seed, toks))
+        })
+        .expect("a seed on tiny-qwen4 whose reply ends with <|im_end|>");
+
+    let mut engine = make();
+    let mut req1 = request(first.clone(), 32, 1.0, seed);
+    req1.effort = Some(effort);
+    let (r1, c1, finish1, usage1) = ask_split(&mut engine, &req1);
+    assert_eq!(finish1, Finish::Stop);
+    assert_eq!(usage1.reused_tokens, 0);
+
+    // Turn 2 strictly continues turn 1: must restore snapshot, report non-zero reused_tokens,
+    // and match a cold model fed the exact concatenated tokens.
+    let mut turn2_msgs = first.clone();
+    turn2_msgs.push(Message { role: Role::Assistant, content: c1.clone(), reasoning: (!r1.is_empty()).then_some(r1) });
+    turn2_msgs.push(user("follow up"));
+    let mut req2 = request(turn2_msgs.clone(), 12, 0.0, 0);
+    req2.effort = Some(effort);
+    let (got_r2, got_c2, _, usage2) = ask_split(&mut engine, &req2);
+    let expected_held = prompt.len() + reply_tokens.len() - 1;
+    let more = qwen4::encode_more_turns(&tokenizer, &turn2_msgs[2..], qwen4_effort(effort)).unwrap();
+    assert_eq!(usage2.reused_tokens, expected_held, "turn 2 must reuse committed turn-1 snapshot");
+    assert_eq!(usage2.prompt_tokens, expected_held + 1 + more.len());
+
+    let mut whole = prompt.clone();
+    whole.extend(&reply_tokens);
+    whole.extend(&more);
+    let (_, want_r2, want_c2) = direct_qwen4(&mut plain, &tokenizer, &whole, 12, Sampling::greedy(), true);
+    assert_eq!((got_r2, got_c2), (want_r2, want_c2), "snapshot continuation must match cold prefill");
+
+    // Modified turn 1 must invalidate the snapshot (`reused_tokens == 0`) and match cold prefill.
+    let mut engine = make();
+    ask_split(&mut engine, &req1);
+    let mut diverged = turn2_msgs.clone();
+    diverged[0].content = "different turn one".into();
+    let mut req_div = request(diverged.clone(), 12, 0.0, 0);
+    req_div.effort = Some(effort);
+    let (div_r, div_c, _, div_usage) = ask_split(&mut engine, &req_div);
+    assert_eq!(div_usage.reused_tokens, 0, "modified earlier turn must invalidate snapshot");
+    let mut cold = make();
+    let (cold_r, cold_c, _, _) = ask_split(&mut cold, &req_div);
+    assert_eq!((div_r, div_c), (cold_r, cold_c), "invalidated snapshot must match cold prefill");
+}

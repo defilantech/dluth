@@ -4,9 +4,34 @@
 
 #include "common.cuh"
 
-// A BF16 bit pattern widened back to a float.
-__device__ __forceinline__ float qsa_idx_f32(unsigned short bits) {
-    return __uint_as_float((unsigned int)bits << 16);
+// Round an f32 to the nearest finite FP8 E4M3FN byte (bias 7, max 448.0, round-to-nearest-even),
+// matching `dluth_core::e4m3_to_f32`.
+__device__ __forceinline__ unsigned char qsa_f32_to_e4m3(float x) {
+    unsigned int bits = __float_as_uint(x);
+    unsigned char sign = (unsigned char)((bits >> 24) & 0x80u);
+    float ax = fabsf(x);
+    if (!(ax > 0.0f)) return sign;
+    if (ax >= 448.0f) return (unsigned char)(sign | 0x7eu);
+    if (ax < 0.015625f) {
+        // Subnormal range: representable values are m * 2^-9 for m in 0..=7; m == 8 rounds up to 0x08.
+        int m = __float2int_rn(ax * 512.0f);
+        if (m >= 8) return (unsigned char)(sign | 0x08u);
+        return (unsigned char)(sign | (unsigned char)m);
+    }
+    unsigned int abits = bits & 0x7fffffffu;
+    int exp = (int)((abits >> 23) & 0xffu) - 127 + 7;
+    unsigned int frac = abits & 0x7fffffu;
+    unsigned int m = frac >> 20;
+    unsigned int rem = frac & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m & 1u))) {
+        ++m;
+        if (m == 8u) {
+            m = 0u;
+            ++exp;
+        }
+    }
+    if (exp > 15 || (exp == 15 && m > 6u)) return (unsigned char)(sign | 0x7eu);
+    return (unsigned char)(sign | ((unsigned int)exp << 3) | m);
 }
 
 // A non-negative score's bit pattern orders it as its value does, except for negative zero,
@@ -115,46 +140,74 @@ extern "C" __global__ void qsa_index_compress(const float* qk, const float* weig
             mean[i + half] = a * sn + c * cs;
         }
         __syncthreads();
-        // The caller gives every slab `slab_blocks` rows; `slab_table` names them.
+        // Quantize the completed block key to FP8-E4M3 with one f32 per-block scale:
+        // each slab stores `slab_blocks * dim` E4M3 bytes followed by `slab_blocks` f32 scales.
+        float local_max = 0.0f;
+        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) {
+            float a = fabsf(mean[d]);
+            if (a > local_max) local_max = a;
+        }
+        part[threadIdx.x] = local_max;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float amax = 0.0f;
+            for (unsigned int k = 0; k < blockDim.x; ++k) {
+                if (part[k] > amax) amax = part[k];
+            }
+            part[0] = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+        }
+        __syncthreads();
+        float k_scale = part[0];
+        float inv_scale = 1.0f / k_scale;
         unsigned long long slab = block / slab_blocks;
         unsigned long long within = block % slab_blocks;
-        unsigned short* dst = (unsigned short*)slab_table[slab] + (size_t)within * dim;
-        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) dst[d] = bf16_nearest(mean[d]);
+        unsigned char* slab_base = (unsigned char*)slab_table[slab];
+        unsigned char* dst = slab_base + (size_t)within * dim;
+        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) dst[d] = qsa_f32_to_e4m3(mean[d] * inv_scale);
+        if (threadIdx.x == 0) {
+            float* scales = (float*)(slab_base + (size_t)slab_blocks * dim);
+            scales[within] = k_scale;
+        }
     }
 }
 
-// The clamped head sums of every complete block against every query, divided by
-// `sqrt(dim)`: one warp per query, lane `l` taking elements `l, l + 32, ...` of each head.
+// The clamped head sums of every complete block against every query, divided by `sqrt(dim)`.
+// Parallelized across both blocks (`blockIdx.x`) and queries (`blockIdx.y`): one warp per
+// `(query, block)` loads the FP8 block key once into registers and scores all `heads` against it.
 // CPU reference: qsa::indexer_scores.
 extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned long long* slab_table,
-                                            float* scores, unsigned int heads, unsigned int dim,
-                                            unsigned long long blocks, unsigned int ratio,
-                                            float scale, unsigned long long pos, unsigned int batch,
+                                            const float* e4m3, float* scores, unsigned int heads, unsigned int dim,
+                                            unsigned long long blocks, unsigned int ratio, float scale,
+                                            unsigned long long pos, unsigned int batch,
                                             unsigned long long slab_blocks) {
     unsigned int warp = threadIdx.x / QSA_LANES;
     unsigned int lane = threadIdx.x % QSA_LANES;
-    unsigned int t = blockIdx.x * (blockDim.x / QSA_LANES) + warp;
-    if (t >= batch) return;
+    unsigned int t = blockIdx.y;
+    unsigned long long b = (unsigned long long)blockIdx.x * (blockDim.x / QSA_LANES) + warp;
+    if (t >= batch || b >= blocks) return;
     unsigned long long complete = (pos + t + 1) / (unsigned long long)ratio;
-    if (complete > blocks) complete = blocks;
-    for (unsigned long long b = 0; b < complete; ++b) {
-        unsigned short* base =
-            (unsigned short*)slab_table[b / slab_blocks] + (size_t)(b % slab_blocks) * dim;
-        float sum = 0.0f;
-        for (unsigned int h = 0; h < heads; ++h) {
-            const float* qh = q_idx + ((size_t)t * heads + h) * dim;
-            float dot = 0.0f;
-            for (unsigned int d = lane; d < dim; d += QSA_LANES) dot += qh[d] * qsa_idx_f32(base[d]);
-            for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
-            dot = __shfl_sync(0xffffffffu, dot, 0);
-            if (dot > 0.0f) sum += dot;
-        }
-        if (lane == 0) scores[(size_t)t * blocks + b] = sum * scale;
+    if (b >= complete) {
+        if (lane == 0) scores[(size_t)t * blocks + b] = 0.0f;
+        return;
     }
-    // The blocks after the last complete one are not scored by the reference, and the caller
-    // reads the whole row back, so they are zeroed here rather than left as stale bytes.
-    for (unsigned long long b = complete + lane; b < blocks; b += QSA_LANES)
-        scores[(size_t)t * blocks + b] = 0.0f;
+    const unsigned char* slab_base = (const unsigned char*)slab_table[b / slab_blocks];
+    unsigned long long within = b % slab_blocks;
+    const unsigned char* base = slab_base + (size_t)within * dim;
+    float k_scale = ((const float*)(slab_base + (size_t)slab_blocks * dim))[within];
+    float kv[QSA_DIM_MAX / QSA_LANES];
+    unsigned int slot = 0;
+    for (unsigned int d = lane; d < dim; d += QSA_LANES) kv[slot++] = e4m3[base[d]];
+    float sum = 0.0f;
+    for (unsigned int h = 0; h < heads; ++h) {
+        const float* qh = q_idx + ((size_t)t * heads + h) * dim;
+        float dot = 0.0f;
+        unsigned int s = 0;
+        for (unsigned int d = lane; d < dim; d += QSA_LANES) dot += qh[d] * kv[s++];
+        for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+        dot = __shfl_sync(0xffffffffu, dot, 0);
+        if (dot > 0.0f) sum += dot;
+    }
+    if (lane == 0) scores[(size_t)t * blocks + b] = sum * (scale * k_scale);
 }
 
 // The tokens each query attends to: the complete blocks with the highest scores, up to

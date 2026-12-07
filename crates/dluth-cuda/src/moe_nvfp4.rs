@@ -11,10 +11,13 @@ use crate::floats::Floats;
 use crate::module::{Kernel, Module};
 use dluth_core::{e2m1_to_f32, e4m3_to_f32, Backend, Buffer};
 use dluth_kernels::moe::Dims;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 /// Threads that share a row, a power of two up to 32.
 const SEGS: u32 = 16;
+const GROUP_VECTORS: usize = 8;
+const JOB_WORDS: usize = 2 + 2 * GROUP_VECTORS;
 
 /// Limits of `router_softmax_topk`'s shared memory tables.
 pub const MAX_ROUTER_EXPERTS: usize = 1024;
@@ -71,6 +74,9 @@ pub struct MoeNvfp4<'m> {
     router_topk: Kernel<'m>,
     gate_up: Kernel<'m>,
     down_sum: Kernel<'m>,
+    gate_up_jobs: Kernel<'m>,
+    down_jobs: Kernel<'m>,
+    weighted_reduce: Kernel<'m>,
     /// The 256 values of an E4M3 byte, as floats.
     e4m3: Buffer,
     /// For each possible byte of 4-bit codes, the values of its two codes, earlier weight first.
@@ -79,6 +85,12 @@ pub struct MoeNvfp4<'m> {
 
 impl<'m> MoeNvfp4<'m> {
     pub fn new(dev: &'m CudaDevice, module: &'m Module<'m>) -> Result<Self, CudaError> {
+        let router_topk = module.kernel("router_softmax_topk")?;
+        let gate_up = module.kernel("moe_nvfp4_gate_up_swiglu")?;
+        let down_sum = module.kernel("moe_nvfp4_down_sum")?;
+        let gate_up_jobs = module.kernel("moe_nvfp4_gate_up_jobs")?;
+        let down_jobs = module.kernel("moe_nvfp4_down_jobs")?;
+        let weighted_reduce = module.kernel("moe_nvfp4_weighted_reduce")?;
         let store = |floats: Vec<f32>| -> Result<Buffer, CudaError> {
             let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
             let buf = dev.alloc(bytes.len()).map_err(|e| CudaError::Device(e.to_string()))?;
@@ -97,14 +109,7 @@ impl<'m> MoeNvfp4<'m> {
                     return Err(e);
                 }
             };
-        Ok(MoeNvfp4 {
-            dev,
-            router_topk: module.kernel("router_softmax_topk")?,
-            gate_up: module.kernel("moe_nvfp4_gate_up_swiglu")?,
-            down_sum: module.kernel("moe_nvfp4_down_sum")?,
-            e4m3,
-            pairs,
-        })
+        Ok(MoeNvfp4 { dev, router_topk, gate_up, down_sum, gate_up_jobs, down_jobs, weighted_reduce, e4m3, pairs })
     }
 
     /// Runs Qwen4's softmax top-k selection on the device, writing `top_k` zero token indices,
@@ -256,6 +261,183 @@ impl<'m> MoeNvfp4<'m> {
         // SAFETY: the arguments match moe_nvfp4_down_sum(...). Every buffer extent and
         // alignment was verified above, and each block writes its own disjoint rows of `out`.
         unsafe { self.down_sum.launch((blocks(d.hidden), 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Runs the NVFP4 routed experts for a batch of tokens, grouping tokens by expert so each
+    /// active expert's NVFP4 weights are decoded once per up to 8 tokens. Writes the routed
+    /// weighted sum for each token into `out` (`[batch, hidden]`).
+    pub fn prefill_routed(
+        &self,
+        d: Dims,
+        layer: &PackedLayer,
+        x: Floats,
+        chosen: &[Vec<(u32, f32)>],
+        out: Floats,
+    ) -> Result<(), CudaError> {
+        let what = "moe_nvfp4::prefill_routed";
+        let batch = chosen.len();
+        if batch == 0 || batch >= 1 << 16 {
+            return refuse(what, format!("{batch} tokens"));
+        }
+        let top_k = chosen[0].len();
+        if top_k == 0 || top_k > d.experts || chosen.iter().any(|row| row.len() != top_k) {
+            return refuse(what, format!("inconsistent or empty top_k {top_k} for {} experts", d.experts));
+        }
+        if chosen.iter().flatten().any(|&(e, _)| e as usize >= d.experts) {
+            return refuse(what, "an expert is outside the layer".into());
+        }
+        if d.hidden == 0
+            || d.experts == 0
+            || d.intermediate == 0
+            || !d.hidden.is_multiple_of(16)
+            || !d.intermediate.is_multiple_of(16)
+        {
+            return refuse(
+                what,
+                format!("hidden {} and intermediate {} must be positive multiples of 16", d.hidden, d.intermediate),
+            );
+        }
+        x.check(self.dev, what, batch * d.hidden)?;
+        out.check(self.dev, what, batch * d.hidden)?;
+        if x.overlaps(&out) {
+            return refuse(what, "the output overlaps the input".into());
+        }
+        if !x.address().is_multiple_of(16) {
+            return refuse(what, "x must be 16-byte aligned".into());
+        }
+        let check_buf = |name: &str, buf: &Buffer, need: usize| -> Result<(), CudaError> {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need {
+                return refuse(what, format!("{name} has {have} bytes, need {need}"));
+            }
+            Ok(())
+        };
+        let gu_codes = d.experts * d.intermediate * (d.hidden / 2);
+        let gu_scales = d.experts * d.intermediate * (d.hidden / 16);
+        let dn_codes = d.experts * d.hidden * (d.intermediate / 2);
+        let dn_scales = d.experts * d.hidden * (d.intermediate / 16);
+        let scale2_bytes = d.experts * 4;
+        check_buf("gate_codes", &layer.gate_codes, gu_codes)?;
+        check_buf("gate_scales", &layer.gate_scales, gu_scales)?;
+        check_buf("gate_scale2", &layer.gate_scale2, scale2_bytes)?;
+        check_buf("up_codes", &layer.up_codes, gu_codes)?;
+        check_buf("up_scales", &layer.up_scales, gu_scales)?;
+        check_buf("up_scale2", &layer.up_scale2, scale2_bytes)?;
+        check_buf("down_codes", &layer.down_codes, dn_codes)?;
+        check_buf("down_scales", &layer.down_scales, dn_scales)?;
+        check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
+
+        // Group `(token_id, slot_id)` by expert id and pack into fixed-size jobs of up to 8 tokens.
+        let mut by_expert: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        let mut weights_bytes = Vec::with_capacity(batch * top_k * 4);
+        for (t, row) in chosen.iter().enumerate() {
+            for (s, &(e, w)) in row.iter().enumerate() {
+                let slot = (t * top_k + s) as u32;
+                by_expert.entry(e).or_default().push((t as u32, slot));
+                weights_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut jobs_words: Vec<u32> = Vec::new();
+        let mut n_jobs = 0usize;
+        for (e, list) in by_expert {
+            for chunk in list.chunks(GROUP_VECTORS) {
+                let mut rec = [0u32; JOB_WORDS];
+                rec[0] = e;
+                rec[1] = chunk.len() as u32;
+                for (v, &(tok, slot)) in chunk.iter().enumerate() {
+                    rec[2 + v] = tok;
+                    rec[2 + GROUP_VECTORS + v] = slot;
+                }
+                jobs_words.extend_from_slice(&rec);
+                n_jobs += 1;
+            }
+        }
+        let jobs_bytes: Vec<u8> = jobs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let total_slots = batch * top_k;
+        let sizes =
+            [jobs_bytes.len(), weights_bytes.len(), total_slots * d.intermediate * 4, total_slots * d.hidden * 4];
+        let allocated: Vec<Result<Buffer, CudaError>> =
+            sizes.iter().map(|&sz| self.dev.alloc(sz).map_err(|e| CudaError::Device(e.to_string()))).collect();
+        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+            let why = e.to_string();
+            for buf in allocated.into_iter().flatten() {
+                let _ = self.dev.free(buf);
+            }
+            return Err(CudaError::Device(why));
+        }
+        let bufs: Vec<Buffer> = allocated.into_iter().map(|r| r.expect("checked")).collect();
+        let [jobs_buf, weights_buf, gated_buf, down_buf] = [bufs[0], bufs[1], bufs[2], bufs[3]];
+
+        let run = (|| -> Result<(), CudaError> {
+            self.dev.upload(&jobs_buf, &jobs_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+            self.dev.upload(&weights_buf, &weights_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+
+            let (mut pgc, mut pgs, mut pgs2) =
+                (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
+            let (mut puc, mut pus, mut pus2) = (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
+            let (mut pe4, mut ppairs, mut px) = (self.e4m3.handle, self.pairs.handle, x.address());
+            let (mut pjobs, mut pgated) = (jobs_buf.handle, gated_buf.handle);
+            let (mut inter, mut hidden, mut nj, mut segs) =
+                (d.intermediate as u32, d.hidden as u32, n_jobs as u32, SEGS);
+            let mut args = [
+                ptr(&mut pgc),
+                ptr(&mut pgs),
+                ptr(&mut pgs2),
+                ptr(&mut puc),
+                ptr(&mut pus),
+                ptr(&mut pus2),
+                ptr(&mut pe4),
+                ptr(&mut ppairs),
+                ptr(&mut px),
+                ptr(&mut pjobs),
+                ptr(&mut pgated),
+                num(&mut inter),
+                num(&mut hidden),
+                num(&mut nj),
+                num(&mut segs),
+            ];
+            // SAFETY: the arguments match moe_nvfp4_gate_up_jobs(...). Every weight, input, job,
+            // and gated buffer extent and alignment was checked or allocated above.
+            unsafe { self.gate_up_jobs.launch((blocks(d.intermediate * n_jobs), 1, 1), (256, 1, 1), &mut args)? };
+
+            let (mut pdc, mut pds, mut pds2) =
+                (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
+            let (mut pe4, mut ppairs, mut pgated) = (self.e4m3.handle, self.pairs.handle, gated_buf.handle);
+            let (mut pjobs, mut pdown) = (jobs_buf.handle, down_buf.handle);
+            let (mut rows, mut cols, mut nj, mut segs) = (d.hidden as u32, d.intermediate as u32, n_jobs as u32, SEGS);
+            let mut args = [
+                ptr(&mut pdc),
+                ptr(&mut pds),
+                ptr(&mut pds2),
+                ptr(&mut pe4),
+                ptr(&mut ppairs),
+                ptr(&mut pgated),
+                ptr(&mut pjobs),
+                ptr(&mut pdown),
+                num(&mut rows),
+                num(&mut cols),
+                num(&mut nj),
+                num(&mut segs),
+            ];
+            // SAFETY: the arguments match moe_nvfp4_down_jobs(...). Every weight, gated, job,
+            // and down_out buffer extent and alignment was checked or allocated above.
+            unsafe { self.down_jobs.launch((blocks(d.hidden * n_jobs), 1, 1), (256, 1, 1), &mut args)? };
+
+            let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
+            let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
+            let mut args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
+            // SAFETY: the arguments match moe_nvfp4_weighted_reduce(const float*, const float*,
+            // float*, unsigned, unsigned). `down_buf` holds `batch * top_k * hidden`, `weights_buf`
+            // holds `batch * top_k`, and `out` holds `batch * hidden`, all checked above.
+            unsafe {
+                self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut args)
+            }
+        })();
+        let _ = self.dev.synchronize();
+        for buf in bufs {
+            let _ = self.dev.free(buf);
+        }
+        run
     }
 }
 

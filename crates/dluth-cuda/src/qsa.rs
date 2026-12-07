@@ -295,22 +295,41 @@ pub struct Qsa<'m> {
     /// Its `sigmoid_mul` applies the output gate.
     attention: Attention<'m>,
     tiles: Bf16Tiles<'m>,
+    /// Lookup table of the 256 FP8 E4M3FN byte values as `f32`, read by `qsa_index_scores`.
+    e4m3: Buffer,
 }
 
 impl<'m> Qsa<'m> {
     pub fn new(dev: &'m CudaDevice, module: &'m Module<'m>) -> Result<Self, CudaError> {
+        let prep_q = module.kernel("qsa_prep_q")?;
+        let prep_kv = module.kernel("qsa_prep_kv")?;
+        let append = module.kernel("qsa_append")?;
+        let attend = module.kernel("qsa_attend")?;
+        let index_q = module.kernel("qsa_index_q")?;
+        let index_compress = module.kernel("qsa_index_compress")?;
+        let index_scores = module.kernel("qsa_index_scores")?;
+        let select = module.kernel("qsa_select")?;
+        let attention = Attention::new(dev, module)?;
+        let tiles = Bf16Tiles::new(dev, module)?;
+        let lut: Vec<u8> = (0..=255u8).flat_map(|b| dluth_core::e4m3_to_f32(b).to_le_bytes()).collect();
+        let e4m3 = dev.alloc(lut.len()).map_err(|e| CudaError::Device(e.to_string()))?;
+        if let Err(e) = dev.upload(&e4m3, &lut) {
+            let _ = dev.free(e4m3);
+            return Err(CudaError::Device(e.to_string()));
+        }
         Ok(Qsa {
+            prep_q,
+            prep_kv,
+            append,
+            attend,
+            index_q,
+            index_compress,
+            index_scores,
+            select,
+            attention,
+            tiles,
             dev,
-            prep_q: module.kernel("qsa_prep_q")?,
-            prep_kv: module.kernel("qsa_prep_kv")?,
-            append: module.kernel("qsa_append")?,
-            attend: module.kernel("qsa_attend")?,
-            index_q: module.kernel("qsa_index_q")?,
-            index_compress: module.kernel("qsa_index_compress")?,
-            index_scores: module.kernel("qsa_index_scores")?,
-            select: module.kernel("qsa_select")?,
-            attention: Attention::new(dev, module)?,
-            tiles: Bf16Tiles::new(dev, module)?,
+            e4m3,
         })
     }
 
@@ -366,6 +385,34 @@ impl<'m> Qsa<'m> {
         })
     }
 
+    /// Saves the indexer's partial-block staging buffer and written watermark for a turn snapshot.
+    pub fn snapshot(&self, cache: &Cache, c: Config) -> Result<(usize, Vec<u8>), CudaError> {
+        let what = "qsa::snapshot";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        self.dev.synchronize().map_err(|e| CudaError::Device(e.to_string()))?;
+        let mut staging = vec![0u8; c.compress_ratio * c.indexer_head_dim * 4];
+        self.dev.download(&cache.staging, &mut staging).map_err(|e| CudaError::Device(e.to_string()))?;
+        Ok((cache.written, staging))
+    }
+
+    /// Restores the indexer's partial-block staging buffer and truncates `written` to a saved watermark.
+    pub fn restore(&self, cache: &mut Cache, c: Config, written: usize, staging: &[u8]) -> Result<(), CudaError> {
+        let what = "qsa::restore";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        let expected = c.compress_ratio * c.indexer_head_dim * 4;
+        if staging.len() != expected || written > cache.max_seq {
+            return refuse(
+                what,
+                format!("watermark {written} with {} staging bytes (expected {expected})", staging.len()),
+            );
+        }
+        self.dev.upload(&cache.staging, staging).map_err(|e| CudaError::Device(e.to_string()))?;
+        cache.written = written;
+        Ok(())
+    }
+
     /// Forgets every position, keeping the pages and slabs for reuse.
     pub fn reset(&self, cache: &mut Cache, c: Config) -> Result<(), CudaError> {
         let what = "qsa::reset";
@@ -404,7 +451,7 @@ impl<'m> Qsa<'m> {
             return Ok(());
         }
         let page_bytes = 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
-        let slab_bytes = SLAB_BLOCKS * c.indexer_head_dim * 2;
+        let slab_bytes = SLAB_BLOCKS * (c.indexer_head_dim + 4);
         let mut new_pages = Vec::new();
         while cache.pages.len() + new_pages.len() < pages {
             match self.alloc(page_bytes) {
@@ -892,6 +939,7 @@ impl<'m> Qsa<'m> {
     ) -> Result<(), CudaError> {
         let mut pq = q_idx.address();
         let mut table = cache.slab_table.handle;
+        let mut pe4 = self.e4m3.handle;
         let mut ps = scores.address();
         let mut heads = c.indexer_heads as u32;
         let mut dim = c.indexer_head_dim as u32;
@@ -904,6 +952,7 @@ impl<'m> Qsa<'m> {
         let mut args = [
             ptr(&mut pq),
             ptr(&mut table),
+            ptr(&mut pe4),
             ptr(&mut ps),
             num(&mut heads),
             num(&mut dim),
@@ -915,13 +964,13 @@ impl<'m> Qsa<'m> {
             ptr(&mut slab_blocks),
         ];
         let warps = 4u32;
-        let grid = (batch as u32).div_ceil(warps);
+        let grid_x = (blocks as u32).div_ceil(warps);
         // SAFETY: the arguments match qsa_index_scores(const float*, const unsigned long
-        // long*, float*, unsigned x2, unsigned long long, unsigned, float, unsigned long
-        // long, unsigned, unsigned long long). One warp per token reads heads * dim floats of
-        // the normalized query, dim of each complete block key, and writes one score per
-        // complete block, all bounded by blocks.
-        unsafe { self.index_scores.launch((grid, 1, 1), (warps * 32, 1, 1), &mut args) }
+        // long*, const float*, float*, unsigned x2, unsigned long long, unsigned, float,
+        // unsigned long long, unsigned, unsigned long long). One warp per (token, block)
+        // reads heads * dim floats of the normalized query, dim FP8 bytes + 1 f32 scale of
+        // the block key, and writes one score, all bounded by blocks and batch.
+        unsafe { self.index_scores.launch((grid_x, batch as u32, 1), (warps * 32, 1, 1), &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1074,24 +1123,33 @@ impl<'m> Qsa<'m> {
             return refuse(what, format!("{blocks} blocks of {done} complete"));
         }
         let mut keys = vec![0.0f32; blocks * c.indexer_head_dim];
+        let dim = c.indexer_head_dim;
+        let codes_bytes = SLAB_BLOCKS * dim;
         for (index, slab) in cache.slabs.iter().enumerate() {
             let first = index * SLAB_BLOCKS;
             if first >= blocks {
                 break;
             }
             let last = (first + SLAB_BLOCKS).min(blocks);
-            let mut raw = vec![0u8; SLAB_BLOCKS * c.indexer_head_dim * 2];
+            let mut raw = vec![0u8; SLAB_BLOCKS * (dim + 4)];
             self.dev.download(slab, &mut raw).map_err(|e| CudaError::Refused(e.to_string()))?;
-            let words = words_of(&raw);
             for block in first..last {
                 let within = block - first;
-                for d in 0..c.indexer_head_dim {
-                    keys[block * c.indexer_head_dim + d] =
-                        dluth_core::bf16_to_f32(words[within * c.indexer_head_dim + d]);
+                let s_off = codes_bytes + within * 4;
+                let scale = f32::from_le_bytes(raw[s_off..s_off + 4].try_into().expect("4 scale bytes"));
+                for d in 0..dim {
+                    keys[block * dim + d] = dluth_core::e4m3_to_f32(raw[within * dim + d]) * scale;
                 }
             }
         }
         Ok(keys)
+    }
+}
+
+impl Drop for Qsa<'_> {
+    fn drop(&mut self) {
+        let _ = self.dev.synchronize();
+        let _ = self.dev.free(self.e4m3);
     }
 }
 

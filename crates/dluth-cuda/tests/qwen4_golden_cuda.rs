@@ -335,7 +335,17 @@ fn tiny_qwen4_batched_feed_matches_token_by_token() {
         assert_eq!(model.next_position(), prompt.len());
         let mut scores = model.next_scores().unwrap();
         if let Some(previous) = &scores_seen {
-            assert_eq!(*previous, scores, "sweeps of {width} must match one token at a time");
+            // Sweeps wider than MATMAT_MAX_BATCH (16) use Bf16Tiles tensor cores (two-BF16
+            // input packing), so log-probs agree tightly rather than bit-for-bit.
+            let prev_lp = log_softmax(previous);
+            let cur_lp = log_softmax(&scores);
+            let mut order: Vec<usize> = (0..prev_lp.len()).collect();
+            order.sort_by(|&a, &b| prev_lp[b].total_cmp(&prev_lp[a]));
+            for &id in &order[..5] {
+                let diff = (cur_lp[id] - prev_lp[id]).abs();
+                assert!(diff < 0.005, "sweeps of {width} token {id}: log-prob diff {diff}");
+            }
+            assert_eq!(argmax(&scores), argmax(previous), "sweeps of {width}: argmax mismatch");
         }
         scores_seen.get_or_insert_with(|| scores.clone());
         let mut generated = Vec::new();
@@ -1186,4 +1196,152 @@ fn real_qwen4_nvfp4_gpu_matches_cpu() {
         "real NVFP4 GPU matched CPU argmax on all {} prompt positions (pos 0..5 worst top-5 diff {worst_early:.5})",
         prompt.len()
     );
+}
+
+#[test]
+fn tiny_qwen4_chunked_wy_batched_nvfp4_and_bf16_match_single_token() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // 80 tokens crosses WY_CHUNK = 64 (1 full parallel WY chunk + 16-token tail),
+    // MATMAT_MAX_BATCH = 16 (Bf16Tiles tensor cores), and tiny QSA indexer_budget = 16.
+    let nvfp4_dir = build_tiny_nvfp4("wy-batched");
+    for (label, dir) in [("bf16", fixture()), ("nvfp4", nvfp4_dir.0.clone())] {
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tokens: Vec<u32> = (0..80).map(|i| ((i * 13 + 5) % cfg.vocab_size) as u32).collect();
+
+        let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, 96).unwrap();
+        cpu.feed(&tokens, 0).unwrap();
+        let cpu_scores = cpu.next_scores().unwrap();
+
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, 96, ops).unwrap();
+        gpu.feed(&tokens, 0).unwrap();
+        let gpu_scores = gpu.next_scores().unwrap();
+
+        let g_lp = log_softmax(&gpu_scores);
+        let c_lp = log_softmax(&cpu_scores);
+        let mut order: Vec<usize> = (0..c_lp.len()).collect();
+        order.sort_by(|&a, &b| c_lp[b].total_cmp(&c_lp[a]));
+        for &id in &order[..5] {
+            let diff = (g_lp[id] - c_lp[id]).abs();
+            assert!(
+                diff < 0.02,
+                "{label} 80-token batched sweep token {id}: GPU {} vs CPU {} (diff {diff})",
+                g_lp[id],
+                c_lp[id]
+            );
+        }
+        assert_eq!(argmax(&gpu_scores), argmax(&cpu_scores), "{label} 80-token batched sweep: argmax mismatch");
+
+        // Follow up with 4 single-token decode steps to prove GDN/QSA/PLE state carried over cleanly.
+        let mut next = argmax(&cpu_scores);
+        for step in 0..4 {
+            let pos = tokens.len() + step;
+            let g = gpu.forward_token(next, pos).unwrap();
+            let c = cpu.forward_token(next, pos).unwrap();
+            assert_eq!(argmax(&g), argmax(&c), "{label} decode after 80-token sweep step {step}: argmax mismatch");
+            next = argmax(&c);
+        }
+    }
+}
+
+#[test]
+fn tiny_qwen4_gpu_snapshot_restore_matches_clean_continuation() {
+    let dir = fixture();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, 96, ops).unwrap();
+
+    // 19 tokens: not a multiple of compress_ratio = 4 (non-empty QSA staging) and past budget 16.
+    let turn1: Vec<u32> = (0..19).map(|i| ((i * 7 + 3) % cfg.vocab_size) as u32).collect();
+    let turn2: Vec<u32> = (0..15).map(|i| ((i * 11 + 5) % cfg.vocab_size) as u32).collect();
+    let garbage: Vec<u32> = (0..12).map(|i| ((i * 13 + 9) % cfg.vocab_size) as u32).collect();
+
+    gpu.feed(&turn1, 0).unwrap();
+    let snap = gpu.snapshot().unwrap();
+    assert_eq!(snap.position(), turn1.len());
+
+    gpu.feed(&turn2, turn1.len()).unwrap();
+    let want = gpu.next_scores().unwrap();
+
+    // Corrupt live GPU GDN, PLE, and QSA state.
+    gpu.feed(&garbage, turn1.len() + turn2.len()).unwrap();
+    assert_eq!(gpu.next_position(), turn1.len() + turn2.len() + garbage.len());
+
+    // Restoring snapshot must reproduce turn 2 bit-for-bit.
+    gpu.restore(&snap).unwrap();
+    assert_eq!(gpu.next_position(), turn1.len());
+    gpu.feed(&turn2, turn1.len()).unwrap();
+    let got = gpu.next_scores().unwrap();
+    assert_eq!(got, want, "restored GPU snapshot must match clean continuation bit-for-bit");
+}
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn real_qwen4_256k_context_fits_and_decodes_on_gb10() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cfg = load_config(&dir).unwrap();
+    let est_256k = estimate_device_bytes(&cfg, 262_144).unwrap();
+    let est_512k = estimate_device_bytes(&cfg, 524_288).unwrap();
+    eprintln!(
+        "BE-NVFP4 device estimate: 256K = {:.2} GB, 512K = {:.2} GB",
+        est_256k as f64 / 1e9,
+        est_512k as f64 / 1e9
+    );
+
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let base_bufs = dev.live_buffers();
+
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut model = Qwen4::with_ops(cfg.clone(), &weights, 262_144, ops).unwrap();
+
+    // Verify 128-token batched sweep (2 WY chunks) matches single-token decode on real BE-NVFP4.
+    let prompt: Vec<u32> = (0..128).map(|i| ((i * 37 + 100) % cfg.vocab_size) as u32).collect();
+    let started = std::time::Instant::now();
+    model.feed(&prompt, 0).unwrap();
+    let batched_sec = started.elapsed().as_secs_f64();
+    let batched_scores = model.next_scores().unwrap();
+    let snap = model.snapshot().unwrap();
+    let tail: [u32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+    model.feed(&tail, prompt.len()).unwrap();
+    let want_after_tail = model.next_scores().unwrap();
+
+    // Corrupt live state, restore snapshot, replay tail, verify bit-exact equality.
+    model.feed(&[1, 2, 3, 4], prompt.len() + tail.len()).unwrap();
+    model.restore(&snap).unwrap();
+    model.feed(&tail, prompt.len()).unwrap();
+    let got_after_tail = model.next_scores().unwrap();
+    assert_eq!(got_after_tail, want_after_tail, "real 256K BE-NVFP4 snapshot restore must match bit-for-bit");
+
+    // Verify single-token decode on the same 128-token prompt agrees with the batched sweep.
+    model.reset().unwrap();
+    let mut single_scores = Vec::new();
+    for (pos, &tok) in prompt.iter().enumerate() {
+        single_scores = model.forward_token(tok, pos).unwrap();
+    }
+    assert_eq!(
+        argmax(&batched_scores),
+        argmax(&single_scores),
+        "real BE-NVFP4 128-token batched WY sweep argmax must match single-token decode"
+    );
+    let avail_kb = mem_available_kb().unwrap_or(0);
+    eprintln!(
+        "real BE-NVFP4 256K context: 128-token WY sweep in {:.2} s ({:.1} tok/s), MemAvailable = {:.1} GiB",
+        batched_sec,
+        prompt.len() as f64 / batched_sec,
+        avail_kb as f64 / (1024.0 * 1024.0)
+    );
+    drop(model);
+    assert_eq!(dev.live_buffers(), base_bufs, "256K model must leak zero device buffers");
 }

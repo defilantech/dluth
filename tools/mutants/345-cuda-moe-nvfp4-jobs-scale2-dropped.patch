@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_chunked_wy_batched_nvfp4_and_bf16_match_single_token
+# needs: gpu
+# Bug: moe_nvfp4_down_jobs drops the per-expert tensor-level scale2 factor.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -341,7 +341,7 @@ extern "C" __global__ void moe_nvfp4_down_jobs(const unsigned char* down_q, cons
+         for (int v = 0; v < NVFP4_GROUP_VECTORS; ++v) acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], offset);
+     }
+     if (live && seg == 0) {
+-        float ds2 = down_scale2[e];
++        float ds2 = 1.0f;
+         for (unsigned int v = 0; v < count; ++v) down_out[(size_t)rec[10 + v] * rows + row] = acc[v] * ds2;
+     }
+ }

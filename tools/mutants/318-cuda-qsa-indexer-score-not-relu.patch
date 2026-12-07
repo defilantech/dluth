@@ -1,16 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qsa indexer_keys_and_scores_match_the_cpu
 # needs: gpu
 # Bug: a negative head score is added instead of being clamped at zero.
-diff --git i/crates/dluth-cuda/kernels/qsa_indexer.cu w/crates/dluth-cuda/kernels/qsa_indexer.cu
-index e8d91e69..b6e8fc12 100644
---- i/crates/dluth-cuda/kernels/qsa_indexer.cu
-+++ w/crates/dluth-cuda/kernels/qsa_indexer.cu
-@@ -145,7 +145,7 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
-             for (unsigned int d = lane; d < dim; d += QSA_LANES) dot += qh[d] * qsa_idx_f32(base[d]);
-             for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
-             dot = __shfl_sync(0xffffffffu, dot, 0);
--            if (dot > 0.0f) sum += dot;
-+            sum += dot;
-         }
-         if (lane == 0) scores[(size_t)t * blocks + b] = sum * scale;
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -205,7 +205,7 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
+         for (unsigned int d = lane; d < dim; d += QSA_LANES) dot += qh[d] * kv[s++];
+         for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+         dot = __shfl_sync(0xffffffffu, dot, 0);
+-        if (dot > 0.0f) sum += dot;
++        sum += dot;
      }
+     if (lane == 0) scores[(size_t)t * blocks + b] = sum * (scale * k_scale);
+ }

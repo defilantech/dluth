@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-serve --test engine qwen4_snapshot_restore_after_corrupted_state_matches_clean_continuation
+# Bug: CpuQwen4Ops::restore_pass fails to restore the GDN recurrent state from the snapshot.
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -382,7 +382,6 @@ impl Qwen4Ops for CpuQwen4Ops {
+                 return Err(ModelError::Device("GDN snapshot shape mismatch".into()));
+             }
+             g.conv.copy_from_slice(conv);
+-            g.recurrent.copy_from_slice(rec);
+         }
+         if let (Some(q), Some(len)) = (pass.qsa.as_mut(), snapshot.qsa_len) {
+             q.len = len;

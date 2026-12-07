@@ -214,3 +214,148 @@ extern "C" __global__ void moe_nvfp4_down_sum(const unsigned char* down_codes, c
     }
     if (seg == 0 && row < rows) out[row] = total;
 }
+
+// Grouped NVFP4 prefill: each job holds one expert and up to NVFP4_GROUP_VECTORS tokens that
+// selected it, so each 16-weight NVFP4 block is read and decoded once for the whole group.
+// Job layout (NVFP4_JOB_WORDS = 18 u32 words):
+//   [0] = expert_id, [1] = count (1..=8), [2..10] = token_ids, [10..18] = output slot_ids.
+#define NVFP4_GROUP_VECTORS 8
+#define NVFP4_JOB_WORDS (2 + 2 * NVFP4_GROUP_VECTORS)
+
+extern "C" __global__ void moe_nvfp4_gate_up_jobs(const unsigned char* gate_codes, const unsigned char* gate_scales,
+                                                  const float* gate_scale2, const unsigned char* up_codes,
+                                                  const unsigned char* up_scales, const float* up_scale2,
+                                                  const float* e4m3, const float2* pairs, const float* x,
+                                                  const unsigned int* jobs, float* gated, unsigned int intermediate,
+                                                  unsigned int cols, unsigned int n_jobs, unsigned int segs) {
+    unsigned long long thread = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long group = thread / segs;
+    unsigned int seg = (unsigned int)(thread % segs);
+    unsigned long long job = group / intermediate;
+    unsigned int row = (unsigned int)(group % intermediate);
+    float acc_g[NVFP4_GROUP_VECTORS];
+    float acc_u[NVFP4_GROUP_VECTORS];
+    for (int v = 0; v < NVFP4_GROUP_VECTORS; ++v) {
+        acc_g[v] = 0.0f;
+        acc_u[v] = 0.0f;
+    }
+    bool live = job < n_jobs;
+    const unsigned int* rec = jobs + (live ? job : 0) * NVFP4_JOB_WORDS;
+    unsigned int e = live ? rec[0] : 0u;
+    unsigned int count = live ? rec[1] : 0u;
+    if (live) {
+        unsigned int blocks = cols / 16;
+        size_t expert_code_stride = (size_t)intermediate * (cols / 2);
+        size_t expert_scale_stride = (size_t)intermediate * blocks;
+        const unsigned long long* gc = reinterpret_cast<const unsigned long long*>(
+            gate_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
+        const unsigned char* gs = gate_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        const unsigned long long* uc = reinterpret_cast<const unsigned long long*>(
+            up_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
+        const unsigned char* us = up_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        for (unsigned int k = seg; k < blocks; k += segs) {
+            unsigned long long gbits = gc[k];
+            float2 w[8];
+            for (int q = 0; q < 8; ++q) w[q] = pairs[(unsigned int)(gbits >> (8 * q)) & 255u];
+            float gscale = e4m3[gs[k]];
+            for (unsigned int v = 0; v < count; ++v) {
+                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)rec[2 + v] * cols + 16 * k);
+                float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+                float pg = (w[0].x * f0.x + w[0].y * f0.y + w[1].x * f0.z + w[1].y * f0.w)
+                         + (w[2].x * f1.x + w[2].y * f1.y + w[3].x * f1.z + w[3].y * f1.w)
+                         + (w[4].x * f2.x + w[4].y * f2.y + w[5].x * f2.z + w[5].y * f2.w)
+                         + (w[6].x * f3.x + w[6].y * f3.y + w[7].x * f3.z + w[7].y * f3.w);
+                acc_g[v] += pg * gscale;
+            }
+            unsigned long long ubits = uc[k];
+            for (int q = 0; q < 8; ++q) w[q] = pairs[(unsigned int)(ubits >> (8 * q)) & 255u];
+            float uscale = e4m3[us[k]];
+            for (unsigned int v = 0; v < count; ++v) {
+                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)rec[2 + v] * cols + 16 * k);
+                float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+                float pu = (w[0].x * f0.x + w[0].y * f0.y + w[1].x * f0.z + w[1].y * f0.w)
+                         + (w[2].x * f1.x + w[2].y * f1.y + w[3].x * f1.z + w[3].y * f1.w)
+                         + (w[4].x * f2.x + w[4].y * f2.y + w[5].x * f2.z + w[5].y * f2.w)
+                         + (w[6].x * f3.x + w[6].y * f3.y + w[7].x * f3.z + w[7].y * f3.w);
+                acc_u[v] += pu * uscale;
+            }
+        }
+    }
+    for (unsigned int offset = segs / 2; offset > 0; offset /= 2) {
+        for (int v = 0; v < NVFP4_GROUP_VECTORS; ++v) {
+            acc_g[v] += __shfl_xor_sync(0xffffffffu, acc_g[v], offset);
+            acc_u[v] += __shfl_xor_sync(0xffffffffu, acc_u[v], offset);
+        }
+    }
+    if (live && seg == 0) {
+        float gs2 = gate_scale2[e];
+        float us2 = up_scale2[e];
+        for (unsigned int v = 0; v < count; ++v) {
+            float g = acc_g[v] * gs2;
+            float u = acc_u[v] * us2;
+            gated[(size_t)rec[10 + v] * intermediate + row] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+}
+
+extern "C" __global__ void moe_nvfp4_down_jobs(const unsigned char* down_codes, const unsigned char* down_scales,
+                                               const float* down_scale2, const float* e4m3, const float2* pairs,
+                                               const float* gated, const unsigned int* jobs, float* down_out,
+                                               unsigned int rows, unsigned int cols, unsigned int n_jobs,
+                                               unsigned int segs) {
+    unsigned long long thread = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long group = thread / segs;
+    unsigned int seg = (unsigned int)(thread % segs);
+    unsigned long long job = group / rows;
+    unsigned int row = (unsigned int)(group % rows);
+    float acc[NVFP4_GROUP_VECTORS];
+    for (int v = 0; v < NVFP4_GROUP_VECTORS; ++v) acc[v] = 0.0f;
+    bool live = job < n_jobs;
+    const unsigned int* rec = jobs + (live ? job : 0) * NVFP4_JOB_WORDS;
+    unsigned int e = live ? rec[0] : 0u;
+    unsigned int count = live ? rec[1] : 0u;
+    if (live) {
+        unsigned int blocks = cols / 16;
+        size_t expert_code_stride = (size_t)rows * (cols / 2);
+        size_t expert_scale_stride = (size_t)rows * blocks;
+        const unsigned long long* dc = reinterpret_cast<const unsigned long long*>(
+            down_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
+        const unsigned char* ds = down_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        for (unsigned int k = seg; k < blocks; k += segs) {
+            unsigned long long dbits = dc[k];
+            float2 w[8];
+            for (int q = 0; q < 8; ++q) w[q] = pairs[(unsigned int)(dbits >> (8 * q)) & 255u];
+            float dscale = e4m3[ds[k]];
+            for (unsigned int v = 0; v < count; ++v) {
+                const float4* gb = reinterpret_cast<const float4*>(gated + (size_t)rec[10 + v] * cols + 16 * k);
+                float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
+                float p = (w[0].x * f0.x + w[0].y * f0.y + w[1].x * f0.z + w[1].y * f0.w)
+                        + (w[2].x * f1.x + w[2].y * f1.y + w[3].x * f1.z + w[3].y * f1.w)
+                        + (w[4].x * f2.x + w[4].y * f2.y + w[5].x * f2.z + w[5].y * f2.w)
+                        + (w[6].x * f3.x + w[6].y * f3.y + w[7].x * f3.z + w[7].y * f3.w);
+                acc[v] += p * dscale;
+            }
+        }
+    }
+    for (unsigned int offset = segs / 2; offset > 0; offset /= 2) {
+        for (int v = 0; v < NVFP4_GROUP_VECTORS; ++v) acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], offset);
+    }
+    if (live && seg == 0) {
+        float ds2 = down_scale2[e];
+        for (unsigned int v = 0; v < count; ++v) down_out[(size_t)rec[10 + v] * rows + row] = acc[v] * ds2;
+    }
+}
+
+// Deterministic weighted sum of each token's `top_k` expert down projections.
+// Grid: (rows.div_ceil(256), batch, 1), block: (256, 1, 1).
+extern "C" __global__ void moe_nvfp4_weighted_reduce(const float* down_out, const float* weights, float* out,
+                                                     unsigned int rows, unsigned int top_k) {
+    unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (r >= rows) return;
+    float total = 0.0f;
+    for (unsigned int s = 0; s < top_k; ++s) {
+        total += weights[(size_t)t * top_k + s] * down_out[((size_t)t * top_k + s) * rows + r];
+    }
+    out[(size_t)t * rows + r] = total;
+}

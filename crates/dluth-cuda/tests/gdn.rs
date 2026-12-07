@@ -600,3 +600,224 @@ fn refuses_bad_shapes() {
         dev.free(buffer).unwrap();
     }
 }
+
+#[test]
+fn chunked_wy_matches_sequential_across_shapes_and_lengths() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let kernels = Gdn::new(&dev, &module).unwrap();
+
+    let shapes = [("tiny", TINY), ("asym", ASYM), ("real", REAL)];
+    let lengths = [64usize, 65, 128, 256, 512, 1024];
+
+    for (name, d) in shapes {
+        let conv_dim = d.conv_dim();
+        let value_dim = d.value_dim();
+        let state_elems = d.heads_v * d.k_dim * d.v_dim;
+        for &len in &lengths {
+            for &warm_prefix in &[0usize, 17usize] {
+                let total = warm_prefix + len;
+                let mut rng = Lcg((len as u64) * 31 + warm_prefix as u64 + d.k_dim as u64);
+                let mixed = rng.vec(total * conv_dim, 0.8);
+                let a = rng.vec(total * d.heads_v, 1.5);
+                let b = rng.vec(total * d.heads_v, 1.5);
+                let a_log = rng.vec(d.heads_v, 0.3);
+                let dt_bias = rng.vec(d.heads_v, 0.2);
+
+                let (dm, da, db, dal, ddt) = (
+                    upload(&dev, &mixed),
+                    upload(&dev, &a),
+                    upload(&dev, &b),
+                    upload(&dev, &a_log),
+                    upload(&dev, &dt_bias),
+                );
+                let state_seq = kernels.zeros(d).unwrap();
+                let state_wy = kernels.zeros(d).unwrap();
+                let out_seq = sentinel(&dev, total * value_dim);
+                let out_wy = sentinel(&dev, total * value_dim);
+
+                // Warm both states identically with `warm_prefix` tokens when testing non-zero state.
+                if warm_prefix > 0 {
+                    for st in [&state_seq, &state_wy] {
+                        let dst = if std::ptr::eq(st, &state_seq) { &out_seq } else { &out_wy };
+                        kernels
+                            .recurrent(
+                                st,
+                                slice(&dm, 0, warm_prefix * conv_dim),
+                                slice(&da, 0, warm_prefix * d.heads_v),
+                                slice(&db, 0, warm_prefix * d.heads_v),
+                                Floats::first(&dal, d.heads_v),
+                                Floats::first(&ddt, d.heads_v),
+                                slice(dst, 0, warm_prefix * value_dim),
+                                d,
+                            )
+                            .unwrap();
+                    }
+                }
+
+                // Reference: sequential `recurrent` in steps of MAX_CHUNK.
+                let mut done = 0usize;
+                while done < len {
+                    let step = (len - done).min(MAX_CHUNK);
+                    let pos = warm_prefix + done;
+                    kernels
+                        .recurrent(
+                            &state_seq,
+                            slice(&dm, pos * conv_dim, step * conv_dim),
+                            slice(&da, pos * d.heads_v, step * d.heads_v),
+                            slice(&db, pos * d.heads_v, step * d.heads_v),
+                            Floats::first(&dal, d.heads_v),
+                            Floats::first(&ddt, d.heads_v),
+                            slice(&out_seq, pos * value_dim, step * value_dim),
+                            d,
+                        )
+                        .unwrap();
+                    done += step;
+                }
+
+                // Candidate: parallel WY `recurrent_chunked`.
+                kernels
+                    .recurrent_chunked(
+                        &state_wy,
+                        slice(&dm, warm_prefix * conv_dim, len * conv_dim),
+                        slice(&da, warm_prefix * d.heads_v, len * d.heads_v),
+                        slice(&db, warm_prefix * d.heads_v, len * d.heads_v),
+                        Floats::first(&dal, d.heads_v),
+                        Floats::first(&ddt, d.heads_v),
+                        slice(&out_wy, warm_prefix * value_dim, len * value_dim),
+                        d,
+                    )
+                    .unwrap();
+
+                let want_out = download(&dev, &out_seq, total * value_dim);
+                let got_out = download(&dev, &out_wy, total * value_dim);
+                tail_is_intact(&dev, &out_wy, total * value_dim, "gdn::recurrent_chunked");
+                let want_state = download(&dev, &state_seq.recurrent, state_elems);
+                let got_state = download(&dev, &state_wy.recurrent, state_elems);
+
+                let tag = format!("{name} len={len} warm={warm_prefix}");
+                close(
+                    &got_out[warm_prefix * value_dim..],
+                    &want_out[warm_prefix * value_dim..],
+                    1e-3,
+                    &format!("{tag} output"),
+                );
+                close(&got_state, &want_state, 1e-3, &format!("{tag} final state"));
+
+                kernels.free(state_seq).unwrap();
+                kernels.free(state_wy).unwrap();
+                for buf in [dm, da, db, dal, ddt, out_seq, out_wy] {
+                    dev.free(buf).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gdn_snapshot_and_restore_reproduces_continuation() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let kernels = Gdn::new(&dev, &module).unwrap();
+    let c = Case::new(TINY, 99);
+    let d = c.d;
+    let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
+    let state = kernels.zeros(d).unwrap();
+    let (dx, dw, da, db, dal, ddt) = (
+        upload(&dev, &c.x),
+        upload(&dev, &c.weight),
+        upload(&dev, &c.a),
+        upload(&dev, &c.b),
+        upload(&dev, &c.a_log),
+        upload(&dev, &c.dt_bias),
+    );
+    let dmixed = dev.alloc(SEQ * conv_dim * 4).unwrap();
+    let dcore1 = dev.alloc(SEQ * value_dim * 4).unwrap();
+    let dcore2 = dev.alloc(SEQ * value_dim * 4).unwrap();
+
+    // Advance 25 tokens, snapshot, then advance 39 more tokens.
+    let split = 25usize;
+    let rest = SEQ - split;
+    kernels
+        .conv_long(
+            &state,
+            slice(&dx, 0, split * conv_dim),
+            Floats::first(&dw, conv_dim * d.kernel),
+            slice(&dmixed, 0, split * conv_dim),
+            d,
+            0,
+            split,
+        )
+        .unwrap();
+    kernels
+        .recurrent_chunked(
+            &state,
+            slice(&dmixed, 0, split * conv_dim),
+            slice(&da, 0, split * d.heads_v),
+            slice(&db, 0, split * d.heads_v),
+            Floats::first(&dal, d.heads_v),
+            Floats::first(&ddt, d.heads_v),
+            slice(&dcore1, 0, split * value_dim),
+            d,
+        )
+        .unwrap();
+    let (snap_conv, snap_rec) = kernels.snapshot(&state, d).unwrap();
+
+    kernels
+        .conv_long(
+            &state,
+            slice(&dx, split * conv_dim, rest * conv_dim),
+            Floats::first(&dw, conv_dim * d.kernel),
+            slice(&dmixed, split * conv_dim, rest * conv_dim),
+            d,
+            split as u64,
+            rest,
+        )
+        .unwrap();
+    kernels
+        .recurrent_chunked(
+            &state,
+            slice(&dmixed, split * conv_dim, rest * conv_dim),
+            slice(&da, split * d.heads_v, rest * d.heads_v),
+            slice(&db, split * d.heads_v, rest * d.heads_v),
+            Floats::first(&dal, d.heads_v),
+            Floats::first(&ddt, d.heads_v),
+            slice(&dcore1, split * value_dim, rest * value_dim),
+            d,
+        )
+        .unwrap();
+    let want = download(&dev, &dcore1, SEQ * value_dim);
+
+    // Restore snapshot and replay tokens 25..64.
+    kernels.restore(&state, d, &snap_conv, &snap_rec).unwrap();
+    kernels
+        .conv_long(
+            &state,
+            slice(&dx, split * conv_dim, rest * conv_dim),
+            Floats::first(&dw, conv_dim * d.kernel),
+            slice(&dmixed, split * conv_dim, rest * conv_dim),
+            d,
+            split as u64,
+            rest,
+        )
+        .unwrap();
+    kernels
+        .recurrent_chunked(
+            &state,
+            slice(&dmixed, split * conv_dim, rest * conv_dim),
+            slice(&da, split * d.heads_v, rest * d.heads_v),
+            slice(&db, split * d.heads_v, rest * d.heads_v),
+            Floats::first(&dal, d.heads_v),
+            Floats::first(&ddt, d.heads_v),
+            slice(&dcore2, split * value_dim, rest * value_dim),
+            d,
+        )
+        .unwrap();
+    let got = download(&dev, &dcore2, SEQ * value_dim);
+    assert_eq!(&got[split * value_dim..], &want[split * value_dim..], "restored GDN state must match bit-for-bit");
+
+    kernels.free(state).unwrap();
+    for buf in [dx, dw, da, db, dal, ddt, dmixed, dcore1, dcore2] {
+        dev.free(buf).unwrap();
+    }
+}
