@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-kernels mtp_fuse_applies_one_plus_w_norm_and_broadcasts_embed
+# Bug: mtp_fuse skips adding the projected token embedding into each hyper-connection stream.
+--- a/crates/dluth-kernels/src/hyperconn.rs
++++ b/crates/dluth-kernels/src/hyperconn.rs
+@@ -106,6 +106,6 @@ pub fn mtp_fuse(
+         let dst = &mut out[g * hidden..(g + 1) * hidden];
+         matvec(fc_hidden, hidden, hidden, &h_norm[g * hidden..(g + 1) * hidden], dst);
+         for (d, &e) in dst.iter_mut().zip(&e_proj) {
+-            *d += e;
++            let _ = (d, e);
+         }
+     }

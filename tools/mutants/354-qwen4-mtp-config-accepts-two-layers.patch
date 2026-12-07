@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_mtp mtp_config_and_weights_validate_and_refuse_invalid
+# Bug: load_config accepts mtp_num_hidden_layers > 1 even though only 1 MTP layer is implemented.
+--- a/crates/dluth-model/src/qwen4/config.rs
++++ b/crates/dluth-model/src/qwen4/config.rs
+@@ -482,6 +482,6 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
+         ple_layers.push(id - 1);
+     }
+-    if t.mtp_num_hidden_layers > 1 {
++    if t.mtp_num_hidden_layers > 2 {
+         return refuse(format!("mtp_num_hidden_layers is {}, only 0 or 1 is supported", t.mtp_num_hidden_layers));
+     }
+     if t.mtp_use_dedicated_embeddings {

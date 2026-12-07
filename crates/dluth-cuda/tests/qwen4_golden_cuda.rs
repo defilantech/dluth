@@ -1515,3 +1515,388 @@ fn real_qwen4_nvfp4_batched_mma_matches_single_token() {
     assert!(top1 < 0.02, "top-1 log-prob diff {top1} >= 0.02");
     assert!(top5 < 0.10, "top-5 log-prob diff {top5} >= 0.10");
 }
+
+struct MtpTempDir(PathBuf);
+
+impl MtpTempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("dluth-cuda-mtp-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        MtpTempDir(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for MtpTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds a temporary copy of `tiny-qwen4` with `mtp_num_hidden_layers: 1` and 31 BF16 `mtp.*` tensors.
+fn build_tiny_mtp_cuda_dir(tag: &str) -> MtpTempDir {
+    use dluth_core::f32_to_bf16;
+    use serde_json::{json, Map, Value};
+
+    let src = fixture();
+    let dir = MtpTempDir::new(tag);
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), dir.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+    let theta = doc["text_config"]["rope_parameters"]["rope_theta"].as_f64().unwrap();
+    doc["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    doc["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    doc["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "mtp_use_hidden_state_from_layer": null,
+        "num_hidden_layers": 1,
+        "rope_theta": theta
+    });
+    std::fs::write(dir.path().join("config.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let cfg = load_config(dir.path()).unwrap();
+    let base_w = Weights::open_dir(&src).unwrap();
+    let full_idx = (0..cfg.num_hidden_layers).find(|&i| cfg.is_full(i)).expect("full layer");
+    let h = cfg.hidden_size;
+    let hc = cfg.hc_count * h;
+    let bf16_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect() };
+
+    let mut all: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in base_w.names() {
+        let info = base_w.info(name).unwrap();
+        let dt = match info.dtype {
+            dluth_core::DType::BF16 => "BF16",
+            dluth_core::DType::I64 => "I64",
+            dluth_core::DType::F32 => "F32",
+            dluth_core::DType::U8 => "U8",
+            dluth_core::DType::F8E4M3 => "F8_E4M3",
+            dluth_core::DType::F16 => "F16",
+            dluth_core::DType::I32 => "I32",
+        };
+        all.push((name.to_string(), dt, info.shape.clone(), base_w.bytes(name).unwrap().to_vec()));
+    }
+
+    let pre_emb: Vec<f32> = (0..h).map(|i| -0.25 + 0.05 * ((i % 7) as f32)).collect();
+    let pre_hid: Vec<f32> = (0..hc).map(|i| -0.15 + 0.03 * ((i % 11) as f32)).collect();
+    let mut fc_emb = vec![0.0f32; h * h];
+    let mut fc_hid = vec![0.0f32; h * h];
+    for r in 0..h {
+        for c in 0..h {
+            fc_emb[r * h + c] = if r == c { 0.4 } else { 0.02 * (((r + c) % 5) as f32 - 2.0) };
+            fc_hid[r * h + c] = if r == c { 0.7 } else { 0.01 * (((r * 3 + c) % 5) as f32 - 2.0) };
+        }
+    }
+    all.push(("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![h], bf16_bytes(&pre_emb)));
+    all.push(("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![hc], bf16_bytes(&pre_hid)));
+    all.push(("mtp.fc_embedding.weight".into(), "BF16", vec![h, h], bf16_bytes(&fc_emb)));
+    all.push(("mtp.fc_hidden.weight".into(), "BF16", vec![h, h], bf16_bytes(&fc_hid)));
+
+    let src_p = format!("model.language_model.layers.{full_idx}");
+    for suf in [
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.q_layernorm.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "mlp.gate.weight",
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+        "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",
+        "mlp.shared_expert.down_proj.weight",
+        "mlp.shared_expert_gate.weight",
+    ] {
+        let sname = format!("{src_p}.{suf}");
+        all.push((
+            format!("mtp.layers.0.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    for suf in ["hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"] {
+        let sname = format!("model.language_model.hyper_connection_mixer.{suf}");
+        all.push((
+            format!("mtp.hyper_connection_mixer.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    let mut header = Map::new();
+    let mut data = Vec::new();
+    for (name, dt, shape, bytes) in &all {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(name.clone(), json!({ "dtype": dt, "shape": shape, "data_offsets": [start, data.len()] }));
+    }
+    let hb = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut raw = Vec::with_capacity(8 + hb.len() + data.len());
+    raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&data);
+    std::fs::write(dir.path().join("model.safetensors"), raw).unwrap();
+    dir
+}
+
+#[test]
+fn cuda_qwen4_verify_and_rollback_matches_cpu_across_accept_counts() {
+    let dir = fixture();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let base_bufs = dev.live_buffers();
+
+    // Prompt length 11 crosses indexer_compress_ratio boundaries during verify rollbacks.
+    let prompt: Vec<u32> = (1..=11).collect();
+    let max_new = 14usize;
+    let eos = cfg.eos_token_id;
+
+    let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    cpu.feed(&prompt, 0).unwrap();
+    let mut want = prompt.clone();
+    cpu.continue_drafted(&mut want, max_new, eos, 0, &mut |s| argmax(s), &mut |_| true).unwrap();
+    let want_gen = &want[prompt.len()..];
+
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, 64, ops).unwrap();
+
+    // 1. All-wrong guesses (forces GDN + PLE + QSA rollback on every sweep).
+    gpu.feed(&prompt, 0).unwrap();
+    let mut got = prompt.clone();
+    let stats = gpu
+        .continue_with_proposer(
+            &mut got,
+            max_new,
+            eos,
+            3,
+            &mut |text, room| {
+                let idx = text.len() - prompt.len();
+                (0..room).map(|j| (want_gen.get(idx + j).copied().unwrap_or(0) + 1) % cfg.vocab_size as u32).collect()
+            },
+            &mut |s| argmax(s),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(got, want, "CUDA all-wrong verify/rollback must match CPU exactly");
+    assert_eq!(stats.accepted, 0);
+    // Verify the post-rollback logits (not only argmax) match clean CPU state: catches silent
+    // GDN recurrent or PLE state drift when rejected drafts are not restored.
+    let probe_tok = *got.last().unwrap();
+    let probe_pos = got.len() - 1;
+    let gpu_probe = gpu.forward_token(probe_tok, probe_pos).unwrap();
+    let mut cpu_probe_model = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    cpu_probe_model.feed(&want[..want.len() - 1], 0).unwrap();
+    let cpu_probe = cpu_probe_model.forward_token(probe_tok, probe_pos).unwrap();
+    let max_logit_diff = gpu_probe.iter().zip(&cpu_probe).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_logit_diff < 5e-3, "post-rollback logits drifted from CPU by {max_logit_diff} (expected < 5e-3)");
+    gpu.reset().unwrap();
+    gpu.feed(&prompt, 0).unwrap();
+    for (offset, &tok) in want[prompt.len()..want.len() - 1].iter().enumerate() {
+        gpu.feed(&[tok], prompt.len() + offset).unwrap();
+    }
+    let gpu_clean = gpu.forward_token(probe_tok, probe_pos).unwrap();
+    let max_gpu_diff = gpu_probe.iter().zip(&gpu_clean).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    // Rollback restores exact GDN, PLE, and QSA state on the device, so post-rollback logits
+    // match a clean GPU run within floating-point Matmat batching rounding (< 1e-5).
+    assert!(
+        max_gpu_diff < 1e-5,
+        "post-rollback GPU logits drifted from clean GPU run by {max_gpu_diff} (expected < 1e-5)"
+    );
+
+    // 2. Partial accept (first right, second wrong -> mid-batch rollback across block boundaries).
+    gpu.reset().unwrap();
+    gpu.feed(&prompt, 0).unwrap();
+    let mut got = prompt.clone();
+    let stats = gpu
+        .continue_with_proposer(
+            &mut got,
+            max_new,
+            eos,
+            3,
+            &mut |text, room| {
+                let idx = text.len() - prompt.len();
+                (0..room)
+                    .map(|j| {
+                        let truth = want_gen.get(idx + j).copied().unwrap_or(0);
+                        if j == 1 {
+                            (truth + 1) % cfg.vocab_size as u32
+                        } else {
+                            truth
+                        }
+                    })
+                    .collect()
+            },
+            &mut |s| argmax(s),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(got, want, "CUDA partial-accept verify/rollback must match CPU exactly");
+    assert!(stats.accepted > 0 && stats.accepted < stats.drafted);
+
+    // 3. All-right guesses (full accept, zero rollbacks).
+    gpu.reset().unwrap();
+    gpu.feed(&prompt, 0).unwrap();
+    let mut got = prompt.clone();
+    let stats = gpu
+        .continue_with_proposer(
+            &mut got,
+            max_new,
+            eos,
+            3,
+            &mut |text, room| {
+                let idx = text.len() - prompt.len();
+                (0..room).map(|j| want_gen.get(idx + j).copied().unwrap_or(0)).collect()
+            },
+            &mut |s| argmax(s),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(got, want, "CUDA all-right verify must match CPU exactly");
+    assert_eq!(stats.accepted, stats.drafted);
+
+    drop(gpu);
+    assert_eq!(dev.live_buffers(), base_bufs, "CUDA verify/rollback checkpoints must leak zero buffers");
+}
+
+#[test]
+fn cuda_qwen4_mtp_matches_cpu_and_drafts_losslessly() {
+    let dir = build_tiny_mtp_cuda_dir("mtp");
+    let cfg = load_config(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let base_bufs = dev.live_buffers();
+
+    let prompt: Vec<u32> = vec![1, 5, 9, 13, 17, 21, 25, 29];
+    let max_new = 14usize;
+    let eos = cfg.eos_token_id;
+
+    let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    cpu.set_mtp_active(true).unwrap();
+    cpu.feed(&prompt, 0).unwrap();
+    let mut want = prompt.clone();
+    let cpu_stats = cpu.continue_drafted(&mut want, max_new, eos, 2, &mut |s| argmax(s), &mut |_| true).unwrap();
+
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, dir.path()).unwrap();
+    let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, 64, ops).unwrap();
+    assert!(gpu.has_mtp());
+    gpu.set_mtp_active(true).unwrap();
+    for guesses in [1usize, 2, 3] {
+        gpu.reset().unwrap();
+        gpu.feed(&prompt, 0).unwrap();
+        let mut got = prompt.clone();
+        let stats = gpu.continue_drafted(&mut got, max_new, eos, guesses, &mut |s| argmax(s), &mut |_| true).unwrap();
+        assert_eq!(got, want, "CUDA MTP guesses={guesses} must match CPU token-for-token");
+        assert!(stats.drafted > 0);
+        if guesses == 2 {
+            assert_eq!(stats.accepted, cpu_stats.accepted, "CUDA MTP draft acceptance must match CPU oracle");
+        }
+    }
+
+    // Verify multi-turn snapshot/restore with MTP active on GPU.
+    gpu.reset().unwrap();
+    gpu.feed(&prompt, 0).unwrap();
+    let snap = gpu.snapshot().unwrap();
+    let turn2: [u32; 4] = [3, 7, 11, 15];
+    gpu.feed(&turn2, prompt.len()).unwrap();
+    let mut want_t2 = [prompt.as_slice(), turn2.as_slice()].concat();
+    gpu.continue_drafted(&mut want_t2, 8, eos, 2, &mut |s| argmax(s), &mut |_| true).unwrap();
+
+    gpu.restore(&snap).unwrap();
+    gpu.feed(&turn2, prompt.len()).unwrap();
+    let mut got_t2 = [prompt.as_slice(), turn2.as_slice()].concat();
+    gpu.continue_drafted(&mut got_t2, 8, eos, 2, &mut |s| argmax(s), &mut |_| true).unwrap();
+    assert_eq!(got_t2, want_t2, "CUDA MTP snapshot/restore must match clean continuation");
+
+    // A live snapshot must hold no device buffers after the model is dropped.
+    drop(gpu);
+    assert_eq!(dev.live_buffers(), base_bufs, "CUDA MTP must leak zero device buffers");
+    drop(snap);
+}
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn real_qwen4_mtp_speculative_matches_greedy_on_gb10() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cfg = load_config(&dir).unwrap();
+    assert_eq!(cfg.mtp_num_hidden_layers, 1);
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tok = dluth_model::tokenizer::Tokenizer::from_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let base_bufs = dev.live_buffers();
+
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut model = Qwen4::with_ops(cfg.clone(), &weights, 4096, ops).unwrap();
+    assert!(model.has_mtp());
+
+    let prompt = tok
+        .encode("<|im_start|>user\nWrite a Rust function to compute Fibonacci numbers iteratively.<|im_end|>\n<|im_start|>assistant\n<|thought|>\n")
+        .unwrap();
+    let max_new = 48usize;
+    let eos = cfg.eos_token_id;
+
+    // Baseline: guesses = 0, MTP inactive.
+    model.feed(&prompt, 0).unwrap();
+    let mut want = prompt.clone();
+    let t0 = std::time::Instant::now();
+    let base_stats = model.continue_drafted(&mut want, max_new, eos, 0, &mut |s| argmax(s), &mut |_| true).unwrap();
+    let base_s = t0.elapsed().as_secs_f64();
+
+    // Speculative: guesses = 2, MTP active.
+    model.reset().unwrap();
+    model.set_mtp_active(true).unwrap();
+    model.feed(&prompt, 0).unwrap();
+    let mut got = prompt.clone();
+    let t1 = std::time::Instant::now();
+    let spec_stats = model.continue_drafted(&mut got, max_new, eos, 2, &mut |s| argmax(s), &mut |_| true).unwrap();
+    let spec_s = t1.elapsed().as_secs_f64();
+
+    let rate = 100.0 * spec_stats.accepted as f64 / spec_stats.drafted.max(1) as f64;
+    eprintln!(
+        "real BE-NVFP4 MTP ({max_new} tok): base={:.1} tok/s ({} sweeps), spec(k=2)={:.1} tok/s ({} sweeps, {}/{} = {:.1}% accepted)",
+        max_new as f64 / base_s,
+        base_stats.sweeps,
+        max_new as f64 / spec_s,
+        spec_stats.sweeps,
+        spec_stats.accepted,
+        spec_stats.drafted,
+        rate,
+    );
+    assert_eq!(got, want, "real BE-NVFP4 MTP speculative tokens must match greedy baseline exactly");
+    assert!(spec_stats.drafted > 0);
+    assert!(rate >= 50.0, "expected >= 50% MTP acceptance on real BE-NVFP4, got {rate:.1}%");
+
+    drop(model);
+    assert_eq!(dev.live_buffers(), base_bufs, "real BE-NVFP4 MTP must leak zero device buffers");
+}

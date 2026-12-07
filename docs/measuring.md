@@ -358,6 +358,41 @@ same three questions, temperature `0`, reasoning effort `high`, `--cold`, `--max
   `sm_121a` MMA matched single-token decode argmax with `0.00020` top-1 and `0.02560` top-5 log-probability
   difference (inside the `0.02` / `0.10` bar).
 
+## Qwen4-35B-A3B ModelOpt NVFP4 with built-in MTP speculative decoding on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8080`) with `dluth-cuda serve` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` at defaults (`--context 262144`, `--prompt-batch 256`, `--head on`,
+`--guesses 1`). The server loads the checkpoint's built-in BF16 Multi-Token Prediction layer (`mtp.*`),
+keeps the MTP sparse-attention cache synchronized across prompt prefill and accepted drafts, verifies
+drafted tokens in a single batched pass (`Matmat` + device-side `moe_verify`), and rolls back Gated
+DeltaNet, PLE, and QSA staging state on the device with async device-to-device copies whenever a guess is
+rejected. Requests used the same three questions, temperature `0`, reasoning effort `high`, `--cold`,
+`--max-tokens 512`, and the same `31,500`- and `125,000`-character prefixes (`7,884` and `32,005` prompt
+tokens).
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 9 | 68 | 512 | 0.29 | 237.4 | 38.6 |
+| 8K context | 1 | 7,884 | 512 | 18.00 | 438.1 | 38.9 |
+| 32K context | 1 | 32,005 | 512 | 73.95 | 432.8 | 39.0 |
+
+- **Decode rises 29% to 33% over non-speculative NVFP4 and stays flat near 39 tokens/s through 32K.**
+  Empty-context median generation rose from `29.9` to `38.6` tokens/s (`36.8` to `39.4` across 9 runs), 8K
+  generation rose from `29.6` to `38.9` tokens/s (`228` of `283` guesses accepted, `80.6%`), and 32K
+  generation rose from `29.3` to `39.0` tokens/s (`230` of `280` guesses accepted, `82.1%`; `8.5` times the
+  `4.6` tokens/s BF16 baseline).
+- **One guess per sweep maximizes median throughput on the GB10.** Across the same nine empty-context runs,
+  `--guesses 1` measured `38.6` tokens/s median (`37.7` on an earlier run), `--guesses 2` measured `35.5`
+  tokens/s (peaking at `45.1` tokens/s on a 48-token coding prompt with `80.6%` acceptance), and `--guesses 3`
+  measured around `30.5` tokens/s. Passing `--head off` or `--guesses 0` disables MTP prefill and drafting.
+- **Prompt overhead is small and memory headroom stays wide.** Keeping the 1-layer MTP cache warm during
+  prefill added `2.5 s` at 8K (`15.48 s` to `18.00 s`) and `9.5 s` at 32K (`64.40 s` to `73.95 s`). Device
+  weights rose by `1.7 GB` (`22.8 GB` to `24.5 GB`, uploaded in `70 s`), with `67.4 GiB` `MemAvailable`
+  after boot and `66.0 GiB` after the 32K run.
+- **Speculative decoding is exact.** On a 48-token real `BE-NVFP4` greedy run
+  (`real_qwen4_mtp_speculative_matches_greedy_on_gb10`), MTP drafting produced the exact same token sequence
+  as `--guesses 0` with zero leaked device buffers.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

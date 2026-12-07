@@ -65,8 +65,8 @@ whole, `GET /v1/models` and `GET /health`.
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none (Inkling) | 2 with the draft head, else 4 |
-| `--head on\|off` | use the checkpoint's draft head as the guesser, where it has one (GPU only, Inkling) | on |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, else 4 |
+| `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
@@ -88,8 +88,8 @@ What to know before relying on it:
 - The server keeps the conversation it answered last. A request that continues it (the same messages, the
   reply as it was given, apart from spaces around it, then more) only reads the new messages; `usage.prompt_tokens_details.cached_tokens`
   says how many tokens were not read again. For Qwen4, a committed turn-boundary snapshot restores Gated
-  DeltaNet, conv1d, PLE, and sparse-attention state on continuation, and any divergence, failure, or client
-  disconnect drops the snapshot and resets the state cleanly before the next request.
+  DeltaNet, conv1d, PLE, sparse-attention, and MTP state on continuation, and any divergence, failure, or
+  client disconnect drops the snapshot and resets the state cleanly before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

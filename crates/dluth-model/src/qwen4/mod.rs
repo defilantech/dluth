@@ -5,7 +5,10 @@ pub mod model;
 pub mod prompt;
 
 pub use config::{load_config, validate_weights, LayerKind, Qwen4Config, Qwen4WeightFormat};
-pub use model::{Attention, Layer, Nvfp4Expert, Qwen4, Qwen4Cpu, Qwen4Ops, Qwen4Snapshot, RoutedExperts};
+pub use model::{
+    Attention, Layer, MtpWeights, Nvfp4Expert, Qwen4, Qwen4Cpu, Qwen4DraftStats, Qwen4Ops, Qwen4Snapshot,
+    RoutedExperts, VerifyBatch, MAX_DRAFT,
+};
 pub use prompt::{
     chat_segments, encode_chat, encode_more_turns, encode_segments, encode_tokens, more_turns_segments, segments,
     Qwen4Effort, Segment,

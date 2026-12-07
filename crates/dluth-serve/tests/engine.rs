@@ -551,3 +551,148 @@ fn qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence() {
     let (cold_r, cold_c, _, _) = ask_split(&mut cold, &req_div);
     assert_eq!((div_r, div_c), (cold_r, cold_c), "invalidated snapshot must match cold prefill");
 }
+
+#[test]
+fn qwen4_engine_mtp_matches_plain_and_reports_guesses() {
+    use serde_json::{json, Map, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("dluth-serve-qwen4-mtp-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Cleanup(tmp.clone());
+
+    let src = tiny_qwen4();
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), tmp.join(entry.file_name())).unwrap();
+        }
+    }
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+    let theta = doc["text_config"]["rope_parameters"]["rope_theta"].as_f64().unwrap();
+    doc["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    doc["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    doc["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "mtp_use_hidden_state_from_layer": null,
+        "num_hidden_layers": 1,
+        "rope_theta": theta
+    });
+    std::fs::write(tmp.join("config.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let cfg = qwen4::load_config(&tmp).unwrap();
+    let base_w = Weights::open_dir(&src).unwrap();
+    let full_idx = (0..cfg.num_hidden_layers).find(|&i| cfg.is_full(i)).expect("full layer");
+    let h = cfg.hidden_size;
+    let hc = cfg.hc_count * h;
+    let bf16_exact =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect() };
+    let mut all: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in base_w.names() {
+        let info = base_w.info(name).unwrap();
+        let dt = match format!("{:?}", info.dtype).as_str() {
+            "F8E4M3" => "F8_E4M3",
+            "BF16" => "BF16",
+            "I64" => "I64",
+            "F32" => "F32",
+            "U8" => "U8",
+            "F16" => "F16",
+            "I32" => "I32",
+            other => panic!("unexpected dtype {other}"),
+        };
+        all.push((name.to_string(), dt, info.shape.clone(), base_w.bytes(name).unwrap().to_vec()));
+    }
+    let zeros_h = vec![0.0f32; h];
+    let zeros_hc = vec![0.0f32; hc];
+    let mut eye = vec![0.0f32; h * h];
+    for i in 0..h {
+        eye[i * h + i] = 0.5;
+    }
+    all.push(("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![h], bf16_exact(&zeros_h)));
+    all.push(("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![hc], bf16_exact(&zeros_hc)));
+    all.push(("mtp.fc_embedding.weight".into(), "BF16", vec![h, h], bf16_exact(&eye)));
+    all.push(("mtp.fc_hidden.weight".into(), "BF16", vec![h, h], bf16_exact(&eye)));
+    let src_p = format!("model.language_model.layers.{full_idx}");
+    for suf in [
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.q_layernorm.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "mlp.gate.weight",
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+        "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",
+        "mlp.shared_expert.down_proj.weight",
+        "mlp.shared_expert_gate.weight",
+    ] {
+        let sname = format!("{src_p}.{suf}");
+        all.push((
+            format!("mtp.layers.0.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    for suf in ["hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"] {
+        let sname = format!("model.language_model.hyper_connection_mixer.{suf}");
+        all.push((
+            format!("mtp.hyper_connection_mixer.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    let mut header = Map::new();
+    let mut data = Vec::new();
+    for (name, dt, shape, bytes) in &all {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(name.clone(), json!({ "dtype": dt, "shape": shape, "data_offsets": [start, data.len()] }));
+    }
+    let hb = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut raw = Vec::with_capacity(8 + hb.len() + data.len());
+    raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&data);
+    std::fs::write(tmp.join("model.safetensors"), raw).unwrap();
+
+    let weights = Weights::open_dir(&tmp).unwrap();
+    let tokenizer = Tokenizer::from_dir(&tmp).unwrap();
+    let mut req = request(vec![user("hello")], 12, 0.0, 0);
+    req.effort = Some(Effort::High);
+
+    let plain_opts = Options { guesses: 0, ..Options::default() };
+    let mut plain_engine = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, plain_opts);
+    let (want_r, want_c, want_fin, want_u) = ask_split(&mut plain_engine, &req);
+    assert_eq!(want_u.guessed, 0);
+
+    let spec_opts = Options { guesses: 2, ..Options::default() };
+    let mut spec_engine = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 128).unwrap(), &tokenizer, spec_opts);
+    let (got_r, got_c, got_fin, got_u) = ask_split(&mut spec_engine, &req);
+    assert_eq!((got_r, got_c, got_fin), (want_r, want_c, want_fin));
+    assert!(got_u.guessed > 0, "Qwen4Engine with MTP must propose draft tokens");
+}

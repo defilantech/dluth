@@ -212,6 +212,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::run(model, &tokenizer, &args, None).map_err(Failure::Failed)
         }
         ModelKind::Qwen4Moe => {
+            let mut args = args;
             let cfg = qwen4::load_config(&args.model).map_err(refused)?;
             let context = if args.context_given {
                 if args.context > cfg.max_position_embeddings {
@@ -227,9 +228,20 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
+            let use_mtp = args.head && model.has_mtp();
+            if !use_mtp {
+                args.options.guesses = 0;
+            } else if !args.guesses_given {
+                args.options.guesses = 1;
+            }
+            let summary = if use_mtp && args.options.guesses > 0 {
+                let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+                format!("context {context} tokens, {} {noun} per sweep from the model's MTP head", args.options.guesses)
+            } else {
+                format!("context {context} tokens")
+            };
             let mut engine = dluth_serve::engine::Qwen4Engine::new(model, &tokenizer, args.options.clone());
-            dluth_serve::cli::serve_engine(&mut engine, &args, &format!("context {context} tokens"))
-                .map_err(Failure::Failed)
+            dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2 or Qwen4 model".into())),
     }

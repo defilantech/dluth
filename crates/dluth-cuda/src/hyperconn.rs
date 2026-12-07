@@ -44,6 +44,7 @@ pub struct Hyper<'m> {
     matvec_narrow: Kernel<'m>,
     matvec_wide: Kernel<'m>,
     act_inplace: Kernel<'m>,
+    mtp_add: Kernel<'m>,
     mean: Kernel<'m>,
     inject: Kernel<'m>,
     scratch: RefCell<Scratch>,
@@ -69,6 +70,7 @@ impl<'m> Hyper<'m> {
             matvec_narrow: module.kernel("hc_matvec_narrow")?,
             matvec_wide: module.kernel("hc_matvec_wide")?,
             act_inplace: module.kernel("hc_act_inplace")?,
+            mtp_add: module.kernel("mtp_add_embed")?,
             mean: module.kernel("hc_mean")?,
             inject: module.kernel("hc_inject")?,
             scratch: RefCell::new(Scratch::default()),
@@ -108,6 +110,36 @@ impl<'m> Hyper<'m> {
         // unsigned); it reads batch * hidden floats of the embedding and writes batch * hc *
         // hidden floats of `out`, all checked.
         unsafe { self.init.launch(grid(batch * hc * hidden), (256, 1, 1), &mut args) }
+    }
+
+    /// Broadcast-adds projected embeddings `[batch, hidden]` into projected streams
+    /// `[batch, hc, hidden]`: `out[t, g, i] = h_proj[t, g, i] + e_proj[t, i]`.
+    pub fn mtp_add_embed(
+        &self,
+        h_proj: Floats,
+        e_proj: Floats,
+        out: Floats,
+        hc: usize,
+        hidden: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "mtp_add_embed";
+        if hc == 0 || hidden == 0 || batch == 0 {
+            return refuse(what, format!("{hc} streams of {hidden} for {batch} positions"));
+        }
+        let total = batch * hc * hidden;
+        h_proj.check(self.dev, what, total)?;
+        e_proj.check(self.dev, what, batch * hidden)?;
+        out.check(self.dev, what, total)?;
+        if e_proj.overlaps(&out) {
+            return refuse(what, "the output overlaps the embedding".into());
+        }
+        let (mut ph, mut pe, mut po, mut s, mut h, mut b) =
+            (h_proj.address(), e_proj.address(), out.address(), hc as u32, hidden as u32, batch as u32);
+        let mut args = [ptr(&mut ph), ptr(&mut pe), ptr(&mut po), num(&mut s), num(&mut h), num(&mut b)];
+        // SAFETY: arguments match mtp_add_embed(const float*, const float*, float*, unsigned,
+        // unsigned, unsigned); every slice length is verified above.
+        unsafe { self.mtp_add.launch(grid(total), (256, 1, 1), &mut args) }
     }
 
     /// `out[g][i] = x[g][i] / sqrt(mean(x[g]^2) + eps) * (1 + w[g][i])` for each position and

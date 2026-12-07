@@ -185,3 +185,21 @@ extern "C" __global__ void hc_act_inplace(float* x, float scale, unsigned int ac
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = hc_apply_act(x[i], scale, act);
 }
+
+// Broadcast-adds projected token embeddings `[batch, hidden]` into projected streams
+// `[batch, hc, hidden]`: `out[t, g, i] = h_proj[t, g, i] + e_proj[t, i]`.
+extern "C" __global__ void mtp_add_embed(
+    const float* h_proj,
+    const float* e_proj,
+    float* out,
+    unsigned int hc,
+    unsigned int hidden,
+    unsigned int batch
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = (unsigned long long)batch * hc * hidden;
+    if (idx >= total) return;
+    unsigned int t = (unsigned int)(idx / ((unsigned long long)hc * hidden));
+    unsigned int i = (unsigned int)(idx % hidden);
+    out[idx] = h_proj[idx] + e_proj[(unsigned long long)t * hidden + i];
+}
