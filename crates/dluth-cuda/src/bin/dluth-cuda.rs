@@ -95,8 +95,11 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     cli::run(model, &tokenizer, &args, head)
 }
 
-fn serve_qwen4(args: cli::ServeArgs) -> Result<(), String> {
+fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 256;
+    }
     let cfg = qwen4::load_config(&args.model).map_err(|e| text(&e))?;
     let context = if args.context_given {
         if args.context > cfg.max_position_embeddings {

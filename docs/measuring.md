@@ -294,6 +294,38 @@ prompt tokens) after a warm-up request.
   [#92](https://github.com/defilantech/dluth/issues/92) and
   [#80](https://github.com/defilantech/dluth/issues/80).
 
+## Qwen4-35B-A3B ModelOpt NVFP4 with 256K hardening and batched prefill on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8092`) with `dluth-cuda serve` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` at the new defaults (`--context 262144`, `--prompt-batch 256`):
+chunked parallel WY Gated DeltaNet prefill (`C = 64`), parallel FP8-E4M3 QSA indexer keys (`132 B` per
+4-token block), 256-token batched prompt sweeps using `Bf16Tiles` tensor cores and grouped NVFP4 routed MoE
+prefill, and single-turn GDN/QSA/PLE state snapshots ([#92](https://github.com/defilantech/dluth/issues/92)).
+Requests used the same three questions, temperature `0`, reasoning effort `high`, `--cold`,
+`--max-tokens 512`, and the same `31,500`- and `125,000`-character prefixes (`7,868` and `31,982` prompt
+tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 9 | 65 | 512 | 0.45 | 144.6 | 18.4 |
+| 8K context | 1 | 7,868 | 512 | 43.80 | 179.6 | 10.9 |
+| 32K context | 1 | 31,982 | 512 | 180.83 | 176.9 | 10.5 |
+
+- **Long-prompt prefill rose 16.9 times at 8K and 28.2 times at 32K.** First-token time fell from `2.59 s` to
+  `0.45 s` at empty context, from `738.68 s` to `43.80 s` at 8K (`10.7` to `179.6` prompt tokens/s), and from
+  `5,105.27 s` (BF16 baseline) to `180.83 s` at 32K (`6.3` to `176.9` prompt tokens/s). Prompt throughput
+  stays flat from 8K to 32K (`179.6` vs `176.9` tokens/s).
+- **Long-context decode stays flat from 8K to 32K.** Parallel FP8-E4M3 indexer scoring raised 8K decode from
+  `8.3` to `10.9` tokens/s (+31%) and 32K decode from `4.6` (BF16 baseline) to `10.5` tokens/s (2.3 times),
+  losing `0.4` tokens/s across a 4x increase in context length.
+- **256K default and 512K explicit context fit with large unified-memory headroom.** At `--context 262144`,
+  `MemAvailable` stood at `68.7 GiB` after boot and `67.9 GiB` after the 32K run (`28.96 GB` full-context
+  device estimate). At `--context 524288`, the server booted in `67 s` (`34.42 GB` full-context device
+  estimate, `68.6 GiB` `MemAvailable`) and served a 52-token prompt in `0.37 s`.
+- **Multi-turn snapshot reuse avoids re-prefill.** On a two-turn 8K conversation (`reasoning_effort: "off"`),
+  turn 1 read `7,837` prompt tokens (`0` cached) in `43.47 s`, and turn 2 reused `7,894` of `7,913` prompt
+  tokens from the committed GDN/QSA/PLE snapshot in `0.23 s`.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

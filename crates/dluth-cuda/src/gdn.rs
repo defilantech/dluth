@@ -16,6 +16,9 @@ pub use dluth_kernels::gdn::Dims;
 /// a longer run splits it: the ring and the state are the same between launches.
 pub const MAX_CHUNK: usize = 32;
 
+/// Chunk size for parallel WY Gated DeltaNet prefill (`gdn_chunk_prep` / `gdn_chunk_state_and_out`).
+pub const WY_CHUNK: usize = 64;
+
 fn refuse<T>(what: &str, why: String) -> Result<T, CudaError> {
     Err(CudaError::Refused(format!("{what}: {why}")))
 }
@@ -43,6 +46,8 @@ pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
     recurrent: Kernel<'m>,
+    chunk_prep: Kernel<'m>,
+    chunk_state_out: Kernel<'m>,
     gated_norm: Kernel<'m>,
 }
 
@@ -52,6 +57,8 @@ impl<'m> Gdn<'m> {
             dev,
             conv: module.kernel("gdn_conv_step")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
+            chunk_prep: module.kernel("gdn_chunk_prep")?,
+            chunk_state_out: module.kernel("gdn_chunk_state_and_out")?,
             gated_norm: module.kernel("gdn_gated_norm")?,
         })
     }
@@ -134,6 +141,71 @@ impl<'m> Gdn<'m> {
         let recurrent = self.dev.free(state.recurrent).map_err(|e| CudaError::Refused(e.to_string()));
         conv?;
         recurrent
+    }
+
+    /// Saves a layer's conv1d ring and recurrent state bytes for a turn-boundary snapshot.
+    pub fn snapshot(&self, state: &State, d: Dims) -> Result<(Vec<u8>, Vec<u8>), CudaError> {
+        let what = "gdn::snapshot";
+        Self::checked_dims(what, d)?;
+        let conv_bytes = d.conv_dim() * Self::slots(d) * 4;
+        let rec_bytes = d.heads_v * d.k_dim * d.v_dim * 4;
+        self.dev.synchronize().map_err(|e| CudaError::Device(e.to_string()))?;
+        let mut conv = vec![0u8; conv_bytes];
+        let mut rec = vec![0u8; rec_bytes];
+        self.dev.download(&state.conv, &mut conv).map_err(|e| CudaError::Device(e.to_string()))?;
+        self.dev.download(&state.recurrent, &mut rec).map_err(|e| CudaError::Device(e.to_string()))?;
+        Ok((conv, rec))
+    }
+
+    /// Restores a layer's conv1d ring and recurrent state from a saved snapshot.
+    pub fn restore(&self, state: &State, d: Dims, conv: &[u8], rec: &[u8]) -> Result<(), CudaError> {
+        let what = "gdn::restore";
+        Self::checked_dims(what, d)?;
+        let conv_bytes = d.conv_dim() * Self::slots(d) * 4;
+        let rec_bytes = d.heads_v * d.k_dim * d.v_dim * 4;
+        if conv.len() != conv_bytes || rec.len() != rec_bytes {
+            return refuse(
+                what,
+                format!("snapshot sizes ({}, {}) do not match ({conv_bytes}, {rec_bytes})", conv.len(), rec.len()),
+            );
+        }
+        self.dev.upload(&state.conv, conv).map_err(|e| CudaError::Device(e.to_string()))?;
+        self.dev.upload(&state.recurrent, rec).map_err(|e| CudaError::Device(e.to_string()))
+    }
+
+    /// Runs causal convolution over an arbitrary `batch >= 1` by splitting into `MAX_CHUNK` launches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_long(
+        &self,
+        state: &State,
+        x: Floats,
+        weight: Floats,
+        out: Floats,
+        d: Dims,
+        pos: u64,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        if batch == 0 {
+            return refuse("gdn::conv_long", "0 positions".into());
+        }
+        let channels = d.conv_dim();
+        x.check(self.dev, "gdn::conv_long", batch * channels)?;
+        out.check(self.dev, "gdn::conv_long", batch * channels)?;
+        let mut done = 0usize;
+        while done < batch {
+            let step = (batch - done).min(MAX_CHUNK);
+            self.conv(
+                state,
+                Floats { buffer: x.buffer, at: x.at + done * channels, len: step * channels },
+                weight,
+                Floats { buffer: out.buffer, at: out.at + done * channels, len: step * channels },
+                d,
+                pos + done as u64,
+                step,
+            )?;
+            done += step;
+        }
+        Ok(())
     }
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
@@ -270,6 +342,162 @@ impl<'m> Gdn<'m> {
         // value_dim floats of `out`. All checked; k_dim and v_dim are at most 128, which is
         // the block's register tile.
         unsafe { self.recurrent.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Runs Gated DeltaNet over any `positions >= 1`: full `WY_CHUNK` (64-token) chunks use
+    /// the parallel WY kernels (`gdn_chunk_prep` + `gdn_chunk_state_and_out`) and any trailing
+    /// remainder (`positions % 64`) uses `recurrent` in steps of `MAX_CHUNK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_chunked(
+        &self,
+        state: &State,
+        mixed: Floats,
+        a: Floats,
+        b: Floats,
+        a_log: Floats,
+        dt_bias: Floats,
+        out: Floats,
+        d: Dims,
+    ) -> Result<(), CudaError> {
+        let what = "gdn::recurrent_chunked";
+        Self::checked_dims(what, d)?;
+        let channels = d.conv_dim();
+        let value_dim = d.value_dim();
+        if mixed.len == 0 || !mixed.len.is_multiple_of(channels) {
+            return refuse(what, format!("{} floats for channels of {channels}", mixed.len));
+        }
+        let positions = mixed.len / channels;
+        mixed.check(self.dev, what, positions * channels)?;
+        out.check(self.dev, what, positions * value_dim)?;
+        a.check(self.dev, what, positions * d.heads_v)?;
+        b.check(self.dev, what, positions * d.heads_v)?;
+        a_log.check(self.dev, what, d.heads_v)?;
+        dt_bias.check(self.dev, what, d.heads_v)?;
+        if mixed.overlaps(&out)
+            || a.overlaps(&out)
+            || b.overlaps(&out)
+            || a_log.overlaps(&out)
+            || dt_bias.overlaps(&out)
+        {
+            return refuse(what, "the output overlaps an input".into());
+        }
+        let recurrent = Floats::first(&state.recurrent, d.heads_v * d.k_dim * d.v_dim);
+        recurrent.check(self.dev, what, d.heads_v * d.k_dim * d.v_dim)?;
+        if recurrent.overlaps(&mixed)
+            || recurrent.overlaps(&a)
+            || recurrent.overlaps(&b)
+            || recurrent.overlaps(&a_log)
+            || recurrent.overlaps(&dt_bias)
+            || recurrent.overlaps(&out)
+        {
+            return refuse(what, "the state overlaps an input or the output".into());
+        }
+
+        let num_chunks = positions / WY_CHUNK;
+        if num_chunks > 0 {
+            let slots = num_chunks * d.heads_v;
+            let sizes = [
+                slots * WY_CHUNK * d.k_dim * 4,
+                slots * WY_CHUNK * d.k_dim * 4,
+                slots * WY_CHUNK * 4,
+                slots * WY_CHUNK * d.k_dim * 4,
+                slots * WY_CHUNK * d.v_dim * 4,
+                slots * WY_CHUNK * WY_CHUNK * 4,
+            ];
+            let allocated: Vec<Result<Buffer, CudaError>> = sizes
+                .iter()
+                .map(|&bytes| self.dev.alloc(bytes).map_err(|e| CudaError::Device(e.to_string())))
+                .collect();
+            if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+                let why = e.to_string();
+                for buf in allocated.into_iter().flatten() {
+                    let _ = self.dev.free(buf);
+                }
+                return Err(CudaError::Device(why));
+            }
+            let bufs: Vec<Buffer> = allocated.into_iter().map(|r| r.expect("checked")).collect();
+            let [qn_buf, kn_buf, g_buf, w_buf, u_buf, p_buf] = [bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]];
+
+            let run = (|| -> Result<(), CudaError> {
+                let (mut pm, mut pa, mut pb, mut pl, mut pd) =
+                    (mixed.address(), a.address(), b.address(), a_log.address(), dt_bias.address());
+                let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
+                    (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
+                let (mut hk, mut hv, mut kd, mut vd, mut cd) =
+                    (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
+                let mut args = [
+                    ptr(&mut pm),
+                    ptr(&mut pa),
+                    ptr(&mut pb),
+                    ptr(&mut pl),
+                    ptr(&mut pd),
+                    ptr(&mut pqn),
+                    ptr(&mut pkn),
+                    ptr(&mut pg),
+                    ptr(&mut pw),
+                    ptr(&mut pu),
+                    ptr(&mut pp),
+                    num(&mut hk),
+                    num(&mut hv),
+                    num(&mut kd),
+                    num(&mut vd),
+                    num(&mut cd),
+                ];
+                // SAFETY: the arguments match gdn_chunk_prep(const float* x5, float* x6,
+                // unsigned x5). Every input and workspace buffer extent was checked or allocated
+                // for `num_chunks * WY_CHUNK` positions and `d.heads_v` heads above.
+                unsafe { self.chunk_prep.launch((d.heads_v as u32, num_chunks as u32, 1), (256, 1, 1), &mut args)? };
+
+                let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
+                    (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
+                let (mut ps, mut po) = (recurrent.address(), out.address());
+                let (mut hv, mut kd, mut vd, mut nc) =
+                    (d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, num_chunks as u32);
+                let mut args = [
+                    ptr(&mut pqn),
+                    ptr(&mut pkn),
+                    ptr(&mut pg),
+                    ptr(&mut pw),
+                    ptr(&mut pu),
+                    ptr(&mut pp),
+                    ptr(&mut ps),
+                    ptr(&mut po),
+                    num(&mut hv),
+                    num(&mut kd),
+                    num(&mut vd),
+                    num(&mut nc),
+                ];
+                // SAFETY: the arguments match gdn_chunk_state_and_out(const float* x6, float*,
+                // float*, unsigned x4). Workspace buffers, `state`, and `out` cover `num_chunks`
+                // chunks of `WY_CHUNK` positions and `k_dim, v_dim <= 128`.
+                unsafe { self.chunk_state_out.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+            })();
+            // Wait before freeing workspace buffers only if a subsequent step might not sync;
+            // actually `cuMemFree` on the same default stream requires synchronizing first so
+            // queued kernels finish reading workspace buffers before their memory is reused.
+            let _ = self.dev.synchronize();
+            for buf in bufs {
+                let _ = self.dev.free(buf);
+            }
+            run?;
+        }
+
+        let mut done = num_chunks * WY_CHUNK;
+        while done < positions {
+            let step = (positions - done).min(MAX_CHUNK);
+            self.recurrent(
+                state,
+                Floats { buffer: mixed.buffer, at: mixed.at + done * channels, len: step * channels },
+                Floats { buffer: a.buffer, at: a.at + done * d.heads_v, len: step * d.heads_v },
+                Floats { buffer: b.buffer, at: b.at + done * d.heads_v, len: step * d.heads_v },
+                a_log,
+                dt_bias,
+                Floats { buffer: out.buffer, at: out.at + done * value_dim, len: step * value_dim },
+                d,
+            )?;
+            done += step;
+        }
+        Ok(())
     }
 
     /// The gated root-mean-square normalization of `batch * heads` vectors of `v_dim`:

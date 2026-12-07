@@ -21,11 +21,12 @@
 //! was exact (`bf16_to_f32`), so the re-encoding is too. A pointer is the key, so a weight
 //! handed over twice is copied once.
 
+use crate::bf16_tiles::Bf16Tiles;
 use crate::device::CudaDevice;
 use crate::floats::Floats;
 use crate::gdn::{self, Gdn};
 use crate::hyperconn::Hyper;
-use crate::matmat::{Bf16Matrix, Matmat};
+use crate::matmat::{Bf16Matrix, Matmat, MAX_BATCH as MATMAT_MAX_BATCH};
 use crate::module::{Kernel, Module};
 use crate::moe_bf16::{self, Moe as MoeKernels};
 use crate::moe_nvfp4::{self, MoeNvfp4};
@@ -33,10 +34,11 @@ use crate::ple_io::{self, PleIo, PleOpts};
 use crate::qsa::{self, Qsa};
 use crate::small::Small;
 use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
-use dluth_kernels::{moe as moe_ref, ple};
+use dluth_kernels::{moe as moe_ref, ple, router};
 use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
 use dluth_model::qwen4::model::{
-    GdnWeights, Mixer, Moe as MoeWeights, Nvfp4Expert, PleWeights, QsaWeights, Qwen4Ops, RoutedExperts,
+    Attention, GdnWeights, Layer, Mixer, Moe as MoeWeights, Nvfp4Expert, PleWeights, QsaWeights, Qwen4Ops,
+    RoutedExperts,
 };
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -48,6 +50,9 @@ use std::rc::Rc;
 
 /// Threads per row for the matrix kernels: the measured best on the real shapes.
 const SEGS: u32 = 16;
+
+/// Maximum tokens processed in one batched GPU prompt sweep.
+const PREFILL_SWEEP: usize = 256;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -176,10 +181,19 @@ struct PleState {
     taps: usize,
 }
 
+/// Saved device layer state at a turn boundary.
+pub struct CudaPassSnapshot {
+    cache: Option<(usize, Vec<u8>)>,
+    state: Option<(Vec<u8>, Vec<u8>)>,
+    ple: Option<Vec<u8>>,
+    positions: usize,
+}
+
 /// The operations of a Qwen4 forward pass on a CUDA device.
 pub struct CudaQwen4Ops<'m> {
     dev: &'m CudaDevice,
     matmat: Matmat<'m>,
+    tiles: Bf16Tiles<'m>,
     qsa: Qsa<'m>,
     gdn: Gdn<'m>,
     hyper: Hyper<'m>,
@@ -188,6 +202,7 @@ pub struct CudaQwen4Ops<'m> {
     small: Small<'m>,
     ple_gate: Kernel<'m>,
     ple_conv: Kernel<'m>,
+    ple_conv_batch: Kernel<'m>,
     group_norm: Kernel<'m>,
     /// BF16 matrices on the device, by where their bytes start in the model's memory.
     weights: HashMap<usize, Buffer>,
@@ -288,7 +303,7 @@ pub fn estimate_device_bytes(cfg: &Qwen4Config, context: usize) -> Result<usize,
     let page_bytes = mul(mul(mul(mul(2, cfg.num_key_value_heads)?, qsa::PAGE_TOKENS)?, cfg.head_dim)?, 2)?;
     let kv_pages = mul(pages, page_bytes)?;
     let slabs = context.div_ceil(cfg.indexer_compress_ratio).div_ceil(qsa::SLAB_BLOCKS).max(1);
-    let slab_bytes = mul(mul(qsa::SLAB_BLOCKS, cfg.indexer_head_dim)?, 2)?;
+    let slab_bytes = mul(qsa::SLAB_BLOCKS, add(cfg.indexer_head_dim, 4)?)?;
     let idx_slabs = mul(slabs, slab_bytes)?;
     let tables = add(mul(add(pages, slabs)?, 8)?, mul(mul(cfg.indexer_compress_ratio, cfg.indexer_head_dim)?, 4)?)?;
     let kv_per_full_layer = add(add(kv_pages, idx_slabs)?, tables)?;
@@ -347,6 +362,7 @@ impl<'m> CudaQwen4Ops<'m> {
         let mut ops = CudaQwen4Ops {
             dev,
             matmat: Matmat::new(dev, module).map_err(failed)?,
+            tiles: Bf16Tiles::new(dev, module).map_err(failed)?,
             qsa: Qsa::new(dev, module).map_err(failed)?,
             gdn: Gdn::new(dev, module).map_err(failed)?,
             hyper: Hyper::new(dev, module).map_err(failed)?,
@@ -355,6 +371,7 @@ impl<'m> CudaQwen4Ops<'m> {
             small: Small::new(dev, module).map_err(failed)?,
             ple_gate: module.kernel("ple_gate").map_err(failed)?,
             ple_conv: module.kernel("ple_conv_step").map_err(failed)?,
+            ple_conv_batch: module.kernel("ple_conv_batch").map_err(failed)?,
             // The same image holds hyperconn's group norm; hyperconn keeps it private, so it
             // is fetched by name.
             group_norm: module.kernel("hc_group_norm").map_err(failed)?,
@@ -747,6 +764,167 @@ impl<'m> CudaQwen4Ops<'m> {
             .map_err(|e| ModelError::Device(e.to_string()))
     }
 
+    /// `y = w * x` for `batch` vectors: uses `Matmat` up to `MATMAT_MAX_BATCH` and `Bf16Tiles`
+    /// tensor cores for wider batches when `cols` is a multiple of 16.
+    fn product_batch(
+        &mut self,
+        w: Buffer,
+        rows: usize,
+        cols: usize,
+        x: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let y = self.vec(batch * rows)?;
+        if batch <= MATMAT_MAX_BATCH || !Bf16Tiles::takes(cols) {
+            let mut done = 0usize;
+            while done < batch {
+                let step = (batch - done).min(MATMAT_MAX_BATCH);
+                // When splitting into sub-batches, use Bf16Tiles only if `cols` allowed;
+                // otherwise pass a temporary sub-slice via a pooled copy if `done > 0`.
+                if done == 0 && step == batch {
+                    self.matmat
+                        .bf16(Bf16Matrix { buffer: &w, offset: 0, rows, cols }, x.buffer(), batch, y.buffer(), SEGS)
+                        .map_err(failed)?;
+                    self.stats.borrow_mut().matmat += 1;
+                } else {
+                    let sub_x = self.vec(step * cols)?;
+                    let sub_y = self.vec(step * rows)?;
+                    self.small
+                        .copy(Floats { buffer: x.buffer(), at: done * cols, len: step * cols }, sub_x.floats())
+                        .map_err(failed)?;
+                    self.matmat
+                        .bf16(
+                            Bf16Matrix { buffer: &w, offset: 0, rows, cols },
+                            sub_x.buffer(),
+                            step,
+                            sub_y.buffer(),
+                            SEGS,
+                        )
+                        .map_err(failed)?;
+                    self.stats.borrow_mut().matmat += 1;
+                    self.small
+                        .copy(sub_y.floats(), Floats { buffer: y.buffer(), at: done * rows, len: step * rows })
+                        .map_err(failed)?;
+                }
+                done += step;
+            }
+            return Ok(y);
+        }
+        let packed = self.vec(Bf16Tiles::packed_bytes(cols, batch).div_ceil(4))?;
+        self.tiles.pack(x.floats(), cols, batch, packed.buffer()).map_err(failed)?;
+        self.tiles
+            .product(Bf16Matrix { buffer: &w, offset: 0, rows, cols }, packed.buffer(), batch, y.floats())
+            .map_err(failed)?;
+        Ok(y)
+    }
+
+    /// Packs `batch` vectors of `cols` floats once for reuse across multiple `Bf16Tiles` products.
+    fn pack_tiles(&self, x: &DevVec<'m>, cols: usize, batch: usize) -> Result<DevVec<'m>, ModelError> {
+        let packed = self.vec(Bf16Tiles::packed_bytes(cols, batch).div_ceil(4))?;
+        self.tiles.pack(x.floats(), cols, batch, packed.buffer()).map_err(failed)?;
+        Ok(packed)
+    }
+
+    /// Multiplies `w` by pre-packed `Bf16Tiles` inputs.
+    fn product_packed(
+        &self,
+        w: Buffer,
+        rows: usize,
+        cols: usize,
+        packed: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let y = self.vec(batch * rows)?;
+        self.tiles
+            .product(Bf16Matrix { buffer: &w, offset: 0, rows, cols }, packed.buffer(), batch, y.floats())
+            .map_err(failed)?;
+        Ok(y)
+    }
+
+    /// The PLE gate for `batch` tokens: one sigmoid weight per (stream, token), applied to `value`.
+    #[allow(clippy::too_many_arguments)]
+    fn gate_batch(
+        &self,
+        key: Floats,
+        query: Floats,
+        value: Floats,
+        gated: Floats,
+        hc: usize,
+        hidden: usize,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let what = "ple_gate";
+        if hc == 0 || hidden == 0 || batch == 0 {
+            return Err(ModelError::Device(format!("{hc} streams of {hidden} for {batch} tokens")));
+        }
+        key.check(self.dev, what, batch * hc * hidden).map_err(failed)?;
+        query.check(self.dev, what, batch * hc * hidden).map_err(failed)?;
+        value.check(self.dev, what, batch * hidden).map_err(failed)?;
+        gated.check(self.dev, what, batch * hc * hidden).map_err(failed)?;
+        if key.overlaps(&gated) || query.overlaps(&gated) || value.overlaps(&gated) {
+            return Err(ModelError::Device(format!("{what}: the output overlaps an input")));
+        }
+        let (mut pk, mut pq, mut pv, mut po) = (key.address(), query.address(), value.address(), gated.address());
+        let (mut s, mut h) = (hc as u32, hidden as u32);
+        let mut args = [ptr(&mut pk), ptr(&mut pq), ptr(&mut pv), ptr(&mut po), num(&mut s), num(&mut h)];
+        // SAFETY: the arguments match ple_gate(const float*, const float*, const float*,
+        // float*, unsigned, unsigned). One block of 256 threads per (stream, token) reads
+        // `hidden` floats of each input and writes `hidden` floats, all checked above.
+        unsafe { self.ple_gate.launch((hc as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+            .map_err(|e| ModelError::Device(e.to_string()))
+    }
+
+    /// The PLE causal convolution for `batch` consecutive tokens, with its dilation and SiLU.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_batch(
+        &self,
+        x: Floats,
+        state: &Buffer,
+        weight: Floats,
+        out: Floats,
+        channels: usize,
+        kernel: usize,
+        dilation: usize,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let what = "ple_conv_batch";
+        if channels == 0 || kernel == 0 || dilation == 0 || batch == 0 {
+            return Err(ModelError::Device(format!(
+                "{channels} channels, kernel {kernel}, dilation {dilation}, batch {batch}"
+            )));
+        }
+        let taps = (kernel - 1) * dilation;
+        x.check(self.dev, what, batch * channels).map_err(failed)?;
+        weight.check(self.dev, what, channels * kernel).map_err(failed)?;
+        out.check(self.dev, what, batch * channels).map_err(failed)?;
+        let have = self.dev.size_of(state).map_err(failed)?;
+        if have / 4 < channels * taps {
+            return Err(ModelError::Device(format!(
+                "{what}: a state of {have} bytes for {channels} channels of {taps} taps"
+            )));
+        }
+        if x.overlaps(&out) || weight.overlaps(&out) {
+            return Err(ModelError::Device(format!("{what}: the output overlaps an input")));
+        }
+        let (mut px, mut ps, mut pw, mut po) = (x.address(), state.handle, weight.address(), out.address());
+        let (mut c, mut k, mut d, mut b) = (channels as u32, kernel as u32, dilation as u32, batch as u32);
+        let mut args = [
+            ptr(&mut px),
+            ptr(&mut ps),
+            ptr(&mut pw),
+            ptr(&mut po),
+            num(&mut c),
+            num(&mut k),
+            num(&mut d),
+            num(&mut b),
+        ];
+        // SAFETY: the arguments match ple_conv_batch(const float*, float*, const float*,
+        // float*, unsigned x4). One thread per channel reads `batch` values of `x`, `kernel`
+        // weights, reads/updates its `taps` state floats, and writes `batch` outputs.
+        unsafe { self.ple_conv_batch.launch(((channels as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+            .map_err(|e| ModelError::Device(e.to_string()))
+    }
+
     /// The PLE gate: one sigmoid weight per stream, applied to the shared value.
     fn gate(
         &self,
@@ -757,25 +935,7 @@ impl<'m> CudaQwen4Ops<'m> {
         hc: usize,
         hidden: usize,
     ) -> Result<(), ModelError> {
-        let what = "ple_gate";
-        if hc == 0 || hidden == 0 {
-            return Err(ModelError::Device(format!("{hc} streams of {hidden}")));
-        }
-        key.check(self.dev, what, hc * hidden).map_err(failed)?;
-        query.check(self.dev, what, hc * hidden).map_err(failed)?;
-        value.check(self.dev, what, hidden).map_err(failed)?;
-        gated.check(self.dev, what, hc * hidden).map_err(failed)?;
-        if key.overlaps(&gated) || query.overlaps(&gated) || value.overlaps(&gated) {
-            return Err(ModelError::Device(format!("{what}: the output overlaps an input")));
-        }
-        let (mut pk, mut pq, mut pv, mut po) = (key.address(), query.address(), value.address(), gated.address());
-        let (mut s, mut h) = (hc as u32, hidden as u32);
-        let mut args = [ptr(&mut pk), ptr(&mut pq), ptr(&mut pv), ptr(&mut po), num(&mut s), num(&mut h)];
-        // SAFETY: the arguments match ple_gate(const float*, const float*, const float*,
-        // float*, unsigned, unsigned). One block of 256 threads per stream reads `hidden`
-        // floats of each input and writes `hidden` floats, all checked above.
-        unsafe { self.ple_gate.launch((hc as u32, 1, 1), (256, 1, 1), &mut args) }
-            .map_err(|e| ModelError::Device(e.to_string()))
+        self.gate_batch(key, query, value, gated, hc, hidden, 1)
     }
 
     /// The PLE causal convolution for one token, with its dilation and SiLU.
@@ -912,12 +1072,489 @@ impl<'m> CudaQwen4Ops<'m> {
             .map_err(failed)?;
         self.product(out_proj, cfg.hidden_size, value_dim, &normed)
     }
+
+    fn embed_batch(&mut self, table: &[u8], tokens: &[u32], cfg: &Qwen4Config) -> Result<DevVec<'m>, ModelError> {
+        let h = cfg.hidden_size;
+        let row_bytes =
+            h.checked_mul(2).ok_or_else(|| ModelError::Capacity(format!("a row of {h} values is too wide")))?;
+        let batch = tokens.len();
+        let mut values = Vec::with_capacity(batch * h);
+        for &token in tokens {
+            let start = (token as usize)
+                .checked_mul(row_bytes)
+                .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+            let end = start
+                .checked_add(row_bytes)
+                .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+            let row = table.get(start..end).ok_or_else(|| {
+                ModelError::Capacity(format!(
+                    "token {token} is outside the embedding table of {} rows",
+                    table.len() / row_bytes
+                ))
+            })?;
+            for c in row.as_chunks::<2>().0 {
+                values.push(bf16_to_f32(u16::from_le_bytes(*c)));
+            }
+        }
+        let emb = self.upload_floats(&values)?;
+        let out = self.vec(batch * cfg.hc_count * h)?;
+        self.hyper
+            .init_streams(Floats::first(emb.buffer(), batch * h), out.floats(), cfg.hc_count, batch)
+            .map_err(failed)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ple_step_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &PleWeights<'_>,
+        pass: &mut CudaPass,
+        window: &[u32],
+        batch: usize,
+        streams: &mut DevVec<'m>,
+    ) -> Result<(), ModelError> {
+        let Some(ple) = pass.ple.as_mut() else {
+            return Err(ModelError::Device("a PLE layer has no convolution state".into()));
+        };
+        let heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+        if heads == 0 || !cfg.ple_embed_dim.is_multiple_of(heads) {
+            return Err(ModelError::Device(format!("{} PLE columns for {heads} n-gram heads", cfg.ple_embed_dim)));
+        }
+        let width = cfg.ple_embed_dim / heads;
+        let n = ple::Ngram {
+            size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            eos: cfg.eos_token_id,
+            vocab_sizes: &w.vocab_sizes,
+            offsets: &w.offsets,
+            multipliers: &w.multipliers,
+        };
+        let mut ids = vec![0usize; window.len() * heads];
+        ple::rows(window, &n, &mut ids);
+        let start_id = (window.len() - batch) * heads;
+        let batch_ids = &ids[start_id..];
+        let mut embedding = vec![0f32; batch * cfg.ple_embed_dim];
+        match ple.io.mode() {
+            crate::ple_io::PleMode::Mapped => match w.fp8_scale {
+                None => ple::gather(&w.shards, w.rows_per_shard, width, batch_ids, &mut embedding),
+                Some(scale) => ple::gather_fp8(&w.shards, w.rows_per_shard, width, scale, batch_ids, &mut embedding),
+            },
+            _ => ple.io.gather(batch_ids, &mut embedding)?,
+        }
+        ple.io.advise_if_due()?;
+
+        let (conv_state, channels) = (self.ple_convs[ple.conv], ple.channels);
+        let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
+        let (kernel, dilation) = (cfg.ple_conv_kernel_size, cfg.ngram_size);
+        let hc_hidden = hc * hidden;
+        let uploaded = self.upload_floats(&embedding)?;
+        let key_proj = self.matrix(&w.key_proj, hc_hidden, ple_dim)?;
+        let value_proj = self.matrix(&w.value_proj, hidden, ple_dim)?;
+        let key_norm_w = self.param(&w.norm_key)?;
+        let query_norm_w = self.param(&w.norm_query)?;
+        let conv_norm_w = self.param(&w.norm_conv)?;
+        let conv_w = self.param(&w.conv)?;
+
+        let (key, value) = if batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(ple_dim) {
+            let packed = self.pack_tiles(&uploaded, ple_dim, batch)?;
+            (
+                self.product_packed(key_proj, hc_hidden, ple_dim, &packed, batch)?,
+                self.product_packed(value_proj, hidden, ple_dim, &packed, batch)?,
+            )
+        } else {
+            (
+                self.product_batch(key_proj, hc_hidden, ple_dim, &uploaded, batch)?,
+                self.product_batch(value_proj, hidden, ple_dim, &uploaded, batch)?,
+            )
+        };
+        let key_normed = self.vec(batch * hc_hidden)?;
+        let query_normed = self.vec(batch * hc_hidden)?;
+        self.group_norm(
+            key.floats(),
+            Floats::first(&key_norm_w, hc_hidden),
+            key_normed.floats(),
+            hc,
+            hidden,
+            batch,
+            cfg.rms_norm_eps,
+        )?;
+        self.group_norm(
+            streams.floats(),
+            Floats::first(&query_norm_w, hc_hidden),
+            query_normed.floats(),
+            hc,
+            hidden,
+            batch,
+            cfg.rms_norm_eps,
+        )?;
+        let gated = self.vec(batch * hc_hidden)?;
+        self.gate_batch(key_normed.floats(), query_normed.floats(), value.floats(), gated.floats(), hc, hidden, batch)?;
+        let gated_normed = self.vec(batch * hc_hidden)?;
+        self.group_norm(
+            gated.floats(),
+            Floats::first(&conv_norm_w, hc_hidden),
+            gated_normed.floats(),
+            hc,
+            hidden,
+            batch,
+            cfg.rms_norm_eps,
+        )?;
+        let convolved = self.vec(batch * hc_hidden)?;
+        self.conv_batch(
+            gated_normed.floats(),
+            &conv_state,
+            Floats::first(&conv_w, channels * kernel),
+            convolved.floats(),
+            channels,
+            kernel,
+            dilation,
+            batch,
+        )?;
+        let out = self.vec(batch * channels)?;
+        self.small.add(gated.floats(), convolved.floats(), out.floats()).map_err(failed)?;
+        let sum = self.vec(batch * channels)?;
+        self.small.add(streams.floats(), out.floats(), sum.floats()).map_err(failed)?;
+        *streams = sum;
+        Ok(())
+    }
+
+    fn hc_mix_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        mixer: &Mixer,
+        streams: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let (hc, hidden, lowrank) = (cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank);
+        let norm = self.param(&mixer.norm)?;
+        let down = self.param(&mixer.down)?;
+        let up = self.param(&mixer.up)?;
+        let out = self.vec(batch * hidden)?;
+        self.hyper
+            .mix(
+                streams.floats(),
+                Floats::first(&norm, hc * hidden),
+                Floats::first(&down, lowrank * hc * hidden),
+                Floats::first(&up, hc * hidden * lowrank),
+                out.floats(),
+                hc,
+                hidden,
+                lowrank,
+                batch,
+                cfg.rms_norm_eps,
+            )
+            .map_err(failed)?;
+        Ok(out)
+    }
+
+    fn hc_inject_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        mixer: &Mixer,
+        streams: &DevVec<'m>,
+        y: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let (hc, hidden) = (cfg.hc_count, cfg.hidden_size);
+        let norm = self.param(&mixer.norm)?;
+        let block = self.param(&mixer.block)?;
+        let out = self.vec(batch * hc * hidden)?;
+        self.hyper
+            .inject(
+                streams.floats(),
+                y.floats(),
+                Floats::first(&norm, hc * hidden),
+                Floats::first(&block, hc * hc * hidden),
+                out.floats(),
+                hc,
+                hidden,
+                batch,
+                cfg.rms_norm_eps,
+            )
+            .map_err(failed)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_step_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &GdnWeights,
+        state: usize,
+        pos: usize,
+        x: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let d = Self::dims(cfg);
+        let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
+        let in_qkv = self.matrix(&w.in_qkv, conv_dim, cfg.hidden_size)?;
+        let in_z = self.matrix(&w.in_z, value_dim, cfg.hidden_size)?;
+        let in_b = self.matrix(&w.in_b, d.heads_v, cfg.hidden_size)?;
+        let in_a = self.matrix(&w.in_a, d.heads_v, cfg.hidden_size)?;
+        let out_proj = self.matrix(&w.out_proj, cfg.hidden_size, value_dim)?;
+        let conv_w = self.param(&w.conv)?;
+        let a_log = self.param(&w.a_log)?;
+        let dt_bias = self.param(&w.dt_bias)?;
+        let norm = self.param(&w.norm)?;
+
+        let (qkv, z, b, a) = if batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(cfg.hidden_size) {
+            let packed = self.pack_tiles(x, cfg.hidden_size, batch)?;
+            (
+                self.product_packed(in_qkv, conv_dim, cfg.hidden_size, &packed, batch)?,
+                self.product_packed(in_z, value_dim, cfg.hidden_size, &packed, batch)?,
+                self.product_packed(in_b, d.heads_v, cfg.hidden_size, &packed, batch)?,
+                self.product_packed(in_a, d.heads_v, cfg.hidden_size, &packed, batch)?,
+            )
+        } else {
+            (
+                self.product_batch(in_qkv, conv_dim, cfg.hidden_size, x, batch)?,
+                self.product_batch(in_z, value_dim, cfg.hidden_size, x, batch)?,
+                self.product_batch(in_b, d.heads_v, cfg.hidden_size, x, batch)?,
+                self.product_batch(in_a, d.heads_v, cfg.hidden_size, x, batch)?,
+            )
+        };
+        let mixed = self.vec(batch * conv_dim)?;
+        self.gdn
+            .conv_long(
+                &self.states[state],
+                qkv.floats(),
+                Floats::first(&conv_w, conv_dim * d.kernel),
+                mixed.floats(),
+                d,
+                pos as u64,
+                batch,
+            )
+            .map_err(failed)?;
+        let core = self.vec(batch * value_dim)?;
+        self.gdn
+            .recurrent_chunked(
+                &self.states[state],
+                mixed.floats(),
+                a.floats(),
+                b.floats(),
+                Floats::first(&a_log, d.heads_v),
+                Floats::first(&dt_bias, d.heads_v),
+                core.floats(),
+                d,
+            )
+            .map_err(failed)?;
+        let normed = self.vec(batch * value_dim)?;
+        self.gdn
+            .gated_norm(
+                core.floats(),
+                z.floats(),
+                Floats::first(&norm, d.v_dim),
+                normed.floats(),
+                d.heads_v,
+                d.v_dim,
+                cfg.rms_norm_eps,
+            )
+            .map_err(failed)?;
+        self.product_batch(out_proj, cfg.hidden_size, value_dim, &normed, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention_batch(
+        &mut self,
+        w: &QsaWeights,
+        pass: &mut CudaPass,
+        x: &DevVec<'m>,
+        pos: usize,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let Some((cache, config)) = pass.cache else {
+            return Err(ModelError::Device("a full layer has no key cache".into()));
+        };
+        let c = config;
+        let q_width = c.heads * c.head_dim;
+        let kv_width = c.kv_heads * c.head_dim;
+        let idx_width = c.indexer_heads * c.indexer_head_dim;
+        let q_proj = self.matrix(&w.q_proj, 2 * q_width, c.hidden)?;
+        let k_proj = self.matrix(&w.k_proj, kv_width, c.hidden)?;
+        let v_proj = self.matrix(&w.v_proj, kv_width, c.hidden)?;
+        let o_proj = self.matrix(&w.o_proj, c.hidden, q_width)?;
+        let index_qk = self.matrix(&w.index_qk_proj, idx_width + c.indexer_head_dim, c.hidden)?;
+        let q_norm = self.param(&w.q_norm)?;
+        let k_norm = self.param(&w.k_norm)?;
+        let index_q_norm = self.param(&w.index_q_norm)?;
+        let index_k_norm = self.param(&w.index_k_norm)?;
+        let weights = qsa::Weights {
+            q_proj: Bf16Matrix { buffer: &q_proj, offset: 0, rows: 2 * q_width, cols: c.hidden },
+            k_proj: Bf16Matrix { buffer: &k_proj, offset: 0, rows: kv_width, cols: c.hidden },
+            v_proj: Bf16Matrix { buffer: &v_proj, offset: 0, rows: kv_width, cols: c.hidden },
+            o_proj: Bf16Matrix { buffer: &o_proj, offset: 0, rows: c.hidden, cols: q_width },
+            index_qk_proj: Bf16Matrix {
+                buffer: &index_qk,
+                offset: 0,
+                rows: idx_width + c.indexer_head_dim,
+                cols: c.hidden,
+            },
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            index_q_norm: &index_q_norm,
+            index_k_norm: &index_k_norm,
+        };
+        let out = self.vec(batch * c.hidden)?;
+        self.qsa
+            .step(&mut self.caches[cache], x.floats(), &weights, config, pos, batch, out.floats())
+            .map_err(failed)?;
+        Ok(out)
+    }
+
+    fn moe_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &MoeWeights,
+        x: &DevVec<'m>,
+        batch: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let dims = moe_ref::Dims {
+            hidden: cfg.hidden_size,
+            experts: cfg.num_experts,
+            intermediate: cfg.moe_intermediate_size,
+            shared_intermediate: cfg.shared_expert_intermediate_size,
+        };
+        let gate = self.on_device(w.gate)?;
+        let shared_gate = self.on_device(w.shared_gate)?;
+        let shared_up = self.on_device(w.shared_up)?;
+        let shared_down = self.on_device(w.shared_down)?;
+        let shared_expert_gate = self.on_device(w.shared_expert_gate)?;
+
+        let logits = self.product_batch(gate, cfg.num_experts, cfg.hidden_size, x, batch)?;
+        let scores = self.fetch(logits.buffer(), batch * cfg.num_experts)?;
+        let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
+        for t in 0..batch {
+            let row = &scores[t * cfg.num_experts..(t + 1) * cfg.num_experts];
+            chosen.push(
+                router::softmax_topk(row, cfg.num_experts_per_tok).into_iter().map(|(e, p)| (e as u32, p)).collect(),
+            );
+        }
+
+        let out = self.vec(batch * cfg.hidden_size)?;
+        match &w.routed {
+            RoutedExperts::Bf16 { gate_up, down } => {
+                let gate_up = self.on_device(gate_up)?;
+                let down = self.on_device(down)?;
+                let weights = moe_bf16::Weights {
+                    dims,
+                    gate: Bf16Matrix { buffer: &gate, offset: 0, rows: cfg.num_experts, cols: cfg.hidden_size },
+                    gate_up: moe_bf16::Stacked {
+                        buffer: &gate_up,
+                        at: 0,
+                        experts: cfg.num_experts,
+                        rows: 2 * cfg.moe_intermediate_size,
+                        cols: cfg.hidden_size,
+                    },
+                    down: moe_bf16::Stacked {
+                        buffer: &down,
+                        at: 0,
+                        experts: cfg.num_experts,
+                        rows: cfg.hidden_size,
+                        cols: cfg.moe_intermediate_size,
+                    },
+                    shared_gate: Bf16Matrix {
+                        buffer: &shared_gate,
+                        offset: 0,
+                        rows: cfg.shared_expert_intermediate_size,
+                        cols: cfg.hidden_size,
+                    },
+                    shared_up: Bf16Matrix {
+                        buffer: &shared_up,
+                        offset: 0,
+                        rows: cfg.shared_expert_intermediate_size,
+                        cols: cfg.hidden_size,
+                    },
+                    shared_down: Bf16Matrix {
+                        buffer: &shared_down,
+                        offset: 0,
+                        rows: cfg.hidden_size,
+                        cols: cfg.shared_expert_intermediate_size,
+                    },
+                    shared_expert_gate: Bf16Matrix {
+                        buffer: &shared_expert_gate,
+                        offset: 0,
+                        rows: 1,
+                        cols: cfg.hidden_size,
+                    },
+                };
+                self.moe.prefill(&weights, x.floats(), &chosen, out.floats()).map_err(failed)?;
+            }
+            RoutedExperts::Nvfp4(experts) => {
+                let key = w.gate.as_ptr() as usize;
+                if !self.nvfp4_layers.contains_key(&key) {
+                    let packed = self.pack_nvfp4_experts(cfg, experts)?;
+                    self.nvfp4_layers.insert(key, packed);
+                }
+                let packed = &self.nvfp4_layers[&key];
+                self.moe_nvfp4.prefill_routed(dims, packed, x.floats(), &chosen, out.floats()).map_err(failed)?;
+                // Shared expert on tensor cores (`Bf16Tiles` for batch > 16, `Matmat` otherwise).
+                let si = cfg.shared_expert_intermediate_size;
+                let (sg, su, ss) = if batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(cfg.hidden_size) {
+                    let px = self.pack_tiles(x, cfg.hidden_size, batch)?;
+                    (
+                        self.product_packed(shared_gate, si, cfg.hidden_size, &px, batch)?,
+                        self.product_packed(shared_up, si, cfg.hidden_size, &px, batch)?,
+                        self.product_packed(shared_expert_gate, 1, cfg.hidden_size, &px, batch)?,
+                    )
+                } else {
+                    (
+                        self.product_batch(shared_gate, si, cfg.hidden_size, x, batch)?,
+                        self.product_batch(shared_up, si, cfg.hidden_size, x, batch)?,
+                        self.product_batch(shared_expert_gate, 1, cfg.hidden_size, x, batch)?,
+                    )
+                };
+                self.moe.silu_mul(sg.floats(), su.floats(), sg.floats()).map_err(failed)?;
+                let sd = self.product_batch(shared_down, cfg.hidden_size, si, &sg, batch)?;
+                self.moe.scale_add(ss.floats(), sd.floats(), out.floats(), cfg.hidden_size, batch).map_err(failed)?;
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sweep(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        layers: &[Layer<'_>],
+        passes: &mut [CudaPass],
+        window: &[u32],
+        tokens: &[u32],
+        pos: usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let batch = tokens.len();
+        let mut streams = self.embed_batch(embed, tokens, cfg)?;
+        for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+            if let Some(ple) = &layer.ple {
+                self.ple_step_batch(cfg, ple, pass, window, batch, &mut streams)?;
+            }
+            let x = self.hc_mix_batch(cfg, &layer.attn_mixer, &streams, batch)?;
+            let y = match &layer.attention {
+                Attention::Linear(w) => {
+                    let Some((state, _)) = pass.state else {
+                        return Err(ModelError::Device("a linear layer has no recurrent state".into()));
+                    };
+                    let y = self.gdn_step_batch(cfg, w, state, pass.positions, &x, batch)?;
+                    pass.positions += batch;
+                    y
+                }
+                Attention::Full(w) => self.full_attention_batch(w, pass, &x, pos, batch)?,
+            };
+            streams = self.hc_inject_batch(cfg, &layer.attn_mixer, &streams, &y, batch)?;
+            let x = self.hc_mix_batch(cfg, &layer.mlp_mixer, &streams, batch)?;
+            let y = self.moe_batch(cfg, &layer.moe, &x, batch)?;
+            streams = self.hc_inject_batch(cfg, &layer.mlp_mixer, &streams, &y, batch)?;
+        }
+        Ok(streams)
+    }
 }
 
 impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
     type V = DevVec<'m>;
     type Streams = DevVec<'m>;
     type Pass = CudaPass;
+    type Snapshot = CudaPassSnapshot;
 
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<CudaPass, ModelError> {
         let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0 };
@@ -965,6 +1602,122 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         }
         pass.positions = 0;
         Ok(())
+    }
+
+    fn snapshot_pass(&mut self, _cfg: &Qwen4Config, pass: &CudaPass) -> Result<CudaPassSnapshot, ModelError> {
+        let cache = match pass.cache {
+            Some((i, config)) => Some(self.qsa.snapshot(&self.caches[i], config).map_err(failed)?),
+            None => None,
+        };
+        let state = match pass.state {
+            Some((i, dims)) => Some(self.gdn.snapshot(&self.states[i], dims).map_err(failed)?),
+            None => None,
+        };
+        let ple = match pass.ple.as_ref() {
+            Some(ple) => {
+                self.dev.synchronize().map_err(failed)?;
+                let mut buf = vec![0u8; ple.taps.max(1) * 4];
+                self.dev.download(&self.ple_convs[ple.conv], &mut buf).map_err(failed)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(CudaPassSnapshot { cache, state, ple, positions: pass.positions })
+    }
+
+    fn restore_pass(
+        &mut self,
+        _cfg: &Qwen4Config,
+        pass: &mut CudaPass,
+        snapshot: &CudaPassSnapshot,
+    ) -> Result<(), ModelError> {
+        if let (Some((i, config)), Some((written, staging))) = (pass.cache, &snapshot.cache) {
+            self.qsa.restore(&mut self.caches[i], config, *written, staging).map_err(failed)?;
+        }
+        if let (Some((i, dims)), Some((conv, rec))) = (pass.state, &snapshot.state) {
+            self.gdn.restore(&self.states[i], dims, conv, rec).map_err(failed)?;
+        }
+        if let (Some(ple), Some(buf)) = (pass.ple.as_ref(), &snapshot.ple) {
+            self.dev.upload(&self.ple_convs[ple.conv], buf).map_err(failed)?;
+        }
+        pass.positions = snapshot.positions;
+        Ok(())
+    }
+
+    fn feed_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        layers: &[Layer<'_>],
+        final_mixer: &Mixer,
+        passes: &mut [CudaPass],
+        history: &[u32],
+        tokens: &[u32],
+        pos: usize,
+    ) -> Option<Result<DevVec<'m>, ModelError>> {
+        if tokens.len() <= 1 {
+            return None;
+        }
+        Some((|| -> Result<DevVec<'m>, ModelError> {
+            let keep = cfg.ngram_size.saturating_sub(1);
+            let mut win_hist = history.to_vec();
+            let mut cur_pos = pos;
+            let mut last_streams: Option<(DevVec<'m>, usize)> = None;
+
+            for chunk in tokens.chunks(PREFILL_SWEEP) {
+                let mut window = Vec::with_capacity(win_hist.len() + chunk.len());
+                window.extend_from_slice(&win_hist);
+                window.extend_from_slice(chunk);
+
+                let streams = if chunk.len() == 1 {
+                    let mut s = self.embed(embed, chunk[0], cfg)?;
+                    for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+                        if let Some(ple) = &layer.ple {
+                            self.ple_step(cfg, ple, pass, &window, &mut s)?;
+                        }
+                        let x = self.hc_mix(cfg, &layer.attn_mixer, &s)?;
+                        let y = match &layer.attention {
+                            Attention::Linear(w) => self.linear_attention_step(cfg, w, pass, &x)?,
+                            Attention::Full(w) => self.full_attention_step(cfg, w, pass, &x, cur_pos)?,
+                        };
+                        s = self.hc_inject(cfg, &layer.attn_mixer, &s, &y)?;
+                        let x = self.hc_mix(cfg, &layer.mlp_mixer, &s)?;
+                        let y = self.moe_step(cfg, &layer.moe, &x)?;
+                        s = self.hc_inject(cfg, &layer.mlp_mixer, &s, &y)?;
+                    }
+                    s
+                } else {
+                    self.run_sweep(cfg, embed, layers, passes, &window, chunk, cur_pos)?
+                };
+
+                if keep == 0 {
+                    win_hist.clear();
+                } else if window.len() >= keep {
+                    win_hist.clear();
+                    win_hist.extend_from_slice(&window[window.len() - keep..]);
+                } else {
+                    win_hist = window;
+                }
+                cur_pos += chunk.len();
+                last_streams = Some((streams, chunk.len()));
+            }
+
+            let (streams, batch) = last_streams.expect("non-empty tokens");
+            let hc_hidden = cfg.hc_count * cfg.hidden_size;
+            let final_s = if batch == 1 {
+                streams
+            } else {
+                let tail = self.vec(hc_hidden)?;
+                self.small
+                    .copy(
+                        Floats { buffer: streams.buffer(), at: (batch - 1) * hc_hidden, len: hc_hidden },
+                        tail.floats(),
+                    )
+                    .map_err(failed)?;
+                tail
+            };
+            self.final_mix(cfg, final_mixer, &final_s)
+        })())
     }
 
     fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<DevVec<'m>, ModelError> {

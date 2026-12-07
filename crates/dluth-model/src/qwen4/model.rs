@@ -103,11 +103,11 @@ pub enum Attention {
 
 /// One layer, in the order the token meets it.
 pub struct Layer<'w> {
-    attention: Attention,
-    ple: Option<PleWeights<'w>>,
-    attn_mixer: Mixer,
-    mlp_mixer: Mixer,
-    moe: Moe<'w>,
+    pub attention: Attention,
+    pub ple: Option<PleWeights<'w>>,
+    pub attn_mixer: Mixer,
+    pub mlp_mixer: Mixer,
+    pub moe: Moe<'w>,
 }
 
 /// Everything one layer remembers between tokens on the CPU.
@@ -115,6 +115,14 @@ pub struct Pass {
     gdn: Option<gdn::State>,
     qsa: Option<qsa::Decode>,
     ple: Option<ple::ConvState>,
+}
+
+/// Saved CPU layer state at a turn boundary.
+pub struct CpuPassSnapshot {
+    gdn_conv: Option<Vec<f32>>,
+    gdn_recurrent: Option<Vec<f32>>,
+    qsa_len: Option<usize>,
+    ple_conv: Option<Vec<f32>>,
 }
 
 /// The operations a Qwen4 forward pass is made of, on values that live wherever the
@@ -131,11 +139,41 @@ pub trait Qwen4Ops {
     type Streams: Clone;
     /// What one layer remembers between tokens.
     type Pass;
+    /// Saved mutable state of one layer at a turn boundary.
+    type Snapshot;
 
     /// Memory for one layer's application, empty, with room for `max_seq` positions.
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<Self::Pass, ModelError>;
     /// Forgets every token.
     fn reset_pass(&mut self, pass: &mut Self::Pass) -> Result<(), ModelError>;
+    /// Captures one layer's mutable state (GDN/conv1d/PLE/QSA cursor) at a turn boundary.
+    fn snapshot_pass(&mut self, cfg: &Qwen4Config, pass: &Self::Pass) -> Result<Self::Snapshot, ModelError>;
+    /// Restores one layer's mutable state from a saved turn-boundary snapshot.
+    fn restore_pass(
+        &mut self,
+        cfg: &Qwen4Config,
+        pass: &mut Self::Pass,
+        snapshot: &Self::Snapshot,
+    ) -> Result<(), ModelError>;
+
+    /// Optional batched forward pass for `tokens.len() > 1` starting at `pos`. `history` holds
+    /// the up to `ngram_size - 1` tokens immediately preceding `tokens[0]`. Returns `Some(...)`
+    /// with the final token's collapsed hidden state when handled in batch, or `None` to fall
+    /// back to single-token `advance`.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_batch(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _embed: &[u8],
+        _layers: &[Layer<'_>],
+        _final_mixer: &Mixer,
+        _passes: &mut [Self::Pass],
+        _history: &[u32],
+        _tokens: &[u32],
+        _pos: usize,
+    ) -> Option<Result<Self::V, ModelError>> {
+        None
+    }
 
     /// The token's embedding row, copied into every stream.
     fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<Self::Streams, ModelError>;
@@ -279,6 +317,7 @@ impl Qwen4Ops for CpuQwen4Ops {
     type V = Vec1;
     type Streams = Vec1;
     type Pass = Pass;
+    type Snapshot = CpuPassSnapshot;
 
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<Pass, ModelError> {
         let mut pass = Pass { gdn: None, qsa: None, ple: None };
@@ -319,6 +358,40 @@ impl Qwen4Ops for CpuQwen4Ops {
         }
         if let Some(p) = &mut pass.ple {
             p.state.fill(0.0);
+        }
+        Ok(())
+    }
+
+    fn snapshot_pass(&mut self, _cfg: &Qwen4Config, pass: &Pass) -> Result<CpuPassSnapshot, ModelError> {
+        Ok(CpuPassSnapshot {
+            gdn_conv: pass.gdn.as_ref().map(|g| g.conv.clone()),
+            gdn_recurrent: pass.gdn.as_ref().map(|g| g.recurrent.clone()),
+            qsa_len: pass.qsa.as_ref().map(|q| q.len),
+            ple_conv: pass.ple.as_ref().map(|p| p.state.clone()),
+        })
+    }
+
+    fn restore_pass(
+        &mut self,
+        _cfg: &Qwen4Config,
+        pass: &mut Pass,
+        snapshot: &CpuPassSnapshot,
+    ) -> Result<(), ModelError> {
+        if let (Some(g), Some(conv), Some(rec)) = (pass.gdn.as_mut(), &snapshot.gdn_conv, &snapshot.gdn_recurrent) {
+            if g.conv.len() != conv.len() || g.recurrent.len() != rec.len() {
+                return Err(ModelError::Device("GDN snapshot shape mismatch".into()));
+            }
+            g.conv.copy_from_slice(conv);
+            g.recurrent.copy_from_slice(rec);
+        }
+        if let (Some(q), Some(len)) = (pass.qsa.as_mut(), snapshot.qsa_len) {
+            q.len = len;
+        }
+        if let (Some(p), Some(state)) = (pass.ple.as_mut(), &snapshot.ple_conv) {
+            if p.state.len() != state.len() {
+                return Err(ModelError::Device("PLE snapshot shape mismatch".into()));
+            }
+            p.state.copy_from_slice(state);
         }
         Ok(())
     }
@@ -546,6 +619,21 @@ fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Saved full-model state at a turn boundary so a continuing turn can reuse the prefix
+/// without re-prefilling.
+pub struct Qwen4Snapshot<O: Qwen4Ops> {
+    passes: Vec<O::Snapshot>,
+    history: Vec<u32>,
+    cached: usize,
+}
+
+impl<O: Qwen4Ops> Qwen4Snapshot<O> {
+    /// The sequence position captured by this snapshot.
+    pub fn position(&self) -> usize {
+        self.cached
+    }
+}
+
 /// The Qwen4 model, one token at a time, computed by the operations `O`.
 pub struct Qwen4<'w, O: Qwen4Ops> {
     cfg: Qwen4Config,
@@ -715,6 +803,39 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(())
     }
 
+    /// Captures the model's current recurrent, conv1d, PLE, and KV cursor state so a later
+    /// turn can restore to this exact position.
+    pub fn snapshot(&mut self) -> Result<Qwen4Snapshot<O>, ModelError> {
+        let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
+        let mut saved = Vec::with_capacity(passes.len());
+        for pass in passes {
+            saved.push(ops.snapshot_pass(cfg, pass)?);
+        }
+        Ok(Qwen4Snapshot { passes: saved, history: self.history.clone(), cached: self.cached })
+    }
+
+    /// Restores the model to a previously saved turn-boundary snapshot.
+    pub fn restore(&mut self, snapshot: &Qwen4Snapshot<O>) -> Result<(), ModelError> {
+        if snapshot.passes.len() != self.passes.len() || snapshot.cached > self.max_seq {
+            return Err(ModelError::Capacity("snapshot does not match this model".into()));
+        }
+        let result = (|| -> Result<(), ModelError> {
+            let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
+            for (pass, saved) in passes.iter_mut().zip(&snapshot.passes) {
+                ops.restore_pass(cfg, pass, saved)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.forget();
+            return result;
+        }
+        self.history = snapshot.history.clone();
+        self.cached = snapshot.cached;
+        self.last = None;
+        Ok(())
+    }
+
     /// Runs one token at `pos` through every layer. Position 0 starts a new sequence.
     fn advance(&mut self, token: u32, pos: usize) -> Result<(), ModelError> {
         if token as usize >= self.cfg.vocab_size {
@@ -826,6 +947,46 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     "token id {token} is outside the vocabulary of {}",
                     self.cfg.vocab_size
                 )));
+            }
+        }
+        if tokens.len() > 1 {
+            if pos == 0 {
+                self.reset()?;
+            }
+            if let Some(res) = self.ops.feed_batch(
+                &self.cfg,
+                self.embed,
+                &self.layers,
+                &self.final_mixer,
+                &mut self.passes,
+                &self.history,
+                tokens,
+                pos,
+            ) {
+                match res {
+                    Ok(last) => {
+                        let keep = self.cfg.ngram_size.saturating_sub(1);
+                        if keep == 0 {
+                            self.history.clear();
+                        } else if tokens.len() >= keep {
+                            self.history.clear();
+                            self.history.extend_from_slice(&tokens[tokens.len() - keep..]);
+                        } else {
+                            self.history.extend_from_slice(tokens);
+                            if self.history.len() > keep {
+                                let drop = self.history.len() - keep;
+                                self.history.drain(..drop);
+                            }
+                        }
+                        self.last = Some(last);
+                        self.cached = pos + tokens.len();
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.forget();
+                        return Err(e);
+                    }
+                }
             }
         }
         for (i, &token) in tokens.iter().enumerate() {

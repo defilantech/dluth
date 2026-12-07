@@ -12,7 +12,7 @@ use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
 use dluth_model::qwen4::prompt::{encode_chat, encode_more_turns, Qwen4Effort};
-use dluth_model::qwen4::{Qwen4, Qwen4Ops};
+use dluth_model::qwen4::{Qwen4, Qwen4Ops, Qwen4Snapshot};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::ModelError;
 use std::time::Instant;
@@ -334,8 +334,10 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     options: Options,
-    /// The tokens the model currently holds in live state. Empty when reset.
+    /// The tokens covered by `snapshot`. Empty when reset.
     held: Vec<u32>,
+    /// Single committed turn-boundary snapshot (GDN + conv1d + PLE + QSA watermark).
+    snapshot: Option<Qwen4Snapshot<O>>,
     served: Option<Qwen4Served>,
     requests: u64,
 }
@@ -343,7 +345,7 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
 impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     pub fn new(model: Qwen4<'w, O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
         let markers = Qwen4Markers::of(tokenizer);
-        Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), served: None, requests: 0 }
+        Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), snapshot: None, served: None, requests: 0 }
     }
 
     /// The next sequence position the underlying model expects (0 when reset).
@@ -351,9 +353,10 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         self.model.next_position()
     }
 
-    /// Resets live GDN, PLE and QSA state and forgets any cached conversation.
+    /// Resets live GDN, PLE and QSA state and forgets any cached conversation and snapshot.
     fn clear_state(&mut self) {
         self.held.clear();
+        self.snapshot = None;
         self.served = None;
         let _ = self.model.reset();
     }
@@ -383,18 +386,30 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         encode_chat(self.tokenizer, &request.messages, effort).map_err(refused)
     }
 
-    /// Feeds `tokens`, reusing live state only when `tokens` strictly extends what the model
-    /// holds; otherwise resets GDN/QSA/PLE state first and reads from position 0.
+    /// Feeds `tokens`, restoring the committed turn-boundary snapshot when `tokens` strictly
+    /// extends `held`; otherwise drops the snapshot, resets GDN/QSA/PLE state, and reads from 0.
     fn feed(&mut self, tokens: &[u32]) -> Result<usize, ModelError> {
-        let reuse = !self.held.is_empty()
-            && tokens.len() > self.held.len()
-            && tokens.starts_with(&self.held)
-            && self.model.next_position() == self.held.len();
-        let start = if reuse { self.held.len() } else { 0 };
-        self.held.clear();
-        if start == 0 {
+        let can_reuse = self.snapshot.as_ref().is_some_and(|snap| {
+            !self.held.is_empty()
+                && tokens.len() > self.held.len()
+                && tokens.starts_with(&self.held)
+                && snap.position() == self.held.len()
+        });
+        let start = if can_reuse {
+            let snap = self.snapshot.take().expect("checked above");
+            let reused = self.held.len();
+            self.held.clear();
+            if let Err(e) = self.model.restore(&snap) {
+                let _ = self.model.reset();
+                return Err(e);
+            }
+            reused
+        } else {
+            self.held.clear();
+            self.snapshot = None;
             self.model.reset()?;
-        }
+            0
+        };
         let mut pos = start;
         for batch in tokens[start..].chunks(self.options.prompt_batch.max(1)) {
             if let Err(e) = self.model.feed(batch, pos) {
@@ -546,8 +561,16 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             if ended || stopped || disconnected || generated < max_new { Finish::Stop } else { Finish::Length };
         if ended_im_end && !stopped && !disconnected {
             // The model has been fed everything except the terminating `<|im_end|>` token.
-            self.held = text[..text.len() - 1].to_vec();
-            self.served = Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+            // Save one committed turn-boundary snapshot so a continuing turn can restore cleanly.
+            match self.model.snapshot() {
+                Ok(snap) => {
+                    self.held = text[..text.len() - 1].to_vec();
+                    self.snapshot = Some(snap);
+                    self.served =
+                        Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+                }
+                Err(_) => self.clear_state(),
+            }
         } else {
             self.clear_state();
         }

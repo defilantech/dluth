@@ -3,12 +3,15 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -549,7 +549,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
-             self.held = text[..text.len() - 1].to_vec();
-             self.served = Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+@@ -568,10 +568,10 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+                     self.snapshot = Some(snap);
+                     self.served =
+                         Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+                 }
+                 Err(_) => self.clear_state(),
+             }
          } else {
 -            self.clear_state();
 +            self.served = None;
          }
          let usage = Usage {
-             prompt_tokens: tokens.len(),

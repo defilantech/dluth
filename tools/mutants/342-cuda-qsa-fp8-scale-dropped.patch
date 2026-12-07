@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test qsa indexer_keys_and_scores_match_the_cpu
+# needs: gpu
+# Bug: qsa_index_scores drops the per-block FP8 key scale when computing block scores.
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -207,5 +207,5 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
+         dot = __shfl_sync(0xffffffffu, dot, 0);
+         if (dot > 0.0f) sum += dot;
+     }
+-    if (lane == 0) scores[(size_t)t * blocks + b] = sum * (scale * k_scale);
++    if (lane == 0) scores[(size_t)t * blocks + b] = sum * scale;
+ }
