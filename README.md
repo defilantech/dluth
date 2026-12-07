@@ -109,6 +109,8 @@ Changes reach `main` through pull requests. Each one needs:
   "Build"; `mutants` plants known bugs and fails if the tests miss one;
 - an approval from a code owner.
 
+The engineering conventions that agents and contributors share are in [`AGENTS.md`](AGENTS.md).
+
 Approved pull requests go through a merge queue and land as one squashed commit.
 
 License: Apache-2.0. Site: https://dluth.dev
