@@ -399,6 +399,119 @@ impl<'m> Moe<'m> {
         result
     }
 
+    /// Adds the BF16 shared expert to `out` for one token using caller-owned scratch buffers
+    /// (zero allocations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_one(
+        &self,
+        d: Dims,
+        shared_gate: Bf16Matrix,
+        shared_up: Bf16Matrix,
+        shared_down: Bf16Matrix,
+        shared_expert_gate: Bf16Matrix,
+        x: Floats,
+        gate_buf: &Buffer,
+        up_buf: &Buffer,
+        down_buf: &Buffer,
+        scale_buf: &Buffer,
+        out: Floats,
+    ) -> Result<(), CudaError> {
+        let si = d.shared_intermediate;
+        self.matvec_into(shared_gate, x, Floats::first(gate_buf, si), si, d.hidden, 1)?;
+        self.matvec_into(shared_up, x, Floats::first(up_buf, si), si, d.hidden, 1)?;
+        self.silu_mul(Floats::first(gate_buf, si), Floats::first(up_buf, si), Floats::first(gate_buf, si))?;
+        self.matvec_into(shared_down, Floats::first(gate_buf, si), Floats::first(down_buf, d.hidden), d.hidden, si, 1)?;
+        self.matvec_into(shared_expert_gate, x, Floats::first(scale_buf, 1), 1, d.hidden, 1)?;
+        let (mut ps, mut pd, mut po, mut h, mut n) =
+            (scale_buf.handle, down_buf.handle, out.address(), d.hidden as u32, 1u32);
+        let mut args = [ptr(&mut ps), ptr(&mut pd), ptr(&mut po), num(&mut h), num(&mut n)];
+        // SAFETY: the arguments match moe_scale_add(const float*, const float*, float*,
+        // unsigned, unsigned). `scale_buf` and `down_buf` were checked by `matvec_into` above,
+        // and `out` was checked by the caller to hold `d.hidden` floats.
+        unsafe { self.scale_add.launch(((d.hidden as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// One BF16 token with `token_ids`, `expert_ids` and `expert_weights` already on the
+    /// device (from `MoeNvfp4::route_topk`), using caller-owned scratch buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_routed(
+        &self,
+        w: &Weights,
+        x: Floats,
+        token_ids: &Buffer,
+        expert_ids: &Buffer,
+        expert_weights: &Buffer,
+        gated: &Buffer,
+        shared_gate: &Buffer,
+        shared_up: &Buffer,
+        shared_down: &Buffer,
+        shared_scale: &Buffer,
+        top_k: usize,
+        out: Floats,
+    ) -> Result<(), CudaError> {
+        let what = "moe_bf16::decode_routed";
+        self.checked(w, what)?;
+        let d = w.dims;
+        x.check(self.dev, what, d.hidden)?;
+        out.check(self.dev, what, d.hidden)?;
+        if top_k == 0 || top_k > d.experts || top_k >= 1 << 16 {
+            return refuse(what, format!("{top_k} chosen experts of {}", d.experts));
+        }
+        if x.overlaps(&out) {
+            return refuse(what, "the output overlaps the input".into());
+        }
+        let check_buf = |name: &str, buf: &Buffer, need: usize| -> Result<(), CudaError> {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need {
+                return refuse(what, format!("{name} has {have} bytes, need {need}"));
+            }
+            Ok(())
+        };
+        check_buf("token_ids", token_ids, top_k * 4)?;
+        check_buf("expert_ids", expert_ids, top_k * 4)?;
+        check_buf("expert_weights", expert_weights, top_k * 4)?;
+        check_buf("gated", gated, top_k * d.intermediate * 4)?;
+        self.gate_up_launch(w, x, token_ids, expert_ids, gated, top_k)?;
+        let (mut pdw, mut pgt, mut pexp, mut pwh, mut po) = (
+            w.down.buffer.handle + w.down.at as u64,
+            gated.handle,
+            expert_ids.handle,
+            expert_weights.handle,
+            out.address(),
+        );
+        let (mut rows, mut cols, mut k) = (d.hidden as u32, d.intermediate as u32, top_k as u32);
+        let mut stride = w.down.per_expert() as u64;
+        let mut segs = SEGS;
+        let mut args = [
+            ptr(&mut pdw),
+            ptr(&mut pgt),
+            ptr(&mut pexp),
+            ptr(&mut pwh),
+            ptr(&mut po),
+            num(&mut rows),
+            num(&mut cols),
+            num(&mut k),
+            ptr(&mut stride),
+            num(&mut segs),
+        ];
+        // SAFETY: as in `decode`, with `expert_ids` and `expert_weights` written on the device
+        // by `router_softmax_topk` and `gated` sized for `top_k * d.intermediate` floats.
+        unsafe { self.down_sum.launch((blocks(d.hidden), 1, 1), (256, 1, 1), &mut args)? };
+        self.shared_one(
+            d,
+            w.shared_gate,
+            w.shared_up,
+            w.shared_down,
+            w.shared_expert_gate,
+            x,
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_scale,
+            out,
+        )
+    }
+
     /// One token: `chosen` is the router's list, in its own order, and `out` receives the
     /// routed experts' weighted sum plus the shared expert. Two launches for the routed part.
     pub fn decode(&self, w: &Weights, x: Floats, chosen: &[(u32, f32)], out: Floats) -> Result<(), CudaError> {

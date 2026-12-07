@@ -4,6 +4,7 @@
 //!
 //! The weights stay in their stored BF16 bytes; every product is `cpu::matvec_bf16`.
 
+use crate::blockfloat;
 use crate::cpu;
 
 /// Shape numbers of one MoE layer.
@@ -75,6 +76,97 @@ pub fn step_with_routing(x: &[f32], w: &Weights, d: Dims, chosen: &[(usize, f32)
         cpu::matvec_bf16(w.gate_up_of(expert, d), 2 * d.intermediate, d.hidden, x, &mut gate_up);
         cpu::silu_mul(&gate_up[..d.intermediate], &gate_up[d.intermediate..], &mut gated);
         cpu::matvec_bf16(w.down_of(expert, d), d.hidden, d.intermediate, &gated, &mut down);
+        for j in 0..d.hidden {
+            out[j] += weight * down[j];
+        }
+    }
+
+    let mut shared_gate = vec![0.0f32; d.shared_intermediate];
+    let mut shared_up = vec![0.0f32; d.shared_intermediate];
+    let mut shared_gated = vec![0.0f32; d.shared_intermediate];
+    let mut shared_down = vec![0.0f32; d.hidden];
+    cpu::matvec_bf16(w.shared_gate, d.shared_intermediate, d.hidden, x, &mut shared_gate);
+    cpu::matvec_bf16(w.shared_up, d.shared_intermediate, d.hidden, x, &mut shared_up);
+    cpu::silu_mul(&shared_gate, &shared_up, &mut shared_gated);
+    cpu::matvec_bf16(w.shared_down, d.hidden, d.shared_intermediate, &shared_gated, &mut shared_down);
+    let mut scale = [0.0f32; 1];
+    cpu::matvec_bf16(w.shared_expert_gate, 1, d.hidden, x, &mut scale);
+    let scale = cpu::sigmoid(scale[0]);
+    for j in 0..d.hidden {
+        out[j] += scale * shared_down[j];
+    }
+    out
+}
+
+/// One routed expert stored in ModelOpt NVFP4: unfused `gate_proj`, `up_proj`, and
+/// `down_proj`, each with packed 4-bit E2M1 codes (`U8`), block-16 `F8_E4M3` scales,
+/// and a per-tensor `f32` `weight_scale_2` multiplier.
+#[derive(Clone, Copy)]
+pub struct Nvfp4Expert<'a> {
+    /// `[intermediate, hidden / 2]` U8.
+    pub gate_codes: &'a [u8],
+    /// `[intermediate, hidden / 16]` F8_E4M3.
+    pub gate_scales: &'a [u8],
+    pub gate_scale2: f32,
+    /// `[intermediate, hidden / 2]` U8.
+    pub up_codes: &'a [u8],
+    /// `[intermediate, hidden / 16]` F8_E4M3.
+    pub up_scales: &'a [u8],
+    pub up_scale2: f32,
+    /// `[hidden, intermediate / 2]` U8.
+    pub down_codes: &'a [u8],
+    /// `[hidden, intermediate / 16]` F8_E4M3.
+    pub down_scales: &'a [u8],
+    pub down_scale2: f32,
+}
+
+/// A Qwen4 MoE layer with ModelOpt NVFP4 routed experts and BF16 router + shared expert.
+pub struct Nvfp4Weights<'a> {
+    /// `[experts, hidden]` BF16.
+    pub gate: &'a [u8],
+    pub experts: &'a [Nvfp4Expert<'a>],
+    /// `[shared_intermediate, hidden]` BF16.
+    pub shared_gate: &'a [u8],
+    pub shared_up: &'a [u8],
+    /// `[hidden, shared_intermediate]` BF16.
+    pub shared_down: &'a [u8],
+    /// `[hidden]` BF16.
+    pub shared_expert_gate: &'a [u8],
+}
+
+/// The whole expert step for one token with NVFP4 routed experts and BF16 shared expert.
+pub fn step_nvfp4(x: &[f32], w: &Nvfp4Weights, d: Dims, top_k: usize) -> Vec<f32> {
+    let mut logits = vec![0.0f32; d.experts];
+    cpu::matvec_bf16(w.gate, d.experts, d.hidden, x, &mut logits);
+    let chosen = crate::router::softmax_topk(&logits, top_k);
+    step_nvfp4_with_routing(x, w, d, &chosen)
+}
+
+/// The NVFP4 expert step with the router's choice given.
+pub fn step_nvfp4_with_routing(x: &[f32], w: &Nvfp4Weights, d: Dims, chosen: &[(usize, f32)]) -> Vec<f32> {
+    assert!(
+        w.experts.len() == d.experts && chosen.iter().all(|&(expert, _)| expert < d.experts),
+        "moe::step_nvfp4_with_routing: an expert outside the layer"
+    );
+    let mut out = vec![0.0f32; d.hidden];
+    let mut gate = vec![0.0f32; d.intermediate];
+    let mut up = vec![0.0f32; d.intermediate];
+    let mut gated = vec![0.0f32; d.intermediate];
+    let mut down = vec![0.0f32; d.hidden];
+    for &(expert, weight) in chosen {
+        let e = &w.experts[expert];
+        blockfloat::matvec_nvfp4(e.gate_codes, e.gate_scales, e.gate_scale2, d.intermediate, d.hidden, x, &mut gate);
+        blockfloat::matvec_nvfp4(e.up_codes, e.up_scales, e.up_scale2, d.intermediate, d.hidden, x, &mut up);
+        cpu::silu_mul(&gate, &up, &mut gated);
+        blockfloat::matvec_nvfp4(
+            e.down_codes,
+            e.down_scales,
+            e.down_scale2,
+            d.hidden,
+            d.intermediate,
+            &gated,
+            &mut down,
+        );
         for j in 0..d.hidden {
             out[j] += weight * down[j];
         }
@@ -186,5 +278,59 @@ mod tests {
             shared_expert_gate: at(22, 2),
         };
         let _ = step_with_routing(&[1.0, 2.0], &w, d, &[(2, 1.0)]);
+    }
+
+    #[test]
+    fn step_nvfp4_applies_block_and_global_scales() {
+        // 16-wide hidden and intermediate so every row is one NVFP4 block of 16.
+        // E2M1 code 2 = +1.0 -> packed byte 0x22 = [1.0, 1.0]; E4M3 scale 0x38 = 1.0, 0x40 = 2.0.
+        let d = Dims { hidden: 16, experts: 2, intermediate: 16, shared_intermediate: 16 };
+        let bf16_zeros = vec![0u8; 16 * 16 * 2];
+        let bf16_vec_zero = vec![0u8; 16 * 2];
+        let mut router = vec![0u8; 2 * 16 * 2];
+        // Expert 0 scores +1.0, expert 1 scores 0.0 -> top_k=1 selects expert 0 with weight 1.0.
+        router[0..2].copy_from_slice(&f32_to_bf16(1.0).to_le_bytes());
+
+        let codes = vec![0x22u8; 16 * 8]; // all 1.0
+        let scales_one = vec![0x38u8; 16]; // 1.0
+        let scales_two = vec![0x40u8; 16]; // 2.0
+        let expert0 = Nvfp4Expert {
+            gate_codes: &codes,
+            gate_scales: &scales_one,
+            gate_scale2: 0.125, // gate_row . x = 16 * 0.125 = 2.0
+            up_codes: &codes,
+            up_scales: &scales_two,
+            up_scale2: 0.25, // up_row . x = 16 * 2.0 * 0.25 = 8.0
+            down_codes: &codes,
+            down_scales: &scales_one,
+            down_scale2: 0.5, // down_row . gated = 16 * g * 0.5 = 8 * g
+        };
+        let expert1 = Nvfp4Expert {
+            gate_codes: &codes,
+            gate_scales: &scales_one,
+            gate_scale2: 10.0,
+            up_codes: &codes,
+            up_scales: &scales_one,
+            up_scale2: 10.0,
+            down_codes: &codes,
+            down_scales: &scales_one,
+            down_scale2: 10.0,
+        };
+        let experts = [expert0, expert1];
+        let w = Nvfp4Weights {
+            gate: &router,
+            experts: &experts,
+            shared_gate: &bf16_zeros,
+            shared_up: &bf16_zeros,
+            shared_down: &bf16_zeros,
+            shared_expert_gate: &bf16_vec_zero,
+        };
+        let x = [1.0f32; 16];
+        let got = step_nvfp4(&x, &w, d, 1);
+        let g = (2.0 / (1.0 + (-2.0f32).exp())) * 8.0;
+        let want = 8.0 * g;
+        for (i, &v) in got.iter().enumerate() {
+            assert!((v - want).abs() < 1e-4, "index {i}: {v} vs {want}");
+        }
     }
 }

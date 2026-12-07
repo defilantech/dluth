@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_nvfp4_ple_resident_matches_positional_and_mapped
+# needs: gpu
+# Bug: drop the FP8 scale when gathering from a resident PLE table.
+--- a/crates/dluth-cuda/src/ple_io.rs
++++ b/crates/dluth-cuda/src/ple_io.rs
+@@ -506,7 +506,7 @@ impl PleIo {
+                     }
+                     Some(scale) => {
+                         for i in 0..self.width {
+-                            out[slot * self.width + i] = e4m3_to_f32(bytes[i]) * scale;
++                            out[slot * self.width + i] = e4m3_to_f32(bytes[i]);
+                         }
+                     }
+                 }

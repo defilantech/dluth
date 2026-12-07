@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_tightly
 # needs: gpu
 # Bug: the router keeps one expert instead of the configured number.
---- i/crates/dluth-cuda/src/qwen4.rs
-+++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -976,7 +976,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -1239,7 +1239,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+         let shared_down = self.on_device(w.shared_down)?;
+         let shared_expert_gate = self.on_device(w.shared_expert_gate)?;
          let logits = self.product(gate, cfg.num_experts, cfg.hidden_size, x)?;
-         let scores = self.fetch(logits.buffer(), cfg.num_experts)?;
-         let chosen: Vec<(u32, f32)> =
--            router::softmax_topk(&scores, cfg.num_experts_per_tok).into_iter().map(|(e, p)| (e as u32, p)).collect();
-+            router::softmax_topk(&scores, 1).into_iter().map(|(e, p)| (e as u32, p)).collect();
-         let weights = moe_bf16::Weights {
-             dims,
-             gate: Bf16Matrix { buffer: &gate, offset: 0, rows: cfg.num_experts, cols: cfg.hidden_size },
+-        let top_k = cfg.num_experts_per_tok;
++        let top_k = 1;
+         let token_ids = self.vec(top_k)?;
+         let expert_ids = self.vec(top_k)?;
+         let expert_weights = self.vec(top_k)?;

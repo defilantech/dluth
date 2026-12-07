@@ -7,11 +7,9 @@
 //! `Matmat`'s, for one vector; the five QSA projections of a full layer are packed onto
 //! `Bf16Tiles` inside `qsa::step`, which is where that sublayer has always run them.
 //!
-//! A token's transfers are: its embedding row in, its PLE row in (on a PLE layer), the chosen
-//! experts' row lists in once per MoE layer (inside the expert wrapper), the router's scores
-//! back once per layer so the experts can be chosen on the host, and the vocabulary's scores
-//! back at `lm_head`. Everything else, including every layer's state, stays on the device
-//! between launches.
+//! A token's transfers are: its embedding row in, its PLE row in (on a PLE layer), and the
+//! vocabulary's scores back at `lm_head`. Router selection (`router_softmax_topk`), expert
+//! projections, and every layer's state stay on the device between launches.
 //!
 //! Weights are copied once. The matrices the model keeps as stored BF16 bytes (the experts and
 //! `lm_head`) are uploaded from the checkpoint's mapping when the operations are made, in
@@ -30,13 +28,16 @@ use crate::hyperconn::Hyper;
 use crate::matmat::{Bf16Matrix, Matmat};
 use crate::module::{Kernel, Module};
 use crate::moe_bf16::{self, Moe as MoeKernels};
+use crate::moe_nvfp4::{self, MoeNvfp4};
 use crate::ple_io::{self, PleIo, PleOpts};
 use crate::qsa::{self, Qsa};
 use crate::small::Small;
 use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
-use dluth_kernels::{moe as moe_ref, ple, router};
-use dluth_model::qwen4::config::Qwen4Config;
-use dluth_model::qwen4::model::{GdnWeights, Mixer, Moe as MoeWeights, PleWeights, QsaWeights, Qwen4Ops};
+use dluth_kernels::{moe as moe_ref, ple};
+use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
+use dluth_model::qwen4::model::{
+    GdnWeights, Mixer, Moe as MoeWeights, Nvfp4Expert, PleWeights, QsaWeights, Qwen4Ops, RoutedExperts,
+};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::cell::RefCell;
@@ -183,12 +184,16 @@ pub struct CudaQwen4Ops<'m> {
     gdn: Gdn<'m>,
     hyper: Hyper<'m>,
     moe: MoeKernels<'m>,
+    moe_nvfp4: MoeNvfp4<'m>,
     small: Small<'m>,
     ple_gate: Kernel<'m>,
     ple_conv: Kernel<'m>,
     group_norm: Kernel<'m>,
     /// BF16 matrices on the device, by where their bytes start in the model's memory.
     weights: HashMap<usize, Buffer>,
+    /// Packed ModelOpt NVFP4 routed-expert layers on the device, keyed by the layer's router
+    /// gate pointer.
+    nvfp4_layers: HashMap<usize, moe_nvfp4::PackedLayer>,
     /// `f32` parameters on the device (norms, convolution taps, mixers), by pointer.
     params: HashMap<usize, Buffer>,
     /// BF16 re-encodings of the matrices the model widened to `f32`, by pointer.
@@ -217,8 +222,10 @@ pub fn lm_tensor_names(cfg: &Qwen4Config) -> Vec<String> {
     for i in 0..cfg.num_hidden_layers {
         let p = format!("{m}.layers.{i}.mlp");
         names.push(format!("{p}.gate.weight"));
-        names.push(format!("{p}.experts.gate_up_proj"));
-        names.push(format!("{p}.experts.down_proj"));
+        if cfg.weight_format == Qwen4WeightFormat::Bf16 {
+            names.push(format!("{p}.experts.gate_up_proj"));
+            names.push(format!("{p}.experts.down_proj"));
+        }
         names.push(format!("{p}.shared_expert.gate_proj.weight"));
         names.push(format!("{p}.shared_expert.up_proj.weight"));
         names.push(format!("{p}.shared_expert.down_proj.weight"));
@@ -255,13 +262,26 @@ pub fn estimate_device_bytes(cfg: &Qwen4Config, context: usize) -> Result<usize,
     let layer_mixer_elems = add(final_mixer_elems, mul(cfg.hc_count, hc)?)?;
     let mixers_per_layer = mul(mul(layer_mixer_elems, 2)?, 4)?;
 
-    // Per-layer MoE weights (BF16).
+    // Per-layer MoE weights.
     let gate = mul(mul(cfg.num_experts, h)?, 2)?;
-    let gate_up = mul(mul(mul(cfg.num_experts, mul(cfg.moe_intermediate_size, 2)?)?, h)?, 2)?;
-    let down = mul(mul(mul(cfg.num_experts, h)?, cfg.moe_intermediate_size)?, 2)?;
+    let routed = match cfg.weight_format {
+        Qwen4WeightFormat::Bf16 => {
+            let gate_up = mul(mul(mul(cfg.num_experts, mul(cfg.moe_intermediate_size, 2)?)?, h)?, 2)?;
+            let down = mul(mul(mul(cfg.num_experts, h)?, cfg.moe_intermediate_size)?, 2)?;
+            add(gate_up, down)?
+        }
+        Qwen4WeightFormat::ModelOptNvfp4 => {
+            let gu_codes = mul(mul(cfg.num_experts, cfg.moe_intermediate_size)?, h / 2)?;
+            let gu_scales = mul(mul(cfg.num_experts, cfg.moe_intermediate_size)?, h / 16)?;
+            let dn_codes = mul(mul(cfg.num_experts, h)?, cfg.moe_intermediate_size / 2)?;
+            let dn_scales = mul(mul(cfg.num_experts, h)?, cfg.moe_intermediate_size / 16)?;
+            let scale2 = mul(mul(cfg.num_experts, 3)?, 4)?;
+            add(add(mul(add(gu_codes, gu_scales)?, 2)?, add(dn_codes, dn_scales)?)?, scale2)?
+        }
+    };
     let shared = mul(mul(mul(cfg.shared_expert_intermediate_size, 3)?, h)?, 2)?;
     let shared_gate = mul(h, 2)?;
-    let moe_per_layer = add(add(add(gate, gate_up)?, down)?, add(shared, shared_gate)?)?;
+    let moe_per_layer = add(add(gate, routed)?, add(shared, shared_gate)?)?;
 
     // Full-attention KV cache worst-case bytes at `context` tokens.
     let pages = context.div_ceil(qsa::PAGE_TOKENS);
@@ -331,6 +351,7 @@ impl<'m> CudaQwen4Ops<'m> {
             gdn: Gdn::new(dev, module).map_err(failed)?,
             hyper: Hyper::new(dev, module).map_err(failed)?,
             moe: MoeKernels::new(dev, module).map_err(failed)?,
+            moe_nvfp4: MoeNvfp4::new(dev, module).map_err(failed)?,
             small: Small::new(dev, module).map_err(failed)?,
             ple_gate: module.kernel("ple_gate").map_err(failed)?,
             ple_conv: module.kernel("ple_conv_step").map_err(failed)?,
@@ -338,6 +359,7 @@ impl<'m> CudaQwen4Ops<'m> {
             // is fetched by name.
             group_norm: module.kernel("hc_group_norm").map_err(failed)?,
             weights: HashMap::new(),
+            nvfp4_layers: HashMap::new(),
             params: HashMap::new(),
             converted: HashMap::new(),
             weight_bytes: 0,
@@ -376,6 +398,149 @@ impl<'m> CudaQwen4Ops<'m> {
         self.eager_bytes
     }
 
+    fn upload_staging(&mut self, eager: bool) -> Result<Buffer, ModelError> {
+        let buffer = self.dev.alloc(self.staging.len()).map_err(failed)?;
+        if let Err(e) = self.dev.upload(&buffer, &self.staging) {
+            let _ = self.dev.free(buffer);
+            return Err(failed(e));
+        }
+        self.weight_bytes += buffer.bytes;
+        if eager {
+            self.eager_bytes += buffer.bytes;
+        }
+        Ok(buffer)
+    }
+
+    fn pack_nvfp4_from_weights(
+        &mut self,
+        w: &Weights,
+        cfg: &Qwen4Config,
+        layer: usize,
+    ) -> Result<moe_nvfp4::PackedLayer, ModelError> {
+        let mut allocated: Vec<Buffer> = Vec::with_capacity(9);
+        let mut pack_one = |ops: &mut Self,
+                            proj: &str,
+                            suffix: &str,
+                            per_expert: usize|
+         -> Result<Buffer, ModelError> {
+            ops.staging.clear();
+            ops.staging.reserve(cfg.num_experts * per_expert);
+            for e in 0..cfg.num_experts {
+                let name = format!("model.language_model.layers.{layer}.mlp.experts.{e}.{proj}.{suffix}");
+                let bytes = w.bytes(&name)?;
+                if bytes.len() != per_expert {
+                    return Err(ModelError::Format(format!("{name}: {} bytes, expected {per_expert}", bytes.len())));
+                }
+                ops.staging.extend_from_slice(bytes);
+                release_mapped_pages(bytes);
+            }
+            let buf = ops.upload_staging(true)?;
+            allocated.push(buf);
+            Ok(buf)
+        };
+        let gu_codes = cfg.moe_intermediate_size * (cfg.hidden_size / 2);
+        let gu_scales = cfg.moe_intermediate_size * (cfg.hidden_size / 16);
+        let dn_codes = cfg.hidden_size * (cfg.moe_intermediate_size / 2);
+        let dn_scales = cfg.hidden_size * (cfg.moe_intermediate_size / 16);
+        let result = (|| -> Result<moe_nvfp4::PackedLayer, ModelError> {
+            let gate_codes = pack_one(self, "gate_proj", "weight", gu_codes)?;
+            let gate_scales = pack_one(self, "gate_proj", "weight_scale", gu_scales)?;
+            let gate_scale2 = pack_one(self, "gate_proj", "weight_scale_2", 4)?;
+            let up_codes = pack_one(self, "up_proj", "weight", gu_codes)?;
+            let up_scales = pack_one(self, "up_proj", "weight_scale", gu_scales)?;
+            let up_scale2 = pack_one(self, "up_proj", "weight_scale_2", 4)?;
+            let down_codes = pack_one(self, "down_proj", "weight", dn_codes)?;
+            let down_scales = pack_one(self, "down_proj", "weight_scale", dn_scales)?;
+            let down_scale2 = pack_one(self, "down_proj", "weight_scale_2", 4)?;
+            Ok(moe_nvfp4::PackedLayer {
+                gate_codes,
+                gate_scales,
+                gate_scale2,
+                up_codes,
+                up_scales,
+                up_scale2,
+                down_codes,
+                down_scales,
+                down_scale2,
+            })
+        })();
+        if result.is_err() {
+            for buf in allocated {
+                let _ = self.dev.free(buf);
+            }
+        }
+        result
+    }
+
+    fn pack_nvfp4_experts<'a>(
+        &mut self,
+        cfg: &Qwen4Config,
+        experts: &[Nvfp4Expert<'a>],
+    ) -> Result<moe_nvfp4::PackedLayer, ModelError> {
+        let mut allocated: Vec<Buffer> = Vec::with_capacity(9);
+        let pack_bytes = |ops: &mut Self,
+                          allocated: &mut Vec<Buffer>,
+                          f: fn(&Nvfp4Expert<'a>) -> &'a [u8],
+                          cap: usize|
+         -> Result<Buffer, ModelError> {
+            ops.staging.clear();
+            ops.staging.reserve(cap);
+            for e in experts {
+                let bytes = f(e);
+                ops.staging.extend_from_slice(bytes);
+                release_mapped_pages(bytes);
+            }
+            let buf = ops.upload_staging(false)?;
+            allocated.push(buf);
+            Ok(buf)
+        };
+        let pack_scales2 = |ops: &mut Self,
+                            allocated: &mut Vec<Buffer>,
+                            f: fn(&Nvfp4Expert<'a>) -> f32|
+         -> Result<Buffer, ModelError> {
+            ops.staging.clear();
+            ops.staging.reserve(experts.len() * 4);
+            for e in experts {
+                ops.staging.extend_from_slice(&f(e).to_le_bytes());
+            }
+            let buf = ops.upload_staging(false)?;
+            allocated.push(buf);
+            Ok(buf)
+        };
+        let gu_codes = cfg.num_experts * cfg.moe_intermediate_size * (cfg.hidden_size / 2);
+        let gu_scales = cfg.num_experts * cfg.moe_intermediate_size * (cfg.hidden_size / 16);
+        let dn_codes = cfg.num_experts * cfg.hidden_size * (cfg.moe_intermediate_size / 2);
+        let dn_scales = cfg.num_experts * cfg.hidden_size * (cfg.moe_intermediate_size / 16);
+        let result = (|| -> Result<moe_nvfp4::PackedLayer, ModelError> {
+            let gate_codes = pack_bytes(self, &mut allocated, |e| e.gate_codes, gu_codes)?;
+            let gate_scales = pack_bytes(self, &mut allocated, |e| e.gate_scales, gu_scales)?;
+            let gate_scale2 = pack_scales2(self, &mut allocated, |e| e.gate_scale2)?;
+            let up_codes = pack_bytes(self, &mut allocated, |e| e.up_codes, gu_codes)?;
+            let up_scales = pack_bytes(self, &mut allocated, |e| e.up_scales, gu_scales)?;
+            let up_scale2 = pack_scales2(self, &mut allocated, |e| e.up_scale2)?;
+            let down_codes = pack_bytes(self, &mut allocated, |e| e.down_codes, dn_codes)?;
+            let down_scales = pack_bytes(self, &mut allocated, |e| e.down_scales, dn_scales)?;
+            let down_scale2 = pack_scales2(self, &mut allocated, |e| e.down_scale2)?;
+            Ok(moe_nvfp4::PackedLayer {
+                gate_codes,
+                gate_scales,
+                gate_scale2,
+                up_codes,
+                up_scales,
+                up_scale2,
+                down_codes,
+                down_scales,
+                down_scale2,
+            })
+        })();
+        if result.is_err() {
+            for buf in allocated {
+                let _ = self.dev.free(buf);
+            }
+        }
+        result
+    }
+
     fn upload_manifest(&mut self, w: &Weights, cfg: &Qwen4Config) -> Result<(), ModelError> {
         for name in lm_tensor_names(cfg) {
             let bytes = w.bytes(&name)?;
@@ -397,6 +562,20 @@ impl<'m> CudaQwen4Ops<'m> {
             self.weight_bytes += bytes.len();
             self.eager_bytes += bytes.len();
             release_mapped_pages(bytes);
+        }
+        if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+            for i in 0..cfg.num_hidden_layers {
+                let gate_name = format!("model.language_model.layers.{i}.mlp.gate.weight");
+                let key = w.bytes(&gate_name)?.as_ptr() as usize;
+                if self.nvfp4_layers.contains_key(&key) {
+                    continue;
+                }
+                let packed = self.pack_nvfp4_from_weights(w, cfg, i)?;
+                self.nvfp4_layers.insert(key, packed);
+            }
+            // Drop the packing staging buffer so host RAM does not retain a 100+ MB scratch vec.
+            self.staging.clear();
+            self.staging.shrink_to_fit();
         }
         Ok(())
     }
@@ -752,7 +931,15 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             pass.state = Some((self.states.len() - 1, Self::dims(cfg)));
         }
         if cfg.ple_layer_index(layer).is_some() {
-            let io = PleIo::open(&self.dir, cfg, layer, PleOpts::default())?;
+            let resident_max = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+                // Keep the FP8 PLE table resident when unified memory has at least 16 GiB left
+                // after holding it, avoiding per-token pread syscalls and page-cache churn.
+                const HEADROOM: usize = 16 << 30;
+                self.dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
+            } else {
+                0
+            };
+            let io = PleIo::open_with_budget(&self.dir, cfg, layer, PleOpts::default(), resident_max)?;
             let channels = cfg.hc_count * cfg.hidden_size;
             let taps = channels * cfg.ple_conv_kernel_size.saturating_sub(1) * cfg.ngram_size;
             let conv = self.dev.alloc(taps.max(1) * 4).map_err(failed)?;
@@ -838,9 +1025,10 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         let last = &ids[(window.len() - 1) * heads..];
         let mut embedding = vec![0f32; cfg.ple_embed_dim];
         match ple.io.mode() {
-            crate::ple_io::PleMode::Mapped => {
-                ple::gather(&w.shards, w.rows_per_shard, width, last, &mut embedding);
-            }
+            crate::ple_io::PleMode::Mapped => match w.fp8_scale {
+                None => ple::gather(&w.shards, w.rows_per_shard, width, last, &mut embedding),
+                Some(scale) => ple::gather_fp8(&w.shards, w.rows_per_shard, width, scale, last, &mut embedding),
+            },
             _ => ple.io.gather(last, &mut embedding)?,
         }
         ple.io.advise_if_due()?;
@@ -1052,55 +1240,130 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             shared_intermediate: cfg.shared_expert_intermediate_size,
         };
         let gate = self.on_device(w.gate)?;
-        let gate_up = self.on_device(w.gate_up)?;
-        let down = self.on_device(w.down)?;
         let shared_gate = self.on_device(w.shared_gate)?;
         let shared_up = self.on_device(w.shared_up)?;
         let shared_down = self.on_device(w.shared_down)?;
         let shared_expert_gate = self.on_device(w.shared_expert_gate)?;
         let logits = self.product(gate, cfg.num_experts, cfg.hidden_size, x)?;
-        let scores = self.fetch(logits.buffer(), cfg.num_experts)?;
-        let chosen: Vec<(u32, f32)> =
-            router::softmax_topk(&scores, cfg.num_experts_per_tok).into_iter().map(|(e, p)| (e as u32, p)).collect();
-        let weights = moe_bf16::Weights {
-            dims,
-            gate: Bf16Matrix { buffer: &gate, offset: 0, rows: cfg.num_experts, cols: cfg.hidden_size },
-            gate_up: moe_bf16::Stacked {
-                buffer: &gate_up,
-                at: 0,
-                experts: cfg.num_experts,
-                rows: 2 * cfg.moe_intermediate_size,
-                cols: cfg.hidden_size,
-            },
-            down: moe_bf16::Stacked {
-                buffer: &down,
-                at: 0,
-                experts: cfg.num_experts,
-                rows: cfg.hidden_size,
-                cols: cfg.moe_intermediate_size,
-            },
-            shared_gate: Bf16Matrix {
-                buffer: &shared_gate,
-                offset: 0,
-                rows: cfg.shared_expert_intermediate_size,
-                cols: cfg.hidden_size,
-            },
-            shared_up: Bf16Matrix {
-                buffer: &shared_up,
-                offset: 0,
-                rows: cfg.shared_expert_intermediate_size,
-                cols: cfg.hidden_size,
-            },
-            shared_down: Bf16Matrix {
-                buffer: &shared_down,
-                offset: 0,
-                rows: cfg.hidden_size,
-                cols: cfg.shared_expert_intermediate_size,
-            },
-            shared_expert_gate: Bf16Matrix { buffer: &shared_expert_gate, offset: 0, rows: 1, cols: cfg.hidden_size },
-        };
+        let top_k = cfg.num_experts_per_tok;
+        let token_ids = self.vec(top_k)?;
+        let expert_ids = self.vec(top_k)?;
+        let expert_weights = self.vec(top_k)?;
+        self.moe_nvfp4
+            .route_topk(
+                logits.floats(),
+                token_ids.buffer(),
+                expert_ids.buffer(),
+                expert_weights.buffer(),
+                cfg.num_experts,
+                top_k,
+            )
+            .map_err(failed)?;
+        let gated = self.vec(top_k * cfg.moe_intermediate_size)?;
+        let sg = self.vec(cfg.shared_expert_intermediate_size)?;
+        let su = self.vec(cfg.shared_expert_intermediate_size)?;
+        let sd = self.vec(cfg.hidden_size)?;
+        let ss = self.vec(1)?;
         let out = self.vec(cfg.hidden_size)?;
-        self.moe.decode(&weights, x.floats(), &chosen, out.floats()).map_err(failed)?;
+        let shared_gate_m = Bf16Matrix {
+            buffer: &shared_gate,
+            offset: 0,
+            rows: cfg.shared_expert_intermediate_size,
+            cols: cfg.hidden_size,
+        };
+        let shared_up_m = Bf16Matrix {
+            buffer: &shared_up,
+            offset: 0,
+            rows: cfg.shared_expert_intermediate_size,
+            cols: cfg.hidden_size,
+        };
+        let shared_down_m = Bf16Matrix {
+            buffer: &shared_down,
+            offset: 0,
+            rows: cfg.hidden_size,
+            cols: cfg.shared_expert_intermediate_size,
+        };
+        let shared_expert_gate_m =
+            Bf16Matrix { buffer: &shared_expert_gate, offset: 0, rows: 1, cols: cfg.hidden_size };
+        match &w.routed {
+            RoutedExperts::Bf16 { gate_up, down } => {
+                let gate_up = self.on_device(gate_up)?;
+                let down = self.on_device(down)?;
+                let weights = moe_bf16::Weights {
+                    dims,
+                    gate: Bf16Matrix { buffer: &gate, offset: 0, rows: cfg.num_experts, cols: cfg.hidden_size },
+                    gate_up: moe_bf16::Stacked {
+                        buffer: &gate_up,
+                        at: 0,
+                        experts: cfg.num_experts,
+                        rows: 2 * cfg.moe_intermediate_size,
+                        cols: cfg.hidden_size,
+                    },
+                    down: moe_bf16::Stacked {
+                        buffer: &down,
+                        at: 0,
+                        experts: cfg.num_experts,
+                        rows: cfg.hidden_size,
+                        cols: cfg.moe_intermediate_size,
+                    },
+                    shared_gate: shared_gate_m,
+                    shared_up: shared_up_m,
+                    shared_down: shared_down_m,
+                    shared_expert_gate: shared_expert_gate_m,
+                };
+                self.moe
+                    .decode_routed(
+                        &weights,
+                        x.floats(),
+                        token_ids.buffer(),
+                        expert_ids.buffer(),
+                        expert_weights.buffer(),
+                        gated.buffer(),
+                        sg.buffer(),
+                        su.buffer(),
+                        sd.buffer(),
+                        ss.buffer(),
+                        top_k,
+                        out.floats(),
+                    )
+                    .map_err(failed)?;
+            }
+            RoutedExperts::Nvfp4(experts) => {
+                let key = w.gate.as_ptr() as usize;
+                if !self.nvfp4_layers.contains_key(&key) {
+                    let packed = self.pack_nvfp4_experts(cfg, experts)?;
+                    self.nvfp4_layers.insert(key, packed);
+                }
+                let packed = &self.nvfp4_layers[&key];
+                self.moe_nvfp4
+                    .decode_routed(
+                        dims,
+                        packed,
+                        x.floats(),
+                        expert_ids.buffer(),
+                        expert_weights.buffer(),
+                        gated.buffer(),
+                        top_k,
+                        out.floats(),
+                    )
+                    .map_err(failed)?;
+                self.moe
+                    .shared_one(
+                        dims,
+                        shared_gate_m,
+                        shared_up_m,
+                        shared_down_m,
+                        shared_expert_gate_m,
+                        x.floats(),
+                        sg.buffer(),
+                        su.buffer(),
+                        sd.buffer(),
+                        ss.buffer(),
+                        out.floats(),
+                    )
+                    .map_err(failed)?;
+            }
+        }
         Ok(out)
     }
 
@@ -1134,6 +1397,7 @@ impl Drop for CudaQwen4Ops<'_> {
             .weights
             .values()
             .copied()
+            .chain(self.nvfp4_layers.values().flat_map(moe_nvfp4::PackedLayer::buffers))
             .chain(self.params.values().copied())
             .chain(self.converted.values().copied())
             .chain(std::mem::take(&mut self.ple_convs))

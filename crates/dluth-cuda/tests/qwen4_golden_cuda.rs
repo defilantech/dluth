@@ -6,13 +6,17 @@
 #[path = "../../dluth-model/tests/common/mod.rs"]
 mod common;
 
+use dluth_core::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, Backend, DType};
+use dluth_cuda::floats::Floats;
+use dluth_cuda::moe_nvfp4::MoeNvfp4;
 use dluth_cuda::ple_io::{PleIo, PleMode, PleOpts};
 use dluth_cuda::qwen4::{estimate_device_bytes, lm_tensor_names, CudaQwen4Ops};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_model::qwen4::model::Mixer;
-use dluth_model::qwen4::{load_config, Qwen4, Qwen4Config, Qwen4Cpu, Qwen4Ops};
+use dluth_model::qwen4::{load_config, Qwen4, Qwen4Config, Qwen4Cpu, Qwen4Ops, Qwen4WeightFormat};
 use dluth_model::weights::Weights;
-use serde_json::Value;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn fixture() -> PathBuf {
@@ -364,13 +368,11 @@ fn one_token_makes_only_the_allowed_round_trips() {
     let before = *stats.borrow();
     model.forward_token(5, 1).unwrap();
     let after = *stats.borrow();
-    // One embedding row and one PLE row. The chosen-expert lists `moe_bf16::decode` sends
-    // for each layer are the third allowed kind; they happen inside that wrapper, which
-    // keeps no counters of its own, so only these two are seen here.
+    // One embedding row and one PLE row. Router selection stays on the device.
     assert_eq!(after.copies_in - before.copies_in, 2, "copies in");
-    // One router's scores per layer, and the vocabulary's scores once.
-    assert_eq!(after.copies_out - before.copies_out, cfg.num_hidden_layers + 1, "copies out");
-    assert_eq!(after.waits - before.waits, cfg.num_hidden_layers + 1, "waits");
+    // Only the vocabulary's scores at `lm_head` come back to the host.
+    assert_eq!(after.copies_out - before.copies_out, 1, "copies out");
+    assert_eq!(after.waits - before.waits, 1, "waits");
     assert!(after.matmat > before.matmat, "the token's products run on Matmat");
 }
 
@@ -734,4 +736,454 @@ fn device_memory_estimate_covers_tiny_qwen4_and_scales_with_context() {
     let (free, total) = dev.memory_info().unwrap();
     assert!(total > 0 && free <= total, "free={free}, total={total}");
     assert!(small < free, "tiny-qwen4 estimate {small} should fit in {free}");
+}
+
+fn dtype_str(d: DType) -> &'static str {
+    match d {
+        DType::F32 => "F32",
+        DType::BF16 => "BF16",
+        DType::I64 => "I64",
+        DType::I32 => "I32",
+        DType::U8 => "U8",
+        DType::F8E4M3 => "F8_E4M3",
+        DType::F16 => "F16",
+    }
+}
+
+type TensorRecord = (String, &'static str, Vec<usize>, Vec<u8>);
+
+fn write_typed_safetensors(path: &Path, tensors: &[TensorRecord]) {
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, dtype, shape, bytes) in tensors {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let end = data.len();
+        header.insert(name.clone(), json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }));
+    }
+    let header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut file = Vec::with_capacity(8 + header_bytes.len() + data.len());
+    file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    file.extend_from_slice(&header_bytes);
+    file.extend_from_slice(&data);
+    std::fs::write(path, file).unwrap();
+}
+
+fn nearest_e4m3(target: f32, positive_only: bool) -> u8 {
+    let mut best = 0u8;
+    let mut best_err = f32::INFINITY;
+    for b in 0..=255u8 {
+        let v = e4m3_to_f32(b);
+        if !v.is_finite() || (positive_only && v <= 0.0) {
+            continue;
+        }
+        let err = (v - target).abs();
+        if err < best_err {
+            best_err = err;
+            best = b;
+        }
+    }
+    best
+}
+
+fn nearest_e2m1(target: f32) -> u8 {
+    let mut best = 0u8;
+    let mut best_err = f32::INFINITY;
+    for code in 0..16u8 {
+        let err = (e2m1_to_f32(code) - target).abs();
+        if err < best_err {
+            best_err = err;
+            best = code;
+        }
+    }
+    best
+}
+
+fn quantize_nvfp4(values: &[f32], rows: usize, cols: usize, scale2: f32) -> (Vec<u8>, Vec<u8>) {
+    let blocks = cols / 16;
+    let mut codes = Vec::with_capacity(rows * (cols / 2));
+    let mut scales = Vec::with_capacity(rows * blocks);
+    for r in 0..rows {
+        let row = &values[r * cols..(r + 1) * cols];
+        for b in 0..blocks {
+            let block = &row[b * 16..(b + 1) * 16];
+            let amax = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let want_scale = if amax == 0.0 { 0.0625 } else { (amax / (6.0 * scale2)).clamp(0.0625, 448.0) };
+            let scale_byte = nearest_e4m3(want_scale, true);
+            let eff = e4m3_to_f32(scale_byte) * scale2;
+            scales.push(scale_byte);
+            for pair in 0..8 {
+                let lo = nearest_e2m1(block[2 * pair] / eff);
+                let hi = nearest_e2m1(block[2 * pair + 1] / eff);
+                codes.push(lo | (hi << 4));
+            }
+        }
+    }
+    (codes, scales)
+}
+
+/// Synthesizes a ModelOpt NVFP4 + FP8-PLE tiny-qwen4 checkpoint in a temporary directory.
+fn build_tiny_nvfp4(tag: &str) -> Scratch {
+    let src = fixture();
+    let cfg = load_config(&src).unwrap();
+    let weights = Weights::open_dir(&src).unwrap();
+    let dir = Scratch::new(tag);
+    std::fs::copy(src.join("config.json"), dir.0.join("config.json")).unwrap();
+
+    let mut q_layers = serde_json::Map::new();
+    for i in 0..cfg.num_hidden_layers {
+        q_layers.insert(
+            format!("model.language_model.layers.{i}.mlp.experts"),
+            json!({ "quant_algo": "NVFP4", "group_size": 16 }),
+        );
+    }
+    for &i in &cfg.ple_layers {
+        q_layers.insert(
+            format!("model.language_model.layers.{i}.ple.ple_embedding.ngram_embedding"),
+            json!({ "quant_algo": "FP8" }),
+        );
+    }
+    std::fs::write(
+        dir.0.join("hf_quant_config.json"),
+        serde_json::to_vec_pretty(&json!({
+            "producer": { "name": "modelopt", "version": "0.48.0" },
+            "quantization": {
+                "quant_algo": "MIXED_PRECISION",
+                "kv_cache_quant_algo": null,
+                "quantized_layers": Value::Object(q_layers)
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut tensors: Vec<TensorRecord> = Vec::new();
+    let mut replaced: BTreeMap<String, bool> = BTreeMap::new();
+    let h = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let ple_scale: f32 = 0.015625;
+
+    for i in 0..cfg.num_hidden_layers {
+        let p = format!("model.language_model.layers.{i}.mlp.experts");
+        let gu_name = format!("{p}.gate_up_proj");
+        let dn_name = format!("{p}.down_proj");
+        replaced.insert(gu_name.clone(), true);
+        replaced.insert(dn_name.clone(), true);
+        let gu_f32: Vec<f32> = weights
+            .bytes(&gu_name)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16_to_f32(u16::from_le_bytes(*c)) * 12.0)
+            .collect();
+        let dn_f32: Vec<f32> = weights
+            .bytes(&dn_name)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| bf16_to_f32(u16::from_le_bytes(*c)) * 12.0)
+            .collect();
+        for e in 0..cfg.num_experts {
+            let scale2 = 0.125 + 0.0625 * ((e + i) % 4) as f32;
+            let base = e * (2 * inter) * h;
+            let (gc, gs) = quantize_nvfp4(&gu_f32[base..base + inter * h], inter, h, scale2);
+            let (uc, us) = quantize_nvfp4(&gu_f32[base + inter * h..base + 2 * inter * h], inter, h, scale2);
+            let (dc, ds) = quantize_nvfp4(&dn_f32[e * h * inter..(e + 1) * h * inter], h, inter, scale2);
+            let ep = format!("{p}.{e}");
+            tensors.push((format!("{ep}.gate_proj.weight"), "U8", vec![inter, h / 2], gc));
+            tensors.push((format!("{ep}.gate_proj.weight_scale"), "F8_E4M3", vec![inter, h / 16], gs));
+            tensors.push((format!("{ep}.gate_proj.weight_scale_2"), "F32", vec![], scale2.to_le_bytes().to_vec()));
+            tensors.push((format!("{ep}.up_proj.weight"), "U8", vec![inter, h / 2], uc));
+            tensors.push((format!("{ep}.up_proj.weight_scale"), "F8_E4M3", vec![inter, h / 16], us));
+            tensors.push((format!("{ep}.up_proj.weight_scale_2"), "F32", vec![], scale2.to_le_bytes().to_vec()));
+            tensors.push((format!("{ep}.down_proj.weight"), "U8", vec![h, inter / 2], dc));
+            tensors.push((format!("{ep}.down_proj.weight_scale"), "F8_E4M3", vec![h, inter / 16], ds));
+            tensors.push((format!("{ep}.down_proj.weight_scale_2"), "F32", vec![], scale2.to_le_bytes().to_vec()));
+        }
+    }
+
+    for &layer in &cfg.ple_layers {
+        let emb = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+        for s in 0..cfg.split_ngram_parts {
+            let name = format!("{emb}.shard_{s}.weight");
+            replaced.insert(name.clone(), true);
+            let info = weights.info(&name).unwrap();
+            let fp8: Vec<u8> = weights
+                .bytes(&name)
+                .unwrap()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| nearest_e4m3(bf16_to_f32(u16::from_le_bytes(*c)) / ple_scale, false))
+                .collect();
+            tensors.push((name, "F8_E4M3", info.shape.clone(), fp8));
+        }
+        tensors.push((format!("{emb}.weight_scale"), "F32", vec![1], ple_scale.to_le_bytes().to_vec()));
+    }
+
+    for name in weights.names() {
+        if replaced.contains_key(name) {
+            continue;
+        }
+        let info = weights.info(name).unwrap();
+        tensors.push((
+            name.to_string(),
+            dtype_str(info.dtype),
+            info.shape.clone(),
+            weights.bytes(name).unwrap().to_vec(),
+        ));
+    }
+
+    write_typed_safetensors(&dir.0.join("model.safetensors"), &tensors);
+    dir
+}
+
+#[test]
+fn router_softmax_topk_matches_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let nvfp4 = MoeNvfp4::new(&dev, &module).unwrap();
+
+    let cases: Vec<(Vec<f32>, usize)> = vec![
+        // Tie-breaking: three tied maxima with top_k = 2 must pick the two lowest indices [1, 2].
+        (vec![1.0, 2.0, 2.0, 2.0, 0.5, -1.0, 0.0, 1.5], 2),
+        // Large offset logits (tests max-shift stability).
+        (vec![100.0, 102.5, 99.0, 101.0, 102.0, 98.0, 100.5, 97.0], 2),
+        // Real Qwen4-35B-A3B shape: 256 experts, top 8.
+        ((0..256).map(|i| ((i as f32 * 0.37).sin() * 4.0) - ((i % 13) as f32 * 0.15)).collect(), 8),
+    ];
+
+    for (case_idx, (logits, top_k)) in cases.iter().enumerate() {
+        let expected = dluth_kernels::router::softmax_topk(logits, *top_k);
+        let logits_bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d_logits = dev.alloc(logits_bytes.len()).unwrap();
+        let d_tokens = dev.alloc(top_k * 4).unwrap();
+        let d_ids = dev.alloc(top_k * 4).unwrap();
+        let d_weights = dev.alloc(top_k * 4).unwrap();
+        dev.upload(&d_logits, &logits_bytes).unwrap();
+        nvfp4
+            .route_topk(Floats::first(&d_logits, logits.len()), &d_tokens, &d_ids, &d_weights, logits.len(), *top_k)
+            .unwrap();
+        dev.synchronize().unwrap();
+        let mut t_bytes = vec![0u8; top_k * 4];
+        let mut i_bytes = vec![0u8; top_k * 4];
+        let mut w_bytes = vec![0u8; top_k * 4];
+        dev.download(&d_tokens, &mut t_bytes).unwrap();
+        dev.download(&d_ids, &mut i_bytes).unwrap();
+        dev.download(&d_weights, &mut w_bytes).unwrap();
+        for b in [d_logits, d_tokens, d_ids, d_weights] {
+            dev.free(b).unwrap();
+        }
+        let tokens: Vec<u32> = t_bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let ids: Vec<u32> = i_bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let weights: Vec<f32> = w_bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        assert!(tokens.iter().all(|&t| t == 0), "case {case_idx}: tokens must be 0");
+        assert_eq!(ids.len(), expected.len());
+        for (slot, (&(exp_id, exp_w), (&got_id, &got_w))) in expected.iter().zip(ids.iter().zip(&weights)).enumerate() {
+            assert_eq!(got_id as usize, exp_id, "case {case_idx} slot {slot}: expert id mismatch");
+            assert!((got_w - exp_w).abs() < 1e-6, "case {case_idx} slot {slot}: weight {got_w} vs expected {exp_w}");
+        }
+    }
+}
+
+#[test]
+fn tiny_qwen4_nvfp4_gpu_matches_cpu() {
+    let dir = build_tiny_nvfp4("gpu-parity");
+    let cfg = load_config(&dir.0).unwrap();
+    assert_eq!(cfg.weight_format, Qwen4WeightFormat::ModelOptNvfp4);
+    let (_, bf16_cfg) = open();
+    assert!(
+        estimate_device_bytes(&cfg, 64).unwrap() < estimate_device_bytes(&bf16_cfg, 64).unwrap(),
+        "NVFP4 estimate must be smaller than BF16"
+    );
+
+    let weights = Weights::open_dir(&dir.0).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir.0).unwrap();
+    let stats = ops.stats();
+    assert!(ops.eager_bytes() > 0 && ops.weight_bytes() == ops.eager_bytes());
+
+    let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, 64, ops).unwrap();
+    let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+
+    // 20 tokens crosses dense (<= 16) and sparse (> 16) attention.
+    let mut last_gpu = Vec::new();
+    for pos in 0..20 {
+        let token = ((pos * 7 + 3) % cfg.vocab_size) as u32;
+        let before = *stats.borrow();
+        let g = gpu.forward_token(token, pos).unwrap();
+        let after = *stats.borrow();
+        let c = cpu.forward_token(token, pos).unwrap();
+        if pos > 0 {
+            assert_eq!(after.copies_out - before.copies_out, 1, "pos {pos}: only lm_head copies out");
+            assert_eq!(after.waits - before.waits, 1, "pos {pos}: only lm_head waits");
+        }
+        let g_lp = log_softmax(&g);
+        let c_lp = log_softmax(&c);
+        let mut order: Vec<usize> = (0..c_lp.len()).collect();
+        order.sort_by(|&i, &j| c_lp[j].total_cmp(&c_lp[i]));
+        for &id in &order[..5] {
+            let diff = (g_lp[id] - c_lp[id]).abs();
+            assert!(diff < 0.005, "pos {pos} token {id}: GPU {} vs CPU {} (diff {diff})", g_lp[id], c_lp[id]);
+        }
+        assert_eq!(argmax(&g), argmax(&c), "pos {pos}: greedy token mismatch");
+        last_gpu = g;
+    }
+
+    // Reset must reproduce the same run.
+    let mut replay = Vec::new();
+    for pos in 0..20 {
+        let token = ((pos * 7 + 3) % cfg.vocab_size) as u32;
+        replay = gpu.forward_token(token, pos).unwrap();
+    }
+    assert_eq!(last_gpu, replay, "NVFP4 GPU pass must reproduce identically after reset");
+}
+
+#[test]
+fn tiny_qwen4_nvfp4_ple_resident_matches_positional_and_mapped() {
+    let dir = build_tiny_nvfp4("ple-resident");
+    let cfg = load_config(&dir.0).unwrap();
+    let weights = Weights::open_dir(&dir.0).unwrap();
+    let layer = cfg.ple_layers[0];
+
+    let mut resident =
+        PleIo::open(&dir.0, &cfg, layer, PleOpts { mode: PleMode::Resident, ..PleOpts::default() }).unwrap();
+    let mut positional =
+        PleIo::open(&dir.0, &cfg, layer, PleOpts { mode: PleMode::Positional, ..PleOpts::default() }).unwrap();
+    assert_eq!(resident.mode(), PleMode::Resident);
+    assert_eq!(positional.mode(), PleMode::Positional);
+    assert!(resident.table_bytes() > 0);
+
+    // Budgeted auto-selection picks Resident when above mapped_below and within resident_max,
+    // and Positional when resident_max is smaller than the table.
+    let auto_res = PleIo::open_with_budget(
+        &dir.0,
+        &cfg,
+        layer,
+        PleOpts { mode: PleMode::Auto, mapped_below: 0, advise_every: 1 << 30 },
+        resident.table_bytes(),
+    )
+    .unwrap();
+    assert_eq!(auto_res.mode(), PleMode::Resident);
+    let auto_pos = PleIo::open_with_budget(
+        &dir.0,
+        &cfg,
+        layer,
+        PleOpts { mode: PleMode::Auto, mapped_below: 0, advise_every: 1 << 30 },
+        resident.table_bytes() - 1,
+    )
+    .unwrap();
+    assert_eq!(auto_pos.mode(), PleMode::Positional);
+
+    let emb = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+    let shards: Vec<&[u8]> =
+        (0..cfg.split_ngram_parts).map(|s| weights.bytes(&format!("{emb}.shard_{s}.weight")).unwrap()).collect();
+    let scale = f32::from_le_bytes(weights.bytes(&format!("{emb}.weight_scale")).unwrap().try_into().unwrap());
+    let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+    let width = cfg.ple_embed_dim / heads;
+    let total_rows = resident.rows_per_shard() * cfg.split_ngram_parts;
+    let row_ids: Vec<usize> = (0..heads).map(|h| (h * 37 + 5) % total_rows).collect();
+
+    let mut via_res = vec![0f32; cfg.ple_embed_dim];
+    let mut via_pos = vec![0f32; cfg.ple_embed_dim];
+    let mut via_map = vec![0f32; cfg.ple_embed_dim];
+    resident.gather(&row_ids, &mut via_res).unwrap();
+    positional.gather(&row_ids, &mut via_pos).unwrap();
+    dluth_kernels::ple::gather_fp8(&shards, resident.rows_per_shard(), width, scale, &row_ids, &mut via_map);
+
+    assert!(via_res.iter().any(|&v| v != 0.0), "gathered FP8 PLE row must be non-zero");
+    assert!(
+        via_res.iter().zip(&via_map).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "Resident FP8 PLE gather must match Mapped bit-for-bit"
+    );
+    assert!(
+        via_pos.iter().zip(&via_map).all(|(a, b)| a.to_bits() == b.to_bits()),
+        "Positional FP8 PLE gather must match Mapped bit-for-bit"
+    );
+}
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn real_qwen4_nvfp4_gpu_matches_cpu() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/qwen4-35b-a3b-greedy.json");
+    let golden: Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+    let case = &golden["cases"][0];
+    let prompt: Vec<u32> = serde_json::from_value(case["prompt_ids"].clone()).unwrap();
+    let cfg = load_config(&dir).unwrap();
+    assert_eq!(cfg.weight_format, Qwen4WeightFormat::ModelOptNvfp4);
+
+    // 1. Verify Resident FP8 PLE matches Mapped bit-for-bit on the real 20.5 GB table.
+    {
+        let weights = Weights::open_dir(&dir).unwrap();
+        let layer = cfg.ple_layers[0];
+        let pfx = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+        let mut io = PleIo::open(&dir, &cfg, layer, PleOpts { mode: PleMode::Resident, ..PleOpts::default() }).unwrap();
+        assert_eq!(io.mode(), PleMode::Resident);
+        let shards: Vec<&[u8]> =
+            (0..cfg.split_ngram_parts).map(|s| weights.bytes(&format!("{pfx}.shard_{s}.weight")).unwrap()).collect();
+        let scale = f32::from_le_bytes(weights.bytes(&format!("{pfx}.weight_scale")).unwrap().try_into().unwrap());
+        let heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        let width = cfg.ple_embed_dim / heads;
+        let total_rows = io.rows_per_shard() * cfg.split_ngram_parts;
+        let ids: Vec<usize> = (0..heads).map(|h| (h * 999_983 + 123_456) % total_rows).collect();
+        let mut via_res = vec![0f32; cfg.ple_embed_dim];
+        let mut via_map = vec![0f32; cfg.ple_embed_dim];
+        io.gather(&ids, &mut via_res).unwrap();
+        dluth_kernels::ple::gather_fp8(&shards, io.rows_per_shard(), width, scale, &ids, &mut via_map);
+        assert!(
+            via_res.iter().zip(&via_map).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "real Resident FP8 PLE gather must match Mapped bit-for-bit"
+        );
+    }
+
+    // 2. Run CPU oracle first on the prompt and drop its widened weights + mapping before GPU.
+    let cpu_scores: Vec<Vec<f32>> = {
+        let cpu_weights = Weights::open_dir(&dir).unwrap();
+        let mut cpu = Qwen4Cpu::new(cfg.clone(), &cpu_weights, prompt.len() + 4).unwrap();
+        prompt.iter().enumerate().map(|(pos, &tok)| cpu.forward_token(tok, pos).unwrap()).collect()
+    };
+
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let stats = ops.stats();
+    eprintln!(
+        "real NVFP4 eager weight upload: {:.2} GB (estimate for 32K: {:.2} GB)",
+        ops.eager_bytes() as f64 / 1e9,
+        estimate_device_bytes(&cfg, 32_768).unwrap() as f64 / 1e9
+    );
+
+    let mut gpu = Qwen4::with_ops(cfg, &weights, prompt.len() + 4, ops).unwrap();
+    let mut worst_early = 0.0f32;
+    for (pos, &tok) in prompt.iter().enumerate() {
+        let before = *stats.borrow();
+        let g = gpu.forward_token(tok, pos).unwrap();
+        let after = *stats.borrow();
+        if pos > 0 {
+            assert_eq!(after.copies_out - before.copies_out, 1, "pos {pos}: copies_out");
+            assert_eq!(after.waits - before.waits, 1, "pos {pos}: waits");
+        }
+        // Positions 0..5 have no early rank-8/9 router tie flip and stay within `close_scores`
+        // (measured <= 0.00403 top-5, <= 0.00170 top-1). Across all 30 positions, 2e-6 router
+        // near-ties between ranks 8 and 9 can flip an expert in an intermediate layer, while
+        // greedy argmax still matches the CPU oracle at every position.
+        if pos < 5 {
+            worst_early = worst_early.max(close_scores(&g, &cpu_scores[pos], &format!("real NVFP4 pos {pos}")));
+        } else {
+            assert_eq!(argmax(&g), argmax(&cpu_scores[pos]), "real NVFP4 pos {pos}: greedy token mismatch");
+        }
+    }
+    eprintln!(
+        "real NVFP4 GPU matched CPU argmax on all {} prompt positions (pos 0..5 worst top-5 diff {worst_early:.5})",
+        prompt.len()
+    );
 }

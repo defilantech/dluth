@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_nvfp4 refuses_unsupported_quant_configs
+# Bug: accept an unsupported extra module in hf_quant_config.json quantized_layers.
+--- a/crates/dluth-model/src/qwen4/config.rs
++++ b/crates/dluth-model/src/qwen4/config.rs
+@@ -260,9 +260,4 @@ fn load_weight_format(
+         expected.insert(key);
+     }
+-    for key in q.quantized_layers.keys() {
+-        if !expected.contains(key) {
+-            return refuse(format!("quantized_layers contains unsupported module {key:?}"));
+-        }
+-    }
+     Ok(Qwen4WeightFormat::ModelOptNvfp4)
+ }
