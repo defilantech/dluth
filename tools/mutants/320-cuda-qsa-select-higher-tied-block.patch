@@ -1,17 +1,18 @@
 # test: cargo test --release -p dluth-cuda --test qsa selection_is_deterministic_on_ties
 # needs: gpu
 # Bug: the blocks tied at the cutoff are taken from the high end, so the higher index wins.
---- i/crates/dluth-cuda/kernels/qsa_indexer.cu
-+++ w/crates/dluth-cuda/kernels/qsa_indexer.cu
-@@ -177,6 +177,7 @@
+diff --git a/crates/dluth-cuda/kernels/qsa_indexer.cu b/crates/dluth-cuda/kernels/qsa_indexer.cu
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -232,6 +232,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
      __shared__ unsigned int offsets[256];
      __shared__ unsigned int ties[256];
      __shared__ unsigned int tie_offsets[256];
 +    __shared__ unsigned int tie_total;
      __shared__ unsigned int wanted;
      unsigned int t = blockIdx.x;
-     unsigned long long p = pos + t;
-@@ -253,10 +254,14 @@
+     unsigned long long p = (d_pos ? *d_pos : pos) + t;
+@@ -308,10 +309,14 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
              tie_run += ties[i];
          }
          above = running;
@@ -27,7 +28,7 @@
      unsigned int tie_seen = tie_offsets[threadIdx.x];
      for (unsigned long long b = start; b < end; ++b) {
          unsigned int key = qsa_score_key(scores[(size_t)t * blocks + b]);
-@@ -264,7 +269,7 @@
+@@ -319,7 +324,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
              for (unsigned int j = 0; j < ratio; ++j) out[at * ratio + j] = (unsigned int)(b * ratio + j);
              ++at;
          } else if (key == prefix) {

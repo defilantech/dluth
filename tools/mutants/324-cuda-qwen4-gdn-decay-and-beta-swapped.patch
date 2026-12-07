@@ -1,15 +1,16 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_tightly
 # needs: gpu
 # Bug: the Gated DeltaNet step is given the beta projection where it wants the decay, and the reverse.
---- i/crates/dluth-cuda/src/qwen4.rs
-+++ w/crates/dluth-cuda/src/qwen4.rs
-@@ -626,8 +626,8 @@ impl<'m> CudaQwen4Ops<'m> {
-             .recurrent(
+diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -1255,8 +1255,8 @@ impl<'m> CudaQwen4Ops<'m> {
+             .recurrent_gated_norm(
                  &self.states[state],
                  mixed.floats(),
--                a.floats(),
-                 b.floats(),
-+                a.floats(),
-                 Floats::first(&a_log, d.heads_v),
-                 Floats::first(&dt_bias, d.heads_v),
-                 core.floats(),
+-                a_f,
+                 b_f,
++                a_f,
+                 z_f,
+                 total_rows,
+                 total_rows,

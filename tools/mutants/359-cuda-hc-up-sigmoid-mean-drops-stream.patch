@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu
+# needs: gpu
+# Bug: drop stream 3 from the 4-way fast path of hc_up_sigmoid_mean_bf16.
+diff --git a/crates/dluth-cuda/kernels/hyperconn.cu b/crates/dluth-cuda/kernels/hyperconn.cu
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -382,7 +382,6 @@ extern "C" __global__ void hc_up_sigmoid_mean_bf16(
+                 float sum = (1.0f / (1.0f + expf(-acc0))) * nb[0]
+                           + (1.0f / (1.0f + expf(-acc1))) * nb[hidden]
+-                          + (1.0f / (1.0f + expf(-acc2))) * nb[2u * hidden]
+-                          + (1.0f / (1.0f + expf(-acc3))) * nb[3u * hidden];
++                          + (1.0f / (1.0f + expf(-acc2))) * nb[2u * hidden];
+                 out[(size_t)b0 * hidden + col_i] = sum * 0.25f;
+             }
+             return;

@@ -125,6 +125,8 @@ pub struct Moe<'m> {
     matvec: Kernel<'m>,
     silu: Kernel<'m>,
     scale_add: Kernel<'m>,
+    shared_gate_up_silu: Kernel<'m>,
+    shared_down_add: Kernel<'m>,
 }
 
 impl<'m> Moe<'m> {
@@ -138,6 +140,8 @@ impl<'m> Moe<'m> {
             matvec: module.kernel("moe_matvec")?,
             silu: module.kernel("moe_silu_mul")?,
             scale_add: module.kernel("moe_scale_add")?,
+            shared_gate_up_silu: module.kernel("moe_shared_gate_up_silu")?,
+            shared_down_add: module.kernel("moe_shared_down_add")?,
         })
     }
 
@@ -423,8 +427,85 @@ impl<'m> Moe<'m> {
         result
     }
 
+    /// Adds the BF16 shared expert to `out` for `batch` tokens (`1..=8`) using caller-owned
+    /// scratch buffers (zero allocations, 2 fused launches).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_batch(
+        &self,
+        d: Dims,
+        shared_gate: Bf16Matrix,
+        shared_up: Bf16Matrix,
+        shared_down: Bf16Matrix,
+        shared_expert_gate: Bf16Matrix,
+        x: Floats,
+        gate_buf: &Buffer,
+        scale_buf: &Buffer,
+        out: Floats,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "moe_bf16::shared_batch";
+        if batch == 0 || batch > 8 {
+            return refuse(what, format!("batch {batch}; must be in 1..=8"));
+        }
+        let si = d.shared_intermediate;
+        self.check_matrix(what, shared_gate, si, d.hidden)?;
+        self.check_matrix(what, shared_up, si, d.hidden)?;
+        self.check_matrix(what, shared_down, d.hidden, si)?;
+        self.check_matrix(what, shared_expert_gate, 1, d.hidden)?;
+        x.check(self.dev, what, batch * d.hidden)?;
+        out.check(self.dev, what, batch * d.hidden)?;
+        Floats::first(gate_buf, batch * si).check(self.dev, what, batch * si)?;
+        Floats::first(scale_buf, batch).check(self.dev, what, batch)?;
+        let (mut pwg, mut pwu, mut pwe, mut px, mut pg, mut ps) = (
+            shared_gate.buffer.handle + shared_gate.offset as u64,
+            shared_up.buffer.handle + shared_up.offset as u64,
+            shared_expert_gate.buffer.handle + shared_expert_gate.offset as u64,
+            x.address(),
+            gate_buf.handle,
+            scale_buf.handle,
+        );
+        // Use 32 threads/row (1 warp/row) when `si` is moderate so `blocks >= 48` saturates all SMs.
+        let gate_segs: u32 = if d.hidden >= 256 { 32 } else { SEGS };
+        let gate_blocks = ((si + 1) as u64 * gate_segs as u64).div_ceil(256) as u32;
+        let (mut si_u, mut cols_u, mut batch_u, mut segs) = (si as u32, d.hidden as u32, batch as u32, gate_segs);
+        let mut args = [
+            ptr(&mut pwg),
+            ptr(&mut pwu),
+            ptr(&mut pwe),
+            ptr(&mut px),
+            ptr(&mut pg),
+            ptr(&mut ps),
+            num(&mut si_u),
+            num(&mut cols_u),
+            num(&mut batch_u),
+            num(&mut segs),
+        ];
+        // SAFETY: arguments match moe_shared_gate_up_silu(const unsigned short*, const unsigned
+        // short*, const unsigned short*, const float*, float*, float*, unsigned x4); all matrix
+        // and scratch bounds were verified above for `batch` in 1..=8.
+        unsafe { self.shared_gate_up_silu.launch((gate_blocks, 1, 1), (256, 1, 1), &mut args)? };
+
+        let (mut pwd, mut pg, mut ps, mut po) =
+            (shared_down.buffer.handle + shared_down.offset as u64, gate_buf.handle, scale_buf.handle, out.address());
+        let (mut rows_u, mut cols_u, mut batch_u, mut segs) = (d.hidden as u32, si as u32, batch as u32, SEGS);
+        let mut args = [
+            ptr(&mut pwd),
+            ptr(&mut pg),
+            ptr(&mut ps),
+            ptr(&mut po),
+            num(&mut rows_u),
+            num(&mut cols_u),
+            num(&mut batch_u),
+            num(&mut segs),
+        ];
+        // SAFETY: arguments match moe_shared_down_add(const unsigned short*, const float*,
+        // const float*, float*, unsigned x4); all buffer bounds were verified above for `batch`
+        // in 1..=8.
+        unsafe { self.shared_down_add.launch((blocks(d.hidden), 1, 1), (256, 1, 1), &mut args) }
+    }
+
     /// Adds the BF16 shared expert to `out` for one token using caller-owned scratch buffers
-    /// (zero allocations).
+    /// (zero allocations, 2 fused launches).
     #[allow(clippy::too_many_arguments)]
     pub fn shared_one(
         &self,
@@ -435,24 +516,12 @@ impl<'m> Moe<'m> {
         shared_expert_gate: Bf16Matrix,
         x: Floats,
         gate_buf: &Buffer,
-        up_buf: &Buffer,
-        down_buf: &Buffer,
+        _up_buf: &Buffer,
+        _down_buf: &Buffer,
         scale_buf: &Buffer,
         out: Floats,
     ) -> Result<(), CudaError> {
-        let si = d.shared_intermediate;
-        self.matvec_into(shared_gate, x, Floats::first(gate_buf, si), si, d.hidden, 1)?;
-        self.matvec_into(shared_up, x, Floats::first(up_buf, si), si, d.hidden, 1)?;
-        self.silu_mul(Floats::first(gate_buf, si), Floats::first(up_buf, si), Floats::first(gate_buf, si))?;
-        self.matvec_into(shared_down, Floats::first(gate_buf, si), Floats::first(down_buf, d.hidden), d.hidden, si, 1)?;
-        self.matvec_into(shared_expert_gate, x, Floats::first(scale_buf, 1), 1, d.hidden, 1)?;
-        let (mut ps, mut pd, mut po, mut h, mut n) =
-            (scale_buf.handle, down_buf.handle, out.address(), d.hidden as u32, 1u32);
-        let mut args = [ptr(&mut ps), ptr(&mut pd), ptr(&mut po), num(&mut h), num(&mut n)];
-        // SAFETY: the arguments match moe_scale_add(const float*, const float*, float*,
-        // unsigned, unsigned). `scale_buf` and `down_buf` were checked by `matvec_into` above,
-        // and `out` was checked by the caller to hold `d.hidden` floats.
-        unsafe { self.scale_add.launch(((d.hidden as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+        self.shared_batch(d, shared_gate, shared_up, shared_down, shared_expert_gate, x, gate_buf, scale_buf, out, 1)
     }
 
     /// One BF16 token with `token_ids`, `expert_ids` and `expert_weights` already on the

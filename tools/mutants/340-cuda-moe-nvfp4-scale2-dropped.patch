@@ -1,14 +1,15 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_nvfp4_gpu_matches_cpu
 # needs: gpu
 # Bug: drop the NVFP4 global scale2 on the GPU routed expert down projection.
+diff --git a/crates/dluth-cuda/kernels/moe_nvfp4.cu b/crates/dluth-cuda/kernels/moe_nvfp4.cu
 --- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
 +++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
-@@ -210,7 +210,7 @@ extern "C" __global__ void moe_nvfp4_down_sum(const unsigned char* down_codes, c
+@@ -307,7 +307,7 @@ extern "C" __global__ void moe_nvfp4_down_sum(const unsigned char* down_codes, c
+                         + (dw6.x * f3.x + dw6.y * f3.y + dw7.x * f3.z + dw7.y * f3.w);
+                 acc += p * decode_e4m3x2(ds[k], 0).x;
+             }
+-            local_total += (expert_weights[slot] * down_scale2[e]) * acc;
++            local_total += expert_weights[slot] * acc;
          }
-         for (unsigned int offset = segs / 2; offset > 0; offset /= 2)
-             acc += __shfl_xor_sync(0xffffffffu, acc, offset);
--        total += expert_weights[j] * (acc * down_scale2[e]);
-+        total += expert_weights[j] * acc;
      }
-     if (seg == 0 && row < rows) out[row] = total;
- }
+     for (unsigned int offset = segs / 2; offset > 0; offset /= 2)

@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu
+# needs: gpu
+# Bug: drop the SiLU activation on the low-rank rows of hc_down_block_silu_bf16.
+diff --git a/crates/dluth-cuda/kernels/hyperconn.cu b/crates/dluth-cuda/kernels/hyperconn.cu
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -255,7 +255,7 @@ extern "C" __global__ void hc_down_block_silu_bf16(
+             float sum = part[0][0] + part[1][0] + part[2][0] + part[3][0];
+             if (row < lowrank) {
+                 float v = sum / (float)hc;
+-                low[(size_t)b0 * lowrank + row] = v / (1.0f + expf(-v));
++                low[(size_t)b0 * lowrank + row] = v;
+             } else {
+                 logits[(size_t)b0 * block_rows + (row - lowrank)] = sum;
+             }

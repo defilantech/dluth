@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test small argmax_matches_cpu_including_ties_and_large_vocab
+# needs: gpu
+# Bug: break argmax tie-breaking in favor of the higher index instead of the lower index.
+diff --git a/crates/dluth-cuda/kernels/small_ops.cu b/crates/dluth-cuda/kernels/small_ops.cu
+--- a/crates/dluth-cuda/kernels/small_ops.cu
++++ b/crates/dluth-cuda/kernels/small_ops.cu
+@@ -242,7 +242,7 @@ extern "C" __global__ void argmax_stage1(const float* x, float* block_vals, unsi
+     for (int offset = 16; offset > 0; offset >>= 1) {
+         float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+         unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+-        if (oi != 0xffffffffu && (best_i == 0xffffffffu || ov > best_v || (ov == best_v && oi < best_i))) {
++        if (oi != 0xffffffffu && (best_i == 0xffffffffu || ov > best_v || (ov == best_v && oi > best_i))) {
+             best_v = ov;
+             best_i = oi;
+         }

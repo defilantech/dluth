@@ -113,7 +113,7 @@ impl Kernel<'_> {
                 block.1,
                 block.2,
                 0,
-                std::ptr::null_mut(),
+                self.dev.stream(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )

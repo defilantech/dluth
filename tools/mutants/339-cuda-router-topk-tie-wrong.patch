@@ -1,14 +1,24 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda router_softmax_topk_matches_cpu
 # needs: gpu
 # Bug: break router top-k tie-breaking in favor of the higher index instead of the lower index.
+diff --git a/crates/dluth-cuda/kernels/moe_nvfp4.cu b/crates/dluth-cuda/kernels/moe_nvfp4.cu
 --- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
 +++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
-@@ -54,7 +54,7 @@ extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int
-             float best_p = -1.0f;
-             for (unsigned int i = 0; i < experts; ++i) {
-                 float p = probs[i];
--                if (p > best_p) {
-+                if (p >= best_p) {
-                     best_p = p;
-                     best_i = i;
+@@ -132,7 +132,7 @@ extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int
+         for (int offset = 16; offset > 0; offset >>= 1) {
+             float pb = __shfl_xor_sync(0xffffffffu, best_p, offset);
+             unsigned int ib = __shfl_xor_sync(0xffffffffu, best_i, offset);
+-            if (pb > best_p || (pb == best_p && ib < best_i)) {
++            if (pb > best_p || (pb == best_p && ib > best_i)) {
+                 best_p = pb;
+                 best_i = ib;
+             }
+@@ -148,7 +148,7 @@ extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int
+             for (unsigned int w = 1; w < 8; ++w) {
+                 float pb = warp_p[w];
+                 unsigned int ib = warp_i[w];
+-                if (pb > wp || (pb == wp && ib < wi)) {
++                if (pb > wp || (pb == wp && ib > wi)) {
+                     wp = pb;
+                     wi = ib;
                  }

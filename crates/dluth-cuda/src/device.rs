@@ -17,11 +17,20 @@ use std::ffi::c_void;
 pub struct CudaDevice {
     device: sys::CUdevice,
     ctx: sys::CUcontext,
+    /// Non-blocking stream used for every kernel launch, copy, and graph capture/replay.
+    /// Using a non-blocking stream keeps each `CudaDevice` independent of the legacy stream so
+    /// concurrent test threads capturing graphs never stall or fail each other's copies.
+    stream: sys::CUstream,
     capability: (u32, u32),
     /// Device pointer to size in bytes, for every live allocation.
     live: RefCell<HashMap<u64, usize>>,
     /// While kernels are being timed: per kernel name and grid size, the time and the count.
     timed: RefCell<Option<KernelTimes>>,
+}
+
+/// An instantiated executable CUDA graph, destroyed through `CudaDevice::destroy_graph`.
+pub struct CudaGraphExec {
+    raw: sys::CUgraphExec,
 }
 
 /// Per kernel name and number of blocks: total time, and how often it ran. Each time includes
@@ -62,7 +71,30 @@ impl CudaDevice {
         let mut ctx = std::ptr::null_mut();
         // SAFETY: `device` came from cuDeviceGet. The matching release is in Drop.
         check("cuDevicePrimaryCtxRetain", unsafe { sys::cuDevicePrimaryCtxRetain(&mut ctx, device) }, "")?;
-        Ok(CudaDevice { device, ctx, capability, live: RefCell::new(HashMap::new()), timed: RefCell::new(None) })
+        // SAFETY: `ctx` was just retained.
+        if let Err(e) = check("cuCtxSetCurrent", unsafe { sys::cuCtxSetCurrent(ctx) }, "") {
+            // SAFETY: pairs with the retain above on early failure.
+            unsafe { sys::cuDevicePrimaryCtxRelease_v2(device) };
+            return Err(e);
+        }
+        let mut stream = std::ptr::null_mut();
+        // SAFETY: `ctx` is current and `stream` is a valid out-pointer; CU_STREAM_NON_BLOCKING
+        // avoids implicit dependencies on the legacy default stream during graph capture.
+        if let Err(e) =
+            check("cuStreamCreate", unsafe { sys::cuStreamCreate(&mut stream, sys::CU_STREAM_NON_BLOCKING) }, "")
+        {
+            // SAFETY: pairs with the retain above on early failure.
+            unsafe { sys::cuDevicePrimaryCtxRelease_v2(device) };
+            return Err(e);
+        }
+        Ok(CudaDevice {
+            device,
+            ctx,
+            stream,
+            capability,
+            live: RefCell::new(HashMap::new()),
+            timed: RefCell::new(None),
+        })
     }
 
     /// The device's compute capability as (major, minor); a GB10 reports (12, 1).
@@ -88,10 +120,74 @@ impl CudaDevice {
         self.timed.borrow().is_some()
     }
 
+    pub(crate) fn stream(&self) -> sys::CUstream {
+        self.stream
+    }
+
     pub(crate) fn wait(&self) -> Result<(), CudaError> {
         self.make_current()?;
-        // SAFETY: the context is current; the call only waits for submitted work.
-        check("cuCtxSynchronize", unsafe { sys::cuCtxSynchronize() }, "")
+        // SAFETY: the context is current and `stream` is owned by this device until Drop.
+        check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "")
+    }
+
+    /// Starts capturing subsequent launches and async DtoD copies on this device's stream into
+    /// a CUDA graph. Callers must pair this with `end_capture` or `abort_capture` and must not
+    /// allocate/free memory or synchronize while capturing.
+    pub fn begin_capture(&self) -> Result<(), CudaError> {
+        if self.timing() {
+            return Err(CudaError::Refused("cannot capture a CUDA graph while kernel timing is active".into()));
+        }
+        self.make_current()?;
+        // SAFETY: `stream` is a live non-default user stream of this current context, and
+        // THREAD_LOCAL mode only captures operations issued by this thread on `self.stream`.
+        check(
+            "cuStreamBeginCapture",
+            unsafe { sys::cuStreamBeginCapture_v2(self.stream, sys::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
+            "",
+        )
+    }
+
+    /// Finishes stream capture, instantiates an executable graph, and destroys the template graph.
+    pub fn end_capture(&self) -> Result<CudaGraphExec, CudaError> {
+        self.make_current()?;
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: `stream` is currently in capture mode on this current context.
+        check("cuStreamEndCapture", unsafe { sys::cuStreamEndCapture(self.stream, &mut graph) }, "")?;
+        let mut exec = std::ptr::null_mut();
+        // SAFETY: `graph` is a valid captured graph returned by `cuStreamEndCapture`; flags = 0.
+        let inst = check("cuGraphInstantiate", unsafe { sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0) }, "");
+        // SAFETY: `graph` is always destroyed after instantiation (or on instantiation error).
+        unsafe { sys::cuGraphDestroy(graph) };
+        inst?;
+        Ok(CudaGraphExec { raw: exec })
+    }
+
+    /// Aborts an in-progress stream capture after an error, discarding any partial graph.
+    pub fn abort_capture(&self) {
+        if self.make_current().is_ok() {
+            let mut graph = std::ptr::null_mut();
+            // SAFETY: ends capture on `self.stream` and destroys the returned graph if non-null.
+            let _ = unsafe { sys::cuStreamEndCapture(self.stream, &mut graph) };
+            if !graph.is_null() {
+                // SAFETY: `graph` came from `cuStreamEndCapture`.
+                unsafe { sys::cuGraphDestroy(graph) };
+            }
+        }
+    }
+
+    /// Enqueues a captured executable graph onto this device's stream.
+    pub fn launch_graph(&self, exec: &CudaGraphExec) -> Result<(), CudaError> {
+        self.make_current()?;
+        // SAFETY: `exec.raw` is a live `CUgraphExec` instantiated for this device and `self.stream`
+        // is owned by this device until Drop.
+        check("cuGraphLaunch", unsafe { sys::cuGraphLaunch(exec.raw, self.stream) }, "")
+    }
+
+    /// Destroys a previously instantiated `CudaGraphExec`.
+    pub fn destroy_graph(&self, exec: CudaGraphExec) -> Result<(), CudaError> {
+        self.make_current()?;
+        // SAFETY: `exec` is consumed by value so its `CUgraphExec` handle cannot be destroyed twice.
+        check("cuGraphExecDestroy", unsafe { sys::cuGraphExecDestroy(exec.raw) }, "")
     }
 
     pub(crate) fn add_time(&self, name: &str, blocks: u32, spent: std::time::Duration) {
@@ -165,14 +261,14 @@ impl CudaDevice {
         }
         self.make_current().map_err(backend)?;
         // SAFETY: both handles are live allocations of this device with verified bounds for
-        // `dst_offset..dst_offset + bytes` and `src_offset..src_offset + bytes`, and stream 0
-        // is the context's default stream.
+        // `dst_offset..dst_offset + bytes` and `src_offset..src_offset + bytes`, and `self.stream`
+        // is this device's stream.
         let code = unsafe {
             sys::cuMemcpyDtoDAsync_v2(
                 dst.handle + dst_offset as u64,
                 src.handle + src_offset as u64,
                 bytes,
-                std::ptr::null_mut(),
+                self.stream,
             )
         };
         check("cuMemcpyDtoDAsync", code, "").map_err(backend)
@@ -218,10 +314,14 @@ impl Backend for CudaDevice {
             return Ok(());
         }
         self.make_current().map_err(backend)?;
-        // SAFETY: the destination is a live allocation of at least `src.len()` bytes and the
-        // source is a valid slice of that length.
-        let code = unsafe { sys::cuMemcpyHtoD_v2(buf.handle, src.as_ptr() as *const c_void, src.len()) };
-        check("cuMemcpyHtoD", code, "").map_err(backend)
+        // SAFETY: the destination is a live allocation of at least `src.len()` bytes, the
+        // source is a valid slice of that length, and we synchronize `self.stream` before
+        // returning so `src` is never read after return.
+        let code =
+            unsafe { sys::cuMemcpyHtoDAsync_v2(buf.handle, src.as_ptr() as *const c_void, src.len(), self.stream) };
+        check("cuMemcpyHtoDAsync", code, "").map_err(backend)?;
+        // SAFETY: `self.stream` is owned by this device until Drop.
+        check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "").map_err(backend)
     }
 
     fn download(&self, buf: &Buffer, dst: &mut [u8]) -> Result<(), CoreError> {
@@ -233,16 +333,20 @@ impl Backend for CudaDevice {
             return Ok(());
         }
         self.make_current().map_err(backend)?;
-        // SAFETY: the source is a live allocation of at least `dst.len()` bytes and the
-        // destination is a valid, exclusively borrowed slice of that length.
-        let code = unsafe { sys::cuMemcpyDtoH_v2(dst.as_mut_ptr() as *mut c_void, buf.handle, dst.len()) };
-        check("cuMemcpyDtoH", code, "").map_err(backend)
+        // SAFETY: the source is a live allocation of at least `dst.len()` bytes, the
+        // destination is a valid, exclusively borrowed slice of that length, and we
+        // synchronize `self.stream` before returning so `dst` holds the complete copy.
+        let code =
+            unsafe { sys::cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut c_void, buf.handle, dst.len(), self.stream) };
+        check("cuMemcpyDtoHAsync", code, "").map_err(backend)?;
+        // SAFETY: `self.stream` is owned by this device until Drop.
+        check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "").map_err(backend)
     }
 
     fn synchronize(&self) -> Result<(), CoreError> {
         self.make_current().map_err(backend)?;
-        // SAFETY: the context is current; the call only waits for submitted work.
-        check("cuCtxSynchronize", unsafe { sys::cuCtxSynchronize() }, "").map_err(backend)
+        // SAFETY: the context is current and `self.stream` is owned by this device until Drop.
+        check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "").map_err(backend)
     }
 }
 
@@ -251,6 +355,8 @@ impl Drop for CudaDevice {
         // Errors are ignored: nothing useful can be done with one while letting the device go,
         // and releasing the context returns its memory in any case.
         if self.make_current().is_ok() {
+            // SAFETY: pairs with `cuStreamCreate` in `open`.
+            unsafe { sys::cuStreamDestroy_v2(self.stream) };
             for &ptr in self.live.borrow().keys() {
                 // SAFETY: every entry of the table is a live allocation of this device.
                 unsafe { sys::cuMemFree_v2(ptr) };

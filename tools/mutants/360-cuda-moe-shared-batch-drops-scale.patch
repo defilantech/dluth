@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test moe_bf16 fused_shared_batch_matches_cpu_for_single_and_multi_token
+# needs: gpu
+# Bug: drop the shared expert sigmoid gate scale in the multi-token path of moe_shared_down_add.
+diff --git a/crates/dluth-cuda/kernels/moe_bf16.cu b/crates/dluth-cuda/kernels/moe_bf16.cu
+--- a/crates/dluth-cuda/kernels/moe_bf16.cu
++++ b/crates/dluth-cuda/kernels/moe_bf16.cu
+@@ -381,5 +381,5 @@ extern "C" __global__ void moe_shared_down_add(const unsigned short* w_down, con
+         }
+     }
+     if (seg == 0 && row < rows) {
+-        for (unsigned int t = 0; t < batch; ++t) out[(size_t)t * rows + row] += scale[t] * sum[t];
++        for (unsigned int t = 0; t < batch; ++t) out[(size_t)t * rows + row] += sum[t];
+     }
+ }

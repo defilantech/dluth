@@ -45,6 +45,8 @@ pub struct Hyper<'m> {
     matvec_wide: Kernel<'m>,
     act_inplace: Kernel<'m>,
     mtp_add: Kernel<'m>,
+    down_block_silu_bf16: Kernel<'m>,
+    up_sigmoid_mean_bf16: Kernel<'m>,
     mean: Kernel<'m>,
     inject: Kernel<'m>,
     scratch: RefCell<Scratch>,
@@ -71,6 +73,8 @@ impl<'m> Hyper<'m> {
             matvec_wide: module.kernel("hc_matvec_wide")?,
             act_inplace: module.kernel("hc_act_inplace")?,
             mtp_add: module.kernel("mtp_add_embed")?,
+            down_block_silu_bf16: module.kernel("hc_down_block_silu_bf16")?,
+            up_sigmoid_mean_bf16: module.kernel("hc_up_sigmoid_mean_bf16")?,
             mean: module.kernel("hc_mean")?,
             inject: module.kernel("hc_inject")?,
             scratch: RefCell::new(Scratch::default()),
@@ -419,6 +423,112 @@ impl<'m> Hyper<'m> {
         batch: usize,
     ) -> Result<(), CudaError> {
         self.mean_into(weights, normed, out, hc, hidden, batch)
+    }
+
+    /// Fused BF16 `down` + optional `block` projection with `silu(sum / hc)` on the first
+    /// `lowrank` rows and raw logits on the trailing `block_rows` rows (`0` or `hc`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn down_block_silu_bf16(
+        &self,
+        w: &Buffer,
+        normed: Floats,
+        low: Floats,
+        logits: Option<Floats>,
+        lowrank: usize,
+        block_rows: usize,
+        cols: usize,
+        hc: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "hc_down_block_silu_bf16";
+        let total_rows = lowrank + block_rows;
+        if lowrank == 0 || cols == 0 || hc == 0 || batch == 0 {
+            return refuse(what, format!("lowrank {lowrank}, cols {cols}, hc {hc}, batch {batch}"));
+        }
+        let have = self.dev.size_of(w).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let need = total_rows * cols * 2;
+        if have < need {
+            return refuse(what, format!("weight buffer has {have} bytes, need {need}"));
+        }
+        normed.check(self.dev, what, batch * cols)?;
+        low.check(self.dev, what, batch * lowrank)?;
+        let logits_addr = match (block_rows > 0, logits) {
+            (true, Some(l)) => {
+                l.check(self.dev, what, batch * block_rows)?;
+                l.address()
+            }
+            (false, _) => low.address(),
+            (true, None) => return refuse(what, "block_rows > 0 requires a logits output buffer".into()),
+        };
+        let (mut pw, mut px, mut pl, mut plog) = (w.handle, normed.address(), low.address(), logits_addr);
+        let (mut lr, mut br, mut c, mut h, mut b) =
+            (lowrank as u32, block_rows as u32, cols as u32, hc as u32, batch as u32);
+        let mut args = [
+            ptr(&mut pw),
+            ptr(&mut px),
+            ptr(&mut pl),
+            ptr(&mut plog),
+            num(&mut lr),
+            num(&mut br),
+            num(&mut c),
+            num(&mut h),
+            num(&mut b),
+        ];
+        let grid_y = (batch as u32).div_ceil(8);
+        // SAFETY: arguments match hc_down_block_silu_bf16(...); every buffer extent was checked above.
+        unsafe { self.down_block_silu_bf16.launch((total_rows as u32, grid_y, 1), (128, 1, 1), &mut args) }
+    }
+
+    /// Fused BF16 `up` projection + `sigmoid` + weighted stream mean directly into `out[batch, hidden]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn up_sigmoid_mean_bf16(
+        &self,
+        up: &Buffer,
+        low: Floats,
+        normed: Floats,
+        out: Floats,
+        hc: usize,
+        hidden: usize,
+        lowrank: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "hc_up_sigmoid_mean_bf16";
+        if hc == 0 || hc > 8 || hidden == 0 || lowrank == 0 || batch == 0 {
+            return refuse(what, format!("hc {hc}, hidden {hidden}, lowrank {lowrank}, batch {batch}"));
+        }
+        let have = self.dev.size_of(up).map_err(|e| CudaError::Refused(e.to_string()))?;
+        let need = hc * hidden * lowrank * 2;
+        if have < need {
+            return refuse(what, format!("up buffer has {have} bytes, need {need}"));
+        }
+        low.check(self.dev, what, batch * lowrank)?;
+        normed.check(self.dev, what, batch * hc * hidden)?;
+        out.check(self.dev, what, batch * hidden)?;
+        let segs: u32 = if lowrank >= 256 {
+            32
+        } else if lowrank >= 128 {
+            16
+        } else {
+            8
+        };
+        let grid_x = ((hidden as u64 * segs as u64).div_ceil(256)) as u32;
+        let grid_y = (batch as u32).div_ceil(8);
+        let (mut pu, mut pl, mut pn, mut po) = (up.handle, low.address(), normed.address(), out.address());
+        let (mut s, mut h, mut lr, mut b, mut sg) = (hc as u32, hidden as u32, lowrank as u32, batch as u32, segs);
+        let mut args = [
+            ptr(&mut pu),
+            ptr(&mut pl),
+            ptr(&mut pn),
+            ptr(&mut po),
+            num(&mut s),
+            num(&mut h),
+            num(&mut lr),
+            num(&mut b),
+            num(&mut sg),
+        ];
+        // SAFETY: arguments match hc_up_sigmoid_mean_bf16(...); every buffer extent and hc <= 8
+        // were verified above.
+        unsafe { self.up_sigmoid_mean_bf16.launch((grid_x, grid_y, 1), (256, 1, 1), &mut args) }
     }
 
     /// Public entry to `hc_inject` given precomputed `logits[batch, hc]`.

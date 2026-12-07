@@ -203,3 +203,267 @@ extern "C" __global__ void mtp_add_embed(
     unsigned int i = (unsigned int)(idx % hidden);
     out[idx] = h_proj[idx] + e_proj[(unsigned long long)t * hidden + i];
 }
+
+// Fused BF16 down + optional block-inject projection with SiLU(sum / hc) on the first `lowrank`
+// rows and raw dot products on the trailing `block_rows` rows (`0` for final_mixer, `hc` for
+// layer mixers). One block of 128 threads (4 warps) per `(row, batch_tile_of_8)` loads each
+// BF16 weight row once across up to 8 tokens in the batch.
+extern "C" __global__ void hc_down_block_silu_bf16(
+    const unsigned short* w,
+    const float* normed,
+    float* low,
+    float* logits,
+    unsigned int lowrank,
+    unsigned int block_rows,
+    unsigned int cols,
+    unsigned int hc,
+    unsigned int batch
+) {
+    __shared__ float part[4][8];
+    unsigned int row = blockIdx.x;
+    unsigned int b0 = blockIdx.y * 8u;
+    unsigned int total_rows = lowrank + block_rows;
+    if (row >= total_rows || b0 >= batch) return;
+    unsigned int nb = batch - b0;
+    if (nb > 8u) nb = 8u;
+    const unsigned short* wr = w + (size_t)row * cols;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp = threadIdx.x >> 5;
+
+    if (nb == 1u) {
+        const float* xv = normed + (size_t)b0 * cols;
+        float acc = 0.0f;
+        if ((cols & 7u) == 0u && (((size_t)wr | (size_t)xv) & 15u) == 0u) {
+            for (unsigned int c = threadIdx.x * 8u; c < cols; c += 128u * 8u) {
+                uint4 bits = *reinterpret_cast<const uint4*>(wr + c);
+                const float4* xb = reinterpret_cast<const float4*>(xv + c);
+                float4 lo = xb[0], hi = xb[1];
+                acc += __uint_as_float(bits.x << 16) * lo.x + __uint_as_float(bits.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(bits.y << 16) * lo.z + __uint_as_float(bits.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(bits.z << 16) * hi.x + __uint_as_float(bits.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(bits.w << 16) * hi.z + __uint_as_float(bits.w & 0xffff0000u) * hi.w;
+            }
+        } else {
+            for (unsigned int c = threadIdx.x; c < cols; c += 128u) {
+                acc += __uint_as_float((unsigned int)wr[c] << 16) * xv[c];
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, offset);
+        if (lane == 0) part[warp][0] = acc;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float sum = part[0][0] + part[1][0] + part[2][0] + part[3][0];
+            if (row < lowrank) {
+                float v = sum / (float)hc;
+                low[(size_t)b0 * lowrank + row] = v / (1.0f + expf(-v));
+            } else {
+                logits[(size_t)b0 * block_rows + (row - lowrank)] = sum;
+            }
+        }
+        return;
+    }
+
+    float acc[8];
+    for (unsigned int v = 0; v < nb; ++v) acc[v] = 0.0f;
+    if ((cols & 7u) == 0u && (((size_t)wr | (size_t)normed) & 15u) == 0u) {
+        for (unsigned int c = threadIdx.x * 8u; c < cols; c += 128u * 8u) {
+            uint4 bits = *reinterpret_cast<const uint4*>(wr + c);
+            float w0 = __uint_as_float(bits.x << 16), w1 = __uint_as_float(bits.x & 0xffff0000u);
+            float w2 = __uint_as_float(bits.y << 16), w3 = __uint_as_float(bits.y & 0xffff0000u);
+            float w4 = __uint_as_float(bits.z << 16), w5 = __uint_as_float(bits.z & 0xffff0000u);
+            float w6 = __uint_as_float(bits.w << 16), w7 = __uint_as_float(bits.w & 0xffff0000u);
+            for (unsigned int v = 0; v < nb; ++v) {
+                const float4* xb = reinterpret_cast<const float4*>(normed + (size_t)(b0 + v) * cols + c);
+                float4 lo = xb[0], hi = xb[1];
+                acc[v] += w0 * lo.x + w1 * lo.y + w2 * lo.z + w3 * lo.w + w4 * hi.x + w5 * hi.y + w6 * hi.z
+                        + w7 * hi.w;
+            }
+        }
+    } else {
+        for (unsigned int c = threadIdx.x; c < cols; c += 128u) {
+            float wv = __uint_as_float((unsigned int)wr[c] << 16);
+            for (unsigned int v = 0; v < nb; ++v) acc[v] += wv * normed[(size_t)(b0 + v) * cols + c];
+        }
+    }
+    for (unsigned int v = 0; v < nb; ++v) {
+        for (int offset = 16; offset > 0; offset >>= 1) acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], offset);
+    }
+    if (lane == 0) {
+        for (unsigned int v = 0; v < nb; ++v) part[warp][v] = acc[v];
+    }
+    __syncthreads();
+    if (threadIdx.x < nb) {
+        unsigned int v = threadIdx.x;
+        float sum = part[0][v] + part[1][v] + part[2][v] + part[3][v];
+        if (row < lowrank) {
+            float val = sum / (float)hc;
+            low[(size_t)(b0 + v) * lowrank + row] = val / (1.0f + expf(-val));
+        } else {
+            logits[(size_t)(b0 + v) * block_rows + (row - lowrank)] = sum;
+        }
+    }
+}
+
+// Fused BF16 up projection + sigmoid + weighted stream mean:
+//   out[b, i] = (1 / hc) * sum_{g=0..hc-1} sigmoid(up[g * hidden + i] . low[b]) * normed[b, g, i]
+// Eliminates the `[batch, hc * hidden]` intermediate buffer, `hc_act_inplace`, and `hc_mean`.
+// Preloads `low` into shared memory when `nb * lowrank <= 2048` and loops over up to 8 tokens
+// per block so each BF16 row of `up` is read once across the verify batch.
+// Launched with `grid = ((hidden * segs + 255) / 256, batch.div_ceil(8), 1)`, block 256.
+extern "C" __global__ void hc_up_sigmoid_mean_bf16(
+    const unsigned short* up,
+    const float* low,
+    const float* normed,
+    float* out,
+    unsigned int hc,
+    unsigned int hidden,
+    unsigned int lowrank,
+    unsigned int batch,
+    unsigned int segs
+) {
+    __shared__ float s_low[2048];
+    unsigned int b0 = blockIdx.y * 8u;
+    if (b0 >= batch) return;
+    unsigned int nb = batch - b0;
+    if (nb > 8u) nb = 8u;
+    unsigned int total_low = nb * lowrank;
+    bool use_shared = total_low <= 2048u;
+    if (use_shared) {
+        const float* lbase = low + (size_t)b0 * lowrank;
+        for (unsigned int i = threadIdx.x; i < total_low; i += blockDim.x) s_low[i] = lbase[i];
+        __syncthreads();
+    }
+
+    unsigned long long thread = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long col_i = thread / segs;
+    unsigned int seg = (unsigned int)(thread % segs);
+    const float* lsrc = use_shared ? s_low : (low + (size_t)b0 * lowrank);
+    bool aligned = ((lowrank & 7u) == 0u) && ((((size_t)up | (size_t)lsrc) & 15u) == 0u);
+
+    if (nb == 1u) {
+        if (hc == 4u && aligned && lowrank == 256u && segs == 32u) {
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            if (col_i < hidden) {
+                unsigned int c = seg * 8u;
+                const float4* lb = reinterpret_cast<const float4*>(lsrc + c);
+                float4 lo = lb[0], hi = lb[1];
+                size_t stride = (size_t)hidden * 256u;
+                const unsigned short* base_u = up + (size_t)col_i * 256u + c;
+                // Issue all four stream weight loads in parallel before computing dots and shuffles.
+                uint4 b0 = *reinterpret_cast<const uint4*>(base_u);
+                uint4 b1 = *reinterpret_cast<const uint4*>(base_u + stride);
+                uint4 b2 = *reinterpret_cast<const uint4*>(base_u + 2u * stride);
+                uint4 b3 = *reinterpret_cast<const uint4*>(base_u + 3u * stride);
+                acc0 = __uint_as_float(b0.x << 16) * lo.x + __uint_as_float(b0.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(b0.y << 16) * lo.z + __uint_as_float(b0.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(b0.z << 16) * hi.x + __uint_as_float(b0.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(b0.w << 16) * hi.z + __uint_as_float(b0.w & 0xffff0000u) * hi.w;
+                acc1 = __uint_as_float(b1.x << 16) * lo.x + __uint_as_float(b1.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(b1.y << 16) * lo.z + __uint_as_float(b1.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(b1.z << 16) * hi.x + __uint_as_float(b1.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(b1.w << 16) * hi.z + __uint_as_float(b1.w & 0xffff0000u) * hi.w;
+                acc2 = __uint_as_float(b2.x << 16) * lo.x + __uint_as_float(b2.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(b2.y << 16) * lo.z + __uint_as_float(b2.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(b2.z << 16) * hi.x + __uint_as_float(b2.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(b2.w << 16) * hi.z + __uint_as_float(b2.w & 0xffff0000u) * hi.w;
+                acc3 = __uint_as_float(b3.x << 16) * lo.x + __uint_as_float(b3.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(b3.y << 16) * lo.z + __uint_as_float(b3.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(b3.z << 16) * hi.x + __uint_as_float(b3.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(b3.w << 16) * hi.z + __uint_as_float(b3.w & 0xffff0000u) * hi.w;
+            }
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                acc0 += __shfl_xor_sync(0xffffffffu, acc0, offset);
+                acc1 += __shfl_xor_sync(0xffffffffu, acc1, offset);
+                acc2 += __shfl_xor_sync(0xffffffffu, acc2, offset);
+                acc3 += __shfl_xor_sync(0xffffffffu, acc3, offset);
+            }
+            if (seg == 0 && col_i < hidden) {
+                const float* nb = normed + (size_t)b0 * 4u * hidden + col_i;
+                float sum = (1.0f / (1.0f + expf(-acc0))) * nb[0]
+                          + (1.0f / (1.0f + expf(-acc1))) * nb[hidden]
+                          + (1.0f / (1.0f + expf(-acc2))) * nb[2u * hidden]
+                          + (1.0f / (1.0f + expf(-acc3))) * nb[3u * hidden];
+                out[(size_t)b0 * hidden + col_i] = sum * 0.25f;
+            }
+            return;
+        }
+        float out_sum = 0.0f;
+        for (unsigned int g = 0; g < hc; ++g) {
+            float acc = 0.0f;
+            if (col_i < hidden) {
+                const unsigned short* ur = up + (size_t)(g * hidden + col_i) * lowrank;
+                if (aligned) {
+                    for (unsigned int c = seg * 8u; c < lowrank; c += segs * 8u) {
+                        uint4 bits = *reinterpret_cast<const uint4*>(ur + c);
+                        const float4* lb = reinterpret_cast<const float4*>(lsrc + c);
+                        float4 lo = lb[0], hi = lb[1];
+                        acc += __uint_as_float(bits.x << 16) * lo.x + __uint_as_float(bits.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(bits.y << 16) * lo.z + __uint_as_float(bits.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(bits.z << 16) * hi.x + __uint_as_float(bits.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(bits.w << 16) * hi.z + __uint_as_float(bits.w & 0xffff0000u) * hi.w;
+                    }
+                } else {
+                    unsigned int begin = (unsigned int)((unsigned long long)seg * lowrank / segs);
+                    unsigned int end = (unsigned int)((unsigned long long)(seg + 1) * lowrank / segs);
+                    for (unsigned int c = begin; c < end; ++c) {
+                        acc += __uint_as_float((unsigned int)ur[c] << 16) * lsrc[c];
+                    }
+                }
+            }
+            for (unsigned int offset = segs / 2; offset > 0; offset /= 2)
+                acc += __shfl_xor_sync(0xffffffffu, acc, offset);
+            if (seg == 0 && col_i < hidden) {
+                float w = 1.0f / (1.0f + expf(-acc));
+                out_sum += w * normed[((size_t)b0 * hc + g) * hidden + col_i];
+            }
+        }
+        if (seg == 0 && col_i < hidden) out[(size_t)b0 * hidden + col_i] = out_sum / (float)hc;
+        return;
+    }
+
+    float out_sum[8];
+    for (unsigned int v = 0; v < nb; ++v) out_sum[v] = 0.0f;
+    for (unsigned int g = 0; g < hc; ++g) {
+        float acc[8];
+        for (unsigned int v = 0; v < nb; ++v) acc[v] = 0.0f;
+        if (col_i < hidden) {
+            const unsigned short* ur = up + (size_t)(g * hidden + col_i) * lowrank;
+            if (aligned) {
+                for (unsigned int c = seg * 8u; c < lowrank; c += segs * 8u) {
+                    uint4 bits = *reinterpret_cast<const uint4*>(ur + c);
+                    float w0 = __uint_as_float(bits.x << 16), w1 = __uint_as_float(bits.x & 0xffff0000u);
+                    float w2 = __uint_as_float(bits.y << 16), w3 = __uint_as_float(bits.y & 0xffff0000u);
+                    float w4 = __uint_as_float(bits.z << 16), w5 = __uint_as_float(bits.z & 0xffff0000u);
+                    float w6 = __uint_as_float(bits.w << 16), w7 = __uint_as_float(bits.w & 0xffff0000u);
+                    for (unsigned int v = 0; v < nb; ++v) {
+                        const float4* lb = reinterpret_cast<const float4*>(lsrc + (size_t)v * lowrank + c);
+                        float4 lo = lb[0], hi = lb[1];
+                        acc[v] += w0 * lo.x + w1 * lo.y + w2 * lo.z + w3 * lo.w + w4 * hi.x + w5 * hi.y + w6 * hi.z
+                                + w7 * hi.w;
+                    }
+                }
+            } else {
+                unsigned int begin = (unsigned int)((unsigned long long)seg * lowrank / segs);
+                unsigned int end = (unsigned int)((unsigned long long)(seg + 1) * lowrank / segs);
+                for (unsigned int c = begin; c < end; ++c) {
+                    float wv = __uint_as_float((unsigned int)ur[c] << 16);
+                    for (unsigned int v = 0; v < nb; ++v) acc[v] += wv * lsrc[(size_t)v * lowrank + c];
+                }
+            }
+        }
+        for (unsigned int v = 0; v < nb; ++v) {
+            for (unsigned int offset = segs / 2; offset > 0; offset /= 2)
+                acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], offset);
+        }
+        if (seg == 0 && col_i < hidden) {
+            for (unsigned int v = 0; v < nb; ++v) {
+                float w = 1.0f / (1.0f + expf(-acc[v]));
+                out_sum[v] += w * normed[((size_t)(b0 + v) * hc + g) * hidden + col_i];
+            }
+        }
+    }
+    if (seg == 0 && col_i < hidden) {
+        float inv_hc = 1.0f / (float)hc;
+        for (unsigned int v = 0; v < nb; ++v) out[(size_t)(b0 + v) * hidden + col_i] = out_sum[v] * inv_hc;
+    }
+}
