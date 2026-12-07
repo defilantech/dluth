@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_golden
+# needs: gpu
+# Bug: hc_act_inplace leaves values unactivated after BF16 mixer projections.
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -183,5 +183,5 @@ extern "C" __global__ void hc_matvec_wide(const float* w, const float* x, float*
+ // Applies `hc_apply_act(x[i], scale, act)` in place (used after BF16 Matmat/Bf16Tiles projections).
+ extern "C" __global__ void hc_act_inplace(float* x, float scale, unsigned int act, unsigned long long n) {
+     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i < n) x[i] = hc_apply_act(x[i], scale, act);
++    if (i < n) x[i] = x[i];
+ }

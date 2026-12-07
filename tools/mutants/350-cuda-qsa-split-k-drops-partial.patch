@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa steps_match_single_call
+# needs: gpu
+# Bug: qsa_attend_reduce skips the first FlashDecoding split partial.
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -386,7 +386,7 @@ extern "C" __global__ void qsa_attend_reduce(const float* partial_m, const float
+ #pragma unroll
+     for (int j = 0; j < QSA_GROUP; ++j) acc[j] = 0.0f;
+ 
+-    for (unsigned int s = 0; s < splits; ++s) {
++    for (unsigned int s = 1; s < splits; ++s) {
+         float ls = partial_l[base_slot + s];
+         if (ls <= 0.0f) continue;
+         float ms = partial_m[base_slot + s];

@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn mix_matches_the_cpu
+# needs: gpu
+# Bug: hc_matvec_narrow drops the activation function on the up projection.
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -131,5 +131,5 @@ extern "C" __global__ void hc_matvec_narrow(const float* w, const float* x, floa
+         float wv = wr[c];
+         for (unsigned int v = 0; v < nb; ++v) acc[v] += wv * xs[v][c];
+     }
+-    for (unsigned int v = 0; v < nb; ++v) out[(size_t)(b0 + v) * rows + row] = hc_apply_act(acc[v], scale, act);
++    for (unsigned int v = 0; v < nb; ++v) out[(size_t)(b0 + v) * rows + row] = acc[v];
+ }

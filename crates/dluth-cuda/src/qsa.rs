@@ -13,7 +13,7 @@ use crate::bf16_tiles::Bf16Tiles;
 use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::floats::Floats;
-use crate::matmat::Bf16Matrix;
+use crate::matmat::{Bf16Matrix, Matmat, MAX_BATCH as MATMAT_MAX_BATCH};
 use crate::module::{Kernel, Module};
 use dluth_core::{Backend, Buffer};
 use std::ffi::c_void;
@@ -211,6 +211,36 @@ impl Weights<'_> {
     }
 }
 
+/// Reusable per-step scratch buffers owned by a `Cache` and freed by `Qsa::free`.
+#[derive(Default)]
+struct CacheScratch {
+    slots: [Option<Buffer>; 17],
+}
+
+impl CacheScratch {
+    fn ensure(&mut self, dev: &CudaDevice, idx: usize, bytes: usize) -> Result<Buffer, CudaError> {
+        let bytes = bytes.max(4);
+        if let Some(buf) = self.slots[idx] {
+            if buf.bytes >= bytes {
+                return Ok(buf);
+            }
+            let _ = dev.free(buf);
+            self.slots[idx] = None;
+        }
+        let buf = dev.alloc(bytes).map_err(|e| CudaError::Refused(e.to_string()))?;
+        self.slots[idx] = Some(buf);
+        Ok(buf)
+    }
+
+    fn free_all(&mut self, dev: &CudaDevice) {
+        for slot in &mut self.slots {
+            if let Some(buf) = slot.take() {
+                let _ = dev.free(buf);
+            }
+        }
+    }
+}
+
 /// What one full-attention layer remembers between calls.
 pub struct Cache {
     /// One buffer per page, `[2, kv_heads, PAGE_TOKENS, head_dim]` BF16, K before V.
@@ -224,6 +254,7 @@ pub struct Cache {
     slab_pointers: Vec<u64>,
     /// The raw index keys of the block being filled, `[compress_ratio, indexer_head_dim]`.
     staging: Buffer,
+    scratch: CacheScratch,
     config: Config,
     max_seq: usize,
     max_pages: usize,
@@ -288,12 +319,15 @@ pub struct Qsa<'m> {
     prep_kv: Kernel<'m>,
     append: Kernel<'m>,
     attend: Kernel<'m>,
+    attend_split: Kernel<'m>,
+    attend_reduce: Kernel<'m>,
     index_q: Kernel<'m>,
     index_compress: Kernel<'m>,
     index_scores: Kernel<'m>,
     select: Kernel<'m>,
     /// Its `sigmoid_mul` applies the output gate.
     attention: Attention<'m>,
+    matmat: Matmat<'m>,
     tiles: Bf16Tiles<'m>,
     /// Lookup table of the 256 FP8 E4M3FN byte values as `f32`, read by `qsa_index_scores`.
     e4m3: Buffer,
@@ -305,11 +339,14 @@ impl<'m> Qsa<'m> {
         let prep_kv = module.kernel("qsa_prep_kv")?;
         let append = module.kernel("qsa_append")?;
         let attend = module.kernel("qsa_attend")?;
+        let attend_split = module.kernel("qsa_attend_split")?;
+        let attend_reduce = module.kernel("qsa_attend_reduce")?;
         let index_q = module.kernel("qsa_index_q")?;
         let index_compress = module.kernel("qsa_index_compress")?;
         let index_scores = module.kernel("qsa_index_scores")?;
         let select = module.kernel("qsa_select")?;
         let attention = Attention::new(dev, module)?;
+        let matmat = Matmat::new(dev, module)?;
         let tiles = Bf16Tiles::new(dev, module)?;
         let lut: Vec<u8> = (0..=255u8).flat_map(|b| dluth_core::e4m3_to_f32(b).to_le_bytes()).collect();
         let e4m3 = dev.alloc(lut.len()).map_err(|e| CudaError::Device(e.to_string()))?;
@@ -322,11 +359,14 @@ impl<'m> Qsa<'m> {
             prep_kv,
             append,
             attend,
+            attend_split,
+            attend_reduce,
             index_q,
             index_compress,
             index_scores,
             select,
             attention,
+            matmat,
             tiles,
             dev,
             e4m3,
@@ -376,6 +416,7 @@ impl<'m> Qsa<'m> {
             slab_table,
             slab_pointers: Vec::new(),
             staging,
+            scratch: CacheScratch::default(),
             config: c,
             max_seq,
             max_pages,
@@ -425,7 +466,8 @@ impl<'m> Qsa<'m> {
     }
 
     /// Frees a cache's buffers.
-    pub fn free(&self, cache: Cache) -> Result<(), CudaError> {
+    pub fn free(&self, mut cache: Cache) -> Result<(), CudaError> {
+        cache.scratch.free_all(self.dev);
         let mut first = None;
         for buffer in cache.pages.into_iter().chain(cache.slabs).chain([cache.table, cache.slab_table, cache.staging]) {
             if let Err(e) = self.dev.free(buffer) {
@@ -745,28 +787,33 @@ impl<'m> Qsa<'m> {
         let blocks = end / ratio;
         let list_len = tokens_per_query(c);
 
-        let mut scratch = Scratch::new(self.dev);
-        let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
-        let packed = *scratch.alloc(packed_rows)?;
-        let qg_buf = *scratch.alloc(batch * 2 * q_width * 4)?;
-        let k_raw_buf = *scratch.alloc(batch * kv_width * 4)?;
-        let v_raw_buf = *scratch.alloc(batch * kv_width * 4)?;
-        let qk_buf = *scratch.alloc(batch * qk_width * 4)?;
-        let q_buf = *scratch.alloc(batch * q_width * 4)?;
-        let gate_buf = *scratch.alloc(batch * q_width * 4)?;
-        let k_buf = *scratch.alloc(batch * kv_width * 4)?;
-        let v_buf = *scratch.alloc(batch * kv_width * 4)?;
-        let q_idx_buf = *scratch.alloc(batch * idx_width * 4)?;
-        let scores_buf = *scratch.alloc(batch * blocks.max(1) * 4)?;
-        let tokens_buf = *scratch.alloc(batch * list_len * 4)?;
-        let attended_buf = *scratch.alloc(batch * q_width * 4)?;
-        let packed_out = *scratch.alloc(Bf16Tiles::packed_bytes(q_width, batch))?;
+        let qg_buf = cache.scratch.ensure(self.dev, 1, batch * 2 * q_width * 4)?;
+        let k_raw_buf = cache.scratch.ensure(self.dev, 2, batch * kv_width * 4)?;
+        let v_raw_buf = cache.scratch.ensure(self.dev, 3, batch * kv_width * 4)?;
+        let qk_buf = cache.scratch.ensure(self.dev, 4, batch * qk_width * 4)?;
+        let q_buf = cache.scratch.ensure(self.dev, 5, batch * q_width * 4)?;
+        let gate_buf = cache.scratch.ensure(self.dev, 6, batch * q_width * 4)?;
+        let k_buf = cache.scratch.ensure(self.dev, 7, batch * kv_width * 4)?;
+        let v_buf = cache.scratch.ensure(self.dev, 8, batch * kv_width * 4)?;
+        let q_idx_buf = cache.scratch.ensure(self.dev, 9, batch * idx_width * 4)?;
+        let scores_buf = cache.scratch.ensure(self.dev, 10, batch * blocks.max(1) * 4)?;
+        let tokens_buf = cache.scratch.ensure(self.dev, 11, batch * list_len * 4)?;
+        let attended_buf = cache.scratch.ensure(self.dev, 12, batch * q_width * 4)?;
 
-        self.tiles.pack(x, c.hidden, batch, &packed)?;
-        self.tiles.product(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
-        self.tiles.product(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
-        self.tiles.product(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
-        self.tiles.product(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
+        if batch <= MATMAT_MAX_BATCH && x.at == 0 {
+            self.matmat.bf16(w.q_proj, x.buffer, batch, &qg_buf, 32)?;
+            self.matmat.bf16(w.k_proj, x.buffer, batch, &k_raw_buf, 32)?;
+            self.matmat.bf16(w.v_proj, x.buffer, batch, &v_raw_buf, 32)?;
+            self.matmat.bf16(w.index_qk_proj, x.buffer, batch, &qk_buf, 32)?;
+        } else {
+            let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
+            let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
+            self.tiles.pack(x, c.hidden, batch, &packed)?;
+            self.tiles.product(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
+            self.tiles.product(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
+            self.tiles.product(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
+            self.tiles.product(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
+        }
 
         self.prep(
             Floats::first(&qg_buf, batch * 2 * q_width),
@@ -827,19 +874,46 @@ impl<'m> Qsa<'m> {
             list_len,
         )?;
 
-        self.attend_kernel(
-            Floats::first(&q_buf, batch * q_width),
-            Floats::first(&tokens_buf, batch * list_len),
-            cache,
-            Floats::first(&attended_buf, batch * q_width),
-            c,
-            list_len,
-            batch,
-        )?;
+        let active_len = end.min(list_len);
+        if batch <= MATMAT_MAX_BATCH && active_len > 64 {
+            let splits = active_len.div_ceil(64).min(32);
+            let partial_m = cache.scratch.ensure(self.dev, 14, batch * heads * splits * 4)?;
+            let partial_l = cache.scratch.ensure(self.dev, 15, batch * heads * splits * 4)?;
+            let partial_o = cache.scratch.ensure(self.dev, 16, batch * heads * splits * hd * 4)?;
+            self.attend_split_kernel(
+                Floats::first(&q_buf, batch * q_width),
+                Floats::first(&tokens_buf, batch * list_len),
+                cache,
+                Floats::first(&partial_m, batch * heads * splits),
+                Floats::first(&partial_l, batch * heads * splits),
+                Floats::first(&partial_o, batch * heads * splits * hd),
+                Floats::first(&attended_buf, batch * q_width),
+                c,
+                list_len,
+                active_len,
+                splits,
+                batch,
+            )?;
+        } else {
+            self.attend_kernel(
+                Floats::first(&q_buf, batch * q_width),
+                Floats::first(&tokens_buf, batch * list_len),
+                cache,
+                Floats::first(&attended_buf, batch * q_width),
+                c,
+                list_len,
+                batch,
+            )?;
+        }
         self.attention
             .sigmoid_mul(Floats::first(&attended_buf, batch * q_width), Floats::first(&gate_buf, batch * q_width))?;
-        self.tiles.pack(Floats::first(&attended_buf, batch * q_width), q_width, batch, &packed_out)?;
-        self.tiles.product(w.o_proj, &packed_out, batch, out)?;
+        if batch <= MATMAT_MAX_BATCH && out.at == 0 {
+            self.matmat.bf16(w.o_proj, &attended_buf, batch, out.buffer, 32)?;
+        } else {
+            let packed_out = cache.scratch.ensure(self.dev, 13, Bf16Tiles::packed_bytes(q_width, batch))?;
+            self.tiles.pack(Floats::first(&attended_buf, batch * q_width), q_width, batch, &packed_out)?;
+            self.tiles.product(w.o_proj, &packed_out, batch, out)?;
+        }
 
         cache.written = end;
         Ok(())
@@ -1010,6 +1084,68 @@ impl<'m> Qsa<'m> {
         // for each a key and a value of head_dim from a page the table names, writing
         // head_dim floats of `out`.
         unsafe { self.attend.launch((c.heads as u32, batch as u32, 1), (32, 1, 1), &mut args) }
+    }
+
+    /// FlashDecoding split-K attention for small batches with long sparse token lists.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_split_kernel(
+        &self,
+        q: Floats,
+        tokens: Floats,
+        cache: &Cache,
+        partial_m: Floats,
+        partial_l: Floats,
+        partial_o: Floats,
+        out: Floats,
+        c: Config,
+        list_len: usize,
+        active_len: usize,
+        splits: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let mut pq = q.address();
+        let mut pt = tokens.address();
+        let mut table = cache.table.handle;
+        let mut pm = partial_m.address();
+        let mut pl = partial_l.address();
+        let mut ppo = partial_o.address();
+        let mut po = out.address();
+        let (mut heads, mut kv_heads, mut dim) = (c.heads as u32, c.kv_heads as u32, c.head_dim as u32);
+        let mut page_tokens = PAGE_TOKENS as u64;
+        let mut len = list_len as u32;
+        let mut act = active_len as u32;
+        let mut sp = splits as u32;
+        let mut scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let mut split_args = [
+            ptr(&mut pq),
+            ptr(&mut pt),
+            ptr(&mut table),
+            ptr(&mut pm),
+            ptr(&mut pl),
+            ptr(&mut ppo),
+            num(&mut heads),
+            num(&mut kv_heads),
+            num(&mut dim),
+            ptr(&mut page_tokens),
+            num(&mut len),
+            num(&mut act),
+            num(&mut sp),
+            real(&mut scale),
+        ];
+        // SAFETY: the arguments match qsa_attend_split(const float*, const unsigned int*, const
+        // unsigned long long*, float*, float*, float*, unsigned x3, unsigned long long, unsigned x3,
+        // float). Grid (heads, batch, splits) of 1 warp each writes partial_m/l[batch*heads*splits]
+        // and partial_o[batch*heads*splits*dim], all sized by the caller.
+        unsafe {
+            self.attend_split.launch((c.heads as u32, batch as u32, splits as u32), (32, 1, 1), &mut split_args)
+        }?;
+
+        let mut reduce_args =
+            [ptr(&mut pm), ptr(&mut pl), ptr(&mut ppo), ptr(&mut po), num(&mut heads), num(&mut dim), num(&mut sp)];
+        // SAFETY: the arguments match qsa_attend_reduce(const float*, const float*, const float*,
+        // float*, unsigned x3). Grid (heads, batch, 1) of 1 warp each reduces `splits` partials
+        // and writes `batch * heads * dim` floats to `out`.
+        unsafe { self.attend_reduce.launch((c.heads as u32, batch as u32, 1), (32, 1, 1), &mut reduce_args) }
     }
 
     /// The indexer's block scores for the positions `pos..pos + batch`, from the hidden state:
