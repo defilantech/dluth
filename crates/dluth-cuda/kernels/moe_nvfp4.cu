@@ -666,11 +666,12 @@ extern "C" __global__ void moe_nvfp4_gate_up_mma(const unsigned char* gate_codes
                                                  const unsigned char* act_codes, const unsigned char* act_scales,
                                                  const float* act_gscales, const unsigned int* jobs, float* gated,
                                                  unsigned int intermediate, unsigned int cols, unsigned int n_vecs,
-                                                 unsigned int n_jobs) {
+                                                 unsigned int n_jobs, const unsigned int* d_num_jobs) {
     unsigned long long warp = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     unsigned int strips = intermediate >> 4;
     unsigned long long job = warp / strips;
-    if (job >= n_jobs) return;
+    unsigned int total_jobs = d_num_jobs ? *d_num_jobs : n_jobs;
+    if (job >= total_jobs) return;
     unsigned int strip = (unsigned int)(warp % strips);
     unsigned int lane = threadIdx.x & 31;
     unsigned int g = lane >> 2;
@@ -835,11 +836,13 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
                                               const float* down_scale2, const unsigned char* gated_codes,
                                               const unsigned char* gated_scales, const float* gated_gscales,
                                               const unsigned int* jobs, float* down_out, unsigned int rows,
-                                              unsigned int cols, unsigned int n_vecs, unsigned int n_jobs) {
+                                              unsigned int cols, unsigned int n_vecs, unsigned int n_jobs,
+                                              const unsigned int* d_num_jobs) {
     unsigned long long warp = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     unsigned int strips = rows >> 4;
     unsigned long long job = warp / strips;
-    if (job >= n_jobs) return;
+    unsigned int total_jobs = d_num_jobs ? *d_num_jobs : n_jobs;
+    if (job >= total_jobs) return;
     unsigned int strip = (unsigned int)(warp % strips);
     unsigned int lane = threadIdx.x & 31;
     unsigned int g = lane >> 2;
@@ -1225,6 +1228,66 @@ __device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* dow
 #pragma unroll
         for (int v = 0; v < C; ++v) {
             if (v < (int)count) down_out[(size_t)slots[v] * rows + row] = acc[v] * ds2;
+        }
+    }
+}
+
+// Builds grouped sm_121a FP4 MMA prefill jobs (up to 16 tokens per job, `NVFP4_MMA_JOB_WORDS = 34`
+// u32s per job) entirely on the device with zero host syncs.
+// Requires `num_experts <= 256` and `batch * top_k <= 2048`.
+// Grid: `(1, 1, 1)`, block: `(256, 1, 1)`.
+extern "C" __global__ void moe_nvfp4_build_mma_jobs(const unsigned int* expert_ids, unsigned int* jobs,
+                                                    unsigned int* d_num_jobs, unsigned int batch, unsigned int top_k,
+                                                    unsigned int num_experts) {
+    __shared__ unsigned int s_ids[2048];
+    __shared__ unsigned int s_cnt[256];
+    __shared__ unsigned int s_off[256];
+
+    unsigned int total = batch * top_k;
+    for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) s_ids[i] = expert_ids[i];
+    __syncthreads();
+
+    unsigned int e = threadIdx.x;
+    unsigned int my_count = 0u;
+    if (e < num_experts) {
+        for (unsigned int slot = 0u; slot < total; ++slot) {
+            if (s_ids[slot] == e) ++my_count;
+        }
+        s_cnt[e] = (my_count + NVFP4_MMA_VECTORS - 1u) / NVFP4_MMA_VECTORS;
+    }
+    __syncthreads();
+
+    if (e == 0u) {
+        unsigned int acc = 0u;
+        for (unsigned int i = 0u; i < num_experts; ++i) {
+            s_off[i] = acc;
+            acc += s_cnt[i];
+        }
+        *d_num_jobs = acc;
+    }
+    __syncthreads();
+
+    if (e < num_experts && my_count > 0u) {
+        unsigned int job_idx = s_off[e];
+        unsigned int in_job = 0u;
+        unsigned int* rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
+        for (unsigned int slot = 0u; slot < total; ++slot) {
+            if (s_ids[slot] != e) continue;
+            if (in_job == 0u) {
+                rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
+                rec[0] = e;
+            }
+            rec[2u + in_job] = slot / top_k;
+            rec[2u + NVFP4_MMA_VECTORS + in_job] = slot;
+            ++in_job;
+            if (in_job == NVFP4_MMA_VECTORS) {
+                rec[1] = NVFP4_MMA_VECTORS;
+                ++job_idx;
+                in_job = 0u;
+            }
+        }
+        if (in_job > 0u) {
+            rec[1] = in_job;
         }
     }
 }

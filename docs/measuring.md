@@ -469,6 +469,41 @@ prose prompt at reasoning effort `off` (`512` tokens each).
   `real_qwen4_dflash2_matches_greedy_and_measures_acceptance_on_gb10` matches `--guesses 0` token for token
   with zero leaked device buffers.
 
+## Qwen4-35B-A3B parallel boot, fused verify/prefill projections, and optimized WY DeltaNet on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:18098`) with `dluth-cuda serve --draft` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` paired with `RadixArk/Qwen4-35B-A3B-Dflash2` at defaults
+(`--context 262144`, `--prompt-batch 256`, `--guesses 7`). Changes for
+[#45](https://github.com/defilantech/dluth/issues/45) and
+[#51](https://github.com/defilantech/dluth/issues/51): parallel layer loading in `Qwen4::with_ops`, parallel
+expert packing and batched resident PLE loading (`PleIo::open_batch_with_budget`), four-rows-per-block BF16
+HyperConn down projection and 8-segment HyperConn up projection for multi-token verify, packed QKV and gate-up
+projections in DFlash2, single-launch fused QSA and GDN input projections with device-side split kernels, fused
+prefill HyperConn down-block projection with cached inject logits, zero-sync device-side NVFP4 MMA prefill
+routing (`moe_nvfp4_build_mma_jobs` and reusable `PrefillScratch`), and shared-memory tiled WY Gated DeltaNet
+prefill (`gdn_chunk_prep` and `v_dim`-tiled `gdn_chunk_state_and_out` with reusable `ChunkScratch`). Requests
+used the same three questions, temperature `0`, reasoning effort `high`, `--cold`, `--max-tokens 512`, and the
+same `31,500`-character 8K prefix (`7,882` prompt tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--draft`, effort high) | 9 | 65 | 512 | 0.18 | 362.7 | 68.7 |
+| 8K context (`--draft`, effort high) | 1 | 7,882 | 512 | 10.16 | 775.6 | 60.4 |
+
+- **Server boot dropped 44%.** Uploading `25.2 GB` of NVFP4, BF16, PLE, and DFlash2 weights fell from `77 s`
+  to `43 s` (`39 s` without `--draft`, down from `71 s`), with `66.5 GiB` `MemAvailable` after boot and
+  `65.1 GiB` after the 8K run.
+- **8K prompt prefill rose 48%.** First-token latency at `7,882` prompt tokens fell from `15.08 s` (`522.8`
+  prompt tokens/s) to `10.16 s` (`775.6` prompt tokens/s), and empty-context first-token latency fell from
+  `0.25 s` (`260.1` prompt tokens/s) to `0.18 s` (`362.7` prompt tokens/s). On a standalone `1,174`-token
+  prefill (`--guesses 0`), prompt evaluation reached `945.8` tokens/s cold and `997.7` tokens/s warm.
+- **DFlash2 generation rose at both empty and 8K context.** Empty-context median generation rose from `64.3` to
+  `68.7` tokens/s (`48.5` to `85.1` across 9 runs, `53.9` to `55.6` ms/sweep), and 8K generation rose from
+  `52.0` to `60.4` tokens/s (`129` sweeps, `382` of `897` guesses accepted, `3.97` tokens per sweep).
+- **Exactness is unchanged.** Persistent Gated DeltaNet state stays in `f32`, core projections and `lm_head`
+  stay BF16, and the real-model NVFP4 batched prefill, MTP, and DFlash2 tests match `--guesses 0` with zero
+  leaked device buffers.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

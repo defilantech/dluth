@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_graph_decode_and_verify_match_cpu_across_sparse_boundary
+# needs: gpu
+# Bug: qsa_split_qkv_idx zeros the indexer query-key output slice.
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -439,6 +439,6 @@
+     } else if (c < qg_w + 2u * kv_w) {
+         v[(size_t)t * kv_w + (c - qg_w - kv_w)] = val;
+     } else {
+-        qk[(size_t)t * qk_w + (c - qg_w - 2u * kv_w)] = val;
++        qk[(size_t)t * qk_w + (c - qg_w - 2u * kv_w)] = 0.0f;
+     }
+ }

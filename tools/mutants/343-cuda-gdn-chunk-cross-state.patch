@@ -3,12 +3,12 @@
 # Bug: gdn_chunk_state_and_out drops the cross-chunk state decay factor.
 --- a/crates/dluth-cuda/kernels/gdn_chunk.cu
 +++ b/crates/dluth-cuda/kernels/gdn_chunk.cu
-@@ -297,7 +297,7 @@ extern "C" __global__ void gdn_chunk_state_and_out(const float* k_norm, const fl
+@@ -347,7 +347,7 @@
          }
  
          // 2c. State update: S_{C-1} = exp(G[C-1]) * S_{-1} + K_scaled^T * Delta.
 -        float chunk_decay = expf(g_sh[GDN_WY_C - 1]);
 +        float chunk_decay = 1.0f;
  #pragma unroll
-         for (int r = 0; r < GDN_WY_ROWS; ++r) {
- #pragma unroll
+         for (int r = 0; r < GDN_WY_ROWS; ++r) s[r] *= chunk_decay;
+         float g_last = g_sh[GDN_WY_C - 1];

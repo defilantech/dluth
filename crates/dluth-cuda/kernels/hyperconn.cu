@@ -356,6 +356,88 @@ extern "C" __global__ void hc_down_block_silu_bf16(
 }
 
 template <int NB>
+__device__ __forceinline__ void hc_up_4_256_s8_nb(
+    const unsigned short* up,
+    const float* lsrc,
+    const float* normed,
+    float* out,
+    unsigned long long col_i,
+    unsigned int seg,
+    unsigned int b0,
+    unsigned int nb,
+    unsigned int hidden
+) {
+    float acc0[NB], acc1[NB], acc2[NB], acc3[NB];
+#pragma unroll
+    for (int v = 0; v < NB; ++v) {
+        acc0[v] = 0.0f;
+        acc1[v] = 0.0f;
+        acc2[v] = 0.0f;
+        acc3[v] = 0.0f;
+    }
+    if (col_i < hidden) {
+        size_t stride = (size_t)hidden * 256u;
+        const unsigned short* base_u = up + (size_t)col_i * 256u;
+#pragma unroll
+        for (unsigned int step = 0u; step < 4u; ++step) {
+            unsigned int c = step * 64u + seg * 8u;
+            uint4 w0 = *reinterpret_cast<const uint4*>(base_u + c);
+            uint4 w1 = *reinterpret_cast<const uint4*>(base_u + stride + c);
+            uint4 w2 = *reinterpret_cast<const uint4*>(base_u + 2u * stride + c);
+            uint4 w3 = *reinterpret_cast<const uint4*>(base_u + 3u * stride + c);
+#pragma unroll
+            for (int v = 0; v < NB; ++v) {
+                if (v < (int)nb) {
+                    const float4* lb = reinterpret_cast<const float4*>(lsrc + (size_t)v * 256u + c);
+                    float4 lo = lb[0], hi = lb[1];
+                    acc0[v] += __uint_as_float(w0.x << 16) * lo.x + __uint_as_float(w0.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w0.y << 16) * lo.z + __uint_as_float(w0.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w0.z << 16) * hi.x + __uint_as_float(w0.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w0.w << 16) * hi.z + __uint_as_float(w0.w & 0xffff0000u) * hi.w;
+                    acc1[v] += __uint_as_float(w1.x << 16) * lo.x + __uint_as_float(w1.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w1.y << 16) * lo.z + __uint_as_float(w1.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w1.z << 16) * hi.x + __uint_as_float(w1.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w1.w << 16) * hi.z + __uint_as_float(w1.w & 0xffff0000u) * hi.w;
+                    acc2[v] += __uint_as_float(w2.x << 16) * lo.x + __uint_as_float(w2.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w2.y << 16) * lo.z + __uint_as_float(w2.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w2.z << 16) * hi.x + __uint_as_float(w2.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w2.w << 16) * hi.z + __uint_as_float(w2.w & 0xffff0000u) * hi.w;
+                    acc3[v] += __uint_as_float(w3.x << 16) * lo.x + __uint_as_float(w3.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w3.y << 16) * lo.z + __uint_as_float(w3.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w3.z << 16) * hi.x + __uint_as_float(w3.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w3.w << 16) * hi.z + __uint_as_float(w3.w & 0xffff0000u) * hi.w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = 4; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int v = 0; v < NB; ++v) {
+            if (v < (int)nb) {
+                acc0[v] += __shfl_xor_sync(0xffffffffu, acc0[v], offset);
+                acc1[v] += __shfl_xor_sync(0xffffffffu, acc1[v], offset);
+                acc2[v] += __shfl_xor_sync(0xffffffffu, acc2[v], offset);
+                acc3[v] += __shfl_xor_sync(0xffffffffu, acc3[v], offset);
+            }
+        }
+    }
+    if (seg == 0u && col_i < hidden) {
+#pragma unroll
+        for (int v = 0; v < NB; ++v) {
+            if (v < (int)nb) {
+                const float* nbase = normed + (size_t)(b0 + (unsigned int)v) * 4u * hidden + col_i;
+                float sum = (1.0f / (1.0f + expf(-acc0[v]))) * nbase[0]
+                          + (1.0f / (1.0f + expf(-acc1[v]))) * nbase[hidden]
+                          + (1.0f / (1.0f + expf(-acc2[v]))) * nbase[2u * hidden]
+                          + (1.0f / (1.0f + expf(-acc3[v]))) * nbase[3u * hidden];
+                out[(size_t)(b0 + (unsigned int)v) * hidden + col_i] = sum * 0.25f;
+            }
+        }
+    }
+}
+
+template <int NB>
 __device__ __forceinline__ void hc_up_4_256_nb(
     const unsigned short* up,
     const float* lsrc,
@@ -551,6 +633,22 @@ extern "C" __global__ void hc_up_sigmoid_mean_bf16(
         return;
     }
 
+    if (hc == 4u && aligned && lowrank == 256u && segs == 8u) {
+        switch (nb) {
+            case 2u:
+                hc_up_4_256_s8_nb<2>(up, lsrc, normed, out, col_i, seg, b0, 2u, hidden);
+                return;
+            case 4u:
+                hc_up_4_256_s8_nb<4>(up, lsrc, normed, out, col_i, seg, b0, 4u, hidden);
+                return;
+            case 8u:
+                hc_up_4_256_s8_nb<8>(up, lsrc, normed, out, col_i, seg, b0, 8u, hidden);
+                return;
+            default:
+                hc_up_4_256_s8_nb<8>(up, lsrc, normed, out, col_i, seg, b0, nb, hidden);
+                return;
+        }
+    }
     if (hc == 4u && aligned && lowrank == 256u && segs == 32u) {
         switch (nb) {
             case 2u:
@@ -629,5 +727,192 @@ extern "C" __global__ void hc_up_sigmoid_mean_bf16(
         for (int v = 0; v < 8; ++v) {
             if (v < (int)nb) out[(size_t)(b0 + (unsigned int)v) * hidden + col_i] = out_sum[v] * inv_hc;
         }
+    }
+}
+
+// Four-rows-per-block variant of `hc_down_block_silu_bf16` for `batch > 1`, cutting L2 traffic on
+// `normed` (`batch * cols * 4` = 256 KB at `B = 8`) by 4x while keeping all accumulators in registers.
+template <int NB>
+__device__ __forceinline__ void hc_down_r4_nb(
+    const unsigned short* w,
+    const float* normed,
+    float* low,
+    float* logits,
+    unsigned int row0,
+    unsigned int total_rows,
+    unsigned int b0,
+    unsigned int nb,
+    unsigned int lowrank,
+    unsigned int block_rows,
+    unsigned int cols,
+    unsigned int hc,
+    unsigned int lane,
+    unsigned int warp,
+    float (&part)[4][4][8]
+) {
+    bool v0 = row0 < total_rows;
+    bool v1 = row0 + 1u < total_rows;
+    bool v2 = row0 + 2u < total_rows;
+    bool v3 = row0 + 3u < total_rows;
+    const unsigned short* wr0 = v0 ? (w + (size_t)row0 * cols) : nullptr;
+    const unsigned short* wr1 = v1 ? (w + (size_t)(row0 + 1u) * cols) : nullptr;
+    const unsigned short* wr2 = v2 ? (w + (size_t)(row0 + 2u) * cols) : nullptr;
+    const unsigned short* wr3 = v3 ? (w + (size_t)(row0 + 3u) * cols) : nullptr;
+    float acc0[NB], acc1[NB], acc2[NB], acc3[NB];
+#pragma unroll
+    for (int v = 0; v < NB; ++v) {
+        acc0[v] = 0.0f;
+        acc1[v] = 0.0f;
+        acc2[v] = 0.0f;
+        acc3[v] = 0.0f;
+    }
+    if ((cols & 7u) == 0u && (((size_t)w | (size_t)normed) & 15u) == 0u) {
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (unsigned int c = threadIdx.x * 8u; c < cols; c += 128u * 8u) {
+            uint4 w0 = v0 ? *reinterpret_cast<const uint4*>(wr0 + c) : z;
+            uint4 w1 = v1 ? *reinterpret_cast<const uint4*>(wr1 + c) : z;
+            uint4 w2 = v2 ? *reinterpret_cast<const uint4*>(wr2 + c) : z;
+            uint4 w3 = v3 ? *reinterpret_cast<const uint4*>(wr3 + c) : z;
+#pragma unroll
+            for (int v = 0; v < NB; ++v) {
+                if (v < (int)nb) {
+                    const float4* xb =
+                        reinterpret_cast<const float4*>(normed + (size_t)(b0 + (unsigned int)v) * cols + c);
+                    float4 lo = xb[0], hi = xb[1];
+                    acc0[v] += __uint_as_float(w0.x << 16) * lo.x + __uint_as_float(w0.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w0.y << 16) * lo.z + __uint_as_float(w0.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w0.z << 16) * hi.x + __uint_as_float(w0.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w0.w << 16) * hi.z + __uint_as_float(w0.w & 0xffff0000u) * hi.w;
+                    acc1[v] += __uint_as_float(w1.x << 16) * lo.x + __uint_as_float(w1.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w1.y << 16) * lo.z + __uint_as_float(w1.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w1.z << 16) * hi.x + __uint_as_float(w1.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w1.w << 16) * hi.z + __uint_as_float(w1.w & 0xffff0000u) * hi.w;
+                    acc2[v] += __uint_as_float(w2.x << 16) * lo.x + __uint_as_float(w2.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w2.y << 16) * lo.z + __uint_as_float(w2.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w2.z << 16) * hi.x + __uint_as_float(w2.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w2.w << 16) * hi.z + __uint_as_float(w2.w & 0xffff0000u) * hi.w;
+                    acc3[v] += __uint_as_float(w3.x << 16) * lo.x + __uint_as_float(w3.x & 0xffff0000u) * lo.y
+                             + __uint_as_float(w3.y << 16) * lo.z + __uint_as_float(w3.y & 0xffff0000u) * lo.w
+                             + __uint_as_float(w3.z << 16) * hi.x + __uint_as_float(w3.z & 0xffff0000u) * hi.y
+                             + __uint_as_float(w3.w << 16) * hi.z + __uint_as_float(w3.w & 0xffff0000u) * hi.w;
+                }
+            }
+        }
+    } else {
+        for (unsigned int c = threadIdx.x; c < cols; c += 128u) {
+            float f0 = v0 ? __uint_as_float((unsigned int)wr0[c] << 16) : 0.0f;
+            float f1 = v1 ? __uint_as_float((unsigned int)wr1[c] << 16) : 0.0f;
+            float f2 = v2 ? __uint_as_float((unsigned int)wr2[c] << 16) : 0.0f;
+            float f3 = v3 ? __uint_as_float((unsigned int)wr3[c] << 16) : 0.0f;
+#pragma unroll
+            for (int v = 0; v < NB; ++v) {
+                if (v < (int)nb) {
+                    float xv = normed[(size_t)(b0 + (unsigned int)v) * cols + c];
+                    acc0[v] += f0 * xv;
+                    acc1[v] += f1 * xv;
+                    acc2[v] += f2 * xv;
+                    acc3[v] += f3 * xv;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int v = 0; v < NB; ++v) {
+            if (v < (int)nb) {
+                acc0[v] += __shfl_xor_sync(0xffffffffu, acc0[v], offset);
+                acc1[v] += __shfl_xor_sync(0xffffffffu, acc1[v], offset);
+                acc2[v] += __shfl_xor_sync(0xffffffffu, acc2[v], offset);
+                acc3[v] += __shfl_xor_sync(0xffffffffu, acc3[v], offset);
+            }
+        }
+    }
+    if (lane == 0u) {
+#pragma unroll
+        for (int v = 0; v < NB; ++v) {
+            if (v < (int)nb) {
+                part[0][warp][v] = acc0[v];
+                part[1][warp][v] = acc1[v];
+                part[2][warp][v] = acc2[v];
+                part[3][warp][v] = acc3[v];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 4u * nb) {
+        unsigned int r = threadIdx.x / nb;
+        unsigned int v = threadIdx.x % nb;
+        unsigned int row = row0 + r;
+        if (row < total_rows) {
+            float sum = part[r][0][v] + part[r][1][v] + part[r][2][v] + part[r][3][v];
+            if (row < lowrank) {
+                float val = sum / (float)hc;
+                low[(size_t)(b0 + v) * lowrank + row] = val / (1.0f + expf(-val));
+            } else {
+                logits[(size_t)(b0 + v) * block_rows + (row - lowrank)] = sum;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void hc_down_block_silu_bf16_r4(
+    const unsigned short* w,
+    const float* normed,
+    float* low,
+    float* logits,
+    unsigned int lowrank,
+    unsigned int block_rows,
+    unsigned int cols,
+    unsigned int hc,
+    unsigned int batch
+) {
+    __shared__ float part[4][4][8];
+    unsigned int row0 = blockIdx.x * 4u;
+    unsigned int b0 = blockIdx.y * 8u;
+    unsigned int total_rows = lowrank + block_rows;
+    if (row0 >= total_rows || b0 >= batch) return;
+    unsigned int nb = batch - b0;
+    if (nb > 8u) nb = 8u;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int warp = threadIdx.x >> 5;
+    switch (nb) {
+        case 2u:
+            hc_down_r4_nb<2>(w, normed, low, logits, row0, total_rows, b0, 2u, lowrank, block_rows, cols, hc, lane,
+                             warp, part);
+            break;
+        case 4u:
+            hc_down_r4_nb<4>(w, normed, low, logits, row0, total_rows, b0, 4u, lowrank, block_rows, cols, hc, lane,
+                             warp, part);
+            break;
+        case 8u:
+            hc_down_r4_nb<8>(w, normed, low, logits, row0, total_rows, b0, 8u, lowrank, block_rows, cols, hc, lane,
+                             warp, part);
+            break;
+        default:
+            hc_down_r4_nb<8>(w, normed, low, logits, row0, total_rows, b0, nb, lowrank, block_rows, cols, hc, lane,
+                             warp, part);
+            break;
+    }
+}
+
+// Splits a fused `[batch, lowrank + block_rows]` prefill projection into `low[batch, lowrank]`
+// (with `silu(v / hc)`) and `logits[batch, block_rows]` so `hc_mix_batch` caches `logits` for
+// `hc_inject_batch` without re-normalizing or re-packing `normed`.
+extern "C" __global__ void hc_split_down_block_silu(const float* fused, float* low, float* logits,
+                                                    unsigned int lowrank, unsigned int block_rows, unsigned int hc,
+                                                    unsigned int batch) {
+    unsigned int total_rows = lowrank + block_rows;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * total_rows;
+    if (idx >= total) return;
+    unsigned int t = (unsigned int)(idx / total_rows);
+    unsigned int r = (unsigned int)(idx % total_rows);
+    float val = fused[idx];
+    if (r < lowrank) {
+        float v = val / (float)hc;
+        low[(size_t)t * lowrank + r] = v / (1.0f + expf(-v));
+    } else {
+        logits[(size_t)t * block_rows + (r - lowrank)] = val;
     }
 }

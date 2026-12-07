@@ -218,7 +218,7 @@ impl Weights<'_> {
 /// Reusable per-step scratch buffers owned by a `Cache` and freed by `Qsa::free`.
 #[derive(Default)]
 struct CacheScratch {
-    slots: [Option<Buffer>; 17],
+    slots: [Option<Buffer>; 18],
     /// Monotonically incremented whenever any slot is allocated or resized so captured CUDA
     /// graphs invalidate automatically if a wider batch (e.g. a longer prompt prefill) frees
     /// and replaces a scratch buffer they hold a device pointer to.
@@ -338,6 +338,7 @@ impl Drop for Scratch<'_> {
 /// The sparse-attention kernels of a loaded module.
 pub struct Qsa<'m> {
     dev: &'m CudaDevice,
+    split_qkv_idx: Kernel<'m>,
     prep_q: Kernel<'m>,
     prep_kv: Kernel<'m>,
     append: Kernel<'m>,
@@ -358,6 +359,7 @@ pub struct Qsa<'m> {
 
 impl<'m> Qsa<'m> {
     pub fn new(dev: &'m CudaDevice, module: &'m Module<'m>) -> Result<Self, CudaError> {
+        let split_qkv_idx = module.kernel("qsa_split_qkv_idx")?;
         let prep_q = module.kernel("qsa_prep_q")?;
         let prep_kv = module.kernel("qsa_prep_kv")?;
         let append = module.kernel("qsa_append")?;
@@ -378,6 +380,7 @@ impl<'m> Qsa<'m> {
             return Err(CudaError::Device(e.to_string()));
         }
         Ok(Qsa {
+            split_qkv_idx,
             prep_q,
             prep_kv,
             append,
@@ -547,6 +550,9 @@ impl<'m> Qsa<'m> {
         touch(10, batch * score_blocks_cap.max(1) * 4)?;
         touch(11, batch * list_len * 4)?;
         touch(12, batch * q_width * 4)?;
+        if batch > 1 {
+            touch(17, batch * total_qkv_idx_rows * 4)?;
+        }
         if splits > 0 {
             touch(14, batch * heads * splits * 4)?;
             touch(15, batch * heads * splits * 4)?;
@@ -980,17 +986,19 @@ impl<'m> Qsa<'m> {
 
         let q_bytes = 2 * q_width * c.hidden * 2;
         let kv_bytes = kv_width * c.hidden * 2;
-        let fused_qkv_idx = batch == 1
-            && x.at == 0
-            && w.k_proj.buffer.handle == w.q_proj.buffer.handle
+        let fused_weights = w.k_proj.buffer.handle == w.q_proj.buffer.handle
             && w.v_proj.buffer.handle == w.q_proj.buffer.handle
             && w.index_qk_proj.buffer.handle == w.q_proj.buffer.handle
             && w.k_proj.offset == w.q_proj.offset + q_bytes
             && w.v_proj.offset == w.k_proj.offset + kv_bytes
             && w.index_qk_proj.offset == w.v_proj.offset + kv_bytes;
         let total_qkv_idx_rows = 2 * q_width + 2 * kv_width + qk_width;
-        let fused_out = if fused_qkv_idx { cache.scratch.ensure(self.dev, 1, total_qkv_idx_rows * 4)? } else { qg_buf };
-        let (qg_f, k_raw_f, v_raw_f, qk_f) = if fused_qkv_idx {
+        let fused_b1 = if fused_weights && batch == 1 && x.at == 0 {
+            Some(cache.scratch.ensure(self.dev, 1, total_qkv_idx_rows * 4)?)
+        } else {
+            None
+        };
+        let (qg_f, k_raw_f, v_raw_f, qk_f) = if let Some(fused_out) = fused_b1.as_ref() {
             self.matmat.bf16(
                 Bf16Matrix {
                     buffer: w.q_proj.buffer,
@@ -1000,17 +1008,60 @@ impl<'m> Qsa<'m> {
                 },
                 x.buffer,
                 1,
-                &fused_out,
+                fused_out,
                 32,
             )?;
             let o_k = 2 * q_width;
             let o_v = o_k + kv_width;
             let o_qk = o_v + kv_width;
             (
-                Floats { buffer: &fused_out, at: 0, len: 2 * q_width },
-                Floats { buffer: &fused_out, at: o_k, len: kv_width },
-                Floats { buffer: &fused_out, at: o_v, len: kv_width },
-                Floats { buffer: &fused_out, at: o_qk, len: qk_width },
+                Floats { buffer: fused_out, at: 0, len: 2 * q_width },
+                Floats { buffer: fused_out, at: o_k, len: kv_width },
+                Floats { buffer: fused_out, at: o_v, len: kv_width },
+                Floats { buffer: fused_out, at: o_qk, len: qk_width },
+            )
+        } else if fused_weights && (batch > MATMAT_MAX_BATCH || x.at == 0) {
+            let fused_out = cache.scratch.ensure(self.dev, 17, batch * total_qkv_idx_rows * 4)?;
+            let fused_mat = Bf16Matrix {
+                buffer: w.q_proj.buffer,
+                offset: w.q_proj.offset,
+                rows: total_qkv_idx_rows,
+                cols: c.hidden,
+            };
+            if batch <= MATMAT_MAX_BATCH {
+                self.matmat.bf16(fused_mat, x.buffer, batch, &fused_out, 32)?;
+            } else {
+                let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
+                let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
+                self.tiles.pack(x, c.hidden, batch, &packed)?;
+                self.tiles.product(fused_mat, &packed, batch, Floats::first(&fused_out, batch * total_qkv_idx_rows))?;
+            }
+            let (mut pf, mut pqg, mut pk, mut pv, mut pqk) =
+                (fused_out.handle, qg_buf.handle, k_raw_buf.handle, v_raw_buf.handle, qk_buf.handle);
+            let (mut b_u, mut qgw_u, mut kvw_u, mut qkw_u) =
+                (batch as u32, (2 * q_width) as u32, kv_width as u32, qk_width as u32);
+            let mut split_args = [
+                ptr(&mut pf),
+                ptr(&mut pqg),
+                ptr(&mut pk),
+                ptr(&mut pv),
+                ptr(&mut pqk),
+                num(&mut b_u),
+                num(&mut qgw_u),
+                num(&mut kvw_u),
+                num(&mut qkw_u),
+            ];
+            let total_elems = (batch * total_qkv_idx_rows) as u64;
+            // SAFETY: arguments match qsa_split_qkv_idx(const float*, float* x4, unsigned x4).
+            // All five scratch buffers were ensured above for `batch` tokens.
+            unsafe {
+                self.split_qkv_idx.launch((total_elems.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut split_args)?
+            };
+            (
+                Floats::first(&qg_buf, batch * 2 * q_width),
+                Floats::first(&k_raw_buf, batch * kv_width),
+                Floats::first(&v_raw_buf, batch * kv_width),
+                Floats::first(&qk_buf, batch * qk_width),
             )
         } else {
             if batch <= MATMAT_MAX_BATCH && x.at == 0 {

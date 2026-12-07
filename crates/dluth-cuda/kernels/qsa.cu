@@ -419,3 +419,26 @@ extern "C" __global__ void qsa_attend_reduce(const float* partial_m, const float
         if (d < dim) dst[d] = acc[j] * inv;
     }
 }
+
+// Splits a fused `[batch, qg_w + 2 * kv_w + qk_w]` input projection into its four contiguous
+// `[batch, width]` buffers so all four projections run in a single matmul / tensor-core launch.
+extern "C" __global__ void qsa_split_qkv_idx(const float* fused, float* qg, float* k, float* v, float* qk,
+                                             unsigned int batch, unsigned int qg_w, unsigned int kv_w,
+                                             unsigned int qk_w) {
+    unsigned int total_w = qg_w + 2u * kv_w + qk_w;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * total_w;
+    if (idx >= total) return;
+    unsigned int t = (unsigned int)(idx / total_w);
+    unsigned int c = (unsigned int)(idx % total_w);
+    float val = fused[idx];
+    if (c < qg_w) {
+        qg[(size_t)t * qg_w + c] = val;
+    } else if (c < qg_w + kv_w) {
+        k[(size_t)t * kv_w + (c - qg_w)] = val;
+    } else if (c < qg_w + 2u * kv_w) {
+        v[(size_t)t * kv_w + (c - qg_w - kv_w)] = val;
+    } else {
+        qk[(size_t)t * qk_w + (c - qg_w - 2u * kv_w)] = val;
+    }
+}

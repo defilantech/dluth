@@ -46,6 +46,8 @@ pub struct Hyper<'m> {
     act_inplace: Kernel<'m>,
     mtp_add: Kernel<'m>,
     down_block_silu_bf16: Kernel<'m>,
+    down_block_silu_bf16_r4: Kernel<'m>,
+    split_down_block_silu: Kernel<'m>,
     up_sigmoid_mean_bf16: Kernel<'m>,
     mean: Kernel<'m>,
     inject: Kernel<'m>,
@@ -74,6 +76,8 @@ impl<'m> Hyper<'m> {
             act_inplace: module.kernel("hc_act_inplace")?,
             mtp_add: module.kernel("mtp_add_embed")?,
             down_block_silu_bf16: module.kernel("hc_down_block_silu_bf16")?,
+            down_block_silu_bf16_r4: module.kernel("hc_down_block_silu_bf16_r4")?,
+            split_down_block_silu: module.kernel("hc_split_down_block_silu")?,
             up_sigmoid_mean_bf16: module.kernel("hc_up_sigmoid_mean_bf16")?,
             mean: module.kernel("hc_mean")?,
             inject: module.kernel("hc_inject")?,
@@ -475,6 +479,12 @@ impl<'m> Hyper<'m> {
             num(&mut b),
         ];
         let grid_y = (batch as u32).div_ceil(8);
+        if batch > 1 && total_rows >= 64 {
+            let grid_x = (total_rows as u32).div_ceil(4);
+            // SAFETY: arguments match hc_down_block_silu_bf16_r4(...); every buffer extent was
+            // checked above and the kernel bounds-checks `row0 + r < total_rows`.
+            return unsafe { self.down_block_silu_bf16_r4.launch((grid_x, grid_y, 1), (128, 1, 1), &mut args) };
+        }
         // SAFETY: arguments match hc_down_block_silu_bf16(...); every buffer extent was checked above.
         unsafe { self.down_block_silu_bf16.launch((total_rows as u32, grid_y, 1), (128, 1, 1), &mut args) }
     }
@@ -504,7 +514,9 @@ impl<'m> Hyper<'m> {
         low.check(self.dev, what, batch * lowrank)?;
         normed.check(self.dev, what, batch * hc * hidden)?;
         out.check(self.dev, what, batch * hidden)?;
-        let segs: u32 = if lowrank >= 256 {
+        let segs: u32 = if batch > 1 && hc == 4 && lowrank == 256 {
+            8
+        } else if lowrank >= 256 {
             32
         } else if lowrank >= 128 {
             16
@@ -529,6 +541,36 @@ impl<'m> Hyper<'m> {
         // SAFETY: arguments match hc_up_sigmoid_mean_bf16(...); every buffer extent and hc <= 8
         // were verified above.
         unsafe { self.up_sigmoid_mean_bf16.launch((grid_x, grid_y, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Splits a fused `[batch, lowrank + block_rows]` prefill projection into `low` (`silu(v / hc)`)
+    /// and `logits` (`[batch, block_rows]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_down_block_silu(
+        &self,
+        fused: Floats,
+        low: Floats,
+        logits: Floats,
+        lowrank: usize,
+        block_rows: usize,
+        hc: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "hc_split_down_block_silu";
+        let total_rows = lowrank + block_rows;
+        if lowrank == 0 || block_rows == 0 || hc == 0 || batch == 0 {
+            return refuse(what, format!("lowrank {lowrank}, block_rows {block_rows}, hc {hc}, batch {batch}"));
+        }
+        fused.check(self.dev, what, batch * total_rows)?;
+        low.check(self.dev, what, batch * lowrank)?;
+        logits.check(self.dev, what, batch * block_rows)?;
+        let (mut pf, mut pl, mut plog) = (fused.address(), low.address(), logits.address());
+        let (mut lr, mut br, mut h, mut b) = (lowrank as u32, block_rows as u32, hc as u32, batch as u32);
+        let mut args =
+            [ptr(&mut pf), ptr(&mut pl), ptr(&mut plog), num(&mut lr), num(&mut br), num(&mut h), num(&mut b)];
+        let total = (batch * total_rows) as u64;
+        // SAFETY: arguments match hc_split_down_block_silu(const float*, float*, float*, unsigned x4).
+        unsafe { self.split_down_block_silu.launch((total.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut args) }
     }
 
     /// Public entry to `hc_inject` given precomputed `logits[batch, hc]`.

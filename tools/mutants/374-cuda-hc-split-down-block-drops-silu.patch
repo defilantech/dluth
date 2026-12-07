@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn split_down_block_silu_matches_cpu
+# needs: gpu
+# Bug: hc_split_down_block_silu drops the SiLU activation on the low-rank slice.
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -911,7 +911,7 @@
+     float val = fused[idx];
+     if (r < lowrank) {
+         float v = val / (float)hc;
+-        low[(size_t)t * lowrank + r] = v / (1.0f + expf(-v));
++        low[(size_t)t * lowrank + r] = v;
+     } else {
+         logits[(size_t)t * block_rows + (r - lowrank)] = val;
+     }

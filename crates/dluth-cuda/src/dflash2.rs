@@ -52,15 +52,14 @@ struct CudaConvWeights {
 struct CudaLayerWeights {
     input_norm: Buffer,
     post_norm: Buffer,
-    q_proj: Buffer,
-    k_proj: Buffer,
-    v_proj: Buffer,
+    qkv_proj: Buffer,
+    k_offset: usize,
+    v_offset: usize,
     o_proj: Buffer,
     q_norm: Buffer,
     k_norm: Buffer,
     attn_conv: CudaConvWeights,
-    gate_proj: Buffer,
-    up_proj: Buffer,
+    gate_up_proj: Buffer,
     down_proj: Buffer,
     mlp_conv: CudaConvWeights,
 }
@@ -80,7 +79,8 @@ pub struct CudaDFlash2Drafter<'m, 'w> {
     qk_norm_rope: Kernel<'m>,
     ring_write: Kernel<'m>,
     attend: Kernel<'m>,
-    silu_mul: Kernel<'m>,
+    split_qkv: Kernel<'m>,
+    silu_mul_packed: Kernel<'m>,
     topk_stage1: Kernel<'m>,
     topk_stage2: Kernel<'m>,
     candidate_select: Kernel<'m>,
@@ -104,13 +104,14 @@ pub struct CudaDFlash2Drafter<'m, 'w> {
     normed: Buffer,
     conv_proj: Buffer,
     pre_sub: Buffer,
+    qkv_buf: Buffer,
     q_buf: Buffer,
     k_draft: Buffer,
     v_draft: Buffer,
     attn_raw: Buffer,
     attn_proj: Buffer,
+    gate_up_buf: Buffer,
     gate_buf: Buffer,
-    up_buf: Buffer,
     mlp_out: Buffer,
     final_hidden: Buffer,
     pred_hidden: Buffer,
@@ -181,7 +182,8 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let qk_norm_rope = module.kernel("dflash2_qk_norm_rope").map_err(failed)?;
         let ring_write = module.kernel("dflash2_ring_write").map_err(failed)?;
         let attend = module.kernel("dflash2_attend").map_err(failed)?;
-        let silu_mul = module.kernel("dflash2_silu_mul").map_err(failed)?;
+        let split_qkv = module.kernel("dflash2_split_qkv").map_err(failed)?;
+        let silu_mul_packed = module.kernel("dflash2_silu_mul_packed").map_err(failed)?;
         let topk_stage1 = module.kernel("dflash2_topk_stage1").map_err(failed)?;
         let topk_stage2 = module.kernel("dflash2_topk_stage2").map_err(failed)?;
         let candidate_select = module.kernel("dflash2_candidate_select").map_err(failed)?;
@@ -200,6 +202,17 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             fn upload_bf16(&mut self, bytes: &[u8]) -> Result<Buffer, ModelError> {
                 let b = self.alloc(bytes.len())?;
                 self.dev.upload(&b, bytes).map_err(failed)?;
+                self.weight_bytes += b.bytes;
+                Ok(b)
+            }
+            fn upload_bf16_concat(&mut self, parts: &[&[u8]]) -> Result<Buffer, ModelError> {
+                let total: usize = parts.iter().map(|p| p.len()).sum();
+                let mut raw = Vec::with_capacity(total);
+                for p in parts {
+                    raw.extend_from_slice(p);
+                }
+                let b = self.alloc(raw.len())?;
+                self.dev.upload(&b, &raw).map_err(failed)?;
                 self.weight_bytes += b.bytes;
                 Ok(b)
             }
@@ -239,13 +252,18 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             let p = format!("layers.{i}");
+            let q_bytes = draft_weights.bytes(&format!("{p}.self_attn.q_proj.weight"))?;
+            let k_bytes = draft_weights.bytes(&format!("{p}.self_attn.k_proj.weight"))?;
+            let v_bytes = draft_weights.bytes(&format!("{p}.self_attn.v_proj.weight"))?;
+            let gate_bytes = draft_weights.bytes(&format!("{p}.mlp.gate_proj.weight"))?;
+            let up_bytes = draft_weights.bytes(&format!("{p}.mlp.up_proj.weight"))?;
             layers.push(CudaLayerWeights {
                 input_norm: b.upload_f32_from_bf16(draft_weights.bytes(&format!("{p}.input_layernorm.weight"))?)?,
                 post_norm: b
                     .upload_f32_from_bf16(draft_weights.bytes(&format!("{p}.post_attention_layernorm.weight"))?)?,
-                q_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.self_attn.q_proj.weight"))?)?,
-                k_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.self_attn.k_proj.weight"))?)?,
-                v_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.self_attn.v_proj.weight"))?)?,
+                qkv_proj: b.upload_bf16_concat(&[q_bytes, k_bytes, v_bytes])?,
+                k_offset: q_bytes.len(),
+                v_offset: q_bytes.len() + k_bytes.len(),
                 o_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.self_attn.o_proj.weight"))?)?,
                 q_norm: b.upload_f32_from_bf16(draft_weights.bytes(&format!("{p}.self_attn.q_norm.weight"))?)?,
                 k_norm: b.upload_f32_from_bf16(draft_weights.bytes(&format!("{p}.self_attn.k_norm.weight"))?)?,
@@ -254,8 +272,7 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
                     kernel_proj: b
                         .upload_bf16(draft_weights.bytes(&format!("{p}.attention_conv.kernel_projection.weight"))?)?,
                 },
-                gate_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.mlp.gate_proj.weight"))?)?,
-                up_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.mlp.up_proj.weight"))?)?,
+                gate_up_proj: b.upload_bf16_concat(&[gate_bytes, up_bytes])?,
                 down_proj: b.upload_bf16(draft_weights.bytes(&format!("{p}.mlp.down_proj.weight"))?)?,
                 mlp_conv: CudaConvWeights {
                     base: b.upload_f32_from_bf16(draft_weights.bytes(&format!("{p}.mlp_conv.base_kernel"))?)?,
@@ -304,13 +321,14 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let normed = b.alloc(bs * h * 4)?;
         let conv_proj = b.alloc(bs * conv_out * 4)?;
         let pre_sub = b.alloc(bs * h * 4)?;
+        let qkv_buf = b.alloc(bs * (q_w + 2 * kv_w) * 4)?;
         let q_buf = b.alloc(bs * q_w * 4)?;
         let k_draft = b.alloc(bs * kv_w * 4)?;
         let v_draft = b.alloc(bs * kv_w * 4)?;
         let attn_raw = b.alloc(bs * q_w * 4)?;
         let attn_proj = b.alloc(bs * h * 4)?;
+        let gate_up_buf = b.alloc(bs * 2 * cfg.intermediate_size * 4)?;
         let gate_buf = b.alloc(bs * cfg.intermediate_size * 4)?;
-        let up_buf = b.alloc(bs * cfg.intermediate_size * 4)?;
         let mlp_out = b.alloc(bs * h * 4)?;
         let final_hidden = b.alloc(bs * h * 4)?;
         let pred_hidden = b.alloc(num_pred * h * 4)?;
@@ -346,7 +364,8 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             qk_norm_rope,
             ring_write,
             attend,
-            silu_mul,
+            split_qkv,
+            silu_mul_packed,
             topk_stage1,
             topk_stage2,
             candidate_select,
@@ -364,13 +383,14 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             normed,
             conv_proj,
             pre_sub,
+            qkv_buf,
             q_buf,
             k_draft,
             v_draft,
             attn_raw,
             attn_proj,
+            gate_up_buf,
             gate_buf,
-            up_buf,
             mlp_out,
             final_hidden,
             pred_hidden,
@@ -544,30 +564,28 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
 
             self.matmat
                 .bf16(
-                    Bf16Matrix { buffer: &layer.q_proj, offset: 0, rows: q_w, cols: h },
+                    Bf16Matrix { buffer: &layer.qkv_proj, offset: 0, rows: q_w + 2 * kv_w, cols: h },
                     &self.pre_sub,
                     bs,
-                    &self.q_buf,
+                    &self.qkv_buf,
                     matmat_segs(h),
                 )
                 .map_err(failed)?;
-            self.matmat
-                .bf16(
-                    Bf16Matrix { buffer: &layer.k_proj, offset: 0, rows: kv_w, cols: h },
-                    &self.pre_sub,
-                    bs,
-                    &self.k_draft,
-                    matmat_segs(h),
-                )
-                .map_err(failed)?;
-            self.matmat
-                .bf16(
-                    Bf16Matrix { buffer: &layer.v_proj, offset: 0, rows: kv_w, cols: h },
-                    &self.pre_sub,
-                    bs,
-                    &self.v_draft,
-                    matmat_segs(h),
-                )
+            let (mut pqkv, mut pq, mut pk, mut pv) =
+                (self.qkv_buf.handle, self.q_buf.handle, self.k_draft.handle, self.v_draft.handle);
+            let (mut bs_u, mut qw_u, mut kvw_u) = (bs as u32, q_w as u32, kv_w as u32);
+            let mut split_args = [
+                ptr(&mut pqkv),
+                ptr(&mut pq),
+                ptr(&mut pk),
+                ptr(&mut pv),
+                num(&mut bs_u),
+                num(&mut qw_u),
+                num(&mut kvw_u),
+            ];
+            let qkv_elems = (bs * (q_w + 2 * kv_w)) as u32;
+            // SAFETY: arguments match dflash2_split_qkv(const float*, float* x3, unsigned x3).
+            unsafe { self.split_qkv.launch((qkv_elems.div_ceil(256), 1, 1), (256, 1, 1), &mut split_args) }
                 .map_err(failed)?;
             self.launch_qk_norm_rope(
                 Some(&self.q_buf),
@@ -639,27 +657,20 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
 
             self.matmat
                 .bf16(
-                    Bf16Matrix { buffer: &layer.gate_proj, offset: 0, rows: inter, cols: h },
+                    Bf16Matrix { buffer: &layer.gate_up_proj, offset: 0, rows: 2 * inter, cols: h },
                     &self.pre_sub,
                     bs,
-                    &self.gate_buf,
+                    &self.gate_up_buf,
                     matmat_segs(h),
                 )
                 .map_err(failed)?;
-            self.matmat
-                .bf16(
-                    Bf16Matrix { buffer: &layer.up_proj, offset: 0, rows: inter, cols: h },
-                    &self.pre_sub,
-                    bs,
-                    &self.up_buf,
-                    matmat_segs(h),
-                )
+            let (mut pgu, mut po) = (self.gate_up_buf.handle, self.gate_buf.handle);
+            let (mut bs_u, mut inter_u) = (bs as u32, inter as u32);
+            let mut act_args = [ptr(&mut pgu), ptr(&mut po), num(&mut bs_u), num(&mut inter_u)];
+            let n = (bs * inter) as u32;
+            // SAFETY: arguments match dflash2_silu_mul_packed(const float*, float*, unsigned, unsigned).
+            unsafe { self.silu_mul_packed.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut act_args) }
                 .map_err(failed)?;
-            let (mut pg, mut pu, mut po) = (self.gate_buf.handle, self.up_buf.handle, self.gate_buf.handle);
-            let mut n = (bs * inter) as u32;
-            let mut act_args = [ptr(&mut pg), ptr(&mut pu), ptr(&mut po), num(&mut n)];
-            // SAFETY: arguments match dflash2_silu_mul(const float*, const float*, float*, unsigned).
-            unsafe { self.silu_mul.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut act_args) }.map_err(failed)?;
 
             self.matmat
                 .bf16(
@@ -832,7 +843,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                 for (li, layer) in self.layers.iter().enumerate() {
                     self.tiles
                         .product(
-                            Bf16Matrix { buffer: &layer.k_proj, offset: 0, rows: kv_w, cols: h },
+                            Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.k_offset, rows: kv_w, cols: h },
                             &packed_ctx,
                             keep,
                             Floats::first(&k_b, keep * kv_w),
@@ -840,7 +851,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                         .map_err(failed)?;
                     self.tiles
                         .product(
-                            Bf16Matrix { buffer: &layer.v_proj, offset: 0, rows: kv_w, cols: h },
+                            Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.v_offset, rows: kv_w, cols: h },
                             &packed_ctx,
                             keep,
                             Floats::first(&v_b, keep * kv_w),
@@ -887,7 +898,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
             for (li, layer) in self.layers.iter().enumerate() {
                 self.matmat
                     .bf16(
-                        Bf16Matrix { buffer: &layer.k_proj, offset: 0, rows: kv_w, cols: h },
+                        Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.k_offset, rows: kv_w, cols: h },
                         &self.ing_ctx,
                         chunk,
                         &self.ing_k,
@@ -896,7 +907,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                     .map_err(failed)?;
                 self.matmat
                     .bf16(
-                        Bf16Matrix { buffer: &layer.v_proj, offset: 0, rows: kv_w, cols: h },
+                        Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.v_offset, rows: kv_w, cols: h },
                         &self.ing_ctx,
                         chunk,
                         &self.ing_v,

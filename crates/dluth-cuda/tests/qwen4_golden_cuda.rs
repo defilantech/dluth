@@ -1130,6 +1130,120 @@ fn nvfp4_mma_prefill_matches_decode_across_shapes_and_counts() {
 }
 
 #[test]
+fn nvfp4_prefill_routed_device_matches_host_prefill() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let nvfp4 = MoeNvfp4::new(&dev, &module).unwrap();
+    let upload = |bytes: &[u8]| {
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut rng: u64 = 0x55aa_1234_9876_fedc;
+    fn next_u64(rng: &mut u64) -> u64 {
+        *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *rng
+    }
+    fn next_f32(rng: &mut u64) -> f32 {
+        (((next_u64(rng) >> 33) as i32) as f32) / ((1i64 << 31) as f32)
+    }
+
+    let (experts, hidden, intermediate, top_k) = (16usize, 128usize, 64usize, 4usize);
+    let dims = dluth_kernels::moe::Dims { hidden, experts, intermediate, shared_intermediate: 0 };
+    let gu_codes = experts * intermediate * (hidden / 2);
+    let gu_scales = experts * intermediate * (hidden / 16);
+    let dn_codes = experts * hidden * (intermediate / 2);
+    let dn_scales = experts * hidden * (intermediate / 16);
+    let rand_bytes = |rng: &mut u64, n: usize| -> Vec<u8> { (0..n).map(|_| next_u64(rng) as u8).collect() };
+    let rand_scales =
+        |rng: &mut u64, n: usize| -> Vec<u8> { (0..n).map(|_| 0x18u8 + ((next_u64(rng) as u8) % 0x41)).collect() };
+    let rand_s2 = |rng: &mut u64, n: usize| -> Vec<f32> {
+        (0..n).map(|_| 0.01f32 + ((next_u64(rng) % 1000) as f32) * 1e-4).collect()
+    };
+
+    let layer = dluth_cuda::moe_nvfp4::PackedLayer {
+        gate_codes: upload(&rand_bytes(&mut rng, gu_codes)),
+        gate_scales: upload(&rand_scales(&mut rng, gu_scales)),
+        gate_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+        up_codes: upload(&rand_bytes(&mut rng, gu_codes)),
+        up_scales: upload(&rand_scales(&mut rng, gu_scales)),
+        up_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+        down_codes: upload(&rand_bytes(&mut rng, dn_codes)),
+        down_scales: upload(&rand_scales(&mut rng, dn_scales)),
+        down_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+    };
+
+    // Run two growing batch sizes to verify both first allocation and scratch growth/reuse.
+    for batch in [5usize, 19usize] {
+        let x_host: Vec<f32> = (0..batch * hidden).map(|_| next_f32(&mut rng) * 0.8).collect();
+        let logits_host: Vec<f32> = (0..batch * experts).map(|_| next_f32(&mut rng) * 3.0).collect();
+
+        // CPU reference top-k softmax to drive the host-planned `prefill_routed` path.
+        let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
+        for t in 0..batch {
+            let row = &logits_host[t * experts..(t + 1) * experts];
+            let max_v = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = row.iter().map(|&v| (v - max_v).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let mut pairs: Vec<(u32, f32)> = exps.iter().enumerate().map(|(e, &v)| (e as u32, v / sum)).collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            pairs.truncate(top_k);
+            let wsum: f32 = pairs.iter().map(|p| p.1).sum();
+            for p in &mut pairs {
+                p.1 /= wsum;
+            }
+            chosen.push(pairs);
+        }
+
+        let d_x = upload(&f32_bytes(&x_host));
+        let d_logits = upload(&f32_bytes(&logits_host));
+        let d_want = dev.alloc(batch * hidden * 4).unwrap();
+        let d_got = dev.alloc(batch * hidden * 4).unwrap();
+
+        nvfp4
+            .prefill_routed(
+                dims,
+                &layer,
+                Floats::first(&d_x, batch * hidden),
+                &chosen,
+                Floats::first(&d_want, batch * hidden),
+            )
+            .unwrap();
+        nvfp4
+            .prefill_routed_device(
+                dims,
+                &layer,
+                Floats::first(&d_x, batch * hidden),
+                Floats::first(&d_logits, batch * experts),
+                top_k,
+                batch,
+                Floats::first(&d_got, batch * hidden),
+            )
+            .unwrap();
+        dev.synchronize().unwrap();
+
+        let mut want_b = vec![0u8; batch * hidden * 4];
+        let mut got_b = vec![0u8; batch * hidden * 4];
+        dev.download(&d_want, &mut want_b).unwrap();
+        dev.download(&d_got, &mut got_b).unwrap();
+        let want: Vec<f32> = want_b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let got: Vec<f32> = got_b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        let max_diff = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "batch={batch}: prefill_routed_device differed from prefill_routed by {max_diff}");
+
+        for b in [d_x, d_logits, d_want, d_got] {
+            dev.free(b).unwrap();
+        }
+    }
+    for b in layer.buffers() {
+        dev.free(b).unwrap();
+    }
+    drop(nvfp4);
+    assert_eq!(dev.live_buffers(), 0);
+}
+
+#[test]
 fn tiny_qwen4_nvfp4_gpu_matches_cpu() {
     let dir = build_tiny_nvfp4("gpu-parity");
     let cfg = load_config(&dir.0).unwrap();
@@ -1244,6 +1358,28 @@ fn tiny_qwen4_nvfp4_ple_resident_matches_positional_and_mapped() {
         via_pos.iter().zip(&via_map).all(|(a, b)| a.to_bits() == b.to_bits()),
         "Positional FP8 PLE gather must match Mapped bit-for-bit"
     );
+
+    // Parallel batch loader produces identical rows in both Resident and Positional modes.
+    for (budget, expect_mode) in
+        [(resident.table_bytes(), PleMode::Resident), (resident.table_bytes() - 1, PleMode::Positional)]
+    {
+        let mut batch = PleIo::open_batch_with_budget(
+            &dir.0,
+            &cfg,
+            &cfg.ple_layers,
+            PleOpts { mode: PleMode::Auto, mapped_below: 0, advise_every: 1 << 30 },
+            budget,
+        )
+        .unwrap();
+        let (_, got_io) = batch.iter_mut().find(|(l, _)| *l == layer).expect("layer present in batch");
+        assert_eq!(got_io.mode(), expect_mode);
+        let mut via_batch = vec![0f32; cfg.ple_embed_dim];
+        got_io.gather(&row_ids, &mut via_batch).unwrap();
+        assert!(
+            via_batch.iter().zip(&via_map).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "open_batch_with_budget ({expect_mode:?}) must match Mapped bit-for-bit"
+        );
+    }
 }
 
 #[test]

@@ -11,6 +11,7 @@ use crate::floats::Floats;
 use crate::module::{Kernel, Module};
 use dluth_core::{e2m1_to_f32, e4m3_to_f32, Backend, Buffer};
 use dluth_kernels::moe::Dims;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 
@@ -70,6 +71,37 @@ impl PackedLayer {
     }
 }
 
+/// Reusable device-side scratch buffers for zero-sync NVFP4 MMA prefill.
+#[derive(Default)]
+struct PrefillScratch {
+    slots: [Option<Buffer>; 12],
+}
+
+impl PrefillScratch {
+    fn ensure(&mut self, dev: &CudaDevice, idx: usize, bytes: usize) -> Result<Buffer, CudaError> {
+        let bytes = bytes.max(4);
+        if let Some(buf) = self.slots[idx] {
+            if buf.bytes >= bytes {
+                return Ok(buf);
+            }
+            let _ = dev.synchronize();
+            let _ = dev.free(buf);
+            self.slots[idx] = None;
+        }
+        let buf = dev.alloc(bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+        self.slots[idx] = Some(buf);
+        Ok(buf)
+    }
+
+    fn free_all(&mut self, dev: &CudaDevice) {
+        for slot in &mut self.slots {
+            if let Some(buf) = slot.take() {
+                let _ = dev.free(buf);
+            }
+        }
+    }
+}
+
 /// The GPU router and NVFP4 MoE kernels of a loaded module, with the lookup tables they read.
 pub struct MoeNvfp4<'m> {
     dev: &'m CudaDevice,
@@ -79,6 +111,7 @@ pub struct MoeNvfp4<'m> {
     gate_up_jobs: Kernel<'m>,
     down_jobs: Kernel<'m>,
     build_verify_jobs: Kernel<'m>,
+    build_mma_jobs: Kernel<'m>,
     gate_up_verify_jobs: Kernel<'m>,
     down_verify_jobs: Kernel<'m>,
     quantize_acts: Kernel<'m>,
@@ -89,6 +122,7 @@ pub struct MoeNvfp4<'m> {
     e4m3: Buffer,
     /// For each possible byte of 4-bit codes, the values of its two codes, earlier weight first.
     pairs: Buffer,
+    prefill_scratch: RefCell<PrefillScratch>,
 }
 
 impl<'m> MoeNvfp4<'m> {
@@ -99,6 +133,7 @@ impl<'m> MoeNvfp4<'m> {
         let gate_up_jobs = module.kernel("moe_nvfp4_gate_up_jobs")?;
         let down_jobs = module.kernel("moe_nvfp4_down_jobs")?;
         let build_verify_jobs = module.kernel("moe_nvfp4_build_verify_jobs")?;
+        let build_mma_jobs = module.kernel("moe_nvfp4_build_mma_jobs")?;
         let gate_up_verify_jobs = module.kernel("moe_nvfp4_gate_up_verify_jobs")?;
         let down_verify_jobs = module.kernel("moe_nvfp4_down_verify_jobs")?;
         let quantize_acts = module.kernel("moe_nvfp4_quantize_acts")?;
@@ -131,6 +166,7 @@ impl<'m> MoeNvfp4<'m> {
             gate_up_jobs,
             down_jobs,
             build_verify_jobs,
+            build_mma_jobs,
             gate_up_verify_jobs,
             down_verify_jobs,
             quantize_acts,
@@ -139,6 +175,7 @@ impl<'m> MoeNvfp4<'m> {
             weighted_reduce,
             e4m3,
             pairs,
+            prefill_scratch: RefCell::new(PrefillScratch::default()),
         })
     }
 
@@ -642,6 +679,7 @@ impl<'m> MoeNvfp4<'m> {
                 let (mut pjobs, mut pgated) = (jobs_buf.handle, gated_buf.handle);
                 let (mut inter, mut hidden, mut nv, mut nj) =
                     (d.intermediate as u32, d.hidden as u32, batch as u32, n_jobs as u32);
+                let mut null_dnj = 0u64;
                 let mut args = [
                     ptr(&mut pgc),
                     ptr(&mut pgs),
@@ -658,6 +696,7 @@ impl<'m> MoeNvfp4<'m> {
                     num(&mut hidden),
                     num(&mut nv),
                     num(&mut nj),
+                    ptr(&mut null_dnj),
                 ];
                 let gu_warps = n_jobs as u64 * (d.intermediate / 16) as u64;
                 // SAFETY: the arguments match moe_nvfp4_gate_up_mma(...). `intermediate % 16 == 0`,
@@ -689,6 +728,7 @@ impl<'m> MoeNvfp4<'m> {
                 let (mut pjobs, mut pdown) = (jobs_buf.handle, down_buf.handle);
                 let (mut rows, mut cols, mut nv2, mut nj) =
                     (d.hidden as u32, d.intermediate as u32, total_slots as u32, n_jobs as u32);
+                let mut null_dnj = 0u64;
                 let mut args = [
                     ptr(&mut pdc),
                     ptr(&mut pds),
@@ -702,6 +742,7 @@ impl<'m> MoeNvfp4<'m> {
                     num(&mut cols),
                     num(&mut nv2),
                     num(&mut nj),
+                    ptr(&mut null_dnj),
                 ];
                 let dn_warps = n_jobs as u64 * (d.hidden / 16) as u64;
                 // SAFETY: the arguments match moe_nvfp4_down_mma(...). `hidden % 16 == 0`,
@@ -829,11 +870,211 @@ impl<'m> MoeNvfp4<'m> {
         }
         run
     }
+    /// Zero-sync device-side NVFP4 MMA prefill: runs router top-k, builds grouped 16-token MMA
+    /// jobs on the device, quantizes activations, runs native sm_121a FP4 block-scaled MMA, and
+    /// reduces into `out` using reusable scratch buffers (zero per-layer allocs, frees, or syncs).
+    ///
+    /// Requires `hidden % 64 == 0`, `intermediate % 64 == 0`, `experts <= 256`, `top_k <= 16`,
+    /// and `batch * top_k <= 2048`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_routed_device(
+        &self,
+        d: Dims,
+        layer: &PackedLayer,
+        x: Floats,
+        router_logits: Floats,
+        top_k: usize,
+        batch: usize,
+        out: Floats,
+    ) -> Result<(), CudaError> {
+        let what = "moe_nvfp4::prefill_routed_device";
+        if batch == 0 || top_k == 0 || top_k > d.experts || top_k > 16 || d.experts > 256 {
+            return refuse(what, format!("batch {batch}, top_k {top_k}, experts {}", d.experts));
+        }
+        let total_slots = batch * top_k;
+        if total_slots > 2048 {
+            return refuse(what, format!("batch * top_k {total_slots} exceeds 2048"));
+        }
+        if d.hidden == 0 || d.intermediate == 0 || !d.hidden.is_multiple_of(64) || !d.intermediate.is_multiple_of(64) {
+            return refuse(
+                what,
+                format!("hidden {} and intermediate {} must be multiples of 64", d.hidden, d.intermediate),
+            );
+        }
+        x.check(self.dev, what, batch * d.hidden)?;
+        router_logits.check(self.dev, what, batch * d.experts)?;
+        out.check(self.dev, what, batch * d.hidden)?;
+        if x.overlaps(&out) {
+            return refuse(what, "the output overlaps the input".into());
+        }
+        if !x.address().is_multiple_of(16) {
+            return refuse(what, "x must be 16-byte aligned".into());
+        }
+        let check_buf = |name: &str, buf: &Buffer, need: usize| -> Result<(), CudaError> {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need {
+                return refuse(what, format!("{name} has {have} bytes, need {need}"));
+            }
+            Ok(())
+        };
+        let gu_codes = d.experts * d.intermediate * (d.hidden / 2);
+        let gu_scales = d.experts * d.intermediate * (d.hidden / 16);
+        let dn_codes = d.experts * d.hidden * (d.intermediate / 2);
+        let dn_scales = d.experts * d.hidden * (d.intermediate / 16);
+        let scale2_bytes = d.experts * 4;
+        check_buf("gate_codes", &layer.gate_codes, gu_codes)?;
+        check_buf("gate_scales", &layer.gate_scales, gu_scales)?;
+        check_buf("gate_scale2", &layer.gate_scale2, scale2_bytes)?;
+        check_buf("up_codes", &layer.up_codes, gu_codes)?;
+        check_buf("up_scales", &layer.up_scales, gu_scales)?;
+        check_buf("up_scale2", &layer.up_scale2, scale2_bytes)?;
+        check_buf("down_codes", &layer.down_codes, dn_codes)?;
+        check_buf("down_scales", &layer.down_scales, dn_scales)?;
+        check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
+
+        let max_jobs = total_slots.min(d.experts + total_slots / MMA_VECTORS);
+        const ACT_PIECES: usize = 3;
+        let act_gs_bytes = (batch * 8).next_multiple_of(16);
+        let gated_gs_bytes = total_slots * 8;
+        let (
+            toks_buf,
+            ids_buf,
+            weights_buf,
+            jobs_buf,
+            dnj_buf,
+            gated_buf,
+            down_buf,
+            act_codes,
+            act_scales,
+            act_gscales,
+            gated_codes,
+            gated_scales,
+        );
+        {
+            let mut sc = self.prefill_scratch.borrow_mut();
+            toks_buf = sc.ensure(self.dev, 0, total_slots * 4)?;
+            ids_buf = sc.ensure(self.dev, 1, total_slots * 4)?;
+            weights_buf = sc.ensure(self.dev, 2, total_slots * 4)?;
+            jobs_buf = sc.ensure(self.dev, 3, max_jobs * MMA_JOB_WORDS * 4)?;
+            dnj_buf = sc.ensure(self.dev, 4, 4)?;
+            gated_buf = sc.ensure(self.dev, 5, total_slots * d.intermediate * 4)?;
+            down_buf = sc.ensure(self.dev, 6, total_slots * d.hidden * 4)?;
+            act_codes = sc.ensure(self.dev, 7, ACT_PIECES * batch * (d.hidden / 2))?;
+            act_scales = sc.ensure(self.dev, 8, ACT_PIECES * batch * (d.hidden / 16))?;
+            act_gscales = sc.ensure(self.dev, 9, act_gs_bytes + gated_gs_bytes)?;
+            gated_codes = sc.ensure(self.dev, 10, ACT_PIECES * total_slots * (d.intermediate / 2))?;
+            gated_scales = sc.ensure(self.dev, 11, ACT_PIECES * total_slots * (d.intermediate / 16))?;
+        }
+        let gated_gscales_addr = act_gscales.handle + act_gs_bytes as u64;
+
+        // 1. Device-side router softmax + top-k.
+        self.route_topk_batch(router_logits, &toks_buf, &ids_buf, &weights_buf, d.experts, top_k, batch)?;
+
+        // 2. Device-side grouped 16-token MMA job builder.
+        let (mut pids, mut pjobs, mut pnj) = (ids_buf.handle, jobs_buf.handle, dnj_buf.handle);
+        let (mut b_u, mut k_u, mut e_u) = (batch as u32, top_k as u32, d.experts as u32);
+        let mut build_args =
+            [ptr(&mut pids), ptr(&mut pjobs), ptr(&mut pnj), num(&mut b_u), num(&mut k_u), num(&mut e_u)];
+        // SAFETY: arguments match moe_nvfp4_build_mma_jobs(...); `batch * top_k <= 2048` and
+        // `d.experts <= 256`, and `jobs_buf` holds `max_jobs * MMA_JOB_WORDS` u32s.
+        unsafe { self.build_mma_jobs.launch((1, 1, 1), (256, 1, 1), &mut build_args)? };
+
+        // 3. Dynamically quantize input activations `x` (`[batch, hidden]`) into 3-piece NVFP4.
+        let (mut px, mut pe4, mut pac, mut pas, mut pag) =
+            (x.address(), self.e4m3.handle, act_codes.handle, act_scales.handle, act_gscales.handle);
+        let (mut nv, mut cols) = (batch as u32, d.hidden as u32);
+        let mut q1_args =
+            [ptr(&mut px), ptr(&mut pe4), ptr(&mut pac), ptr(&mut pas), ptr(&mut pag), num(&mut nv), num(&mut cols)];
+        // SAFETY: arguments match moe_nvfp4_quantize_acts(...); buffers ensured above.
+        unsafe { self.quantize_acts.launch((batch as u32, 1, 1), (256, 1, 1), &mut q1_args)? };
+
+        // 4. Native sm_121a FP4 block-scaled MMA for gate + up + SwiGLU (reads `*d_num_jobs`).
+        let (mut pgc, mut pgs, mut pgs2) =
+            (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
+        let (mut puc, mut pus, mut pus2) = (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
+        let (mut pac, mut pas, mut pag) = (act_codes.handle, act_scales.handle, act_gscales.handle);
+        let (mut pjobs, mut pgated, mut pdnj) = (jobs_buf.handle, gated_buf.handle, dnj_buf.handle);
+        let (mut inter, mut hidden, mut nv, mut nj) =
+            (d.intermediate as u32, d.hidden as u32, batch as u32, max_jobs as u32);
+        let mut gu_args = [
+            ptr(&mut pgc),
+            ptr(&mut pgs),
+            ptr(&mut pgs2),
+            ptr(&mut puc),
+            ptr(&mut pus),
+            ptr(&mut pus2),
+            ptr(&mut pac),
+            ptr(&mut pas),
+            ptr(&mut pag),
+            ptr(&mut pjobs),
+            ptr(&mut pgated),
+            num(&mut inter),
+            num(&mut hidden),
+            num(&mut nv),
+            num(&mut nj),
+            ptr(&mut pdnj),
+        ];
+        let gu_warps = max_jobs as u64 * (d.intermediate / 16) as u64;
+        // SAFETY: arguments match moe_nvfp4_gate_up_mma(...); `d_num_jobs` bounds active jobs.
+        unsafe { self.gate_up_mma.launch((gu_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut gu_args)? };
+
+        // 5. Dynamically quantize `gated` (`[total_slots, intermediate]`) into 3-piece NVFP4.
+        let (mut pg, mut pe4, mut pgc2, mut pgs2b, mut pgg) =
+            (gated_buf.handle, self.e4m3.handle, gated_codes.handle, gated_scales.handle, gated_gscales_addr);
+        let (mut nv2, mut cols2) = (total_slots as u32, d.intermediate as u32);
+        let mut q2_args = [
+            ptr(&mut pg),
+            ptr(&mut pe4),
+            ptr(&mut pgc2),
+            ptr(&mut pgs2b),
+            ptr(&mut pgg),
+            num(&mut nv2),
+            num(&mut cols2),
+        ];
+        // SAFETY: arguments match moe_nvfp4_quantize_acts(...); buffers ensured above.
+        unsafe { self.quantize_acts.launch((total_slots as u32, 1, 1), (256, 1, 1), &mut q2_args)? };
+
+        // 6. Native sm_121a FP4 block-scaled MMA for down projection (reads `*d_num_jobs`).
+        let (mut pdc, mut pds, mut pds2) =
+            (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
+        let (mut pgc2, mut pgs2b, mut pgg) = (gated_codes.handle, gated_scales.handle, gated_gscales_addr);
+        let (mut pjobs, mut pdown, mut pdnj) = (jobs_buf.handle, down_buf.handle, dnj_buf.handle);
+        let (mut rows, mut cols, mut nv2, mut nj) =
+            (d.hidden as u32, d.intermediate as u32, total_slots as u32, max_jobs as u32);
+        let mut dn_args = [
+            ptr(&mut pdc),
+            ptr(&mut pds),
+            ptr(&mut pds2),
+            ptr(&mut pgc2),
+            ptr(&mut pgs2b),
+            ptr(&mut pgg),
+            ptr(&mut pjobs),
+            ptr(&mut pdown),
+            num(&mut rows),
+            num(&mut cols),
+            num(&mut nv2),
+            num(&mut nj),
+            ptr(&mut pdnj),
+        ];
+        let dn_warps = max_jobs as u64 * (d.hidden / 16) as u64;
+        // SAFETY: arguments match moe_nvfp4_down_mma(...); `d_num_jobs` bounds active jobs.
+        unsafe { self.down_mma.launch((dn_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut dn_args)? };
+
+        // 7. Deterministic ascending weighted sum across each token's `top_k` slots.
+        let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
+        let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
+        let mut red_args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
+        // SAFETY: arguments match moe_nvfp4_weighted_reduce(...); buffers ensured above.
+        unsafe {
+            self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut red_args)
+        }
+    }
 }
 
 impl Drop for MoeNvfp4<'_> {
     fn drop(&mut self) {
         let _ = self.dev.synchronize();
+        self.prefill_scratch.get_mut().free_all(self.dev);
         let _ = self.dev.free(self.e4m3);
         let _ = self.dev.free(self.pairs);
     }
