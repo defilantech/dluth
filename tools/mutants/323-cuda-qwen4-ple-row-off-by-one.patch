@@ -1,4 +1,6 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda ple_pread_gather_matches_mmap_slice
+# test-weights: cargo test --release -p dluth-cuda --test qwen4_golden_cuda real_ple_gather_matches_mapped_slice
+# weights-env: DLUTH_QWEN4_35B_A3B
 # needs: gpu
 # Bug: each gathered row is read one row further into its shard.
 --- i/crates/dluth-cuda/src/ple_io.rs

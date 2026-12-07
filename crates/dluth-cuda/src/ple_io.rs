@@ -467,7 +467,7 @@ fn advise_random(_file: &File) -> bool {
         // SAFETY: the descriptor is owned by the caller's `File` and outlives the call;
         // offset 0 with a length of 0 asks about the whole file, and the advice is advisory
         // whatever it returns.
-        return unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) == 0 };
+        unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) == 0 }
     }
     #[cfg(not(target_os = "linux"))]
     false
@@ -490,7 +490,7 @@ fn advise_dont_need_file(_file: &File) -> bool {
         // SAFETY: the descriptor is owned by the caller's `File` and outlives the call;
         // offset 0 with a length of 0 asks for the whole file, which starts on a page
         // boundary, and the advice is advisory whatever it returns.
-        return unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 };
+        unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 }
     }
     #[cfg(not(target_os = "linux"))]
     false

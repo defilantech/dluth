@@ -1,4 +1,4 @@
-# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_golden
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_gpu_matches_cpu_tightly
 # needs: gpu
 # Bug: the router keeps one expert instead of the configured number.
 --- i/crates/dluth-cuda/src/qwen4.rs
