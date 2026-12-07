@@ -215,3 +215,96 @@ extern "C" __global__ void blend_many(
     float factor = coefficient[0];
     for (unsigned int i = threadIdx.x; i < width; i += blockDim.x) out[i] = out[i] * factor * norm[i];
 }
+
+// Two-stage deterministic argmax over `x[0..n]`, matching `dluth_model`'s left-to-right
+// strict `>` scan (lower index wins ties; NaN does not replace a finite value).
+extern "C" __global__ void argmax_stage1(const float* x, float* block_vals, unsigned int* block_ids, unsigned int n) {
+    __shared__ float warp_v[8];
+    __shared__ unsigned int warp_i[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int stride = gridDim.x * blockDim.x;
+    unsigned int idx = blockIdx.x * blockDim.x + tid;
+    float best_v = -INFINITY;
+    unsigned int best_i = 0xffffffffu;
+    if (idx < n) {
+        best_v = x[idx];
+        best_i = idx;
+        for (unsigned int i = idx + stride; i < n; i += stride) {
+            float v = x[i];
+            if (v > best_v) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        if (oi != 0xffffffffu && (best_i == 0xffffffffu || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        warp_v[warp] = best_v;
+        warp_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = warp_v[0];
+        unsigned int bi = warp_i[0];
+        for (unsigned int w = 1; w < 8; ++w) {
+            float ov = warp_v[w];
+            unsigned int oi = warp_i[w];
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        block_vals[blockIdx.x] = bv;
+        block_ids[blockIdx.x] = bi;
+    }
+}
+
+extern "C" __global__ void argmax_stage2(const float* block_vals, const unsigned int* block_ids,
+                                         unsigned int* out_idx, unsigned int blocks) {
+    __shared__ float warp_v[8];
+    __shared__ unsigned int warp_i[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    float best_v = -INFINITY;
+    unsigned int best_i = 0xffffffffu;
+    if (tid < blocks) {
+        best_v = block_vals[tid];
+        best_i = block_ids[tid];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        if (oi != 0xffffffffu && (best_i == 0xffffffffu || ov > best_v || (ov == best_v && oi < best_i))) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        warp_v[warp] = best_v;
+        warp_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = warp_v[0];
+        unsigned int bi = warp_i[0];
+        for (unsigned int w = 1; w < 8; ++w) {
+            float ov = warp_v[w];
+            unsigned int oi = warp_i[w];
+            if (oi != 0xffffffffu && (bi == 0xffffffffu || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        out_idx[0] = (bi == 0xffffffffu) ? 0u : bi;
+    }
+}

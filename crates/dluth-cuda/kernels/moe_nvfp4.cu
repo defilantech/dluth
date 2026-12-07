@@ -2,67 +2,167 @@
 // kernels. Every sum is f32 and matches the CPU references `dluth_kernels::router::softmax_topk`
 // and `dluth_kernels::moe::step_nvfp4`.
 
+#include <cuda_fp16.h>
+
 #define MAX_ROUTER_EXPERTS 1024
 #define MAX_ROUTER_TOPK 64
 
-// Chooses `top_k` experts from `logits[experts]` on the device with Qwen4's rule:
-// softmax over every expert, highest `top_k` probabilities (ties go to the lower index),
-// sorted in ascending expert order, renormalized to sum to one. Also writes `out_tokens[j] = 0`
-// so `moe_gate_up_swiglu` can read the chosen list directly without a host round-trip.
-// Launched with 1 block of 256 threads.
+// Native Blackwell (sm_121a) hardware E2M1 FP4x8 -> 4x float2 decode (zero shared memory,
+// zero bank conflicts, exact bit-for-bit match to the 16-entry E2M1 table).
+__device__ __forceinline__ void decode_e2m1x8(unsigned int word, float2& p0, float2& p1, float2& p2, float2& p3) {
+    unsigned int h0, h1, h2, h3;
+    asm("{\n\t"
+        ".reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n\t"
+        "}"
+        : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+        : "r"(word));
+    p0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    p1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    p2 = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+    p3 = __half22float2(*reinterpret_cast<const __half2*>(&h3));
+}
+
+// Native Blackwell (sm_121a) hardware E4M3 FP8x2 -> float2 decode (exact for all finite E4M3).
+__device__ __forceinline__ float2 decode_e4m3x2(unsigned char a, unsigned char b) {
+    unsigned short packed = (unsigned short)a | ((unsigned short)b << 8);
+    unsigned int h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(packed));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
+// Chooses `top_k` experts from `logits[t * experts .. (t+1) * experts]` on the device for each
+// token `t = blockIdx.x` with Qwen4's rule: softmax over every expert, highest `top_k`
+// probabilities (ties go to the lower index), sorted in ascending expert order, renormalized
+// to sum to one. Writes `out_tokens[t * top_k + s] = t`.
+// Launched with `(batch, 1, 1)` blocks of 256 threads.
 extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int* out_tokens, unsigned int* out_ids,
                                                float* out_weights, unsigned int experts, unsigned int top_k) {
     __shared__ float probs[MAX_ROUTER_EXPERTS];
-    __shared__ float reduce[256];
+    __shared__ float warp_p[8];
+    __shared__ unsigned int warp_i[8];
+    __shared__ unsigned int picked[MAX_ROUTER_TOPK];
+    __shared__ float picked_p[MAX_ROUTER_TOPK];
+    __shared__ float shared_scalar;
+    __shared__ unsigned int shared_winner;
     unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int t = blockIdx.x;
+    const float* row_logits = logits + (size_t)t * experts;
 
+    // 1. Parallel max via warp shuffles + 8-warp reduction.
     float local_max = -3.402823466e+38f;
-    for (unsigned int i = tid; i < experts; i += blockDim.x) {
-        float v = logits[i];
+    for (unsigned int i = tid; i < experts; i += 256u) {
+        float v = row_logits[i];
         if (v > local_max) local_max = v;
     }
-    reduce[tid] = local_max;
-    __syncthreads();
-    for (unsigned int stride = blockDim.x / 2; stride > 0; stride /= 2) {
-        if (tid < stride && reduce[tid + stride] > reduce[tid]) reduce[tid] = reduce[tid + stride];
-        __syncthreads();
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, local_max, offset);
+        if (other > local_max) local_max = other;
     }
-    float max_val = reduce[0];
-
-    float local_sum = 0.0f;
-    for (unsigned int i = tid; i < experts; i += blockDim.x) {
-        float e = expf(logits[i] - max_val);
-        probs[i] = e;
-        local_sum += e;
-    }
-    reduce[tid] = local_sum;
+    if (lane == 0) warp_p[warp] = local_max;
     __syncthreads();
-    for (unsigned int stride = blockDim.x / 2; stride > 0; stride /= 2) {
-        if (tid < stride) reduce[tid] += reduce[tid + stride];
-        __syncthreads();
-    }
-    float total = reduce[0];
-
-    for (unsigned int i = tid; i < experts; i += blockDim.x) probs[i] /= total;
-    __syncthreads();
-
     if (tid == 0) {
-        unsigned int picked[MAX_ROUTER_TOPK];
-        float picked_p[MAX_ROUTER_TOPK];
-        for (unsigned int s = 0; s < top_k; ++s) {
-            unsigned int best_i = 0;
-            float best_p = -1.0f;
-            for (unsigned int i = 0; i < experts; ++i) {
+        float m = warp_p[0];
+        for (unsigned int w = 1; w < 8; ++w) {
+            if (warp_p[w] > m) m = warp_p[w];
+        }
+        shared_scalar = m;
+    }
+    __syncthreads();
+    float max_val = shared_scalar;
+
+    // 2. Exponentials and sum. When `experts <= 256`, keep each thread's probability in a register.
+    float local_sum = 0.0f;
+    float reg_p = -1.0f;
+    if (experts <= 256u) {
+        if (tid < experts) {
+            float e = expf(row_logits[tid] - max_val);
+            reg_p = e;
+            local_sum = e;
+        }
+    } else {
+        for (unsigned int i = tid; i < experts; i += 256u) {
+            float e = expf(row_logits[i] - max_val);
+            probs[i] = e;
+            local_sum += e;
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) local_sum += __shfl_xor_sync(0xffffffffu, local_sum, offset);
+    if (lane == 0) warp_p[warp] = local_sum;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (unsigned int w = 0; w < 8; ++w) s += warp_p[w];
+        shared_scalar = s;
+    }
+    __syncthreads();
+    float inv_total = 1.0f / shared_scalar;
+
+    if (experts <= 256u) {
+        if (tid < experts) reg_p *= inv_total;
+    } else {
+        for (unsigned int i = tid; i < experts; i += 256u) probs[i] *= inv_total;
+        __syncthreads();
+    }
+
+    // 3. Parallel top-k selection with warp shuffles (ties break to the lower expert index).
+    for (unsigned int s = 0; s < top_k; ++s) {
+        float best_p = -1.0f;
+        unsigned int best_i = 0xffffffffu;
+        if (experts <= 256u) {
+            if (tid < experts) {
+                best_p = reg_p;
+                best_i = tid;
+            }
+        } else {
+            for (unsigned int i = tid; i < experts; i += 256u) {
                 float p = probs[i];
                 if (p > best_p) {
                     best_p = p;
                     best_i = i;
                 }
             }
-            picked[s] = best_i;
-            picked_p[s] = best_p;
-            probs[best_i] = -2.0f;
         }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            float pb = __shfl_xor_sync(0xffffffffu, best_p, offset);
+            unsigned int ib = __shfl_xor_sync(0xffffffffu, best_i, offset);
+            if (pb > best_p || (pb == best_p && ib < best_i)) {
+                best_p = pb;
+                best_i = ib;
+            }
+        }
+        if (lane == 0) {
+            warp_p[warp] = best_p;
+            warp_i[warp] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float wp = warp_p[0];
+            unsigned int wi = warp_i[0];
+            for (unsigned int w = 1; w < 8; ++w) {
+                float pb = warp_p[w];
+                unsigned int ib = warp_i[w];
+                if (pb > wp || (pb == wp && ib < wi)) {
+                    wp = pb;
+                    wi = ib;
+                }
+            }
+            picked[s] = wi;
+            picked_p[s] = wp;
+            shared_winner = wi;
+            if (experts > 256u) probs[wi] = -2.0f;
+        }
+        __syncthreads();
+        if (experts <= 256u && tid == shared_winner) reg_p = -2.0f;
+    }
+
+    if (tid == 0) {
         // Sort ascending by expert index to match `router::softmax_topk`.
         for (unsigned int i = 1; i < top_k; ++i) {
             unsigned int key_id = picked[i];
@@ -78,77 +178,77 @@ extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int
         }
         float chosen_sum = 0.0f;
         for (unsigned int s = 0; s < top_k; ++s) chosen_sum += picked_p[s];
+        size_t base = (size_t)t * top_k;
         for (unsigned int s = 0; s < top_k; ++s) {
-            out_tokens[s] = 0u;
-            out_ids[s] = picked[s];
-            out_weights[s] = picked_p[s] / chosen_sum;
+            out_tokens[base + s] = t;
+            out_ids[base + s] = picked[s];
+            out_weights[base + s] = picked_p[s] / chosen_sum;
         }
     }
 }
 
-// One token's NVFP4 gate and up projections for the `top_k` chosen experts, fused with SiLU:
-//     gated[m][r] = silu(gate_scale2[e] * (W_gate[e][r] . x)) * (up_scale2[e] * (W_up[e][r] . x))
+// NVFP4 gate and up projections for `batch` tokens and their `top_k` chosen experts, fused with
+// SiLU using native sm_121a FP4/FP8 decode instructions (zero shared memory / LUT bank conflicts):
+//     gated[t * top_k + m][r] = silu(gate_scale2[e] * (W_gate[e][r] . x[t]))
+//                             * (up_scale2[e] * (W_up[e][r] . x[t]))
 // `cols` is a multiple of 16; `x` is 16-byte aligned; every expert's code buffer is 8-byte aligned.
-// Launched with (blocks(intermediate), top_k, 1), blockDim = (256, 1, 1).
+// Launched with (blocks(intermediate), top_k, batch), blockDim = (256, 1, 1).
 extern "C" __global__ void moe_nvfp4_gate_up_swiglu(const unsigned char* gate_codes, const unsigned char* gate_scales,
                                                     const float* gate_scale2, const unsigned char* up_codes,
                                                     const unsigned char* up_scales, const float* up_scale2,
                                                     const float* e4m3, const float2* pairs, const float* x,
                                                     const unsigned int* expert_ids, float* gated,
-                                                    unsigned int intermediate, unsigned int cols, unsigned int segs) {
+                                                    unsigned int intermediate, unsigned int cols, unsigned int top_k,
+                                                    unsigned int segs) {
+    (void)e4m3;
+    (void)pairs;
     unsigned long long thread = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long row = thread / segs;
     unsigned int seg = (unsigned int)(thread % segs);
     unsigned int m = blockIdx.y;
-    unsigned int e = expert_ids[m];
+    unsigned int t = blockIdx.z;
+    unsigned int slot = t * top_k + m;
+    unsigned int e = expert_ids[slot];
     float acc_g = 0.0f;
     float acc_u = 0.0f;
     if (row < intermediate) {
         unsigned int blocks = cols / 16;
         size_t expert_code_stride = (size_t)intermediate * (cols / 2);
         size_t expert_scale_stride = (size_t)intermediate * blocks;
-        const unsigned long long* gc = reinterpret_cast<const unsigned long long*>(
+        const uint2* gc = reinterpret_cast<const uint2*>(
             gate_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
         const unsigned char* gs = gate_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
-        const unsigned long long* uc = reinterpret_cast<const unsigned long long*>(
+        const uint2* uc = reinterpret_cast<const uint2*>(
             up_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
         const unsigned char* us = up_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        const float* xt = x + (size_t)t * cols;
         for (unsigned int k = seg; k < blocks; k += segs) {
-            const float4* xb = reinterpret_cast<const float4*>(x + 16 * k);
+            const float4* xb = reinterpret_cast<const float4*>(xt + 16 * k);
             float4 f0 = xb[0];
             float4 f1 = xb[1];
             float4 f2 = xb[2];
             float4 f3 = xb[3];
+            float2 sc = decode_e4m3x2(gs[k], us[k]);
 
-            unsigned long long gbits = gc[k];
-            float2 gw0 = pairs[(unsigned int)(gbits) & 255u];
-            float2 gw1 = pairs[(unsigned int)(gbits >> 8) & 255u];
-            float2 gw2 = pairs[(unsigned int)(gbits >> 16) & 255u];
-            float2 gw3 = pairs[(unsigned int)(gbits >> 24) & 255u];
-            float2 gw4 = pairs[(unsigned int)(gbits >> 32) & 255u];
-            float2 gw5 = pairs[(unsigned int)(gbits >> 40) & 255u];
-            float2 gw6 = pairs[(unsigned int)(gbits >> 48) & 255u];
-            float2 gw7 = pairs[(unsigned int)(gbits >> 56) & 255u];
+            uint2 gbits = gc[k];
+            float2 gw0, gw1, gw2, gw3, gw4, gw5, gw6, gw7;
+            decode_e2m1x8(gbits.x, gw0, gw1, gw2, gw3);
+            decode_e2m1x8(gbits.y, gw4, gw5, gw6, gw7);
             float pg = (gw0.x * f0.x + gw0.y * f0.y + gw1.x * f0.z + gw1.y * f0.w)
                      + (gw2.x * f1.x + gw2.y * f1.y + gw3.x * f1.z + gw3.y * f1.w)
                      + (gw4.x * f2.x + gw4.y * f2.y + gw5.x * f2.z + gw5.y * f2.w)
                      + (gw6.x * f3.x + gw6.y * f3.y + gw7.x * f3.z + gw7.y * f3.w);
-            acc_g += pg * e4m3[gs[k]];
+            acc_g += pg * sc.x;
 
-            unsigned long long ubits = uc[k];
-            float2 uw0 = pairs[(unsigned int)(ubits) & 255u];
-            float2 uw1 = pairs[(unsigned int)(ubits >> 8) & 255u];
-            float2 uw2 = pairs[(unsigned int)(ubits >> 16) & 255u];
-            float2 uw3 = pairs[(unsigned int)(ubits >> 24) & 255u];
-            float2 uw4 = pairs[(unsigned int)(ubits >> 32) & 255u];
-            float2 uw5 = pairs[(unsigned int)(ubits >> 40) & 255u];
-            float2 uw6 = pairs[(unsigned int)(ubits >> 48) & 255u];
-            float2 uw7 = pairs[(unsigned int)(ubits >> 56) & 255u];
+            uint2 ubits = uc[k];
+            float2 uw0, uw1, uw2, uw3, uw4, uw5, uw6, uw7;
+            decode_e2m1x8(ubits.x, uw0, uw1, uw2, uw3);
+            decode_e2m1x8(ubits.y, uw4, uw5, uw6, uw7);
             float pu = (uw0.x * f0.x + uw0.y * f0.y + uw1.x * f0.z + uw1.y * f0.w)
                      + (uw2.x * f1.x + uw2.y * f1.y + uw3.x * f1.z + uw3.y * f1.w)
                      + (uw4.x * f2.x + uw4.y * f2.y + uw5.x * f2.z + uw5.y * f2.w)
                      + (uw6.x * f3.x + uw6.y * f3.y + uw7.x * f3.z + uw7.y * f3.w);
-            acc_u += pu * e4m3[us[k]];
+            acc_u += pu * sc.y;
         }
     }
     for (unsigned int offset = segs / 2; offset > 0; offset /= 2) {
@@ -158,61 +258,61 @@ extern "C" __global__ void moe_nvfp4_gate_up_swiglu(const unsigned char* gate_co
     if (seg == 0 && row < intermediate) {
         float g = acc_g * gate_scale2[e];
         float u = acc_u * up_scale2[e];
-        gated[(size_t)m * intermediate + row] = (g / (1.0f + expf(-g))) * u;
+        gated[(size_t)slot * intermediate + row] = (g / (1.0f + expf(-g))) * u;
     }
 }
 
-// One token's NVFP4 down projections for the `top_k` chosen experts, weighted and summed:
-//     out[r] = sum over j of expert_weights[j] * (down_scale2[e] * (W_down[e][r] . gated[j]))
+// NVFP4 down projections for `batch` tokens and their `top_k` chosen experts, weighted and summed:
+//     out[t][r] = sum over j of expert_weights[t*top_k + j] * (down_scale2[e] * (W_down[e][r] . gated[t*top_k + j]))
 // `cols` (intermediate) is a multiple of 16.
-// Launched with (blocks(rows), 1, 1), blockDim = (256, 1, 1).
+// Launched with (blocks(rows), batch, 1), blockDim = (256, 1, 1).
 extern "C" __global__ void moe_nvfp4_down_sum(const unsigned char* down_codes, const unsigned char* down_scales,
                                               const float* down_scale2, const float* e4m3, const float2* pairs,
                                               const float* gated, const unsigned int* expert_ids,
                                               const float* expert_weights, float* out, unsigned int rows,
                                               unsigned int cols, unsigned int top_k, unsigned int segs) {
+    (void)e4m3;
+    (void)pairs;
     unsigned long long thread = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long row = thread / segs;
     unsigned int seg = (unsigned int)(thread % segs);
+    unsigned int t = blockIdx.y;
     unsigned int blocks = cols / 16;
     size_t expert_code_stride = (size_t)rows * (cols / 2);
     size_t expert_scale_stride = (size_t)rows * blocks;
-    float total = 0.0f;
+    float local_total = 0.0f;
+    unsigned int base_slot = t * top_k;
     for (unsigned int j = 0; j < top_k; ++j) {
-        unsigned int e = expert_ids[j];
+        unsigned int slot = base_slot + j;
+        unsigned int e = expert_ids[slot];
         float acc = 0.0f;
         if (row < rows) {
-            const unsigned long long* dc = reinterpret_cast<const unsigned long long*>(
+            const uint2* dc = reinterpret_cast<const uint2*>(
                 down_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2));
             const unsigned char* ds = down_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
-            const float* gv = gated + (size_t)j * cols;
+            const float* gv = gated + (size_t)slot * cols;
             for (unsigned int k = seg; k < blocks; k += segs) {
                 const float4* gb = reinterpret_cast<const float4*>(gv + 16 * k);
                 float4 f0 = gb[0];
                 float4 f1 = gb[1];
                 float4 f2 = gb[2];
                 float4 f3 = gb[3];
-                unsigned long long dbits = dc[k];
-                float2 dw0 = pairs[(unsigned int)(dbits) & 255u];
-                float2 dw1 = pairs[(unsigned int)(dbits >> 8) & 255u];
-                float2 dw2 = pairs[(unsigned int)(dbits >> 16) & 255u];
-                float2 dw3 = pairs[(unsigned int)(dbits >> 24) & 255u];
-                float2 dw4 = pairs[(unsigned int)(dbits >> 32) & 255u];
-                float2 dw5 = pairs[(unsigned int)(dbits >> 40) & 255u];
-                float2 dw6 = pairs[(unsigned int)(dbits >> 48) & 255u];
-                float2 dw7 = pairs[(unsigned int)(dbits >> 56) & 255u];
+                uint2 dbits = dc[k];
+                float2 dw0, dw1, dw2, dw3, dw4, dw5, dw6, dw7;
+                decode_e2m1x8(dbits.x, dw0, dw1, dw2, dw3);
+                decode_e2m1x8(dbits.y, dw4, dw5, dw6, dw7);
                 float p = (dw0.x * f0.x + dw0.y * f0.y + dw1.x * f0.z + dw1.y * f0.w)
                         + (dw2.x * f1.x + dw2.y * f1.y + dw3.x * f1.z + dw3.y * f1.w)
                         + (dw4.x * f2.x + dw4.y * f2.y + dw5.x * f2.z + dw5.y * f2.w)
                         + (dw6.x * f3.x + dw6.y * f3.y + dw7.x * f3.z + dw7.y * f3.w);
-                acc += p * e4m3[ds[k]];
+                acc += p * decode_e4m3x2(ds[k], 0).x;
             }
+            local_total += (expert_weights[slot] * down_scale2[e]) * acc;
         }
-        for (unsigned int offset = segs / 2; offset > 0; offset /= 2)
-            acc += __shfl_xor_sync(0xffffffffu, acc, offset);
-        total += expert_weights[j] * (acc * down_scale2[e]);
     }
-    if (seg == 0 && row < rows) out[row] = total;
+    for (unsigned int offset = segs / 2; offset > 0; offset /= 2)
+        local_total += __shfl_xor_sync(0xffffffffu, local_total, offset);
+    if (seg == 0 && row < rows) out[(size_t)t * rows + row] = local_total;
 }
 
 // Grouped NVFP4 prefill: each job holds one expert and up to NVFP4_GROUP_VECTORS tokens that

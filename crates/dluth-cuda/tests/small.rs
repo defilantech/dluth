@@ -352,3 +352,37 @@ fn requests_that_would_leave_the_buffers_are_refused() {
     refused("a cap of zero", small.softcap(f(&a, 16), 0.0));
     refused("a cap that is not a number", small.softcap(f(&a, 16), f32::NAN));
 }
+
+#[test]
+fn argmax_matches_cpu_including_ties_and_large_vocab() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let small = Small::new(&dev, &module).unwrap();
+    let sv = dev.alloc(256 * 4).unwrap();
+    let si = dev.alloc(256 * 4).unwrap();
+    let out = dev.alloc(4).unwrap();
+    let run = |vals: &[f32]| -> u32 {
+        let dx = upload(&dev, vals);
+        small.argmax(Floats::first(&dx, vals.len()), &sv, &si, &out).unwrap();
+        dev.synchronize().unwrap();
+        let mut raw = [0u8; 4];
+        dev.download(&out, &mut raw).unwrap();
+        dev.free(dx).unwrap();
+        u32::from_le_bytes(raw)
+    };
+    // Ties go to the lower index; all-negative values pick the least negative.
+    assert_eq!(run(&[-5.0, -2.0, -2.0, -9.0]), 1);
+    assert_eq!(run(&[3.5, 3.5, 3.5]), 0);
+    assert_eq!(run(&[1.0, 2.0, f32::NAN, 1.5]), 1);
+    // Full Qwen4 vocabulary size (248,320) with a late tie.
+    let mut big = vec![-10.0f32; 248_320];
+    big[123_456] = 42.25;
+    big[248_319] = 42.25;
+    assert_eq!(run(&big), 123_456);
+    big[248_319] = 42.5;
+    assert_eq!(run(&big), 248_319);
+    for b in [sv, si, out] {
+        dev.free(b).unwrap();
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

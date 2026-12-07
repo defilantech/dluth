@@ -25,19 +25,21 @@ __device__ __forceinline__ float gdn_earlier(const float* current, const float* 
 // CPU reference: gdn::conv_step, token after token.
 extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const float* weight, float* out,
                                          unsigned int channels, unsigned int kernel, unsigned long long pos,
-                                         unsigned int batch, unsigned int slots) {
+                                         unsigned int batch, unsigned int slots, const unsigned long long* d_pos,
+                                         unsigned int pos_offset) {
     unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
+    unsigned long long base_pos = d_pos ? (*d_pos + (unsigned long long)pos_offset) : pos;
     const float* w = weight + (size_t)c * kernel;
     for (unsigned int b = 0; b < batch; ++b) {
         float sum = w[kernel - 1] * x[(size_t)b * channels + c];
         for (unsigned int j = 0; j + 1 < kernel; ++j)
-            sum += w[j] * gdn_earlier(x, ring, channels, slots, pos, b, kernel - 1 - j, c);
+            sum += w[j] * gdn_earlier(x, ring, channels, slots, base_pos, b, kernel - 1 - j, c);
         float v = sum;
         out[(size_t)b * channels + c] = v / (1.0f + expf(-v));
     }
     for (unsigned int b = 0; b < batch; ++b)
-        ring[((pos + b) % slots) * channels + c] = x[(size_t)b * channels + c];
+        ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * channels + c];
 }
 
 // The gated root-mean-square normalization of one head's `v_dim` values, with the stored
@@ -197,6 +199,166 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
             float total = 0.0f;
             for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
             out[(size_t)p * value_dim + h * v_dim + threadIdx.x] = total;
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < GDN_ROWS; ++r) {
+        unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) {
+            unsigned int dv = lane + 32 * c;
+            if (kk < k_dim && dv < v_dim) base[(size_t)kk * v_dim + dv] = s[r][c];
+        }
+    }
+}
+
+// Fused delta-rule recurrent step + per-head gated RMS norm + optional intermediate state
+// checkpoints for speculative verify (`positions <= 5`). Reads `a`, `b`, `z` with arbitrary
+// per-token strides so callers can pass views directly into a fused input projection buffer
+// with zero copies, and writes `ckpt0..ckpt3` straight from registers (halving state traffic).
+extern "C" __global__ void gdn_recurrent_gated_norm(
+    const float* mixed, const float* a, const float* b, const float* z, const float* a_log, const float* dt_bias,
+    const float* norm_w, float* state, float* ckpt0, float* ckpt1, float* ckpt2, float* ckpt3, float* out,
+    unsigned int heads_k, unsigned int heads_v, unsigned int k_dim, unsigned int v_dim, unsigned int conv_dim,
+    unsigned int ab_stride, unsigned int z_stride, unsigned int positions, float eps) {
+    __shared__ float qn[GDN_KDIM_MAX];
+    __shared__ float kn[GDN_KDIM_MAX];
+    __shared__ float delta[GDN_VDIM_MAX];
+    __shared__ float part[GDN_WARPS][GDN_VDIM_MAX];
+    __shared__ float scratch[2][256];
+    __shared__ float scalars[2];
+    unsigned int h = blockIdx.x;
+    unsigned int key_width = heads_k * k_dim;
+    unsigned int value_dim = heads_v * v_dim;
+    unsigned int key_head = h / (heads_v / heads_k);
+    unsigned int warp = threadIdx.x / 32;
+    unsigned int lane = threadIdx.x % 32;
+    size_t head_offset = (size_t)h * k_dim * v_dim;
+    float* base = state + head_offset;
+    float* ckpts[4] = {ckpt0, ckpt1, ckpt2, ckpt3};
+
+    float s[GDN_ROWS][GDN_COLS];
+#pragma unroll
+    for (int r = 0; r < GDN_ROWS; ++r) {
+        unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) {
+            unsigned int dv = lane + 32 * c;
+            s[r][c] = (kk < k_dim && dv < v_dim) ? base[(size_t)kk * v_dim + dv] : 0.0f;
+        }
+    }
+
+    for (unsigned int p = 0; p < positions; ++p) {
+        const float* row = mixed + (size_t)p * conv_dim;
+        float q = threadIdx.x < k_dim ? row[key_head * k_dim + threadIdx.x] : 0.0f;
+        float k = threadIdx.x < k_dim ? row[key_width + key_head * k_dim + threadIdx.x] : 0.0f;
+        scratch[0][threadIdx.x] = q * q;
+        scratch[1][threadIdx.x] = k * k;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float qs = 0.0f, ks = 0.0f;
+            for (unsigned int t = 0; t < k_dim; ++t) {
+                qs += scratch[0][t];
+                ks += scratch[1][t];
+            }
+            scratch[0][0] = 1.0f / sqrtf(qs + 1e-6f) / sqrtf((float)k_dim);
+            scratch[1][0] = 1.0f / sqrtf(ks + 1e-6f);
+            float gate = a[(size_t)p * ab_stride + h] + dt_bias[h];
+            float softplus = gate > 20.0f ? gate : logf(1.0f + expf(gate));
+            scalars[0] = expf(-expf(a_log[h]) * softplus);
+            scalars[1] = 1.0f / (1.0f + expf(-b[(size_t)p * ab_stride + h]));
+        }
+        __syncthreads();
+        if (threadIdx.x < k_dim) {
+            qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x] * scratch[0][0];
+            kn[threadIdx.x] = row[key_width + key_head * k_dim + threadIdx.x] * scratch[1][0];
+        }
+        float decay = scalars[0];
+        float beta = scalars[1];
+        __syncthreads();
+
+        float memory[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) memory[c] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) {
+                unsigned int dv = lane + 32 * c;
+                if (kk < k_dim && dv < v_dim) {
+                    s[r][c] *= decay;
+                    memory[c] += s[r][c] * kn[kk];
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = memory[c];
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
+            float v = row[2 * key_width + h * v_dim + threadIdx.x];
+            delta[threadIdx.x] = (v - total) * beta;
+        }
+        __syncthreads();
+
+        float value[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) value[c] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+            float kv = kk < k_dim ? kn[kk] : 0.0f;
+            float qv = kk < k_dim ? qn[kk] : 0.0f;
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) {
+                unsigned int dv = lane + 32 * c;
+                if (kk < k_dim && dv < v_dim) {
+                    s[r][c] += kv * delta[dv];
+                    value[c] += s[r][c] * qv;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = value[c];
+        __syncthreads();
+
+        // Fused per-head gated RMS norm (bit-identical to gdn_gated_norm).
+        float head_val = 0.0f;
+        if (threadIdx.x < v_dim) {
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) head_val += part[w][threadIdx.x];
+            scratch[0][threadIdx.x] = head_val * head_val;
+        } else {
+            scratch[0][threadIdx.x] = 0.0f;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float sq = 0.0f;
+            for (unsigned int t = 0; t < v_dim; ++t) sq += scratch[0][t];
+            scratch[0][0] = 1.0f / sqrtf(sq / (float)v_dim + eps);
+        }
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float zv = z[(size_t)p * z_stride + h * v_dim + threadIdx.x];
+            out[(size_t)p * value_dim + h * v_dim + threadIdx.x] =
+                head_val * scratch[0][0] * norm_w[threadIdx.x] / (1.0f + expf(-zv));
+        }
+
+        // Write intermediate state checkpoint directly from registers for verify rollback.
+        if (p + 1u < positions && p < 4u && ckpts[p] != nullptr) {
+            float* cbase = ckpts[p] + head_offset;
+#pragma unroll
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+                for (int c = 0; c < GDN_COLS; ++c) {
+                    unsigned int dv = lane + 32 * c;
+                    if (kk < k_dim && dv < v_dim) cbase[(size_t)kk * v_dim + dv] = s[r][c];
+                }
+            }
         }
         __syncthreads();
     }

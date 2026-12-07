@@ -331,3 +331,109 @@ fn refuses_bad_shapes_and_overlap() {
     dev.free(b).unwrap();
     dev.free(c).unwrap();
 }
+
+#[test]
+fn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16};
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    // Covers both the Qwen4 4-way MLP fast path (hc=4, lowrank=256, segs=32) and multi-token
+    // weight reuse (batch=3) with and without trailing block-inject rows.
+    for (hc, hidden, lowrank, batch, with_block) in
+        [(4, 256, 256, 1, true), (4, 256, 256, 3, true), (4, 64, 64, 2, false)]
+    {
+        let mut rng = Lcg(900 + batch as u64 * 17 + hidden as u64);
+        let hc_hidden = hc * hidden;
+        let normed = rng.vec(batch * hc_hidden, 1.0);
+        let quantize = |v: &[f32]| -> (Vec<f32>, Vec<u8>) {
+            let q: Vec<f32> = v.iter().map(|&x| bf16_to_f32(f32_to_bf16(x))).collect();
+            let raw: Vec<u8> = q.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
+            (q, raw)
+        };
+        let (down_q, down_raw) = quantize(&rng.vec(lowrank * hc_hidden, 0.2));
+        let (block_q, block_raw) = quantize(&rng.vec(hc * hc_hidden, 0.2));
+        let (up_q, up_raw) = quantize(&rng.vec(hc_hidden * lowrank, 0.2));
+        let mut db_raw = down_raw;
+        if with_block {
+            db_raw.extend_from_slice(&block_raw);
+        }
+        let d_db = dev.alloc(db_raw.len()).unwrap();
+        dev.upload(&d_db, &db_raw).unwrap();
+        let d_up = dev.alloc(up_raw.len()).unwrap();
+        dev.upload(&d_up, &up_raw).unwrap();
+        let d_normed = upload(&dev, &normed);
+        let d_low = sentinel(&dev, batch * lowrank);
+        let d_logits = if with_block { Some(sentinel(&dev, batch * hc)) } else { None };
+        let d_out = sentinel(&dev, batch * hidden);
+
+        hyper
+            .down_block_silu_bf16(
+                &d_db,
+                Floats::first(&d_normed, batch * hc_hidden),
+                Floats::first(&d_low, batch * lowrank),
+                d_logits.as_ref().map(|b| Floats::first(b, batch * hc)),
+                lowrank,
+                if with_block { hc } else { 0 },
+                hc_hidden,
+                hc,
+                batch,
+            )
+            .unwrap();
+        hyper
+            .up_sigmoid_mean_bf16(
+                &d_up,
+                Floats::first(&d_low, batch * lowrank),
+                Floats::first(&d_normed, batch * hc_hidden),
+                Floats::first(&d_out, batch * hidden),
+                hc,
+                hidden,
+                lowrank,
+                batch,
+            )
+            .unwrap();
+
+        let got_low = download(&dev, &d_low, batch * lowrank);
+        let got_out = download(&dev, &d_out, batch * hidden);
+        tail_is_intact(&dev, &d_low, batch * lowrank, "hc_down_block_silu_bf16");
+        tail_is_intact(&dev, &d_out, batch * hidden, "hc_up_sigmoid_mean_bf16");
+
+        let mut want_low = vec![0.0f32; batch * lowrank];
+        let mut want_logits = vec![0.0f32; batch * hc];
+        let mut want_out = vec![0.0f32; batch * hidden];
+        for b in 0..batch {
+            let nb = &normed[b * hc_hidden..(b + 1) * hc_hidden];
+            for r in 0..lowrank {
+                let s: f32 = (0..hc_hidden).map(|c| down_q[r * hc_hidden + c] * nb[c]).sum();
+                let v = s / hc as f32;
+                want_low[b * lowrank + r] = v / (1.0 + (-v).exp());
+            }
+            if with_block {
+                for g in 0..hc {
+                    want_logits[b * hc + g] = (0..hc_hidden).map(|c| block_q[g * hc_hidden + c] * nb[c]).sum();
+                }
+            }
+            for i in 0..hidden {
+                let mut acc = 0.0f32;
+                for g in 0..hc {
+                    let row = g * hidden + i;
+                    let dot: f32 = (0..lowrank).map(|r| up_q[row * lowrank + r] * want_low[b * lowrank + r]).sum();
+                    let w = 1.0 / (1.0 + (-dot).exp());
+                    acc += w * nb[row];
+                }
+                want_out[b * hidden + i] = acc / hc as f32;
+            }
+        }
+        close(&got_low, &want_low, 1e-3, "hc_down_block_silu_bf16 low");
+        close(&got_out, &want_out, 1e-3, "hc_up_sigmoid_mean_bf16 out");
+        if let Some(ref dl) = d_logits {
+            let got_logits = download(&dev, dl, batch * hc);
+            tail_is_intact(&dev, dl, batch * hc, "hc_down_block_silu_bf16 logits");
+            close(&got_logits, &want_logits, 1e-3, "hc_down_block_silu_bf16 logits");
+        }
+        for b in [d_db, d_up, d_normed, d_low, d_out].into_iter().chain(d_logits) {
+            dev.free(b).unwrap();
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

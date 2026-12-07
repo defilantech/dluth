@@ -821,3 +821,135 @@ fn gdn_snapshot_and_restore_reproduces_continuation() {
         dev.free(buf).unwrap();
     }
 }
+
+#[test]
+fn fused_recurrent_gated_norm_and_dpos_conv_match_cpu_with_checkpoints() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let kernels = Gdn::new(&dev, &module).unwrap();
+    let d = TINY;
+    let case = Case::new(d, 77);
+    let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
+    let batch = 3usize;
+    let total_rows = conv_dim + value_dim + 2 * d.heads_v;
+
+    // Pack `[qkv, z, b, a]` per token with stride `total_rows`, mirroring `gdn_step_verify`.
+    let mut rng = Lcg(777);
+    let z = rng.vec(batch * value_dim, 1.0);
+    let norm_w = rng.vec(d.v_dim, 0.5);
+    let mut packed = vec![0.0f32; batch * total_rows];
+    for t in 0..batch {
+        let base = t * total_rows;
+        packed[base..base + conv_dim].copy_from_slice(&case.x[t * conv_dim..(t + 1) * conv_dim]);
+        packed[base + conv_dim..base + conv_dim + value_dim].copy_from_slice(&z[t * value_dim..(t + 1) * value_dim]);
+        packed[base + conv_dim + value_dim..base + conv_dim + value_dim + d.heads_v]
+            .copy_from_slice(&case.b[t * d.heads_v..(t + 1) * d.heads_v]);
+        packed[base + conv_dim + value_dim + d.heads_v..base + total_rows]
+            .copy_from_slice(&case.a[t * d.heads_v..(t + 1) * d.heads_v]);
+    }
+
+    let state = kernels.zeros(d).unwrap();
+    let state_elems = d.heads_v * d.k_dim * d.v_dim;
+    let ckpt0 = dev.alloc(state_elems * 4).unwrap();
+    let ckpt1 = dev.alloc(state_elems * 4).unwrap();
+    let dpos = dev.alloc(8).unwrap();
+    dev.upload(&dpos, &0u64.to_le_bytes()).unwrap();
+    let dpacked = upload(&dev, &packed);
+    let dw = upload(&dev, &case.weight);
+    let dal = upload(&dev, &case.a_log);
+    let ddt = upload(&dev, &case.dt_bias);
+    let dnorm = upload(&dev, &norm_w);
+    let dmixed = dev.alloc(batch * conv_dim * 4).unwrap();
+    let dout = dev.alloc(batch * value_dim * 4).unwrap();
+
+    for t in 0..batch {
+        kernels
+            .conv_dpos(
+                &state,
+                slice(&dpacked, t * total_rows, conv_dim),
+                Floats::first(&dw, conv_dim * d.kernel),
+                slice(&dmixed, t * conv_dim, conv_dim),
+                d,
+                &dpos,
+                t as u32,
+                1,
+            )
+            .unwrap();
+    }
+    let ab_span = (batch - 1) * total_rows + d.heads_v;
+    let z_span = (batch - 1) * total_rows + value_dim;
+    kernels
+        .recurrent_gated_norm(
+            &state,
+            Floats::first(&dmixed, batch * conv_dim),
+            slice(&dpacked, conv_dim + value_dim + d.heads_v, ab_span),
+            slice(&dpacked, conv_dim + value_dim, ab_span),
+            slice(&dpacked, conv_dim, z_span),
+            total_rows,
+            total_rows,
+            Floats::first(&dal, d.heads_v),
+            Floats::first(&ddt, d.heads_v),
+            Floats::first(&dnorm, d.v_dim),
+            &[ckpt0, ckpt1],
+            Floats::first(&dout, batch * value_dim),
+            d,
+            1e-6,
+        )
+        .unwrap();
+
+    let got_out = download(&dev, &dout, batch * value_dim);
+    let got_ckpt0 = download(&dev, &ckpt0, state_elems);
+    let got_ckpt1 = download(&dev, &ckpt1, state_elems);
+    let got_final = download(&dev, &state.recurrent, state_elems);
+
+    // CPU reference step-by-step, recording the exact state after t=0, t=1, t=2.
+    let mut cpu_conv = vec![0.0f32; conv_dim * (d.kernel - 1)];
+    let mut cpu_rec = vec![0.0f32; state_elems];
+    let mut want_out = vec![0.0f32; batch * value_dim];
+    let mut want_states = Vec::new();
+    let key_width = d.heads_k * d.k_dim;
+    for t in 0..batch {
+        let mut mixed = vec![0.0f32; conv_dim];
+        gdn::conv_step(
+            &mut cpu_conv,
+            &case.x[t * conv_dim..(t + 1) * conv_dim],
+            &case.weight,
+            conv_dim,
+            d.kernel,
+            &mut mixed,
+        );
+        let mut core = vec![0.0f32; value_dim];
+        gdn::step(
+            &mut cpu_rec,
+            &mixed[..key_width],
+            &mixed[key_width..2 * key_width],
+            &mixed[2 * key_width..],
+            &case.a[t * d.heads_v..(t + 1) * d.heads_v],
+            &case.b[t * d.heads_v..(t + 1) * d.heads_v],
+            &case.a_log,
+            &case.dt_bias,
+            d,
+            &mut core,
+        );
+        want_states.push(cpu_rec.clone());
+        gdn::gated_norm(
+            &core,
+            &z[t * value_dim..(t + 1) * value_dim],
+            &norm_w,
+            d.heads_v,
+            d.v_dim,
+            1e-6,
+            &mut want_out[t * value_dim..(t + 1) * value_dim],
+        );
+    }
+    close(&got_out, &want_out, 1e-4, "gdn_recurrent_gated_norm out");
+    close(&got_ckpt0, &want_states[0], 1e-4, "gdn_recurrent_gated_norm ckpt0");
+    close(&got_ckpt1, &want_states[1], 1e-4, "gdn_recurrent_gated_norm ckpt1");
+    close(&got_final, &want_states[2], 1e-4, "gdn_recurrent_gated_norm final state");
+
+    kernels.free(state).unwrap();
+    for buf in [ckpt0, ckpt1, dpos, dpacked, dw, dal, ddt, dnorm, dmixed, dout] {
+        dev.free(buf).unwrap();
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

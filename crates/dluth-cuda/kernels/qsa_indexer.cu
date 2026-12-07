@@ -54,7 +54,8 @@ __device__ __forceinline__ void qsa_idx_angle(unsigned int i, unsigned int rotar
 // the last one is the raw key and is not read here. CPU reference: qsa::indexer_inputs.
 extern "C" __global__ void qsa_index_q(const float* qk, const float* weight, float* q_idx,
                                        unsigned int heads, unsigned int dim, unsigned int rotary_dim,
-                                       float theta, float eps, unsigned long long pos) {
+                                       float theta, float eps, unsigned long long pos,
+                                       const unsigned long long* d_pos) {
     __shared__ float xs[QSA_DIM_MAX];
     __shared__ float part[256];
     unsigned int head = blockIdx.x;
@@ -75,7 +76,7 @@ extern "C" __global__ void qsa_index_q(const float* qk, const float* weight, flo
     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
     __syncthreads();
     unsigned int half = rotary_dim / 2;
-    unsigned long long at = pos + t;
+    unsigned long long at = (d_pos ? *d_pos : pos) + t;
     for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
         float sn, cs;
         qsa_idx_angle(i, rotary_dim, theta, at, &sn, &cs);
@@ -99,12 +100,13 @@ extern "C" __global__ void qsa_index_compress(const float* qk, const float* weig
                                               unsigned int heads, unsigned int dim, unsigned int ratio,
                                               unsigned int rotary_dim, float theta, float eps,
                                               unsigned long long pos, unsigned int batch,
-                                              unsigned long long slab_blocks) {
+                                              unsigned long long slab_blocks, const unsigned long long* d_pos) {
     __shared__ float mean[QSA_DIM_MAX];
     __shared__ float part[256];
     unsigned int width = (heads + 1) * dim;
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
     for (unsigned int b = 0; b < batch; ++b) {
-        unsigned long long p = pos + b;
+        unsigned long long p = base_pos + b;
         unsigned int slot = (unsigned int)(p % (unsigned long long)ratio);
         for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x)
             staging[(size_t)slot * dim + d] = qk[(size_t)b * width + heads * dim + d];
@@ -179,13 +181,14 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
                                             const float* e4m3, float* scores, unsigned int heads, unsigned int dim,
                                             unsigned long long blocks, unsigned int ratio, float scale,
                                             unsigned long long pos, unsigned int batch,
-                                            unsigned long long slab_blocks) {
+                                            unsigned long long slab_blocks, const unsigned long long* d_pos) {
     unsigned int warp = threadIdx.x / QSA_LANES;
     unsigned int lane = threadIdx.x % QSA_LANES;
     unsigned int t = blockIdx.y;
     unsigned long long b = (unsigned long long)blockIdx.x * (blockDim.x / QSA_LANES) + warp;
     if (t >= batch || b >= blocks) return;
-    unsigned long long complete = (pos + t + 1) / (unsigned long long)ratio;
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
+    unsigned long long complete = (base_pos + t + 1) / (unsigned long long)ratio;
     if (b >= complete) {
         if (lane == 0) scores[(size_t)t * blocks + b] = 0.0f;
         return;
@@ -222,7 +225,7 @@ extern "C" __global__ void qsa_index_scores(const float* q_idx, const unsigned l
 extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
                                       unsigned long long blocks, unsigned int ratio,
                                       unsigned int group_budget, unsigned long long pos,
-                                      unsigned int list_len) {
+                                      unsigned int list_len, const unsigned long long* d_pos) {
     __shared__ unsigned int hist[256];
     __shared__ unsigned int chosen;
     __shared__ unsigned int above;
@@ -232,7 +235,7 @@ extern "C" __global__ void qsa_select(const float* scores, unsigned int* tokens,
     __shared__ unsigned int tie_offsets[256];
     __shared__ unsigned int wanted;
     unsigned int t = blockIdx.x;
-    unsigned long long p = pos + t;
+    unsigned long long p = (d_pos ? *d_pos : pos) + t;
     unsigned long long complete = (p + 1) / ratio;
     unsigned int* out = tokens + (size_t)t * list_len;
 

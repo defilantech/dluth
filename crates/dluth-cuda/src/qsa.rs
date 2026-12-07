@@ -20,6 +20,10 @@ use std::ffi::c_void;
 
 pub use dluth_kernels::qsa::Config;
 
+/// Fixed FlashDecoding split-K count used by CUDA-graph-captured decode/verify steps so the
+/// captured graph topology stays invariant across all sequence positions.
+pub const GRAPH_SPLITS: usize = 32;
+
 /// Tokens in one key and value page. A multiple of every compress ratio the kernels take, so
 /// a page boundary never falls inside an indexer block.
 pub const PAGE_TOKENS: usize = 256;
@@ -215,27 +219,41 @@ impl Weights<'_> {
 #[derive(Default)]
 struct CacheScratch {
     slots: [Option<Buffer>; 17],
+    /// Monotonically incremented whenever any slot is allocated or resized so captured CUDA
+    /// graphs invalidate automatically if a wider batch (e.g. a longer prompt prefill) frees
+    /// and replaces a scratch buffer they hold a device pointer to.
+    generation: u64,
 }
 
 impl CacheScratch {
-    fn ensure(&mut self, dev: &CudaDevice, idx: usize, bytes: usize) -> Result<Buffer, CudaError> {
+    fn ensure_checked(&mut self, dev: &CudaDevice, idx: usize, bytes: usize) -> Result<(Buffer, bool), CudaError> {
         let bytes = bytes.max(4);
         if let Some(buf) = self.slots[idx] {
             if buf.bytes >= bytes {
-                return Ok(buf);
+                return Ok((buf, false));
             }
+            // Wait for any in-flight stream work referencing `buf` before releasing it.
+            let _ = dev.synchronize();
             let _ = dev.free(buf);
             self.slots[idx] = None;
+            self.generation = self.generation.wrapping_add(1);
         }
         let buf = dev.alloc(bytes).map_err(|e| CudaError::Refused(e.to_string()))?;
         self.slots[idx] = Some(buf);
-        Ok(buf)
+        self.generation = self.generation.wrapping_add(1);
+        Ok((buf, true))
+    }
+
+    fn ensure(&mut self, dev: &CudaDevice, idx: usize, bytes: usize) -> Result<Buffer, CudaError> {
+        Ok(self.ensure_checked(dev, idx, bytes)?.0)
     }
 
     fn free_all(&mut self, dev: &CudaDevice) {
+        let _ = dev.synchronize();
         for slot in &mut self.slots {
             if let Some(buf) = slot.take() {
                 let _ = dev.free(buf);
+                self.generation = self.generation.wrapping_add(1);
             }
         }
     }
@@ -278,6 +296,11 @@ impl Cache {
     /// How many key and value pages are allocated.
     pub fn pages(&self) -> usize {
         self.pages.len()
+    }
+
+    /// Generation counter bumped whenever any reusable scratch slot is allocated or resized.
+    pub fn scratch_generation(&self) -> u64 {
+        self.scratch.generation
     }
 
     /// How many compressed-key slabs are allocated.
@@ -467,9 +490,74 @@ impl<'m> Qsa<'m> {
             .copy_dto_d(&cache.staging, 0, staging_before, 0, Self::staging_bytes(c))
             .map_err(|e| CudaError::Device(e.to_string()))?;
         let index_k_norm = Floats::first(index_k_norm, c.indexer_head_dim);
-        self.index_compress(Floats::first(&qk_buf, keep * qk_width), index_k_norm, cache, c, pos, keep)?;
+        self.index_compress(Floats::first(&qk_buf, keep * qk_width), index_k_norm, cache, c, pos, keep, 0)?;
         cache.written = pos + keep;
         Ok(())
+    }
+
+    /// Ensures KV pages, compressed-key slabs, and every reusable scratch slot needed by
+    /// `step_with_dpos` are allocated before CUDA graph capture or replay. Returns `true` if
+    /// any scratch buffer pointer changed (requiring graph recapture).
+    pub fn prepare_step(
+        &self,
+        cache: &mut Cache,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        score_blocks_cap: usize,
+        splits: usize,
+    ) -> Result<bool, CudaError> {
+        let what = "qsa::prepare_step";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        let Some(end) = pos.checked_add(batch) else {
+            return refuse(what, format!("{batch} positions at {pos}"));
+        };
+        if end > cache.max_seq {
+            return refuse(what, format!("positions {pos}..{end} over a cache for {}", cache.max_seq));
+        }
+        self.grow(cache, c, end)?;
+        let heads = c.heads;
+        let hd = c.head_dim;
+        let kv = c.kv_heads;
+        let idx_heads = c.indexer_heads;
+        let idx_dim = c.indexer_head_dim;
+        let q_width = heads * hd;
+        let kv_width = kv * hd;
+        let idx_width = idx_heads * idx_dim;
+        let qk_width = (idx_heads + 1) * idx_dim;
+        let list_len = tokens_per_query(c);
+        let total_qkv_idx_rows = 2 * q_width + 2 * kv_width + qk_width;
+        let qg_bytes = if batch == 1 { total_qkv_idx_rows * 4 } else { batch * 2 * q_width * 4 };
+        let mut changed = false;
+        let mut touch = |idx: usize, bytes: usize| -> Result<(), CudaError> {
+            let (_, grew) = cache.scratch.ensure_checked(self.dev, idx, bytes)?;
+            changed |= grew;
+            Ok(())
+        };
+        touch(1, qg_bytes)?;
+        touch(2, batch * kv_width * 4)?;
+        touch(3, batch * kv_width * 4)?;
+        touch(4, batch * qk_width * 4)?;
+        touch(5, batch * q_width * 4)?;
+        touch(6, batch * q_width * 4)?;
+        touch(7, batch * kv_width * 4)?;
+        touch(8, batch * kv_width * 4)?;
+        touch(9, batch * idx_width * 4)?;
+        touch(10, batch * score_blocks_cap.max(1) * 4)?;
+        touch(11, batch * list_len * 4)?;
+        touch(12, batch * q_width * 4)?;
+        if splits > 0 {
+            touch(14, batch * heads * splits * 4)?;
+            touch(15, batch * heads * splits * 4)?;
+            touch(16, batch * heads * splits * hd * 4)?;
+        }
+        Ok(changed)
+    }
+
+    /// Updates `cache.written` after a captured CUDA graph replayed `step_with_dpos`.
+    pub fn advance_written(&self, cache: &mut Cache, written: usize) {
+        cache.written = written;
     }
 
     /// Saves the indexer's partial-block staging buffer and written watermark for a turn snapshot.
@@ -608,6 +696,7 @@ impl<'m> Qsa<'m> {
         c: Config,
         pos: usize,
         batch: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let q_norm = Floats::first(w.q_norm, c.head_dim);
         q_norm.check(self.dev, "qsa_prep_q", c.head_dim)?;
@@ -622,6 +711,7 @@ impl<'m> Qsa<'m> {
         let mut eps = c.eps;
         let mut theta = c.theta;
         let mut at = pos as u64;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut pqg),
             ptr(&mut pqn),
@@ -633,11 +723,12 @@ impl<'m> Qsa<'m> {
             real(&mut theta),
             real(&mut eps),
             ptr(&mut at),
+            ptr(&mut pdpos),
         ];
         // SAFETY: the arguments match qsa_prep_q(const float*, const float*, float*, float*,
-        // unsigned x3, float x2, unsigned long long). One block of 256 threads per (head,
-        // token) reads 2 * head_dim floats of the projection and head_dim of the norm weight,
-        // and writes head_dim to each output, all checked by the caller.
+        // unsigned x3, float x2, unsigned long long, const unsigned long long*). One block of 256
+        // threads per (head, token) reads 2 * head_dim floats of the projection and head_dim of
+        // the norm weight, and writes head_dim to each output, all checked by the caller.
         unsafe { self.prep_q.launch((c.heads as u32, batch as u32, 1), (256, 1, 1), &mut args)? };
 
         let mut pk_raw = k_raw.address();
@@ -658,14 +749,16 @@ impl<'m> Qsa<'m> {
             real(&mut theta),
             real(&mut eps),
             ptr(&mut at),
+            ptr(&mut pdpos),
         ];
         // SAFETY: the arguments match qsa_prep_kv(const float*, const float*, const float*,
-        // float*, float*, unsigned x3, float x2, unsigned long long). One block of 256 threads
-        // per (key head, token) reads head_dim floats of each input and writes head_dim to each
-        // output, all checked by the caller.
+        // float*, float*, unsigned x3, float x2, unsigned long long, const unsigned long long*).
+        // One block of 256 threads per (key head, token) reads head_dim floats of each input and
+        // writes head_dim to each output, all checked by the caller.
         unsafe { self.prep_kv.launch((c.kv_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append(
         &self,
         cache: &Cache,
@@ -674,6 +767,7 @@ impl<'m> Qsa<'m> {
         c: Config,
         pos: usize,
         batch: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut pk = k.address();
         let mut pv = v.address();
@@ -681,6 +775,7 @@ impl<'m> Qsa<'m> {
         let (mut kv_heads, mut dim, mut page_tokens) = (c.kv_heads as u32, c.head_dim as u32, PAGE_TOKENS as u32);
         let mut at = pos as u64;
         let mut n = batch as u32;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut pk),
             ptr(&mut pv),
@@ -690,14 +785,15 @@ impl<'m> Qsa<'m> {
             num(&mut page_tokens),
             ptr(&mut at),
             num(&mut n),
+            ptr(&mut pdpos),
         ];
         let threads = 256u32;
         let total = (batch * c.kv_heads * c.head_dim) as u64;
         let blocks = total.div_ceil(threads as u64) as u32;
         // SAFETY: the arguments match qsa_append(const float*, const float*, unsigned long
-        // long*, unsigned x3, unsigned long long, unsigned). The grid covers batch * kv_heads
-        // * head_dim elements; each reads one float of `k` and of `v` and writes one BF16 into
-        // a page whose address the caller put in the table for this position.
+        // long*, unsigned x3, unsigned long long, unsigned, const unsigned long long*). The grid
+        // covers batch * kv_heads * head_dim elements; each reads one float of `k` and of `v` and
+        // writes one BF16 into a page whose address the caller put in the table for this position.
         unsafe { self.append.launch((blocks, 1, 1), (threads, 1, 1), &mut args) }
     }
 
@@ -713,6 +809,7 @@ impl<'m> Qsa<'m> {
         batch: usize,
         blocks: usize,
         list_len: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut ps = scores;
         let mut pt = tokens.address();
@@ -720,6 +817,7 @@ impl<'m> Qsa<'m> {
         let (mut ratio, mut group_budget) = (c.compress_ratio as u32, (c.budget / c.compress_ratio) as u32);
         let mut at = pos as u64;
         let mut len = list_len as u32;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut ps),
             ptr(&mut pt),
@@ -728,11 +826,13 @@ impl<'m> Qsa<'m> {
             num(&mut group_budget),
             ptr(&mut at),
             num(&mut len),
+            ptr(&mut pdpos),
         ];
         // SAFETY: the arguments match qsa_select(const float*, unsigned int*, unsigned long
-        // long, unsigned, unsigned, unsigned long long, unsigned). One block of 256 threads
-        // per token writes at most list_len indices, which the caller sized as the budget plus
-        // one block, and reads scores[t][b] only for b below (pos + t + 1) / ratio.
+        // long, unsigned, unsigned, unsigned long long, unsigned, const unsigned long long*).
+        // One block of 256 threads per token writes at most list_len indices, which the caller
+        // sized as the budget plus one block, and reads scores[t][b] only for b below
+        // (pos + t + 1) / ratio.
         unsafe { self.select.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }
     }
 
@@ -764,7 +864,7 @@ impl<'m> Qsa<'m> {
             return refuse(what, "the token list overlaps the scores".into());
         }
         let address = if blocks > 0 { scores.address() } else { tokens.address() };
-        self.select_kernel(address, tokens, c, pos, batch, blocks, list_len)
+        self.select_kernel(address, tokens, c, pos, batch, blocks, list_len, 0)
     }
 
     /// One call's positions through one full-attention layer.
@@ -783,6 +883,25 @@ impl<'m> Qsa<'m> {
         batch: usize,
         out: Floats,
     ) -> Result<(), CudaError> {
+        self.step_with_dpos(cache, x, w, c, pos, batch, out, None, None)
+    }
+
+    /// Like `step`, optionally reading `pos` from an 8-byte device `u64` (`d_pos`) and using
+    /// a fixed `score_blocks_cap` stride so the layer can be captured into a CUDA graph and
+    /// replayed across consecutive positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_dpos(
+        &self,
+        cache: &mut Cache,
+        x: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        out: Floats,
+        d_pos: Option<&Buffer>,
+        score_blocks_cap: Option<usize>,
+    ) -> Result<(), CudaError> {
         let what = "qsa::step";
         checked(what, c)?;
         cache_for(what, cache, c)?;
@@ -800,6 +919,16 @@ impl<'m> Qsa<'m> {
         if end > cache.max_seq {
             return refuse(what, format!("positions {pos}..{end} over a cache for {}", cache.max_seq));
         }
+        let dpos_addr = match d_pos {
+            Some(buf) => {
+                let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+                if have < 8 {
+                    return refuse(what, format!("d_pos has {have} bytes, need 8"));
+                }
+                buf.handle
+            }
+            None => 0u64,
+        };
         x.check(self.dev, what, batch * c.hidden)?;
         out.check(self.dev, what, batch * c.hidden)?;
         for m in [w.q_proj, w.k_proj, w.v_proj, w.o_proj, w.index_qk_proj] {
@@ -830,7 +959,10 @@ impl<'m> Qsa<'m> {
         let kv_width = kv * hd;
         let idx_width = idx_heads * idx_dim;
         let qk_width = (idx_heads + 1) * idx_dim;
-        let blocks = end / ratio;
+        let blocks = match score_blocks_cap {
+            Some(cap) => cap.max(end / ratio),
+            None => end / ratio,
+        };
         let list_len = tokens_per_query(c);
 
         let qg_buf = cache.scratch.ensure(self.dev, 1, batch * 2 * q_width * 4)?;
@@ -846,25 +978,67 @@ impl<'m> Qsa<'m> {
         let tokens_buf = cache.scratch.ensure(self.dev, 11, batch * list_len * 4)?;
         let attended_buf = cache.scratch.ensure(self.dev, 12, batch * q_width * 4)?;
 
-        if batch <= MATMAT_MAX_BATCH && x.at == 0 {
-            self.matmat.bf16(w.q_proj, x.buffer, batch, &qg_buf, 32)?;
-            self.matmat.bf16(w.k_proj, x.buffer, batch, &k_raw_buf, 32)?;
-            self.matmat.bf16(w.v_proj, x.buffer, batch, &v_raw_buf, 32)?;
-            self.matmat.bf16(w.index_qk_proj, x.buffer, batch, &qk_buf, 32)?;
+        let q_bytes = 2 * q_width * c.hidden * 2;
+        let kv_bytes = kv_width * c.hidden * 2;
+        let fused_qkv_idx = batch == 1
+            && x.at == 0
+            && w.k_proj.buffer.handle == w.q_proj.buffer.handle
+            && w.v_proj.buffer.handle == w.q_proj.buffer.handle
+            && w.index_qk_proj.buffer.handle == w.q_proj.buffer.handle
+            && w.k_proj.offset == w.q_proj.offset + q_bytes
+            && w.v_proj.offset == w.k_proj.offset + kv_bytes
+            && w.index_qk_proj.offset == w.v_proj.offset + kv_bytes;
+        let total_qkv_idx_rows = 2 * q_width + 2 * kv_width + qk_width;
+        let fused_out = if fused_qkv_idx { cache.scratch.ensure(self.dev, 1, total_qkv_idx_rows * 4)? } else { qg_buf };
+        let (qg_f, k_raw_f, v_raw_f, qk_f) = if fused_qkv_idx {
+            self.matmat.bf16(
+                Bf16Matrix {
+                    buffer: w.q_proj.buffer,
+                    offset: w.q_proj.offset,
+                    rows: total_qkv_idx_rows,
+                    cols: c.hidden,
+                },
+                x.buffer,
+                1,
+                &fused_out,
+                32,
+            )?;
+            let o_k = 2 * q_width;
+            let o_v = o_k + kv_width;
+            let o_qk = o_v + kv_width;
+            (
+                Floats { buffer: &fused_out, at: 0, len: 2 * q_width },
+                Floats { buffer: &fused_out, at: o_k, len: kv_width },
+                Floats { buffer: &fused_out, at: o_v, len: kv_width },
+                Floats { buffer: &fused_out, at: o_qk, len: qk_width },
+            )
         } else {
-            let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
-            let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
-            self.tiles.pack(x, c.hidden, batch, &packed)?;
-            self.tiles.product(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
-            self.tiles.product(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
-            self.tiles.product(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
-            self.tiles.product(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
-        }
+            if batch <= MATMAT_MAX_BATCH && x.at == 0 {
+                self.matmat.bf16(w.q_proj, x.buffer, batch, &qg_buf, 32)?;
+                self.matmat.bf16(w.k_proj, x.buffer, batch, &k_raw_buf, 32)?;
+                self.matmat.bf16(w.v_proj, x.buffer, batch, &v_raw_buf, 32)?;
+                self.matmat.bf16(w.index_qk_proj, x.buffer, batch, &qk_buf, 32)?;
+            } else {
+                let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
+                let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
+                self.tiles.pack(x, c.hidden, batch, &packed)?;
+                self.tiles.product(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
+                self.tiles.product(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
+                self.tiles.product(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
+                self.tiles.product(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
+            }
+            (
+                Floats::first(&qg_buf, batch * 2 * q_width),
+                Floats::first(&k_raw_buf, batch * kv_width),
+                Floats::first(&v_raw_buf, batch * kv_width),
+                Floats::first(&qk_buf, batch * qk_width),
+            )
+        };
 
         self.prep(
-            Floats::first(&qg_buf, batch * 2 * q_width),
-            Floats::first(&k_raw_buf, batch * kv_width),
-            Floats::first(&v_raw_buf, batch * kv_width),
+            qg_f,
+            k_raw_f,
+            v_raw_f,
             w,
             Floats::first(&q_buf, batch * q_width),
             Floats::first(&gate_buf, batch * q_width),
@@ -873,6 +1047,7 @@ impl<'m> Qsa<'m> {
             c,
             pos,
             batch,
+            dpos_addr,
         )?;
         self.append(
             cache,
@@ -881,23 +1056,25 @@ impl<'m> Qsa<'m> {
             c,
             pos,
             batch,
+            dpos_addr,
         )?;
 
         // The block keys must cover every position, dense or not: a later call may select a
         // block that starts before this one.
         let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
-        self.index_compress(Floats::first(&qk_buf, batch * qk_width), index_k_norm, cache, c, pos, batch)?;
+        self.index_compress(qk_f, index_k_norm, cache, c, pos, batch, dpos_addr)?;
 
         let sparse = end > c.budget;
         if sparse {
             let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
             self.normalize_index_q(
-                Floats::first(&qk_buf, batch * qk_width),
+                qk_f,
                 index_q_norm,
                 Floats::first(&q_idx_buf, batch * idx_width),
                 c,
                 pos,
                 batch,
+                dpos_addr,
             )?;
             self.score_index(
                 Floats::first(&q_idx_buf, batch * idx_width),
@@ -907,6 +1084,7 @@ impl<'m> Qsa<'m> {
                 pos,
                 batch,
                 blocks,
+                dpos_addr,
             )?;
         }
         let score_address = Floats::first(&scores_buf, batch * blocks.max(1)).address();
@@ -918,11 +1096,18 @@ impl<'m> Qsa<'m> {
             batch,
             blocks,
             list_len,
+            dpos_addr,
         )?;
 
         let active_len = end.min(list_len);
-        if batch <= MATMAT_MAX_BATCH && active_len > 64 {
-            let splits = active_len.div_ceil(64).min(32);
+        let splits = if batch <= MATMAT_MAX_BATCH && d_pos.is_some() {
+            GRAPH_SPLITS
+        } else if batch <= MATMAT_MAX_BATCH && active_len > 64 {
+            active_len.div_ceil(64).min(32)
+        } else {
+            0
+        };
+        if splits > 0 {
             let partial_m = cache.scratch.ensure(self.dev, 14, batch * heads * splits * 4)?;
             let partial_l = cache.scratch.ensure(self.dev, 15, batch * heads * splits * 4)?;
             let partial_o = cache.scratch.ensure(self.dev, 16, batch * heads * splits * hd * 4)?;
@@ -939,6 +1124,7 @@ impl<'m> Qsa<'m> {
                 active_len,
                 splits,
                 batch,
+                dpos_addr,
             )?;
         } else {
             self.attend_kernel(
@@ -974,6 +1160,7 @@ impl<'m> Qsa<'m> {
         c: Config,
         pos: usize,
         batch: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut pqk = qk.address();
         let mut pw = weight.address();
@@ -984,6 +1171,7 @@ impl<'m> Qsa<'m> {
         let mut theta = c.theta;
         let mut eps = c.eps;
         let mut at = pos as u64;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut pqk),
             ptr(&mut pw),
@@ -994,14 +1182,16 @@ impl<'m> Qsa<'m> {
             real(&mut theta),
             real(&mut eps),
             ptr(&mut at),
+            ptr(&mut pdpos),
         ];
         // SAFETY: the arguments match qsa_index_q(const float*, const float*, float*,
-        // unsigned x3, float, float, unsigned long long). One block of 256 threads per
-        // (indexer head, token) reads (heads + 1) * dim floats of the projection row and
-        // writes dim, both checked by the caller.
+        // unsigned x3, float, float, unsigned long long, const unsigned long long*). One block of
+        // 256 threads per (indexer head, token) reads (heads + 1) * dim floats of the projection
+        // row and writes dim, both checked by the caller.
         unsafe { self.index_q.launch((c.indexer_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn index_compress(
         &self,
         qk: Floats,
@@ -1010,6 +1200,7 @@ impl<'m> Qsa<'m> {
         c: Config,
         pos: usize,
         batch: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut pqk = qk.address();
         let mut pw = weight.address();
@@ -1023,6 +1214,7 @@ impl<'m> Qsa<'m> {
         let mut at = pos as u64;
         let mut n = batch as u32;
         let mut slab_blocks = SLAB_BLOCKS as u64;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut pqk),
             ptr(&mut pw),
@@ -1037,12 +1229,13 @@ impl<'m> Qsa<'m> {
             ptr(&mut at),
             num(&mut n),
             ptr(&mut slab_blocks),
+            ptr(&mut pdpos),
         ];
         // SAFETY: the arguments match qsa_index_compress(const float*, const float*,
         // unsigned long long*, float*, unsigned x4, float, float, unsigned long long,
-        // unsigned, unsigned long long). One block of 256 threads reads batch rows of
-        // (heads + 1) * dim floats (checked by the caller) and writes at most one
-        // dim-wide block key per ratio positions into a slab the table names.
+        // unsigned, unsigned long long, const unsigned long long*). One block of 256 threads
+        // reads batch rows of (heads + 1) * dim floats (checked by the caller) and writes at most
+        // one dim-wide block key per ratio positions into a slab the table names.
         unsafe { self.index_compress.launch((1, 1, 1), (256, 1, 1), &mut args) }
     }
 
@@ -1056,6 +1249,7 @@ impl<'m> Qsa<'m> {
         pos: usize,
         batch: usize,
         blocks: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut pq = q_idx.address();
         let mut table = cache.slab_table.handle;
@@ -1069,6 +1263,7 @@ impl<'m> Qsa<'m> {
         let mut at = pos as u64;
         let mut n = batch as u32;
         let mut slab_blocks = SLAB_BLOCKS as u64;
+        let mut pdpos = d_pos;
         let mut args = [
             ptr(&mut pq),
             ptr(&mut table),
@@ -1082,14 +1277,15 @@ impl<'m> Qsa<'m> {
             ptr(&mut at),
             num(&mut n),
             ptr(&mut slab_blocks),
+            ptr(&mut pdpos),
         ];
         let warps = 4u32;
         let grid_x = (blocks as u32).div_ceil(warps);
         // SAFETY: the arguments match qsa_index_scores(const float*, const unsigned long
         // long*, const float*, float*, unsigned x2, unsigned long long, unsigned, float,
-        // unsigned long long, unsigned, unsigned long long). One warp per (token, block)
-        // reads heads * dim floats of the normalized query, dim FP8 bytes + 1 f32 scale of
-        // the block key, and writes one score, all bounded by blocks and batch.
+        // unsigned long long, unsigned, unsigned long long, const unsigned long long*). One warp
+        // per (token, block) reads heads * dim floats of the normalized query, dim FP8 bytes + 1
+        // f32 scale of the block key, and writes one score, all bounded by blocks and batch.
         unsafe { self.index_scores.launch((grid_x, batch as u32, 1), (warps * 32, 1, 1), &mut args) }
     }
 
@@ -1148,6 +1344,7 @@ impl<'m> Qsa<'m> {
         active_len: usize,
         splits: usize,
         batch: usize,
+        d_pos: u64,
     ) -> Result<(), CudaError> {
         let mut pq = q.address();
         let mut pt = tokens.address();
@@ -1162,6 +1359,8 @@ impl<'m> Qsa<'m> {
         let mut act = active_len as u32;
         let mut sp = splits as u32;
         let mut scale = 1.0f32 / (c.head_dim as f32).sqrt();
+        let mut pdpos = d_pos;
+        let mut b_u = batch as u32;
         let mut split_args = [
             ptr(&mut pq),
             ptr(&mut pt),
@@ -1177,11 +1376,14 @@ impl<'m> Qsa<'m> {
             num(&mut act),
             num(&mut sp),
             real(&mut scale),
+            ptr(&mut pdpos),
+            num(&mut b_u),
         ];
         // SAFETY: the arguments match qsa_attend_split(const float*, const unsigned int*, const
         // unsigned long long*, float*, float*, float*, unsigned x3, unsigned long long, unsigned x3,
-        // float). Grid (heads, batch, splits) of 1 warp each writes partial_m/l[batch*heads*splits]
-        // and partial_o[batch*heads*splits*dim], all sized by the caller.
+        // float, const unsigned long long*, unsigned). Grid (heads, batch, splits) of 1 warp each
+        // writes partial_m/l[batch*heads*splits] and partial_o[batch*heads*splits*dim], all sized
+        // by the caller.
         unsafe {
             self.attend_split.launch((c.heads as u32, batch as u32, splits as u32), (32, 1, 1), &mut split_args)
         }?;
@@ -1243,6 +1445,7 @@ impl<'m> Qsa<'m> {
             c,
             pos,
             batch,
+            0,
         )?;
         self.score_index(
             Floats::first(&q_idx, batch * idx_width),
@@ -1252,6 +1455,7 @@ impl<'m> Qsa<'m> {
             pos,
             batch,
             blocks,
+            0,
         )?;
         let mut raw = vec![0u8; batch * blocks * 4];
         self.dev.download(&scores, &mut raw).map_err(|e| CudaError::Refused(e.to_string()))?;

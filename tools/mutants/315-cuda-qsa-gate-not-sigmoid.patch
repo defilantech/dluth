@@ -1,16 +1,15 @@
 # test: cargo test --release -p dluth-cuda --test qsa prefill_matches_the_cpu
 # needs: gpu
 # Bug: the attention output is not multiplied by the sigmoid of its gate.
-diff --git i/crates/dluth-cuda/src/qsa.rs w/crates/dluth-cuda/src/qsa.rs
-index a57ad9b4..3c03cde8 100644
---- i/crates/dluth-cuda/src/qsa.rs
-+++ w/crates/dluth-cuda/src/qsa.rs
-@@ -672,8 +672,6 @@ impl<'m> Qsa<'m> {
-             list_len,
-             batch,
-         )?;
+diff --git a/crates/dluth-cuda/src/qsa.rs b/crates/dluth-cuda/src/qsa.rs
+--- a/crates/dluth-cuda/src/qsa.rs
++++ b/crates/dluth-cuda/src/qsa.rs
+@@ -1122,8 +1122,6 @@ impl<'m> Qsa<'m> {
+                 batch,
+             )?;
+         }
 -        self.attention
 -            .sigmoid_mul(Floats::first(&attended_buf, batch * q_width), Floats::first(&gate_buf, batch * q_width))?;
-         self.tiles.pack(Floats::first(&attended_buf, batch * q_width), q_width, batch, &packed_out)?;
-         self.tiles.product(w.o_proj, &packed_out, batch, out)?;
- 
+         if batch <= MATMAT_MAX_BATCH && out.at == 0 {
+             self.matmat.bf16(w.o_proj, &attended_buf, batch, out.buffer, 32)?;
+         } else {

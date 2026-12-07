@@ -1,16 +1,15 @@
 # test: cargo test --release -p dluth-cuda --test qsa kv_cache_matches_the_cpu_in_bf16
 # needs: gpu
 # Bug: the key rotation covers half of head_dim instead of half of rotary_dim, so it moves the tail the rope must leave alone.
-diff --git i/crates/dluth-cuda/kernels/qsa.cu w/crates/dluth-cuda/kernels/qsa.cu
-index bda491d8..1dc109ef 100644
---- i/crates/dluth-cuda/kernels/qsa.cu
-+++ w/crates/dluth-cuda/kernels/qsa.cu
-@@ -93,7 +93,7 @@ extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, c
+diff --git a/crates/dluth-cuda/kernels/qsa.cu b/crates/dluth-cuda/kernels/qsa.cu
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -94,7 +94,7 @@ extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, c
      float inv = qsa_rms_inv(src, dim, eps, part);
      for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
      __syncthreads();
 -    unsigned int half = rotary_dim / 2;
 +    unsigned int half = dim / 2;
-     unsigned long long at = pos + t;
+     unsigned long long at = (d_pos ? *d_pos : pos) + t;
      for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
          float sn, cs;

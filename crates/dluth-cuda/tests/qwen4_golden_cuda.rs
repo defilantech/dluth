@@ -1900,3 +1900,213 @@ fn real_qwen4_mtp_speculative_matches_greedy_on_gb10() {
     drop(model);
     assert_eq!(dev.live_buffers(), base_bufs, "real BE-NVFP4 MTP must leak zero device buffers");
 }
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn profile_qwen4_decode_and_mtp_on_gb10() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let stats = ops.stats();
+    let mut model = Qwen4::with_ops(cfg.clone(), &weights, 4096, ops).unwrap();
+    model.set_mtp_active(true).unwrap();
+
+    // Warm up 64 tokens so every lazy weight and pool buffer is resident.
+    let prompt: Vec<u32> = (0..64).map(|i| ((i * 37 + 100) % cfg.vocab_size) as u32).collect();
+    model.feed(&prompt, 0).unwrap();
+    let _ = model.next_scores().unwrap();
+
+    // 1. Untimed steady-state single-token decode (20 tokens, MTP off).
+    model.reset().unwrap();
+    model.set_mtp_active(false).unwrap();
+    model.feed(&prompt, 0).unwrap();
+    let _ = model.next_scores().unwrap();
+    let s0 = *stats.borrow();
+    let t0 = std::time::Instant::now();
+    for step in 0..20usize {
+        let _ = model.forward_token(100 + step as u32, prompt.len() + step).unwrap();
+    }
+    let dt_ms = t0.elapsed().as_secs_f64() * 1000.0 / 20.0;
+    let s1 = *stats.borrow();
+    eprintln!(
+        "=== UNTIMED 1-TOKEN DECODE ===\n  {:.2} ms/tok ({:.1} tok/s), waits={}, copies_in={}, copies_out={}, matmat={}",
+        dt_ms,
+        1000.0 / dt_ms,
+        (s1.waits - s0.waits) / 20,
+        (s1.copies_in - s0.copies_in) / 20,
+        (s1.copies_out - s0.copies_out) / 20,
+        (s1.matmat - s0.matmat) / 20,
+    );
+
+    // 2. Per-kernel breakdown for 1 steady-state decode token.
+    dev.time_kernels(true);
+    let _ = model.forward_token(200, prompt.len() + 20).unwrap();
+    let times = dev.kernel_times();
+    dev.time_kernels(false);
+    let mut by_name: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
+    let mut total_ms = 0.0f64;
+    let mut total_launches = 0usize;
+    for ((name, _blocks), (dur, count)) in times {
+        let ms = dur.as_secs_f64() * 1000.0;
+        total_ms += ms;
+        total_launches += count;
+        let e = by_name.entry(name).or_default();
+        e.0 += ms;
+        e.1 += count;
+    }
+    let mut rows: Vec<(String, f64, usize)> = by_name.into_iter().map(|(k, (ms, n))| (k, ms, n)).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    eprintln!("=== PER-KERNEL 1-TOKEN DECODE (total {total_ms:.2} ms across {total_launches} launches) ===");
+    for (name, ms, n) in &rows {
+        eprintln!("  {:32} {:7.2} ms  ({:4} launches, {:5.1} us/launch)", name, ms, n, ms * 1000.0 / (*n as f64));
+    }
+
+    // 3. Per-kernel breakdown for 1 MTP K=1 speculative sweep (2 tokens verified).
+    model.reset().unwrap();
+    model.set_mtp_active(true).unwrap();
+    model.feed(&prompt, 0).unwrap();
+    let mut text = prompt.clone();
+    // Run 10 tokens untimed to get steady-state K=1 speed, then 1 timed sweep.
+    let t0 = std::time::Instant::now();
+    let st = model.continue_drafted(&mut text, 20, cfg.eos_token_id, 1, &mut |s| argmax(s), &mut |_| true).unwrap();
+    let mtp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "=== UNTIMED MTP K=1 (20 tok) ===\n  {:.2} ms/sweep ({:.1} tok/s), sweeps={}, drafted={}, accepted={}",
+        mtp_ms / st.sweeps.max(1) as f64,
+        20_000.0 / mtp_ms,
+        st.sweeps,
+        st.drafted,
+        st.accepted,
+    );
+    let last_tok = *text.last().unwrap();
+    model.feed(&[last_tok], text.len() - 1).unwrap();
+    dev.time_kernels(true);
+    let _ = model.continue_drafted(&mut text, 3, cfg.eos_token_id, 1, &mut |s| argmax(s), &mut |_| true).unwrap();
+    let mtp_times = dev.kernel_times();
+    dev.time_kernels(false);
+    let mut mtp_by_name: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
+    let mut mtp_total_ms = 0.0f64;
+    let mut mtp_total_launches = 0usize;
+    for ((name, _blocks), (dur, count)) in mtp_times {
+        let ms = dur.as_secs_f64() * 1000.0;
+        mtp_total_ms += ms;
+        mtp_total_launches += count;
+        let e = mtp_by_name.entry(name).or_default();
+        e.0 += ms;
+        e.1 += count;
+    }
+    let mut mtp_rows: Vec<(String, f64, usize)> = mtp_by_name.into_iter().map(|(k, (ms, n))| (k, ms, n)).collect();
+    mtp_rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    eprintln!(
+        "=== PER-KERNEL MTP K=1 (~1-2 sweeps, total {mtp_total_ms:.2} ms across {mtp_total_launches} launches) ==="
+    );
+    for (name, ms, n) in mtp_rows.iter().take(20) {
+        eprintln!("  {:32} {:7.2} ms  ({:4} launches, {:5.1} us/launch)", name, ms, n, ms * 1000.0 / (*n as f64));
+    }
+}
+
+#[test]
+fn cuda_graph_decode_and_verify_match_cpu_across_sparse_boundary() {
+    // Runs both 1-token decode (`step_one` CUDA Graph) and speculative `verify_batch` CUDA Graph
+    // across `indexer_budget` (dense -> sparse transition) and a second sequence reset, verifying
+    // tight parity with the CPU oracle and zero leaked device buffers on drop.
+    let dir = fixture();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = load_config(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let max_seq = (cfg.indexer_budget + 32).max(48);
+    let tokens: Vec<u32> = (0..(cfg.indexer_budget + 8)).map(|i| (i % 13) as u32 + 1).collect();
+
+    {
+        let mut cpu = Qwen4::new(cfg.clone(), &weights, max_seq).unwrap();
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, max_seq, ops).unwrap();
+
+        // Sequence 1: 1-token decode crossing `indexer_budget` (exercises warm, capture, replay,
+        // dense->sparse recapture, and replay in sparse mode).
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let want = cpu.forward_token(tok, pos).unwrap();
+            let got = gpu.forward_token(tok, pos).unwrap();
+            let diff = close_scores(&got, &want, &format!("graph step_one pos={pos}"));
+            assert!(diff <= 1e-4, "graph step_one pos={pos}: max diff {diff} > 1e-4");
+        }
+
+        // Sequence 2: reset and verify speculative `continue_with_proposer` across dense->sparse.
+        let mut cpu_text = tokens[..2].to_vec();
+        let mut gpu_text = tokens[..2].to_vec();
+        cpu.feed(&cpu_text, 0).unwrap();
+        gpu.feed(&gpu_text, 0).unwrap();
+        let steps = cfg.indexer_budget + 6;
+        let greedy = |scores: &[f32]| -> u32 {
+            scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap()
+        };
+        for _ in 0..steps {
+            let next = greedy(&cpu.next_scores().unwrap());
+            cpu_text.push(next);
+            cpu.feed(&[next], cpu_text.len() - 1).unwrap();
+        }
+        let mut prop_i = 0usize;
+        gpu.continue_with_proposer(
+            &mut gpu_text,
+            steps,
+            u32::MAX,
+            2,
+            &mut |cur, room| {
+                // Alternate matching and mismatching drafts so both accept and rollback paths run.
+                prop_i += 1;
+                (0..room)
+                    .map(|j| if prop_i.is_multiple_of(2) { cur[cur.len() - 1] } else { (j as u32 + 1) % 7 })
+                    .collect()
+            },
+            &mut |scores| greedy(scores),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(gpu_text, cpu_text, "graph verify_batch diverged from CPU across dense->sparse boundary");
+
+        // Sequence 3: feed a much wider prompt than earlier sequences so QSA reallocates its
+        // cached per-step scratch buffers, then verify both `step_one` and `verify_batch`
+        // invalidate and recapture cleanly instead of dereferencing freed scratch pointers.
+        let wide_prompt: Vec<u32> = (0..(cfg.indexer_budget + 12)).map(|i| ((i * 3 + 2) % 19) as u32 + 1).collect();
+        let mut cpu_wide = wide_prompt.clone();
+        let mut gpu_wide = wide_prompt.clone();
+        cpu.feed(&cpu_wide, 0).unwrap();
+        gpu.feed(&gpu_wide, 0).unwrap();
+        for _ in 0..4 {
+            let want = cpu.next_scores().unwrap();
+            let got = gpu.next_scores().unwrap();
+            let diff = close_scores(&got, &want, "post-wide-prefill step_one");
+            assert!(diff <= 1e-4, "post-wide-prefill step_one: max diff {diff} > 1e-4");
+            let next = greedy(&want);
+            cpu_wide.push(next);
+            gpu_wide.push(next);
+            cpu.feed(&[next], cpu_wide.len() - 1).unwrap();
+            gpu.feed(&[next], gpu_wide.len() - 1).unwrap();
+        }
+        for _ in 0..4 {
+            let next = greedy(&cpu.next_scores().unwrap());
+            cpu_wide.push(next);
+            cpu.feed(&[next], cpu_wide.len() - 1).unwrap();
+        }
+        gpu.continue_with_proposer(
+            &mut gpu_wide,
+            4,
+            u32::MAX,
+            2,
+            &mut |cur, room| (0..room).map(|j| (cur[cur.len() - 1] + j as u32) % 17 + 1).collect(),
+            &mut |scores| greedy(scores),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(gpu_wide, cpu_wide, "graph verify_batch diverged after wider-prefill scratch reallocation");
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping graph-cached model");
+}

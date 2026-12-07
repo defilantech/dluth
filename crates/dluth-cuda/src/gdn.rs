@@ -46,6 +46,7 @@ pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
     recurrent: Kernel<'m>,
+    recurrent_gated_norm: Kernel<'m>,
     chunk_prep: Kernel<'m>,
     chunk_state_out: Kernel<'m>,
     gated_norm: Kernel<'m>,
@@ -57,6 +58,7 @@ impl<'m> Gdn<'m> {
             dev,
             conv: module.kernel("gdn_conv_step")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
+            recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
             chunk_state_out: module.kernel("gdn_chunk_state_and_out")?,
             gated_norm: module.kernel("gdn_gated_norm")?,
@@ -226,6 +228,39 @@ impl<'m> Gdn<'m> {
         pos: u64,
         batch: usize,
     ) -> Result<(), CudaError> {
+        self.conv_inner(state, x, weight, out, d, pos, batch, None, 0)
+    }
+
+    /// Like `conv`, reading the starting position from an 8-byte device `u64` (`*d_pos + offset`)
+    /// so the launch can be captured into a CUDA graph and replayed across positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_dpos(
+        &self,
+        state: &State,
+        x: Floats,
+        weight: Floats,
+        out: Floats,
+        d: Dims,
+        d_pos: &Buffer,
+        pos_offset: u32,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        self.conv_inner(state, x, weight, out, d, 0, batch, Some(d_pos), pos_offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_inner(
+        &self,
+        state: &State,
+        x: Floats,
+        weight: Floats,
+        out: Floats,
+        d: Dims,
+        pos: u64,
+        batch: usize,
+        d_pos: Option<&Buffer>,
+        pos_offset: u32,
+    ) -> Result<(), CudaError> {
         let what = "gdn_conv_step";
         Self::checked_dims(what, d)?;
         let channels = d.conv_dim();
@@ -243,9 +278,19 @@ impl<'m> Gdn<'m> {
         if ring.overlaps(&x) || ring.overlaps(&weight) || ring.overlaps(&out) {
             return refuse(what, "the ring overlaps an input or the output".into());
         }
+        let mut pdpos = match d_pos {
+            Some(buf) => {
+                let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+                if have < 8 {
+                    return refuse(what, format!("d_pos buffer has {have} bytes, need 8"));
+                }
+                buf.handle
+            }
+            None => 0u64,
+        };
         let (mut px, mut pr, mut pw, mut po) = (x.address(), ring.address(), weight.address(), out.address());
-        let (mut c, mut n, mut p, mut b, mut s) =
-            (channels as u32, d.kernel as u32, pos, batch as u32, Self::slots(d) as u32);
+        let (mut c, mut n, mut p, mut b, mut s, mut off) =
+            (channels as u32, d.kernel as u32, pos, batch as u32, Self::slots(d) as u32, pos_offset);
         let mut args = [
             ptr(&mut px),
             ptr(&mut pr),
@@ -256,12 +301,15 @@ impl<'m> Gdn<'m> {
             ptr(&mut p),
             num(&mut b),
             num(&mut s),
+            ptr(&mut pdpos),
+            num(&mut off),
         ];
         // SAFETY: the arguments match gdn_conv_step(const float*, float*, const float*,
-        // float*, unsigned, unsigned, unsigned long long, unsigned, unsigned). One thread per
-        // channel reads `kernel` floats of its weights and batch * channels floats of `x`,
-        // reads the ring (checked to hold channels * slots floats) and writes batch * channels
-        // floats of `out` and of the ring, all checked.
+        // float*, unsigned, unsigned, unsigned long long, unsigned, unsigned,
+        // const unsigned long long*, unsigned). One thread per channel reads `kernel` floats of
+        // its weights and batch * channels floats of `x`, reads the ring (checked to hold
+        // channels * slots floats) and writes batch * channels floats of `out` and of the ring,
+        // all checked. When `pdpos != 0`, it points to a verified 8-byte live device buffer.
         unsafe { self.conv.launch(((channels as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
     }
 
@@ -342,6 +390,112 @@ impl<'m> Gdn<'m> {
         // value_dim floats of `out`. All checked; k_dim and v_dim are at most 128, which is
         // the block's register tile.
         unsafe { self.recurrent.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Fused delta-rule step + per-head gated RMS norm over `positions` (`1..=5`), with optional
+    /// intermediate recurrent-state checkpoints (`ckpts.len() <= 4`) written directly from
+    /// registers after each non-final position. `a`, `b`, and `z` may be strided views into a
+    /// fused input projection buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_gated_norm(
+        &self,
+        state: &State,
+        mixed: Floats,
+        a: Floats,
+        b: Floats,
+        z: Floats,
+        ab_stride: usize,
+        z_stride: usize,
+        a_log: Floats,
+        dt_bias: Floats,
+        norm_w: Floats,
+        ckpts: &[Buffer],
+        out: Floats,
+        d: Dims,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_recurrent_gated_norm";
+        Self::checked_dims(what, d)?;
+        let channels = d.conv_dim();
+        let value_dim = d.value_dim();
+        if mixed.len == 0 || !mixed.len.is_multiple_of(channels) {
+            return refuse(what, format!("{} floats for channels of {channels}", mixed.len));
+        }
+        let positions = mixed.len / channels;
+        if positions == 0 || positions > MAX_CHUNK {
+            return refuse(what, format!("{positions} positions; at most {MAX_CHUNK}"));
+        }
+        if ckpts.len() > 4 || (positions > 1 && !ckpts.is_empty() && positions - 1 > 4) {
+            return refuse(what, format!("{} checkpoints for {positions} positions (max 4)", ckpts.len()));
+        }
+        if ab_stride < d.heads_v || z_stride < value_dim || eps < 0.0 || !eps.is_finite() {
+            return refuse(what, format!("strides ({ab_stride}, {z_stride}), eps {eps}"));
+        }
+        mixed.check(self.dev, what, positions * channels)?;
+        out.check(self.dev, what, positions * value_dim)?;
+        let ab_span = (positions - 1) * ab_stride + d.heads_v;
+        let z_span = (positions - 1) * z_stride + value_dim;
+        a.check(self.dev, what, ab_span)?;
+        b.check(self.dev, what, ab_span)?;
+        z.check(self.dev, what, z_span)?;
+        a_log.check(self.dev, what, d.heads_v)?;
+        dt_bias.check(self.dev, what, d.heads_v)?;
+        norm_w.check(self.dev, what, d.v_dim)?;
+        let state_elems = d.heads_v * d.k_dim * d.v_dim;
+        let recurrent = Floats::first(&state.recurrent, state_elems);
+        recurrent.check(self.dev, what, state_elems)?;
+        if mixed.overlaps(&out)
+            || a.overlaps(&out)
+            || b.overlaps(&out)
+            || z.overlaps(&out)
+            || recurrent.overlaps(&out)
+            || recurrent.overlaps(&mixed)
+        {
+            return refuse(what, "the output or state overlaps an input".into());
+        }
+        let mut ckpt_addrs = [0u64; 4];
+        for (i, buf) in ckpts.iter().enumerate() {
+            let cf = Floats::first(buf, state_elems);
+            cf.check(self.dev, what, state_elems)?;
+            if cf.overlaps(&recurrent) || cf.overlaps(&out) {
+                return refuse(what, "a checkpoint overlaps the live state or output".into());
+            }
+            ckpt_addrs[i] = buf.handle;
+        }
+        let (mut pm, mut pa, mut pb, mut pz) = (mixed.address(), a.address(), b.address(), z.address());
+        let (mut pl, mut pd, mut pnw) = (a_log.address(), dt_bias.address(), norm_w.address());
+        let (mut ps, mut po) = (recurrent.address(), out.address());
+        let [mut c0, mut c1, mut c2, mut c3] = ckpt_addrs;
+        let (mut hk, mut hv, mut kd, mut vd, mut cd) =
+            (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
+        let (mut abs, mut zs, mut n, mut e) = (ab_stride as u32, z_stride as u32, positions as u32, eps);
+        let mut args = [
+            ptr(&mut pm),
+            ptr(&mut pa),
+            ptr(&mut pb),
+            ptr(&mut pz),
+            ptr(&mut pl),
+            ptr(&mut pd),
+            ptr(&mut pnw),
+            ptr(&mut ps),
+            ptr(&mut c0),
+            ptr(&mut c1),
+            ptr(&mut c2),
+            ptr(&mut c3),
+            ptr(&mut po),
+            num(&mut hk),
+            num(&mut hv),
+            num(&mut kd),
+            num(&mut vd),
+            num(&mut cd),
+            num(&mut abs),
+            num(&mut zs),
+            num(&mut n),
+            real(&mut e),
+        ];
+        // SAFETY: arguments match gdn_recurrent_gated_norm(...). Every input, output, live state,
+        // and non-null checkpoint buffer was verified above; k_dim and v_dim are at most 128.
+        unsafe { self.recurrent_gated_norm.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
     }
 
     /// Runs Gated DeltaNet over any `positions >= 1`: full `WY_CHUNK` (64-token) chunks use

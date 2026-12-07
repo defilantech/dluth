@@ -133,8 +133,51 @@ impl<'m> MoeNvfp4<'m> {
         })
     }
 
-    /// Runs Qwen4's softmax top-k selection on the device, writing `top_k` zero token indices,
-    /// ascending expert ids, and renormalized weights into caller-owned device buffers.
+    /// Chooses `top_k` experts for `batch` tokens (`1..=65535`) on the device without a host
+    /// round-trip. Writes `batch * top_k` entries into `out_tokens`, `out_ids`, `out_weights`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_topk_batch(
+        &self,
+        logits: Floats,
+        out_tokens: &Buffer,
+        out_ids: &Buffer,
+        out_weights: &Buffer,
+        experts: usize,
+        top_k: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "router_softmax_topk";
+        if batch == 0
+            || batch >= 1 << 16
+            || experts == 0
+            || experts > MAX_ROUTER_EXPERTS
+            || top_k == 0
+            || top_k > experts
+            || top_k > MAX_ROUTER_TOPK
+        {
+            return refuse(
+                what,
+                format!("batch {batch}, {top_k} of {experts} experts (max {MAX_ROUTER_TOPK} of {MAX_ROUTER_EXPERTS})"),
+            );
+        }
+        logits.check(self.dev, what, batch * experts)?;
+        let need = batch * top_k * 4;
+        for (name, buf) in [("out_tokens", out_tokens), ("out_ids", out_ids), ("out_weights", out_weights)] {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need {
+                return refuse(what, format!("{name} has {have} bytes for {} entries", batch * top_k));
+            }
+        }
+        let (mut pl, mut pt, mut pi, mut pw) =
+            (logits.address(), out_tokens.handle, out_ids.handle, out_weights.handle);
+        let (mut n, mut k) = (experts as u32, top_k as u32);
+        let mut args = [ptr(&mut pl), ptr(&mut pt), ptr(&mut pi), ptr(&mut pw), num(&mut n), num(&mut k)];
+        // SAFETY: the arguments match router_softmax_topk(const float*, unsigned*, unsigned*,
+        // float*, unsigned, unsigned). `batch` blocks of 256 threads read `batch * experts`
+        // logits and write `batch * top_k` entries to each output buffer, all checked above.
+        unsafe { self.router_topk.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
     pub fn route_topk(
         &self,
         logits: Floats,
@@ -144,36 +187,14 @@ impl<'m> MoeNvfp4<'m> {
         experts: usize,
         top_k: usize,
     ) -> Result<(), CudaError> {
-        let what = "router_softmax_topk";
-        if experts == 0 || experts > MAX_ROUTER_EXPERTS || top_k == 0 || top_k > experts || top_k > MAX_ROUTER_TOPK {
-            return refuse(
-                what,
-                format!("{top_k} of {experts} experts (max {MAX_ROUTER_TOPK} of {MAX_ROUTER_EXPERTS})"),
-            );
-        }
-        logits.check(self.dev, what, experts)?;
-        let need = top_k * 4;
-        for (name, buf) in [("out_tokens", out_tokens), ("out_ids", out_ids), ("out_weights", out_weights)] {
-            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
-            if have < need {
-                return refuse(what, format!("{name} has {have} bytes for {top_k} entries"));
-            }
-        }
-        let (mut pl, mut pt, mut pi, mut pw) =
-            (logits.address(), out_tokens.handle, out_ids.handle, out_weights.handle);
-        let (mut n, mut k) = (experts as u32, top_k as u32);
-        let mut args = [ptr(&mut pl), ptr(&mut pt), ptr(&mut pi), ptr(&mut pw), num(&mut n), num(&mut k)];
-        // SAFETY: the arguments match router_softmax_topk(const float*, unsigned*, unsigned*,
-        // float*, unsigned, unsigned). One block of 256 threads reads `experts` logits
-        // (bounded to MAX_ROUTER_EXPERTS) and writes `top_k` entries (bounded to MAX_ROUTER_TOPK)
-        // to each output buffer, all checked above.
-        unsafe { self.router_topk.launch((1, 1, 1), (256, 1, 1), &mut args) }
+        self.route_topk_batch(logits, out_tokens, out_ids, out_weights, experts, top_k, 1)
     }
 
-    /// Runs the NVFP4 routed experts for one token using `expert_ids` and `expert_weights`
-    /// already on the device (from `route_topk`). Writes the routed sum to `out`.
+    /// Runs the NVFP4 routed experts for `batch` tokens (`1..=65535`) using `expert_ids` and
+    /// `expert_weights` already on the device (from `route_topk_batch`). Writes `[batch, hidden]`
+    /// to `out` in 2 kernel launches total.
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_routed(
+    pub fn decode_routed_batch(
         &self,
         d: Dims,
         layer: &PackedLayer,
@@ -183,8 +204,12 @@ impl<'m> MoeNvfp4<'m> {
         gated: &Buffer,
         top_k: usize,
         out: Floats,
+        batch: usize,
     ) -> Result<(), CudaError> {
-        let what = "moe_nvfp4::decode_routed";
+        let what = "moe_nvfp4::decode_routed_batch";
+        if batch == 0 || batch >= 1 << 16 {
+            return refuse(what, format!("batch {batch}"));
+        }
         if d.hidden == 0
             || d.experts == 0
             || d.intermediate == 0
@@ -199,8 +224,8 @@ impl<'m> MoeNvfp4<'m> {
         if top_k == 0 || top_k > d.experts || top_k > MAX_ROUTER_TOPK {
             return refuse(what, format!("top_k {top_k} for {} experts", d.experts));
         }
-        x.check(self.dev, what, d.hidden)?;
-        out.check(self.dev, what, d.hidden)?;
+        x.check(self.dev, what, batch * d.hidden)?;
+        out.check(self.dev, what, batch * d.hidden)?;
         if x.overlaps(&out) {
             return refuse(what, "the output overlaps the input".into());
         }
@@ -228,16 +253,16 @@ impl<'m> MoeNvfp4<'m> {
         check_buf("down_codes", &layer.down_codes, dn_codes)?;
         check_buf("down_scales", &layer.down_scales, dn_scales)?;
         check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
-        check_buf("expert_ids", expert_ids, top_k * 4)?;
-        check_buf("expert_weights", expert_weights, top_k * 4)?;
-        check_buf("gated", gated, top_k * d.intermediate * 4)?;
+        check_buf("expert_ids", expert_ids, batch * top_k * 4)?;
+        check_buf("expert_weights", expert_weights, batch * top_k * 4)?;
+        check_buf("gated", gated, batch * top_k * d.intermediate * 4)?;
 
         let (mut pgc, mut pgs, mut pgs2) =
             (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
         let (mut puc, mut pus, mut pus2) = (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
         let (mut pe4, mut ppairs, mut px) = (self.e4m3.handle, self.pairs.handle, x.address());
         let (mut pids, mut pgated) = (expert_ids.handle, gated.handle);
-        let (mut inter, mut hidden, mut segs) = (d.intermediate as u32, d.hidden as u32, SEGS);
+        let (mut inter, mut hidden, mut k, mut segs) = (d.intermediate as u32, d.hidden as u32, top_k as u32, SEGS);
         let mut args = [
             ptr(&mut pgc),
             ptr(&mut pgs),
@@ -252,18 +277,21 @@ impl<'m> MoeNvfp4<'m> {
             ptr(&mut pgated),
             num(&mut inter),
             num(&mut hidden),
+            num(&mut k),
             num(&mut segs),
         ];
         // SAFETY: the arguments match moe_nvfp4_gate_up_swiglu(...). Every buffer extent,
         // 16-byte alignment on `x` and `gated`, and 8-byte alignment on packed code rows was
-        // verified above; `expert_ids` holds indices in `0..d.experts` written by `route_topk`.
-        unsafe { self.gate_up.launch((blocks(d.intermediate), top_k as u32, 1), (256, 1, 1), &mut args)? };
+        // verified above; `expert_ids` holds indices in `0..d.experts` written by `route_topk_batch`.
+        unsafe { self.gate_up.launch((blocks(d.intermediate), top_k as u32, batch as u32), (256, 1, 1), &mut args)? };
 
         let (mut pdc, mut pds, mut pds2) =
             (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
         let (mut pe4, mut ppairs, mut pgated) = (self.e4m3.handle, self.pairs.handle, gated.handle);
         let (mut pids, mut pweights, mut pout) = (expert_ids.handle, expert_weights.handle, out.address());
-        let (mut rows, mut cols, mut k, mut segs) = (d.hidden as u32, d.intermediate as u32, top_k as u32, SEGS);
+        let down_segs: u32 = if d.hidden >= 1024 && d.intermediate <= 512 { 8 } else { SEGS };
+        let down_blocks = ((d.hidden as u64 * down_segs as u64).div_ceil(256)) as u32;
+        let (mut rows, mut cols, mut k, mut segs) = (d.hidden as u32, d.intermediate as u32, top_k as u32, down_segs);
         let mut args = [
             ptr(&mut pdc),
             ptr(&mut pds),
@@ -281,7 +309,24 @@ impl<'m> MoeNvfp4<'m> {
         ];
         // SAFETY: the arguments match moe_nvfp4_down_sum(...). Every buffer extent and
         // alignment was verified above, and each block writes its own disjoint rows of `out`.
-        unsafe { self.down_sum.launch((blocks(d.hidden), 1, 1), (256, 1, 1), &mut args) }
+        unsafe { self.down_sum.launch((down_blocks, batch as u32, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Runs the NVFP4 routed experts for one token using `expert_ids` and `expert_weights`
+    /// already on the device (from `route_topk`). Writes the routed sum to `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_routed(
+        &self,
+        d: Dims,
+        layer: &PackedLayer,
+        x: Floats,
+        expert_ids: &Buffer,
+        expert_weights: &Buffer,
+        gated: &Buffer,
+        top_k: usize,
+        out: Floats,
+    ) -> Result<(), CudaError> {
+        self.decode_routed_batch(d, layer, x, expert_ids, expert_weights, gated, top_k, out, 1)
     }
 
     /// Runs the NVFP4 routed experts for a batch of tokens, grouping tokens by expert so each

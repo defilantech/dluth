@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_graph_decode_and_verify_match_cpu_across_sparse_boundary
+# needs: gpu
+# Bug: ignore the device-side d_pos pointer in qsa_prep_q so CUDA Graph replays rotate every token at the captured position.
+diff --git a/crates/dluth-cuda/kernels/qsa.cu b/crates/dluth-cuda/kernels/qsa.cu
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -59,7 +59,7 @@ extern "C" __global__ void qsa_prep_q(const float* qg, const float* weight, floa
+     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
+     __syncthreads();
+     unsigned int half = rotary_dim / 2;
+-    unsigned long long at = (d_pos ? *d_pos : pos) + t;
++    unsigned long long at = pos + t;
+     for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
+         float sn, cs;
+         qsa_angle(i, rotary_dim, theta, at, &sn, &cs);

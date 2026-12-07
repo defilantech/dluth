@@ -393,6 +393,38 @@ tokens).
   (`real_qwen4_mtp_speculative_matches_greedy_on_gb10`), MTP drafting produced the exact same token sequence
   as `--guesses 0` with zero leaked device buffers.
 
+## Qwen4-35B-A3B ModelOpt NVFP4 with fused decode kernels and CUDA Graphs on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8096` and `127.0.0.1:8097`) with `dluth-cuda serve` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` at defaults (`--context 262144`, `--prompt-batch 256`) in two settings:
+`--guesses 0` (no drafting) and `--guesses 1` (built-in MTP head, the default). Changes for
+[#44](https://github.com/defilantech/dluth/issues/44): fused BF16 shared-expert and HyperConn kernels with
+cross-token weight reuse, cached HyperConn `block_inject` logits, contiguous packed GDN/QSA input projections,
+native `sm_121a` PTX `cvt.rn.f16x2.e2m1x2` / `cvt.rn.f16x2.e4m3x2` NVFP4 decoding and batched verify MoE,
+fused GDN recurrent step + gated RMS norm with direct register checkpoints, device-side `argmax`, combined MTP
+catchup/draft sweeps, and CUDA Graph capture/replay with device-side `d_pos` for both `step_one` and
+`verify_batch`. Requests used the same three questions, temperature `0`, reasoning effort `high`, `--cold`,
+`--max-tokens 512`, and the same `31,500`-character 8K prefix (`7,882` prompt tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--guesses 0`) | 9 | 65 | 512 | 0.25 | 260.6 | 38.5 |
+| 8K context (`--guesses 0`) | 1 | 7,882 | 512 | 15.57 | 506.2 | 35.7 |
+| empty context (`--guesses 1`) | 9 | 65 | 512 | 0.28 | 228.3 | 50.5 |
+| 8K context (`--guesses 1`) | 1 | 7,882 | 512 | 18.32 | 430.2 | 49.4 |
+
+- **Non-speculative decode rose 29% at empty context and 21% at 8K.** Median `--guesses 0` generation rose
+  from `29.9` to `38.5` tokens/s (`38.1` to `38.6` across 9 runs), matching the previous speculative rate
+  without drafting, and 8K generation rose from `29.6` to `35.7` tokens/s.
+- **Built-in MTP decode crossed 50 tokens/s at empty context and held 49.4 tokens/s at 8K.** Median
+  `--guesses 1` generation rose 31% from `38.6` to `50.5` tokens/s (`46.2` to `52.4` across 9 runs), and 8K
+  generation rose 27% from `38.9` to `49.4` tokens/s (`236` of `274` guesses accepted, `86.1%`; `7.0` times
+  the `7.1` tokens/s BF16 baseline at 8K).
+- **Memory headroom and precision are unchanged.** Device weights stood at `24.4 GB` (`--guesses 0`) and
+  `24.5 GB` (`--guesses 1`, uploaded in `71 s`), with `67.2 GiB` `MemAvailable` after boot and `66.3 GiB`
+  after the 8K run. Every persistent recurrent state stays `f32`, core projections and `lm_head` stay BF16, and
+  `real_qwen4_mtp_speculative_matches_greedy_on_gb10` matches `--guesses 0` token for token.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

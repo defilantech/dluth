@@ -5,6 +5,7 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::floats::Floats;
 use crate::module::{Kernel, Module};
+use dluth_core::Buffer;
 use std::ffi::c_void;
 
 fn refuse<T>(what: &str, why: String) -> Result<T, CudaError> {
@@ -43,6 +44,8 @@ pub struct Small<'m> {
     normalize_many: Kernel<'m>,
     copy: Kernel<'m>,
     blend_many: Kernel<'m>,
+    argmax1: Kernel<'m>,
+    argmax2: Kernel<'m>,
 }
 
 impl<'m> Small<'m> {
@@ -57,6 +60,8 @@ impl<'m> Small<'m> {
             normalize_many: module.kernel("normalize_many")?,
             copy: module.kernel("vec_copy")?,
             blend_many: module.kernel("blend_many")?,
+            argmax1: module.kernel("argmax_stage1")?,
+            argmax2: module.kernel("argmax_stage2")?,
         })
     }
 
@@ -333,5 +338,43 @@ impl<'m> Small<'m> {
         // SAFETY: the arguments match softcap_inplace(float*, unsigned, float); it reads and
         // writes n floats of `x`, checked.
         unsafe { self.softcap.launch(grid(n), (256, 1, 1), &mut args) }
+    }
+
+    /// Writes the index of the maximum finite element of `x` (ties broken to the lower index)
+    /// into `out_idx` (`>= 4` bytes), using `scratch_vals` and `scratch_ids` (`>= 256 * 4` bytes).
+    pub fn argmax(
+        &self,
+        x: Floats,
+        scratch_vals: &Buffer,
+        scratch_ids: &Buffer,
+        out_idx: &Buffer,
+    ) -> Result<(), CudaError> {
+        let what = "argmax";
+        let n = x.len;
+        if n == 0 || n > u32::MAX as usize / 2 {
+            return refuse(what, format!("{n} values"));
+        }
+        x.check(self.dev, what, n)?;
+        let blocks = (n.div_ceil(256)).min(256);
+        let need = blocks * 4;
+        for (name, buf, min_bytes) in
+            [("scratch_vals", scratch_vals, need), ("scratch_ids", scratch_ids, need), ("out_idx", out_idx, 4)]
+        {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < min_bytes {
+                return refuse(what, format!("{name} has {have} bytes, need {min_bytes}"));
+            }
+        }
+        let (mut px, mut pv, mut pi, mut count) = (x.address(), scratch_vals.handle, scratch_ids.handle, n as u32);
+        let mut args1 = [ptr(&mut px), ptr(&mut pv), ptr(&mut pi), num(&mut count)];
+        // SAFETY: arguments match argmax_stage1(const float*, float*, unsigned*, unsigned);
+        // `x` holds `n` floats and scratch buffers hold `blocks` entries, all verified above.
+        unsafe { self.argmax1.launch((blocks as u32, 1, 1), (256, 1, 1), &mut args1)? };
+
+        let (mut po, mut bcount) = (out_idx.handle, blocks as u32);
+        let mut args2 = [ptr(&mut pv), ptr(&mut pi), ptr(&mut po), num(&mut bcount)];
+        // SAFETY: arguments match argmax_stage2(const float*, const unsigned*, unsigned*,
+        // unsigned); `blocks <= 256` and `out_idx` holds at least 4 bytes.
+        unsafe { self.argmax2.launch((1, 1, 1), (256, 1, 1), &mut args2) }
     }
 }

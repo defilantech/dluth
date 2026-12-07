@@ -48,7 +48,8 @@ __device__ __forceinline__ float qsa_rms_inv(const float* x, unsigned int dim, f
 // CPU reference: qsa::attention's q/gate split followed by qsa::per_head_norm.
 extern "C" __global__ void qsa_prep_q(const float* qg, const float* weight, float* q, float* gate,
                                       unsigned int heads, unsigned int dim, unsigned int rotary_dim,
-                                      float theta, float eps, unsigned long long pos) {
+                                      float theta, float eps, unsigned long long pos,
+                                      const unsigned long long* d_pos) {
     __shared__ float xs[QSA_DIM_MAX];
     __shared__ float part[256];
     unsigned int head = blockIdx.x;
@@ -58,7 +59,7 @@ extern "C" __global__ void qsa_prep_q(const float* qg, const float* weight, floa
     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
     __syncthreads();
     unsigned int half = rotary_dim / 2;
-    unsigned long long at = pos + t;
+    unsigned long long at = (d_pos ? *d_pos : pos) + t;
     for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
         float sn, cs;
         qsa_angle(i, rotary_dim, theta, at, &sn, &cs);
@@ -81,7 +82,8 @@ extern "C" __global__ void qsa_prep_q(const float* qg, const float* weight, floa
 // per_head_norm on k, and the raw copy of v.
 extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, const float* weight,
                                        float* k, float* v, unsigned int kv_heads, unsigned int dim,
-                                       unsigned int rotary_dim, float theta, float eps, unsigned long long pos) {
+                                       unsigned int rotary_dim, float theta, float eps, unsigned long long pos,
+                                       const unsigned long long* d_pos) {
     __shared__ float xs[QSA_DIM_MAX];
     __shared__ float part[256];
     unsigned int kv_head = blockIdx.x;
@@ -91,7 +93,7 @@ extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, c
     for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
     __syncthreads();
     unsigned int half = rotary_dim / 2;
-    unsigned long long at = pos + t;
+    unsigned long long at = (d_pos ? *d_pos : pos) + t;
     for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
         float sn, cs;
         qsa_angle(i, rotary_dim, theta, at, &sn, &cs);
@@ -117,16 +119,17 @@ extern "C" __global__ void qsa_prep_kv(const float* k_raw, const float* v_raw, c
 // page_tokens * dim` elements later.
 extern "C" __global__ void qsa_append(const float* k, const float* v, unsigned long long* table,
                                       unsigned int kv_heads, unsigned int dim, unsigned int page_tokens,
-                                      unsigned long long pos, unsigned int batch) {
+                                      unsigned long long pos, unsigned int batch, const unsigned long long* d_pos) {
     unsigned int heads_width = kv_heads * dim;
     size_t total = (size_t)batch * heads_width;
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
     for (size_t e = (size_t)blockIdx.x * blockDim.x + threadIdx.x; e < total;
          e += (size_t)gridDim.x * blockDim.x) {
         unsigned int b = (unsigned int)(e / heads_width);
         unsigned int rest = (unsigned int)(e % heads_width);
         unsigned int h = rest / dim;
         unsigned int d = rest % dim;
-        unsigned long long p = pos + b;
+        unsigned long long p = base_pos + b;
         unsigned long long page = p / page_tokens;
         unsigned long long slot = p % page_tokens;
         unsigned short* base = (unsigned short*)table[page];
@@ -265,7 +268,8 @@ extern "C" __global__ void qsa_attend_split(const float* q, const unsigned int* 
                                             float* partial_l, float* partial_o, unsigned int heads,
                                             unsigned int kv_heads, unsigned int dim,
                                             unsigned long long page_tokens, unsigned int list_len,
-                                            unsigned int active_len, unsigned int splits, float scale) {
+                                            unsigned int active_len, unsigned int splits, float scale,
+                                            const unsigned long long* d_pos, unsigned int batch) {
     unsigned int head = blockIdx.x;
     unsigned int t = blockIdx.y;
     unsigned int split = blockIdx.z;
@@ -276,10 +280,15 @@ extern "C" __global__ void qsa_attend_split(const float* q, const unsigned int* 
     const unsigned int* list = tokens + (size_t)t * list_len;
     size_t kv_stride = (size_t)kv_heads * page_tokens * dim;
 
-    unsigned int chunk = (active_len + splits - 1) / splits;
+    unsigned int eff_active = active_len;
+    if (d_pos) {
+        unsigned long long end_pos = *d_pos + (unsigned long long)batch;
+        eff_active = end_pos < (unsigned long long)list_len ? (unsigned int)end_pos : list_len;
+    }
+    unsigned int chunk = (eff_active + splits - 1) / splits;
     unsigned int start = split * chunk;
     unsigned int end = start + chunk;
-    if (end > active_len) end = active_len;
+    if (end > eff_active) end = eff_active;
 
     size_t slot_idx = ((size_t)t * heads + head) * splits + split;
     float* odst = partial_o + slot_idx * dim;

@@ -203,3 +203,44 @@ fn timed_kernels_are_counted_by_name_and_blocks_and_only_while_timing() {
     dev.download(&dc, &mut out).unwrap();
     assert!(out.as_chunks::<4>().0.iter().all(|c| f32::from_le_bytes(*c) == 3.0));
 }
+
+#[test]
+fn cuda_graph_captures_and_replays_across_updated_inputs() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let kernel = module.kernel("vecadd_f32").unwrap();
+    let n = 512usize;
+    let da = dev.alloc(n * 4).unwrap();
+    let db = dev.alloc(n * 4).unwrap();
+    let dc = dev.alloc(n * 4).unwrap();
+
+    let (mut pa, mut pb, mut pc, mut count) = (da.handle, db.handle, dc.handle, n as u32);
+    let mut args = [
+        &mut pa as *mut u64 as *mut c_void,
+        &mut pb as *mut u64 as *mut c_void,
+        &mut pc as *mut u64 as *mut c_void,
+        &mut count as *mut u32 as *mut c_void,
+    ];
+    dev.begin_capture().unwrap();
+    // SAFETY: vecadd_f32(const float*, const float*, float*, unsigned) reads/writes `n` floats.
+    unsafe { kernel.launch((2, 1, 1), (256, 1, 1), &mut args).unwrap() };
+    let exec = dev.end_capture().unwrap();
+
+    for (av, bv) in [(1.5f32, 2.5f32), (-3.0f32, 10.25f32)] {
+        let a_raw: Vec<u8> = (0..n).flat_map(|_| av.to_le_bytes()).collect();
+        let b_raw: Vec<u8> = (0..n).flat_map(|_| bv.to_le_bytes()).collect();
+        dev.upload(&da, &a_raw).unwrap();
+        dev.upload(&db, &b_raw).unwrap();
+        dev.launch_graph(&exec).unwrap();
+        dev.synchronize().unwrap();
+        let mut out = vec![0u8; n * 4];
+        dev.download(&dc, &mut out).unwrap();
+        assert!(out.as_chunks::<4>().0.iter().all(|c| f32::from_le_bytes(*c) == av + bv));
+    }
+
+    dev.destroy_graph(exec).unwrap();
+    for b in [da, db, dc] {
+        dev.free(b).unwrap();
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}
