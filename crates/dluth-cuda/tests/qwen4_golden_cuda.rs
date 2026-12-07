@@ -285,7 +285,8 @@ fn ple_io_advises_nothing_below_the_configured_pages() {
 fn check_tiny_golden(tol: f32, label: &str) {
     let golden = golden();
     let dir = fixture();
-    let (weights, cfg) = open();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = load_config(&dir).unwrap();
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
@@ -626,6 +627,7 @@ fn real_qwen4_32k_context_fits_and_decodes_on_gb10() {
     }
 }
 
+// Env-gated rather than #[ignore]d so mutant 323's `# test-weights:` can run it by name.
 #[test]
 fn real_ple_gather_matches_mapped_slice() {
     let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B") else {
@@ -647,11 +649,26 @@ fn real_ple_gather_matches_mapped_slice() {
         chunks.iter().map(|c| i64::from_le_bytes(*c)).collect()
     };
     let heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    assert!(
+        cfg.ple_embed_dim.is_multiple_of(heads),
+        "ple_embed_dim {} must divide by {heads} heads",
+        cfg.ple_embed_dim
+    );
+    let width = cfg.ple_embed_dim / heads;
     assert!(!cfg.ple_layers.is_empty(), "the real checkpoint must have at least one PLE layer");
     for &layer in &cfg.ple_layers {
+        let p = format!("model.language_model.layers.{layer}.ple.ple_embedding");
+        let shard0 = weights.info(&format!("{p}.ngram_embedding.shard_0.weight")).unwrap();
+        assert_eq!(shard0.shape.len(), 2, "layer {layer} shard_0 shape {:?}", shard0.shape);
+        assert_eq!(shard0.shape[1], width, "layer {layer} shard_0 width {} vs {width}", shard0.shape[1]);
+        let rows_per_shard = shard0.shape[0];
         let mut io = PleIo::open(&dir, &cfg, layer, PleOpts::default()).unwrap();
         assert_eq!(io.mode(), PleMode::Positional, "real PLE layer {layer} must open positional");
-        let p = format!("model.language_model.layers.{layer}.ple.ple_embedding");
+        assert_eq!(
+            (io.width(), io.rows_per_shard()),
+            (width, rows_per_shard),
+            "layer {layer}: PleIo geometry disagrees with checkpoint metadata"
+        );
         let multipliers = i64s(weights.bytes(&format!("{p}.layer_multipliers")).unwrap());
         let offsets = i64s(weights.bytes(&format!("{p}.ngram_heads_offsets")).unwrap());
         let vocab_sizes = i64s(weights.bytes(&format!("{p}.ngram_heads_vocab_sizes")).unwrap());
@@ -682,13 +699,21 @@ fn real_ple_gather_matches_mapped_slice() {
             let last = &ids[(window.len() - 1) * heads..];
             for &id in last {
                 rows_touched.insert(id);
-                shards_touched.insert(id / io.rows_per_shard());
+                shards_touched.insert(id / rows_per_shard);
                 max_row = max_row.max(id);
             }
             io.gather(last, &mut via_io).unwrap();
-            dluth_kernels::ple::gather(&shards, io.rows_per_shard(), io.width(), last, &mut via_mmap);
-            assert_eq!(via_io, via_mmap, "layer {layer} pos {pos}: positional gather differs from mmap");
+            dluth_kernels::ple::gather(&shards, rows_per_shard, width, last, &mut via_mmap);
+            assert!(
+                via_io.iter().zip(&via_mmap).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "layer {layer} pos {pos}: positional gather differs from mmap"
+            );
         }
+        assert_eq!(
+            io.read_bytes(),
+            (tokens.len() * cfg.ple_embed_dim * 2) as u64,
+            "layer {layer}: positional read byte total"
+        );
         eprintln!(
             "layer {layer}: {} positions matched mmap bit-for-bit ({} distinct rows, {}/{} shards, max row {max_row})",
             tokens.len(),
