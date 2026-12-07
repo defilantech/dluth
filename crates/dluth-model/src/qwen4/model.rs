@@ -1161,39 +1161,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(())
     }
 
-    /// Captures the model's current recurrent, conv1d, PLE, and KV cursor state so a later
-    /// turn can restore to this exact position.
-    pub fn snapshot(&mut self) -> Result<Qwen4Snapshot<O>, ModelError> {
-        let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
-        let mut saved = Vec::with_capacity(passes.len());
-        for pass in passes {
-            saved.push(ops.snapshot_pass(cfg, pass)?);
-        }
-        Ok(Qwen4Snapshot { passes: saved, history: self.history.clone(), cached: self.cached })
-    }
-
-    /// Restores the model to a previously saved turn-boundary snapshot.
-    pub fn restore(&mut self, snapshot: &Qwen4Snapshot<O>) -> Result<(), ModelError> {
-        if snapshot.passes.len() != self.passes.len() || snapshot.cached > self.max_seq {
-            return Err(ModelError::Capacity("snapshot does not match this model".into()));
-        }
-        let result = (|| -> Result<(), ModelError> {
-            let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
-            for (pass, saved) in passes.iter_mut().zip(&snapshot.passes) {
-                ops.restore_pass(cfg, pass, saved)?;
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            self.forget();
-            return result;
-        }
-        self.history = snapshot.history.clone();
-        self.cached = snapshot.cached;
-        self.last = None;
-        Ok(())
-    }
-
     /// Runs one token at `pos` through every layer. Position 0 starts a new sequence.
     fn advance(&mut self, token: u32, pos: usize) -> Result<(), ModelError> {
         if token as usize >= self.cfg.vocab_size {
