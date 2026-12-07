@@ -6,6 +6,7 @@
 //! reasoning effort, then a generation prompt.
 
 use crate::error::ModelError;
+use crate::inkling::prompt::{Message, Role};
 use crate::tokenizer::Tokenizer;
 
 /// How much the model should reason before answering.
@@ -87,8 +88,13 @@ pub fn segments(user: &str, effort: Qwen4Effort) -> Vec<Segment> {
 
 /// Renders the segments for one user turn into token ids.
 pub fn encode_tokens(tokenizer: &Tokenizer, user: &str, effort: Qwen4Effort) -> Result<Vec<u32>, ModelError> {
+    encode_segments(tokenizer, &segments(user, effort))
+}
+
+/// Renders a list of segments into token ids, honoring each segment's `allow_special` flag.
+pub fn encode_segments(tokenizer: &Tokenizer, segs: &[Segment]) -> Result<Vec<u32>, ModelError> {
     let mut ids = Vec::new();
-    for segment in segments(user, effort) {
+    for segment in segs {
         if segment.allow_special {
             ids.extend(tokenizer.encode(&segment.text)?);
         } else {
@@ -96,6 +102,86 @@ pub fn encode_tokens(tokenizer: &Tokenizer, user: &str, effort: Qwen4Effort) -> 
         }
     }
     Ok(ids)
+}
+
+fn push_turn(out: &mut Vec<Segment>, message: &Message) {
+    match message.role {
+        Role::System => {
+            out.push(Segment::special("<|im_start|>system\n"));
+            if !message.content.is_empty() {
+                out.push(Segment::data(&message.content));
+            }
+            out.push(Segment::special("<|im_end|>\n"));
+        }
+        Role::User => {
+            out.push(Segment::special("<|im_start|>user\n"));
+            if !message.content.is_empty() {
+                out.push(Segment::data(&message.content));
+            }
+            out.push(Segment::special("<|im_end|>\n"));
+        }
+        Role::Assistant => {
+            out.push(Segment::special("<|im_start|>assistant\n"));
+            out.push(Segment::special("<think>"));
+            let reasoning = message.reasoning.as_deref().unwrap_or("").trim();
+            if !reasoning.is_empty() {
+                out.push(Segment::data(reasoning));
+            }
+            out.push(Segment::special("</think>"));
+            let content = message.content.trim();
+            if !content.is_empty() {
+                out.push(Segment::data(content));
+            }
+            out.push(Segment::special("<|im_end|>\n"));
+        }
+    }
+}
+
+fn push_generation_prompt(out: &mut Vec<Segment>, effort: Qwen4Effort) {
+    out.push(Segment::special("<|im_start|>assistant\n"));
+    out.push(Segment::special("<think>"));
+    if effort == Qwen4Effort::Off {
+        out.push(Segment::special("</think>"));
+    }
+}
+
+/// The segments of a multi-turn conversation with `effort`, followed by the generation prompt.
+/// Matches `encoding_qwen4.py`: the effort instruction is prepended as its own leading system
+/// turn, historical assistant reasoning and content have outer whitespace trimmed, and all
+/// message text is marked as data (`allow_special = false`).
+pub fn chat_segments(messages: &[Message], effort: Qwen4Effort) -> Vec<Segment> {
+    let mut out =
+        vec![Segment::special("<|im_start|>system\n"), Segment::data(&effort.line()), Segment::special("<|im_end|>\n")];
+    for message in messages {
+        push_turn(&mut out, message);
+    }
+    push_generation_prompt(&mut out, effort);
+    out
+}
+
+/// The segments for turns continuing right after a generated `<|im_end|>` token: the closing
+/// newline, the new messages, and the next generation prompt.
+pub fn more_turns_segments(messages: &[Message], effort: Qwen4Effort) -> Vec<Segment> {
+    let mut out = vec![Segment::special("\n")];
+    for message in messages {
+        push_turn(&mut out, message);
+    }
+    push_generation_prompt(&mut out, effort);
+    out
+}
+
+/// Renders a multi-turn conversation into token ids.
+pub fn encode_chat(tokenizer: &Tokenizer, messages: &[Message], effort: Qwen4Effort) -> Result<Vec<u32>, ModelError> {
+    encode_segments(tokenizer, &chat_segments(messages, effort))
+}
+
+/// Renders continuation turns after a generated `<|im_end|>` token into token ids.
+pub fn encode_more_turns(
+    tokenizer: &Tokenizer,
+    messages: &[Message],
+    effort: Qwen4Effort,
+) -> Result<Vec<u32>, ModelError> {
+    encode_segments(tokenizer, &more_turns_segments(messages, effort))
 }
 
 #[cfg(test)]
@@ -198,5 +284,68 @@ mod tests {
         assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 2);
         let body = tokenizer.encode_plain("<|im_end|>").unwrap();
         assert!(ids.windows(body.len()).any(|window| window == body.as_slice()));
+    }
+
+    #[test]
+    fn chat_segments_single_user_matches_segments() {
+        let messages = [Message { role: Role::User, content: "Hi".into(), reasoning: None }];
+        for effort in [Qwen4Effort::XHigh, Qwen4Effort::High, Qwen4Effort::Low, Qwen4Effort::Off] {
+            assert_eq!(chat_segments(&messages, effort), segments("Hi", effort));
+        }
+    }
+
+    #[test]
+    fn chat_segments_multi_turn_matches_encoding_qwen4() {
+        let messages = [
+            Message { role: Role::System, content: "Be brief.".into(), reasoning: None },
+            Message { role: Role::User, content: "2+2?".into(), reasoning: None },
+            Message { role: Role::Assistant, content: " 4 \n".into(), reasoning: Some("  think  ".into()) },
+            Message { role: Role::User, content: "3+3?".into(), reasoning: None },
+        ];
+        assert_eq!(
+            chat_segments(&messages, Qwen4Effort::Low),
+            vec![
+                seg("<|im_start|>system\n", true),
+                seg("Reasoning effort is set to low.", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>system\n", true),
+                seg("Be brief.", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>user\n", true),
+                seg("2+2?", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>assistant\n", true),
+                seg("<think>", true),
+                seg("think", false),
+                seg("</think>", true),
+                seg("4", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>user\n", true),
+                seg("3+3?", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>assistant\n", true),
+                seg("<think>", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn more_turns_continues_after_im_end() {
+        let more = more_turns_segments(
+            &[Message { role: Role::User, content: "next".into(), reasoning: None }],
+            Qwen4Effort::Off,
+        );
+        assert_eq!(
+            more,
+            vec![
+                seg("\n", true),
+                seg("<|im_start|>user\n", true),
+                seg("next", false),
+                seg("<|im_end|>\n", true),
+                seg("<|im_start|>assistant\n", true),
+                seg("<think>", true),
+                seg("</think>", true),
+            ]
+        );
     }
 }

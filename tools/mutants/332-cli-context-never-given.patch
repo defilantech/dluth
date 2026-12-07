@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib arguments_are_read_and_the_rest_defaults
+# Bug: --context does not record context_given so Qwen4 would ignore an explicit context flag.
+diff --git a/crates/dluth-serve/src/cli.rs b/crates/dluth-serve/src/cli.rs
+--- a/crates/dluth-serve/src/cli.rs
++++ b/crates/dluth-serve/src/cli.rs
+@@ -69,7 +69,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
+             "--listen" => out.listen = value.clone(),
+             "--context" => {
+                 out.context = count(2)?;
+-                out.context_given = true;
++                out.context_given = false;
+             }
+             "--name" => name = Some(value.clone()),
+             "--guesses" => {

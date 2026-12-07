@@ -7,11 +7,12 @@ mod tiny_head;
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{load_config, InklingCpu, NoDraft};
+use dluth_model::qwen4::{self, Qwen4Cpu};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::api::ChatRequest;
-use dluth_serve::engine::{Engine, EngineError, Finish, InklingEngine, Options};
-use dluth_serve::reply::{Delta, Markers, ReplyReader};
+use dluth_serve::engine::{qwen4_effort, Engine, EngineError, Finish, InklingEngine, Options, Qwen4Engine};
+use dluth_serve::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader};
 use std::path::{Path, PathBuf};
 
 fn tiny() -> PathBuf {
@@ -316,4 +317,136 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let tokens = tokenizer.encode(&chat(&messages, Effort::None)).unwrap();
     let (got, _, _) = ask(&mut engine, &request(messages, 25, 1.0, 5));
     assert_eq!(got, direct(&mut plain, &tokenizer, &tokens, 25, Sampling { temperature: 1.0, top_p: 1.0, seed: 5 }).1);
+}
+
+fn tiny_qwen4() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4")
+}
+
+fn direct_qwen4(
+    model: &mut Qwen4Cpu,
+    tokenizer: &Tokenizer,
+    prompt: &[u32],
+    max_new: usize,
+    sampling: Sampling,
+    thinking: bool,
+) -> (Vec<u32>, String, String) {
+    model.feed(prompt, 0).unwrap();
+    let mut sampler = Sampler::new(sampling);
+    let markers = Qwen4Markers::of(tokenizer);
+    let eos = model.config().eos_token_id;
+    let mut reader = Qwen4ReplyReader::new(tokenizer, markers, thinking);
+    let mut new = Vec::new();
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    for pos in (prompt.len()..).take(max_new) {
+        let next = sampler.pick(&model.next_scores().unwrap());
+        new.push(next);
+        if Some(next) == markers.im_end || next == eos || Some(next) == markers.end_of_text {
+            break;
+        }
+        if let Some(delta) = reader.push(next) {
+            match delta {
+                Delta::Reasoning(t) => reasoning.push_str(&t),
+                Delta::Content(t) => content.push_str(&t),
+            }
+        }
+        if new.len() == max_new {
+            break;
+        }
+        model.feed(&[next], pos).unwrap();
+    }
+    if let Some(delta) = reader.finish() {
+        match delta {
+            Delta::Reasoning(t) => reasoning.push_str(&t),
+            Delta::Content(t) => content.push_str(&t),
+        }
+    }
+    (new, reasoning, content)
+}
+
+fn ask_split(engine: &mut dyn Engine, request: &ChatRequest) -> (String, String, Finish, dluth_serve::api::Usage) {
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    let (finish, usage) = engine
+        .chat(request, &mut |delta| {
+            match delta {
+                Delta::Reasoning(t) => reasoning.push_str(&t),
+                Delta::Content(t) => content.push_str(&t),
+            }
+            true
+        })
+        .unwrap();
+    (reasoning, content, finish, usage)
+}
+
+#[test]
+fn qwen4_engine_resets_state_after_client_disconnect_and_new_conversation() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let make = || Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default());
+
+    let mut engine = make();
+    // Effort "off" maps to Qwen4Effort::Off and emits only content.
+    let mut off_req = request(vec![user("hello")], 12, 0.0, 0);
+    off_req.effort = Some(Effort::None);
+    let (r, c, _, _) = ask_split(&mut engine, &off_req);
+    assert!(r.is_empty() && !c.is_empty(), "effort=off must emit only content: r={r:?}, c={c:?}");
+
+    // Abort sink mid-reply: engine must immediately reset live GDN/QSA/PLE state.
+    let mut first = request(vec![user("hello there")], 24, 0.0, 0);
+    first.effort = Some(Effort::High);
+    let mut seen = 0usize;
+    let (_, aborted_usage) = engine
+        .chat(&first, &mut |_| {
+            seen += 1;
+            seen < 3
+        })
+        .unwrap();
+    assert_eq!(seen, 3);
+    assert!(aborted_usage.completion_tokens < 24);
+    assert_eq!(engine.next_position(), 0, "GDN/QSA/PLE state must reset after client disconnect");
+
+    // A fresh prompt after disconnect must match a cold engine token-for-token.
+    let mut second = request(vec![user("fresh prompt")], 16, 0.0, 0);
+    second.effort = Some(Effort::High);
+    let (got_r, got_c, got_finish, got_usage) = ask_split(&mut engine, &second);
+    let mut cold = make();
+    let (want_r, want_c, want_finish, want_usage) = ask_split(&mut cold, &second);
+    assert_eq!((&got_r, &got_c, got_finish), (&want_r, &want_c, want_finish));
+    assert_eq!(got_usage.reused_tokens, 0);
+    assert_eq!(
+        (got_usage.prompt_tokens, got_usage.completion_tokens),
+        (want_usage.prompt_tokens, want_usage.completion_tokens)
+    );
+
+    // And both match the underlying model used directly.
+    let mut plain = Qwen4Cpu::new(cfg, &weights, 128).unwrap();
+    let prompt = qwen4::encode_chat(&tokenizer, &second.messages, qwen4_effort(Effort::High)).unwrap();
+    let (direct_tokens, direct_r, direct_c) =
+        direct_qwen4(&mut plain, &tokenizer, &prompt, 16, Sampling::greedy(), true);
+    assert_eq!(got_usage.completion_tokens, direct_tokens.len());
+    assert_eq!((want_r, want_c), (direct_r, direct_c));
+}
+
+#[test]
+fn qwen4_engine_refuses_prompt_exceeding_context() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let model = Qwen4Cpu::new(cfg, &weights, 80).unwrap();
+    let mut engine = Qwen4Engine::new(model, &tokenizer, Options::default());
+
+    let too_long = request(vec![user(&"word ".repeat(20))], 5, 0.0, 0);
+    let err = engine.chat(&too_long, &mut |_| true).unwrap_err();
+    assert!(matches!(err, EngineError::Refused(ref m) if m.contains("context")), "{err:?}");
+
+    let zero_new = request(vec![user("hi")], 0, 0.0, 0);
+    assert!(matches!(engine.chat(&zero_new, &mut |_| true), Err(EngineError::Refused(_))));
+
+    // After refusals, a valid request still succeeds.
+    let (_, _, _, usage) = ask_split(&mut engine, &request(vec![user("hi")], 4, 0.0, 0));
+    assert_eq!(usage.completion_tokens, 4);
 }

@@ -1,14 +1,17 @@
 //! What the programs that serve a model share: their arguments, and the run itself.
 
-use crate::engine::{InklingEngine, Options};
+use crate::api::parse_effort;
+use crate::engine::{Engine, InklingEngine, Options};
 use crate::server::{serve, Config};
-use dluth_model::inkling::prompt::Effort;
 use dluth_model::inkling::{Drafter, Inkling, Ops};
 use dluth_model::tokenizer::Tokenizer;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+/// Default context length for Qwen4 when `--context` is not given.
+pub const QWEN4_DEFAULT_CONTEXT: usize = 32_768;
 
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
@@ -24,6 +27,8 @@ pub struct ServeArgs {
     pub listen: String,
     /// The longest conversation, in tokens, prompt and reply together.
     pub context: usize,
+    /// Whether `--context` was given, for models whose default context differs from 8192.
+    pub context_given: bool,
     pub queue: usize,
     pub options: Options,
     /// Whether `--guesses` was given, for a program whose default depends on the guesser.
@@ -41,6 +46,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         model: PathBuf::new(),
         listen: "127.0.0.1:8080".into(),
         context: 8192,
+        context_given: false,
         queue: Config::default().queue,
         options: Options::default(),
         guesses_given: false,
@@ -61,7 +67,10 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         match flag.as_str() {
             "--model" => out.model = PathBuf::from(value),
             "--listen" => out.listen = value.clone(),
-            "--context" => out.context = count(2)?,
+            "--context" => {
+                out.context = count(2)?;
+                out.context_given = true;
+            }
             "--name" => name = Some(value.clone()),
             "--guesses" => {
                 out.options.guesses = count(0)?;
@@ -87,7 +96,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     .filter(|t| t.is_finite() && *t >= 0.0)
                     .ok_or_else(|| format!("--temperature {value}: a number of at least 0 is needed"))?
             }
-            "--effort" => out.options.effort = Effort::parse(value).map_err(|e| e.to_string())?,
+            "--effort" => out.options.effort = parse_effort(value)?,
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
@@ -101,38 +110,47 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
     Ok(out)
 }
 
-/// Serves `model` until the process ends. Prints where it listens and one line per request
-/// to standard error; never a key, a prompt or a reply.
+/// Serves any `Engine` until the process ends. Prints where it listens and one line per
+/// request to standard error; never a key, a prompt or a reply.
+pub fn serve_engine(engine: &mut dyn Engine, args: &ServeArgs, summary: &str) -> Result<(), String> {
+    let listener = TcpListener::bind(&args.listen).map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let api_key = std::env::var(KEY_VARIABLE).ok().filter(|k| !k.is_empty());
+    eprintln!(
+        "serving {} on http://{address}/v1 ({summary}, {})",
+        args.options.name,
+        if api_key.is_some() { "a key is required" } else { "no key is required" }
+    );
+    let config = Config { api_key, queue: args.queue, ..Config::default() };
+    serve(listener, engine, config, Arc::new(AtomicBool::new(false)), &mut |line| eprintln!("{line}"))
+        .map_err(|e| e.to_string())
+}
+
+/// Serves an Inkling `model` until the process ends.
 pub fn run<'t, O: Ops>(
     model: Inkling<'_, O>,
     tokenizer: &'t Tokenizer,
     args: &ServeArgs,
     drafter: Option<Box<dyn Drafter<O::V> + 't>>,
 ) -> Result<(), String> {
-    let listener = TcpListener::bind(&args.listen).map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
-    let address = listener.local_addr().map_err(|e| e.to_string())?;
-    let api_key = std::env::var(KEY_VARIABLE).ok().filter(|k| !k.is_empty());
-    eprintln!(
-        "serving {} on http://{address}/v1 (context {} tokens, {} guesses per sweep from {}, {})",
-        args.options.name,
+    let summary = format!(
+        "context {} tokens, {} guesses per sweep from {}",
         model.capacity(),
         args.options.guesses,
         if drafter.is_some() { "the model's draft head" } else { "the text itself" },
-        if api_key.is_some() { "a key is required" } else { "no key is required" }
     );
     let mut engine = match drafter {
         Some(drafter) => InklingEngine::with_drafter(model, tokenizer, args.options.clone(), drafter)
             .map_err(|e| format!("the drafter does not fit the model: {e:?}"))?,
         None => InklingEngine::new(model, tokenizer, args.options.clone()),
     };
-    let config = Config { api_key, queue: args.queue, ..Config::default() };
-    serve(listener, &mut engine, config, Arc::new(AtomicBool::new(false)), &mut |line| eprintln!("{line}"))
-        .map_err(|e| e.to_string())
+    serve_engine(&mut engine, args, &summary)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dluth_model::inkling::prompt::Effort;
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
@@ -143,7 +161,7 @@ mod tests {
         let a = parse(&args("--model /models/Inkling-2-Mini")).unwrap();
         assert_eq!((a.listen.as_str(), a.context, a.options.name.as_str()), ("127.0.0.1:8080", 8192, "Inkling-2-Mini"));
         assert_eq!((a.options.guesses, a.options.match_run, a.options.prompt_batch), (4, 2, 16));
-        assert!(!a.guesses_given && !a.prompt_batch_given);
+        assert!(!a.context_given && !a.guesses_given && !a.prompt_batch_given);
         let a = parse(&args(
             "--listen 0.0.0.0:9000 --model m --context 4096 --name mine --guesses 0 --match 3 --prompt-batch 8 \
              --temperature 0 --effort low --queue 2",
@@ -151,11 +169,12 @@ mod tests {
         .unwrap();
         assert_eq!((a.listen.as_str(), a.context, a.queue, a.options.name.as_str()), ("0.0.0.0:9000", 4096, 2, "mine"));
         assert_eq!((a.options.guesses, a.options.match_run, a.options.prompt_batch), (0, 3, 8));
-        assert!(a.guesses_given && a.prompt_batch_given);
+        assert!(a.context_given && a.guesses_given && a.prompt_batch_given);
         assert_eq!((a.options.temperature, a.options.effort), (0.0, Effort::Low));
         assert!(a.guesses_given && a.head);
-        let a = parse(&args("--model m --head off")).unwrap();
-        assert!(!a.guesses_given && !a.head);
+        let a = parse(&args("--model m --head off --effort off")).unwrap();
+        assert!(!a.context_given && !a.guesses_given && !a.head);
+        assert_eq!(a.options.effort, Effort::None);
     }
 
     #[test]

@@ -197,19 +197,42 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Serves an Inkling model on the CPU in the chat-completions format. The CPU model is the
-/// slow reference; the program in the CUDA crate serves the same way from a GPU.
+/// Serves a model on the CPU in the chat-completions format. The CPU model is the slow
+/// reference; the program in the CUDA crate serves the same way from a GPU.
 fn serve(args: &[String]) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
     let args = dluth_serve::cli::parse(args).map_err(Failure::Refused)?;
-    if inkling::model_kind(&args.model).map_err(refused)? != ModelKind::Inkling2Loop {
-        return Err(Failure::Refused("serve takes an Inkling 2 model".into()));
+    let kind = inkling::model_kind(&args.model).map_err(refused)?;
+    match kind {
+        ModelKind::Inkling2Loop => {
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let cfg = inkling::load_config(&args.model).map_err(refused)?;
+            let model = InklingCpu::new(cfg, &weights, args.context).map_err(refused)?;
+            dluth_serve::cli::run(model, &tokenizer, &args, None).map_err(Failure::Failed)
+        }
+        ModelKind::Qwen4Moe => {
+            let cfg = qwen4::load_config(&args.model).map_err(refused)?;
+            let context = if args.context_given {
+                if args.context > cfg.max_position_embeddings {
+                    return Err(Failure::Refused(format!(
+                        "--context {} exceeds the model's limit of {}",
+                        args.context, cfg.max_position_embeddings
+                    )));
+                }
+                args.context
+            } else {
+                dluth_serve::cli::QWEN4_DEFAULT_CONTEXT.min(cfg.max_position_embeddings)
+            };
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
+            let mut engine = dluth_serve::engine::Qwen4Engine::new(model, &tokenizer, args.options.clone());
+            dluth_serve::cli::serve_engine(&mut engine, &args, &format!("context {context} tokens"))
+                .map_err(Failure::Failed)
+        }
+        ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2 or Qwen4 model".into())),
     }
-    let weights = Weights::open_dir(&args.model).map_err(refused)?;
-    let tokenizer = Tokenizer::from_file(&args.model.join("tokenizer.json")).map_err(refused)?;
-    let cfg = inkling::load_config(&args.model).map_err(refused)?;
-    let model = InklingCpu::new(cfg, &weights, args.context).map_err(refused)?;
-    dluth_serve::cli::run(model, &tokenizer, &args, None).map_err(Failure::Failed)
 }
 
 fn run(args: &[String]) -> Result<(), Failure> {

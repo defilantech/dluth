@@ -796,6 +796,11 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     pub fn config(&self) -> &Qwen4Config {
         &self.cfg
     }
+
+    /// The operations this model computes with.
+    pub fn ops(&self) -> &O {
+        &self.ops
+    }
 }
 
 #[cfg(test)]

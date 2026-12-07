@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib qwen4_reply_splits_thinking_and_content
+# Bug: </think> does not switch Qwen4ReplyReader from Thinking to Text.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -240,7 +240,7 @@ impl<'t> Qwen4ReplyReader<'t> {
+         if is(m.think_close) {
+             let out = self.flush();
+             if self.channel == Qwen4Channel::Thinking {
+-                self.channel = Qwen4Channel::Text;
++                self.channel = Qwen4Channel::Thinking;
+             }
+             return out;
+         }

@@ -1,12 +1,18 @@
 //! The server over real sockets, with an engine that says what it is told to.
 
+use dluth_model::inkling::prompt::{Message, Role};
+use dluth_model::inkling::sample::{Sampler, Sampling};
+use dluth_model::qwen4::{self, Qwen4Cpu, Qwen4Effort};
+use dluth_model::tokenizer::Tokenizer;
+use dluth_model::weights::Weights;
 use dluth_serve::api::{ChatRequest, Usage};
-use dluth_serve::engine::{Engine, EngineError, Finish};
+use dluth_serve::engine::{Engine, EngineError, Finish, Options, Qwen4Engine};
 use dluth_serve::reply::Delta;
 use dluth_serve::server::{serve, stop, Config};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -273,4 +279,123 @@ fn a_client_that_leaves_ends_its_reply_and_the_next_is_served() {
     let lines = server.finish();
     assert_eq!(lines.len(), 2);
     assert!(lines[1].ends_with("stop"), "{}", lines[1]);
+}
+
+#[test]
+fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4");
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let think_close = tokenizer.token_id("</think>").expect("</think>");
+    let im_end = tokenizer.token_id("<|im_end|>").expect("<|im_end|>");
+
+    // Find a seed on the random tiny model that emits reasoning, then `</think>`, then content.
+    let prompt = qwen4::encode_chat(
+        &tokenizer,
+        &[Message { role: Role::User, content: "hi".into(), reasoning: None }],
+        Qwen4Effort::High,
+    )
+    .unwrap();
+    let mut probe = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    let seed = (0..2000u64)
+        .find(|&seed| {
+            probe.feed(&prompt, 0).unwrap();
+            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+            let mut saw_reason = false;
+            let mut saw_close = false;
+            let mut saw_content = false;
+            for step in 0..48 {
+                let next = sampler.pick(&probe.next_scores().unwrap());
+                if next == im_end || next == cfg.eos_token_id {
+                    break;
+                }
+                if next == think_close {
+                    saw_close = true;
+                } else if !saw_close {
+                    saw_reason = true;
+                } else {
+                    saw_content = true;
+                    break;
+                }
+                probe.feed(&[next], prompt.len() + step).unwrap();
+            }
+            saw_reason && saw_close && saw_content
+        })
+        .expect("a seed producing reasoning and content");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = flag.clone();
+    let dir_bg = dir.clone();
+    let thread = std::thread::spawn(move || {
+        let weights = Weights::open_dir(&dir_bg).unwrap();
+        let tokenizer = Tokenizer::from_dir(&dir_bg).unwrap();
+        let cfg = qwen4::load_config(&dir_bg).unwrap();
+        let model = Qwen4Cpu::new(cfg, &weights, 128).unwrap();
+        let mut engine =
+            Qwen4Engine::new(model, &tokenizer, Options { name: "tiny-qwen4".into(), ..Options::default() });
+        serve(listener, &mut engine, Config::default(), stop_flag, &mut |_| {}).unwrap();
+    });
+
+    // Non-streamed JSON populates both reasoning_content and content, plus usage.
+    let extra = format!(r#","max_tokens":48,"temperature":1.0,"seed":{seed},"reasoning_effort":"high""#);
+    let (status, body) = post(addr, &chat("hi", &extra), "");
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    let reasoning_json = v["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("");
+    let content_json = v["choices"][0]["message"]["content"].as_str().unwrap_or("");
+    assert!(!reasoning_json.is_empty(), "expected reasoning_content in {v}");
+    assert!(!content_json.is_empty(), "expected content in {v}");
+    assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(prompt.len() as u64));
+    assert!(v["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
+
+    // Streamed SSE chunks populate reasoning_content, content, and usage identically.
+    let stream_extra = format!(
+        r#","max_tokens":48,"temperature":1.0,"seed":{seed},"reasoning_effort":"high","stream":true,"stream_options":{{"include_usage":true}}"#
+    );
+    let (status, body) = post(addr, &chat("hi", &stream_extra), "");
+    assert_eq!(status, 200, "{body}");
+    let events: Vec<&str> =
+        body.split("\n\n").filter(|e| !e.is_empty()).map(|e| e.strip_prefix("data: ").unwrap()).collect();
+    assert_eq!(*events.last().unwrap(), "[DONE]");
+    let mut streamed_reasoning = String::new();
+    let mut streamed_content = String::new();
+    let mut saw_usage = false;
+    for raw in &events[..events.len() - 1] {
+        let ev = json(raw);
+        if let Some(delta) = ev["choices"].get(0).and_then(|c| c.get("delta")) {
+            if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                streamed_reasoning.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                streamed_content.push_str(c);
+            }
+        }
+        if ev["usage"].is_object() {
+            saw_usage = true;
+            assert_eq!(ev["usage"]["prompt_tokens"].as_u64(), Some(prompt.len() as u64));
+            assert_eq!(ev["usage"]["completion_tokens"], v["usage"]["completion_tokens"]);
+        }
+    }
+    assert_eq!(streamed_reasoning, reasoning_json);
+    assert_eq!(streamed_content, content_json);
+    assert!(saw_usage, "expected streamed usage chunk");
+
+    // reasoning_effort="off" populates only content, with no reasoning_content.
+    let (status, body) = post(addr, &chat("hi", r#","max_tokens":8,"temperature":0,"reasoning_effort":"off""#), "");
+    assert_eq!(status, 200, "{body}");
+    let off = json(&body);
+    assert!(off["choices"][0]["message"].get("reasoning_content").is_none(), "{off}");
+    assert!(!off["choices"][0]["message"]["content"].as_str().unwrap_or("").is_empty(), "{off}");
+
+    // Prompt exceeding context returns HTTP 400.
+    let long_prompt = "word ".repeat(30);
+    let (status, body) = post(addr, &chat(&long_prompt, r#","max_tokens":4"#), "");
+    assert_eq!(status, 400, "{body}");
+    assert!(json(&body)["error"]["message"].as_str().unwrap_or("").contains("context"), "{body}");
+
+    stop(addr, &flag);
+    thread.join().unwrap();
 }

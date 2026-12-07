@@ -7,10 +7,12 @@
 //! else starts the sequence from its first token.
 
 use crate::api::{ChatRequest, Usage};
-use crate::reply::{Delta, Markers, ReplyReader, StopFilter};
+use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
+use dluth_model::qwen4::prompt::{encode_chat, encode_more_turns, Qwen4Effort};
+use dluth_model::qwen4::{Qwen4, Qwen4Ops};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::ModelError;
 use std::time::Instant;
@@ -292,6 +294,270 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
             sweeps: stats.sweeps,
             guessed: stats.drafted,
             guessed_right: stats.accepted,
+            prompt_seconds,
+            generation_seconds,
+        };
+        Ok((finish, usage))
+    }
+}
+
+/// Maps the server's effort enum to Qwen4's four protocol levels.
+pub fn qwen4_effort(effort: Effort) -> Qwen4Effort {
+    match effort {
+        Effort::None => Qwen4Effort::Off,
+        Effort::Minimal | Effort::Low => Qwen4Effort::Low,
+        Effort::Medium | Effort::High => Qwen4Effort::High,
+        Effort::XHigh => Qwen4Effort::XHigh,
+    }
+}
+
+/// The Qwen4 conversation answered last.
+struct Qwen4Served {
+    messages: Vec<Message>,
+    effort: Qwen4Effort,
+    /// The prompt's tokens and the reply's, ending with `<|im_end|>`.
+    text: Vec<u32>,
+    /// The reply's content as the client was given it.
+    content: String,
+    /// The reply's reasoning as the client was given it.
+    reasoning: String,
+}
+
+/// A Qwen4 model answering chat requests.
+///
+/// Strict-append continuation reuses live GDN, PLE and QSA state when a follow-up request
+/// matches the last cleanly completed turn. Whenever a request cannot strictly append, or
+/// after any error, client disconnect, stop-string cut or length cutoff, the engine calls
+/// `model.reset()` so corrupted recurrent state never leaks into the next request.
+pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
+    model: Qwen4<'w, O>,
+    tokenizer: &'t Tokenizer,
+    markers: Qwen4Markers,
+    options: Options,
+    /// The tokens the model currently holds in live state. Empty when reset.
+    held: Vec<u32>,
+    served: Option<Qwen4Served>,
+    requests: u64,
+}
+
+impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
+    pub fn new(model: Qwen4<'w, O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
+        let markers = Qwen4Markers::of(tokenizer);
+        Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), served: None, requests: 0 }
+    }
+
+    /// The next sequence position the underlying model expects (0 when reset).
+    pub fn next_position(&self) -> usize {
+        self.model.next_position()
+    }
+
+    /// Resets live GDN, PLE and QSA state and forgets any cached conversation.
+    fn clear_state(&mut self) {
+        self.held.clear();
+        self.served = None;
+        let _ = self.model.reset();
+    }
+
+    /// The prompt's tokens. If the request strictly continues the conversation answered last,
+    /// they begin with that conversation's exact tokens, the model's own reply included.
+    fn prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<Vec<u32>, EngineError> {
+        if let Some(served) = &self.served {
+            let n = served.messages.len();
+            let continues = served.effort == effort
+                && request.messages.len() > n
+                && request.messages[..n] == served.messages[..]
+                && request.messages[n].role == Role::Assistant
+                && request.messages[n].content.trim() == served.content.trim()
+                && request.messages[n]
+                    .reasoning
+                    .as_deref()
+                    .filter(|r| !r.is_empty())
+                    .is_none_or(|r| r.trim() == served.reasoning.trim());
+            if continues {
+                let more = encode_more_turns(self.tokenizer, &request.messages[n + 1..], effort).map_err(refused)?;
+                let mut tokens = served.text.clone();
+                tokens.extend(more);
+                return Ok(tokens);
+            }
+        }
+        encode_chat(self.tokenizer, &request.messages, effort).map_err(refused)
+    }
+
+    /// Feeds `tokens`, reusing live state only when `tokens` strictly extends what the model
+    /// holds; otherwise resets GDN/QSA/PLE state first and reads from position 0.
+    fn feed(&mut self, tokens: &[u32]) -> Result<usize, ModelError> {
+        let reuse = !self.held.is_empty()
+            && tokens.len() > self.held.len()
+            && tokens.starts_with(&self.held)
+            && self.model.next_position() == self.held.len();
+        let start = if reuse { self.held.len() } else { 0 };
+        self.held.clear();
+        if start == 0 {
+            self.model.reset()?;
+        }
+        let mut pos = start;
+        for batch in tokens[start..].chunks(self.options.prompt_batch.max(1)) {
+            if let Err(e) = self.model.feed(batch, pos) {
+                let _ = self.model.reset();
+                return Err(e);
+            }
+            pos += batch.len();
+        }
+        Ok(start)
+    }
+}
+
+impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+    fn name(&self) -> &str {
+        &self.options.name
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.requests += 1;
+        let effort = qwen4_effort(request.effort.unwrap_or(self.options.effort));
+        let tokens = self.prompt(request, effort)?;
+        let capacity = self.model.capacity();
+        if tokens.len() >= capacity {
+            return Err(EngineError::Refused(format!(
+                "the conversation is {} tokens long, and the context holds {capacity}",
+                tokens.len()
+            )));
+        }
+        let room = capacity - tokens.len();
+        let max_new = request.max_tokens.unwrap_or(room).min(room);
+        if max_new == 0 {
+            return Err(EngineError::Refused("no new tokens were asked for".into()));
+        }
+        self.served = None;
+
+        let started = Instant::now();
+        let reused = self.feed(&tokens).map_err(refused)?;
+        let prompt_seconds = started.elapsed().as_secs_f64();
+
+        let mut sampler = Sampler::new(Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(1.0),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        });
+
+        let mut reader = Qwen4ReplyReader::new(self.tokenizer, self.markers, effort != Qwen4Effort::Off);
+        let mut stops = StopFilter::new(&request.stop);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut stopped = false;
+        let mut disconnected = false;
+        let mut pass_on = |delta: Delta,
+                           content: &mut String,
+                           reasoning: &mut String,
+                           stopped: &mut bool,
+                           disconnected: &mut bool| {
+            match delta {
+                Delta::Content(text) => {
+                    let (text, hit) = stops.push(&text);
+                    *stopped |= hit;
+                    content.push_str(&text);
+                    if !text.is_empty() && !sink(Delta::Content(text)) {
+                        *disconnected = true;
+                        return false;
+                    }
+                    !hit
+                }
+                Delta::Reasoning(text) => {
+                    reasoning.push_str(&text);
+                    if !sink(Delta::Reasoning(text)) {
+                        *disconnected = true;
+                        return false;
+                    }
+                    true
+                }
+            }
+        };
+
+        let mut text = tokens.clone();
+        let mut pos = tokens.len();
+        let mut generated = 0usize;
+        let mut sweeps = 0usize;
+        let mut ended_im_end = false;
+        let mut ended_eos = false;
+        let eos_id = self.model.config().eos_token_id;
+        let started = Instant::now();
+        while generated < max_new {
+            let scores = match self.model.next_scores() {
+                Ok(scores) => scores,
+                Err(e) => {
+                    self.clear_state();
+                    return Err(refused(e));
+                }
+            };
+            let next = sampler.pick(&scores);
+            text.push(next);
+            generated += 1;
+            if Some(next) == self.markers.im_end {
+                ended_im_end = true;
+                break;
+            }
+            if next == eos_id || Some(next) == self.markers.end_of_text {
+                ended_eos = true;
+                break;
+            }
+            if let Some(delta) = reader.push(next) {
+                if !pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected) {
+                    break;
+                }
+            }
+            if generated == max_new {
+                break;
+            }
+            if let Err(e) = self.model.feed(&[next], pos) {
+                self.clear_state();
+                return Err(refused(e));
+            }
+            pos += 1;
+            sweeps += 1;
+        }
+        let generation_seconds = started.elapsed().as_secs_f64();
+
+        if !stopped && !disconnected {
+            if let Some(delta) = reader.finish() {
+                pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected);
+            }
+            if !stopped && !disconnected {
+                let rest = stops.finish();
+                if !rest.is_empty() {
+                    content.push_str(&rest);
+                    if !sink(Delta::Content(rest)) {
+                        disconnected = true;
+                    }
+                }
+            }
+        }
+
+        let ended = ended_im_end || ended_eos;
+        let finish =
+            if ended || stopped || disconnected || generated < max_new { Finish::Stop } else { Finish::Length };
+        if ended_im_end && !stopped && !disconnected {
+            // The model has been fed everything except the terminating `<|im_end|>` token.
+            self.held = text[..text.len() - 1].to_vec();
+            self.served = Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+        } else {
+            self.clear_state();
+        }
+        let usage = Usage {
+            prompt_tokens: tokens.len(),
+            completion_tokens: generated,
+            reused_tokens: reused,
+            sweeps,
+            guessed: 0,
+            guessed_right: 0,
             prompt_seconds,
             generation_seconds,
         };

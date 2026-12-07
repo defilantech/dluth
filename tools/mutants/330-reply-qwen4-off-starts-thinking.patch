@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib qwen4_reply_without_thinking_emits_only_content
+# Bug: Qwen4ReplyReader starts in Thinking even when thinking is disabled.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -208,7 +208,7 @@ pub struct Qwen4ReplyReader<'t> {
+ 
+ impl<'t> Qwen4ReplyReader<'t> {
+     pub fn new(tokenizer: &'t Tokenizer, markers: Qwen4Markers, thinking: bool) -> Self {
+-        let channel = if thinking { Qwen4Channel::Thinking } else { Qwen4Channel::Text };
++        let channel = if thinking || !thinking { Qwen4Channel::Thinking } else { Qwen4Channel::Text };
+         Qwen4ReplyReader { tokenizer, markers, channel, pending: Vec::new() }
+     }
+ 

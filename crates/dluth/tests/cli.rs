@@ -188,6 +188,12 @@ fn qwen4_effort_selects_the_prompt() {
 }
 
 #[test]
+fn serve_refuses_context_above_qwen4_limit() {
+    let out = dluth(&["serve", "--model", &tiny_qwen4_dir(), "--context", "129"]);
+    assert_refused(&out, "128");
+}
+
+#[test]
 fn an_unknown_model_type_is_named() {
     let dir = std::env::temp_dir().join(format!("dluth-cli-kind-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
