@@ -1,6 +1,7 @@
 //! The configuration of a Qwen4 mixture-of-experts model (text part), and the check that the
 //! weights on disk hold every tensor that configuration implies, with the expected shape and
-//! stored type. Extra tensors, including `visual.*` and `mtp.*`, are ignored.
+//! stored type. Extra tensors, including `visual.*`, are ignored. When `mtp_num_hidden_layers`
+//! is 1, the 31 `mtp.*` tensors are also validated.
 //!
 //! Qwen4 alternates Gated DeltaNet layers with indexed (sparse) attention layers, uses
 //! hyper-connections instead of a plain residual stream, and adds per-layer n-gram embeddings
@@ -81,6 +82,8 @@ pub struct Qwen4Config {
     pub norm_topk_prob: bool,
     /// Whether routed experts and PLE shards are BF16 or ModelOpt NVFP4 + FP8.
     pub weight_format: Qwen4WeightFormat,
+    /// Number of built-in Multi-Token Prediction (MTP) layers (`0` or `1`).
+    pub mtp_num_hidden_layers: usize,
 }
 
 impl Qwen4Config {
@@ -126,6 +129,16 @@ struct RawRope {
 
 fn default_rope_type() -> String {
     "default".into()
+}
+
+#[derive(Deserialize)]
+struct RawMtp {
+    num_hidden_layers: usize,
+    layer_types: Vec<String>,
+    #[serde(default)]
+    mtp_use_hidden_state_from_layer: Option<usize>,
+    #[serde(default)]
+    rope_theta: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -178,6 +191,12 @@ struct RawText {
     mamba_ssm_dtype: String,
     #[serde(default = "default_true")]
     norm_topk_prob: bool,
+    #[serde(default)]
+    mtp_num_hidden_layers: usize,
+    #[serde(default)]
+    mtp_use_dedicated_embeddings: bool,
+    #[serde(default)]
+    mtp: Option<RawMtp>,
 }
 
 fn default_true() -> bool {
@@ -462,6 +481,39 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         previous = *id;
         ple_layers.push(id - 1);
     }
+    if t.mtp_num_hidden_layers > 1 {
+        return refuse(format!("mtp_num_hidden_layers is {}, only 0 or 1 is supported", t.mtp_num_hidden_layers));
+    }
+    if t.mtp_use_dedicated_embeddings {
+        return refuse("mtp_use_dedicated_embeddings is true, only shared embeddings are supported".into());
+    }
+    if t.mtp_num_hidden_layers == 1 {
+        if let Some(mtp) = &t.mtp {
+            if mtp.num_hidden_layers != 1 {
+                return refuse(format!(
+                    "mtp.num_hidden_layers is {}, must match mtp_num_hidden_layers (1)",
+                    mtp.num_hidden_layers
+                ));
+            }
+            if mtp.layer_types.len() != 1 || mtp.layer_types[0] != "full_attention" {
+                return refuse(format!(
+                    "mtp.layer_types is {:?}, only [\"full_attention\"] is supported",
+                    mtp.layer_types
+                ));
+            }
+            if mtp.mtp_use_hidden_state_from_layer.is_some() {
+                return refuse("mtp.mtp_use_hidden_state_from_layer must be null".into());
+            }
+            if let Some(theta) = mtp.rope_theta {
+                if theta != t.rope_parameters.rope_theta {
+                    return refuse(format!(
+                        "mtp.rope_theta is {theta}, must match rope_parameters.rope_theta ({})",
+                        t.rope_parameters.rope_theta
+                    ));
+                }
+            }
+        }
+    }
     let weight_format =
         load_weight_format(dir, t.num_hidden_layers, &ple_layers, t.hidden_size, t.moe_intermediate_size)?;
 
@@ -507,6 +559,7 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         eos_token_id: t.eos_token_id,
         norm_topk_prob: t.norm_topk_prob,
         weight_format,
+        mtp_num_hidden_layers: t.mtp_num_hidden_layers,
     })
 }
 
@@ -614,7 +667,8 @@ pub(crate) fn read_scalar_f32(w: &Weights, name: &str) -> Result<f32, ModelError
 
 /// Checks that the weights hold every tensor the configuration implies, with the expected shape
 /// and stored type. Tensors are checked one at a time, so an absurd layer count fails at the
-/// first missing layer. `visual.*` and `mtp.*` tensors are not checked or loaded.
+/// first missing layer. `visual.*` tensors are not checked or loaded; `mtp.*` tensors are
+/// validated when `cfg.mtp_num_hidden_layers == 1`.
 pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError> {
     let h = cfg.hidden_size;
     let hc = cfg.hc_count.checked_mul(h).ok_or_else(|| ModelError::Unsupported("hidden width overflows".into()))?;
@@ -748,6 +802,44 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
                 }
             }
         }
+    }
+    if cfg.mtp_num_hidden_layers == 1 {
+        need(w, "mtp.pre_fc_norm_embedding.weight".into(), &[h], BF16)?;
+        need(w, "mtp.pre_fc_norm_hidden.weight".into(), &[hc], BF16)?;
+        need(w, "mtp.fc_embedding.weight".into(), &[h, h], BF16)?;
+        need(w, "mtp.fc_hidden.weight".into(), &[h, h], BF16)?;
+        let p = "mtp.layers.0";
+        for part in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let x = format!("{p}.{part}");
+            need(w, format!("{x}.hc_norm.weight"), &[hc], BF16)?;
+            need(w, format!("{x}.input_mix_weight_down.weight"), &[cfg.hc_lowrank, hc], BF16)?;
+            need(w, format!("{x}.input_mix_weight_up.weight"), &[hc, cfg.hc_lowrank], BF16)?;
+            need(w, format!("{x}.block_inject_weight.weight"), &[cfg.hc_count, hc], BF16)?;
+        }
+        let sa = format!("{p}.self_attn");
+        need(w, format!("{sa}.q_proj.weight"), &[q2, h], BF16)?;
+        need(w, format!("{sa}.k_proj.weight"), &[kv, h], BF16)?;
+        need(w, format!("{sa}.v_proj.weight"), &[kv, h], BF16)?;
+        need(w, format!("{sa}.o_proj.weight"), &[h, q], BF16)?;
+        need(w, format!("{sa}.q_norm.weight"), &[cfg.head_dim], BF16)?;
+        need(w, format!("{sa}.k_norm.weight"), &[cfg.head_dim], BF16)?;
+        let indexer = format!("{sa}.indexer");
+        need(w, format!("{indexer}.index_qk_proj.weight"), &[indexer_width, h], BF16)?;
+        need(w, format!("{indexer}.q_layernorm.weight"), &[cfg.indexer_head_dim], BF16)?;
+        need(w, format!("{indexer}.k_layernorm.weight"), &[cfg.indexer_head_dim], BF16)?;
+        let mlp = format!("{p}.mlp");
+        need(w, format!("{mlp}.gate.weight"), &[cfg.num_experts, h], BF16)?;
+        // MTP routed experts remain stacked BF16 even in ModelOpt NVFP4 checkpoints.
+        need(w, format!("{mlp}.experts.gate_up_proj"), &[cfg.num_experts, gate_up, h], BF16)?;
+        need(w, format!("{mlp}.experts.down_proj"), &[cfg.num_experts, h, cfg.moe_intermediate_size], BF16)?;
+        need(w, format!("{mlp}.shared_expert.gate_proj.weight"), &[cfg.shared_expert_intermediate_size, h], BF16)?;
+        need(w, format!("{mlp}.shared_expert.up_proj.weight"), &[cfg.shared_expert_intermediate_size, h], BF16)?;
+        need(w, format!("{mlp}.shared_expert.down_proj.weight"), &[h, cfg.shared_expert_intermediate_size], BF16)?;
+        need(w, format!("{mlp}.shared_expert_gate.weight"), &[1, h], BF16)?;
+        let mixer = "mtp.hyper_connection_mixer";
+        need(w, format!("{mixer}.hc_norm.weight"), &[hc], BF16)?;
+        need(w, format!("{mixer}.input_mix_weight_down.weight"), &[cfg.hc_lowrank, hc], BF16)?;
+        need(w, format!("{mixer}.input_mix_weight_up.weight"), &[hc, cfg.hc_lowrank], BF16)?;
     }
     Ok(())
 }

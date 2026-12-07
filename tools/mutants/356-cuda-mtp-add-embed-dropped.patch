@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_qwen4_mtp_matches_cpu_and_drafts_losslessly
+# needs: gpu
+# Bug: mtp_add_embed drops the broadcast-added token embedding on the GPU.
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -201,5 +201,5 @@ extern "C" __global__ void mtp_add_embed(
+     if (idx >= total) return;
+     unsigned int t = (unsigned int)(idx / ((unsigned long long)hc * hidden));
+     unsigned int i = (unsigned int)(idx % hidden);
+-    out[idx] = h_proj[idx] + e_proj[(unsigned long long)t * hidden + i];
++    out[idx] = h_proj[idx];
+ }

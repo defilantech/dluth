@@ -142,6 +142,41 @@ impl CudaDevice {
             .copied()
             .ok_or_else(|| CoreError::Backend(format!("unknown or freed device buffer {:#x}", buf.handle)))
     }
+
+    /// Enqueues an asynchronous device-to-device copy on the default stream.
+    pub fn copy_dto_d(
+        &self,
+        dst: &Buffer,
+        dst_offset: usize,
+        src: &Buffer,
+        src_offset: usize,
+        bytes: usize,
+    ) -> Result<(), CoreError> {
+        let dst_cap = self.size_of(dst)?;
+        let src_cap = self.size_of(src)?;
+        if dst_offset > dst_cap || bytes > dst_cap - dst_offset {
+            return Err(CoreError::OutOfBounds { bytes: dst_offset.saturating_add(bytes), capacity: dst_cap });
+        }
+        if src_offset > src_cap || bytes > src_cap - src_offset {
+            return Err(CoreError::OutOfBounds { bytes: src_offset.saturating_add(bytes), capacity: src_cap });
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.make_current().map_err(backend)?;
+        // SAFETY: both handles are live allocations of this device with verified bounds for
+        // `dst_offset..dst_offset + bytes` and `src_offset..src_offset + bytes`, and stream 0
+        // is the context's default stream.
+        let code = unsafe {
+            sys::cuMemcpyDtoDAsync_v2(
+                dst.handle + dst_offset as u64,
+                src.handle + src_offset as u64,
+                bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        check("cuMemcpyDtoDAsync", code, "").map_err(backend)
+    }
 }
 
 impl Backend for CudaDevice {

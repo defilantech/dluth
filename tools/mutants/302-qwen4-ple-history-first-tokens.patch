@@ -1,13 +1,12 @@
 # test: cargo test -p dluth-model --test tiny_qwen4_golden tiny_qwen4_matches_reference_greedy_and_logprobs
 # Bug: the PLE window keeps the sequence's first tokens instead of the last
 diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
-index 6d2cc245..a0489fa4 100644
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -686,11 +686,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
-                 streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
+@@ -1198,11 +1198,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+                     self.mtp_cached = pos;
+                 }
              }
-             let last = ops.final_mix(cfg, final_mixer, &streams)?;
 -            let keep = cfg.ngram_size.saturating_sub(1);
 -            if history.len() > keep {
 -                let drop = history.len() - keep;
@@ -15,5 +14,5 @@ index 6d2cc245..a0489fa4 100644
 -            }
 +            history.truncate(cfg.ngram_size.saturating_sub(1));
              self.last = Some(last);
+             self.last_streams = Some(streams);
              self.cached = pos + 1;
-             Ok(())

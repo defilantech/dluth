@@ -129,16 +129,35 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     let started = Instant::now();
     let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &args.model).map_err(|e| text(&e))?;
     let mut model = Qwen4::with_ops(cfg, &weights, context, ops).map_err(|e| text(&e))?;
-    // Warm up one token so every lazily-converted weight matrix is on the device before listening.
-    model.forward_token(0, 0).map_err(|e| text(&e))?;
+    let use_mtp = args.head && model.has_mtp();
+    if !use_mtp {
+        args.options.guesses = 0;
+    } else if !args.guesses_given {
+        // Measured on GB10: 1 guess per sweep maximizes median throughput across reasoning and code.
+        args.options.guesses = 1;
+    }
+    if use_mtp && args.options.guesses > 0 {
+        model.set_mtp_active(true).map_err(|e| text(&e))?;
+        // Warm up two tokens so both the main layers and the MTP head land on the device.
+        model.feed(&[0, 0], 0).map_err(|e| text(&e))?;
+    } else {
+        // Warm up one token so every lazily-converted weight matrix is on the device before listening.
+        model.forward_token(0, 0).map_err(|e| text(&e))?;
+    }
     model.reset().map_err(|e| text(&e))?;
     eprintln!(
         "{:.1} GB of weights on the device after {:.0} s",
         model.ops().weight_bytes() as f64 / 1e9,
         started.elapsed().as_secs_f64()
     );
+    let summary = if use_mtp && args.options.guesses > 0 {
+        let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+        format!("context {context} tokens, {} {noun} per sweep from the model's MTP head", args.options.guesses)
+    } else {
+        format!("context {context} tokens")
+    };
     let mut engine = Qwen4Engine::new(model, &tokenizer, args.options.clone());
-    cli::serve_engine(&mut engine, &args, &format!("context {context} tokens"))
+    cli::serve_engine(&mut engine, &args, &summary)
 }
 
 fn run(args: &[String]) -> Result<(), String> {

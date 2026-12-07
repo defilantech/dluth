@@ -60,6 +60,57 @@ pub struct Dims {
     pub lowrank: usize,
 }
 
+/// Fuses the next token's embedding and the previous position's `hc` streams into the
+/// initial `hc` streams of a Qwen4 Multi-Token Prediction (MTP) layer.
+///
+/// Both inputs are normalized with `1 + weight` RMSNorm (`embed` as 1 group of `hidden`,
+/// `streams` as `hc` groups of `hidden`), projected by `fc_embed` and `fc_hidden`
+/// (`[hidden, hidden]` each), and summed so each stream `g` receives
+/// `fc_hidden @ norm(streams[g]) + fc_embed @ norm(embed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_fuse(
+    streams: &[f32],
+    embed: &[f32],
+    norm_hidden: &[f32],
+    norm_embed: &[f32],
+    fc_hidden: &[f32],
+    fc_embed: &[f32],
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+    out: &mut [f32],
+) {
+    assert!(
+        hc > 0
+            && hidden > 0
+            && streams.len() == hc * hidden
+            && embed.len() == hidden
+            && norm_hidden.len() == hc * hidden
+            && norm_embed.len() == hidden
+            && fc_hidden.len() == hidden * hidden
+            && fc_embed.len() == hidden * hidden
+            && out.len() == hc * hidden,
+        "hyperconn::mtp_fuse: streams {}, embed {}, out {} for {hc} streams of {hidden}",
+        streams.len(),
+        embed.len(),
+        out.len()
+    );
+    let mut e_norm = vec![0.0f32; hidden];
+    grouped_rmsnorm_one_plus_w(embed, norm_embed, 1, hidden, eps, &mut e_norm);
+    let mut e_proj = vec![0.0f32; hidden];
+    matvec(fc_embed, hidden, hidden, &e_norm, &mut e_proj);
+
+    let mut h_norm = vec![0.0f32; hc * hidden];
+    grouped_rmsnorm_one_plus_w(streams, norm_hidden, hc, hidden, eps, &mut h_norm);
+    for g in 0..hc {
+        let dst = &mut out[g * hidden..(g + 1) * hidden];
+        matvec(fc_hidden, hidden, hidden, &h_norm[g * hidden..(g + 1) * hidden], dst);
+        for (d, &e) in dst.iter_mut().zip(&e_proj) {
+            *d += e;
+        }
+    }
+}
+
 /// Copies the token embedding into every stream: stream `s` holds the same `hidden` values.
 pub fn init_streams(embedding: &[f32], hc: usize, out: &mut [f32]) {
     assert!(
@@ -295,5 +346,31 @@ mod tests {
         let mut got = vec![0.0; D.hc * D.hidden];
         inject(hyper, &y, &norm, &block, D, 1e-6, &mut normed, &mut got);
         assert_eq!(got, hyper.to_vec());
+    }
+
+    #[test]
+    fn mtp_fuse_applies_one_plus_w_norm_and_broadcasts_embed() {
+        let (hc, h, eps) = (2, 2, 1e-6f32);
+        let streams = [3.0, 4.0, 0.0, 2.0];
+        let embed = [1.0, -1.0];
+        let norm_h = [0.5, -0.5, 1.0, 0.0];
+        let norm_e = [0.25, 0.75];
+        // Identity fc_hidden, 2*I fc_embed so both norms and the broadcast sum are directly visible.
+        let fc_h = [1.0, 0.0, 0.0, 1.0];
+        let fc_e = [2.0, 0.0, 0.0, 2.0];
+        let mut got = [0.0; 4];
+        mtp_fuse(&streams, &embed, &norm_h, &norm_e, &fc_h, &fc_e, hc, h, eps, &mut got);
+
+        let inv_e = 1.0 / (1.0f32 + eps).sqrt();
+        let ep = [2.0 * (1.0 * inv_e * 1.25), 2.0 * (-inv_e * 1.75)];
+        let inv_h0 = 1.0 / (12.5f32 + eps).sqrt();
+        let inv_h1 = 1.0 / (2.0f32 + eps).sqrt();
+        let want = [
+            3.0 * inv_h0 * 1.5 + ep[0],
+            4.0 * inv_h0 * 0.5 + ep[1],
+            0.0 * inv_h1 * 2.0 + ep[0],
+            2.0 * inv_h1 * 1.0 + ep[1],
+        ];
+        golden::close(&got, &want, 1e-5, "hyperconn::mtp_fuse");
     }
 }

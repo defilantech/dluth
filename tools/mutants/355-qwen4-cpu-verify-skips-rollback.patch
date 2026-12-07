@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_mtp continue_with_proposer_matches_plain_under_forced_rejections_and_accepts
+# Bug: CPU verify_and_commit skips rolling back layer state when speculative guesses are rejected.
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -1447,6 +1447,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+                     if keep < batch.len() {
+                         for (pass, saved) in self.passes.iter_mut().zip(&snaps[keep - 1]) {
+-                            self.ops.restore_pass(&self.cfg, pass, saved)?;
++                            let _ = (pass, saved);
+                         }
+                     }
+                     (keep, streams_all)

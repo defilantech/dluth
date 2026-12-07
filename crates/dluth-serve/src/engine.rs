@@ -343,8 +343,11 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
 }
 
 impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
-    pub fn new(model: Qwen4<'w, O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
+    pub fn new(mut model: Qwen4<'w, O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
         let markers = Qwen4Markers::of(tokenizer);
+        if options.guesses > 0 && model.has_mtp() {
+            let _ = model.set_mtp_active(true);
+        }
         Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), snapshot: None, served: None, requests: 0 }
     }
 
@@ -498,48 +501,43 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         };
 
         let mut text = tokens.clone();
-        let mut pos = tokens.len();
-        let mut generated = 0usize;
-        let mut sweeps = 0usize;
         let mut ended_im_end = false;
         let mut ended_eos = false;
         let eos_id = self.model.config().eos_token_id;
+        let guesses = if self.model.mtp_active() { self.options.guesses } else { 0 };
+        let markers = self.markers;
         let started = Instant::now();
-        while generated < max_new {
-            let scores = match self.model.next_scores() {
-                Ok(scores) => scores,
-                Err(e) => {
-                    self.clear_state();
-                    return Err(refused(e));
+        let stats = match self.model.continue_drafted(
+            &mut text,
+            max_new,
+            eos_id,
+            guesses,
+            &mut |scores| sampler.pick(scores),
+            &mut |next| {
+                if Some(next) == markers.im_end {
+                    ended_im_end = true;
+                    return false;
                 }
-            };
-            let next = sampler.pick(&scores);
-            text.push(next);
-            generated += 1;
-            if Some(next) == self.markers.im_end {
-                ended_im_end = true;
-                break;
-            }
-            if next == eos_id || Some(next) == self.markers.end_of_text {
-                ended_eos = true;
-                break;
-            }
-            if let Some(delta) = reader.push(next) {
-                if !pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected) {
-                    break;
+                if next == eos_id || Some(next) == markers.end_of_text {
+                    ended_eos = true;
+                    return false;
                 }
-            }
-            if generated == max_new {
-                break;
-            }
-            if let Err(e) = self.model.feed(&[next], pos) {
+                if let Some(delta) = reader.push(next) {
+                    if !pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected) {
+                        return false;
+                    }
+                }
+                true
+            },
+        ) {
+            Ok(stats) => stats,
+            Err(e) => {
                 self.clear_state();
                 return Err(refused(e));
             }
-            pos += 1;
-            sweeps += 1;
-        }
+        };
         let generation_seconds = started.elapsed().as_secs_f64();
+        let generated = text.len() - tokens.len();
 
         if !stopped && !disconnected {
             if let Some(delta) = reader.finish() {
@@ -578,9 +576,9 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             prompt_tokens: tokens.len(),
             completion_tokens: generated,
             reused_tokens: reused,
-            sweeps,
-            guessed: 0,
-            guessed_right: 0,
+            sweeps: stats.sweeps,
+            guessed: stats.drafted,
+            guessed_right: stats.accepted,
             prompt_seconds,
             generation_seconds,
         };

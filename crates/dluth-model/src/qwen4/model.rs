@@ -11,6 +11,10 @@ use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
 use dluth_kernels::{cpu, gdn, hyperconn, moe, ple, qsa};
 
+/// Maximum draft tokens verified in one speculative sweep (`verify_batch` takes at most
+/// `1 + MAX_DRAFT` tokens).
+pub const MAX_DRAFT: usize = 8;
+
 /// One position's hidden state, or its hyper-connection streams.
 pub type Vec1 = Vec<f32>;
 
@@ -110,6 +114,51 @@ pub struct Layer<'w> {
     pub moe: Moe<'w>,
 }
 
+/// The built-in Multi-Token Prediction (MTP) head: pre-fusion norms and linear projections,
+/// one full-attention BF16-MoE layer, and its final hyper-connection mixer.
+pub struct MtpWeights<'w> {
+    pub pre_fc_norm_embedding: Vec<f32>,
+    pub pre_fc_norm_hidden: Vec<f32>,
+    pub fc_embedding: Vec<f32>,
+    pub fc_hidden: Vec<f32>,
+    pub layer: Layer<'w>,
+    pub final_mixer: Mixer,
+}
+
+/// Output of a speculative verify batch: vocabulary scores and pre-final-mixer streams for
+/// every token in the verified batch.
+pub struct VerifyBatch<S> {
+    /// `[batch, vocab_size]`, row-major.
+    pub logits: Vec<f32>,
+    /// One `[hc_count, hidden]` stream state per token in the batch.
+    pub streams: Vec<S>,
+}
+
+/// Optional MTP state passed into `Qwen4Ops::feed_batch` so the backend can advance the MTP
+/// KV cache in batch alongside the main trunk.
+pub struct MtpFeed<'a, 'w, P, S> {
+    pub weights: &'a MtpWeights<'w>,
+    pub pass: &'a mut P,
+    pub prev_streams: Option<&'a S>,
+    pub pos: usize,
+}
+
+/// Return type of `Qwen4Ops::feed_batch`.
+pub type FeedBatchResult<V, S> = Option<Result<(V, S), ModelError>>;
+
+type DraftProposer<'a> = &'a mut dyn FnMut(&[u32], usize) -> Vec<u32>;
+
+/// Counts from one speculative generation run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4DraftStats {
+    /// Forward sweeps through the main model (single-token or verify batches).
+    pub sweeps: usize,
+    /// Draft tokens proposed and checked in verify sweeps.
+    pub drafted: usize,
+    /// Draft tokens accepted by the main model.
+    pub accepted: usize,
+}
+
 /// Everything one layer remembers between tokens on the CPU.
 pub struct Pass {
     gdn: Option<gdn::State>,
@@ -144,6 +193,8 @@ pub trait Qwen4Ops {
 
     /// Memory for one layer's application, empty, with room for `max_seq` positions.
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<Self::Pass, ModelError>;
+    /// Memory for a standalone full-attention layer (such as the MTP head), with no GDN or PLE.
+    fn new_full_pass(&mut self, cfg: &Qwen4Config, max_seq: usize) -> Result<Self::Pass, ModelError>;
     /// Forgets every token.
     fn reset_pass(&mut self, pass: &mut Self::Pass) -> Result<(), ModelError>;
     /// Captures one layer's mutable state (GDN/conv1d/PLE/QSA cursor) at a turn boundary.
@@ -155,11 +206,18 @@ pub trait Qwen4Ops {
         pass: &mut Self::Pass,
         snapshot: &Self::Snapshot,
     ) -> Result<(), ModelError>;
+    /// Captures one position's streams into host floats for a turn-boundary snapshot so
+    /// snapshots hold no live device buffers.
+    fn snapshot_streams(&mut self, streams: &Self::Streams) -> Result<Vec<f32>, ModelError>;
+    /// Uploads host floats captured by `snapshot_streams` back into a backend stream value.
+    fn restore_streams(&mut self, data: &[f32]) -> Result<Self::Streams, ModelError>;
 
     /// Optional batched forward pass for `tokens.len() > 1` starting at `pos`. `history` holds
-    /// the up to `ngram_size - 1` tokens immediately preceding `tokens[0]`. Returns `Some(...)`
-    /// with the final token's collapsed hidden state when handled in batch, or `None` to fall
-    /// back to single-token `advance`.
+    /// the up to `ngram_size - 1` tokens immediately preceding `tokens[0]`. When `mtp` is
+    /// `Some((w, pass, prev_streams, mtp_pos))`, the backend also advances the MTP KV cache
+    /// over `(prev_streams, tokens[0])` and `(streams[0..n-1], tokens[1..n])`. Returns
+    /// `Some(Ok((last, last_streams)))` when handled in batch, or `None` to fall back to
+    /// single-token `advance`.
     #[allow(clippy::too_many_arguments)]
     fn feed_batch(
         &mut self,
@@ -171,8 +229,95 @@ pub trait Qwen4Ops {
         _history: &[u32],
         _tokens: &[u32],
         _pos: usize,
-    ) -> Option<Result<Self::V, ModelError>> {
+        _mtp: Option<MtpFeed<'_, '_, Self::Pass, Self::Streams>>,
+    ) -> FeedBatchResult<Self::V, Self::Streams> {
         None
+    }
+
+    /// Optional batched speculative verification for `2 <= tokens.len() <= MAX_DRAFT + 1`
+    /// starting at `pos`. Computes logits and pre-final-mixer streams for every token while
+    /// retaining per-token checkpoints so `commit_verify(keep)` can keep the first `keep`
+    /// (`1..=tokens.len()`) tokens and roll back the rest.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_batch(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _embed: &[u8],
+        _unembed: &[u8],
+        _layers: &[Layer<'_>],
+        _final_mixer: &Mixer,
+        _passes: &mut [Self::Pass],
+        _history: &[u32],
+        _tokens: &[u32],
+        _pos: usize,
+    ) -> Option<Result<VerifyBatch<Self::Streams>, ModelError>> {
+        None
+    }
+
+    /// Commits the first `keep` (`1..=batch`) tokens of the preceding `verify_batch`, rolling
+    /// back mutable layer state for any rejected tail tokens.
+    fn commit_verify(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _passes: &mut [Self::Pass],
+        _keep: usize,
+    ) -> Result<(), ModelError> {
+        Ok(())
+    }
+
+    /// Fuses the previous position's `streams` and `token`'s embedding into the initial
+    /// `hc_count` streams for the MTP layer.
+    fn mtp_fuse(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        streams: &Self::Streams,
+        token: u32,
+    ) -> Result<Self::Streams, ModelError>;
+
+    /// Advances the MTP layer by one token at `pos`, returning its post-layer streams.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_step_one(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &Self::Streams,
+        token: u32,
+        pos: usize,
+    ) -> Result<Self::Streams, ModelError> {
+        let mut s = self.mtp_fuse(cfg, embed, w, streams, token)?;
+        let x = self.hc_mix(cfg, &w.layer.attn_mixer, &s)?;
+        let y = match &w.layer.attention {
+            Attention::Full(qsa) => self.full_attention_step(cfg, qsa, pass, &x, pos)?,
+            Attention::Linear(_) => return Err(ModelError::Unsupported("MTP layer must use full attention".into())),
+        };
+        s = self.hc_inject(cfg, &w.layer.attn_mixer, &s, &y)?;
+        let x = self.hc_mix(cfg, &w.layer.mlp_mixer, &s)?;
+        let y = self.moe_step(cfg, &w.layer.moe, &x)?;
+        self.hc_inject(cfg, &w.layer.mlp_mixer, &s, &y)
+    }
+
+    /// Advances the MTP KV cache over `tokens.len()` accepted `(streams[i], tokens[i])` pairs
+    /// starting at `pos` without computing `lm_head`. Backends may override this to batch the
+    /// single MTP layer.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_catchup_batch(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &[Self::Streams],
+        tokens: &[u32],
+        pos: usize,
+    ) -> Result<(), ModelError> {
+        for (i, (s, &tok)) in streams.iter().zip(tokens).enumerate() {
+            let _ = self.mtp_step_one(cfg, embed, w, pass, s, tok, pos + i)?;
+        }
+        Ok(())
     }
 
     /// The token's embedding row, copied into every stream.
@@ -345,6 +490,54 @@ impl Qwen4Ops for CpuQwen4Ops {
         Ok(pass)
     }
 
+    fn new_full_pass(&mut self, cfg: &Qwen4Config, max_seq: usize) -> Result<Pass, ModelError> {
+        let c = qsa_config(cfg);
+        let kv_width = checked(&[c.kv_heads, c.head_dim], "QSA key width")?;
+        Ok(Pass {
+            gdn: None,
+            qsa: Some(qsa::Decode {
+                k: try_vec(checked(&[max_seq, kv_width], "QSA keys")?, "QSA keys")?,
+                v: try_vec(checked(&[max_seq, kv_width], "QSA values")?, "QSA values")?,
+                idx_k: try_vec(checked(&[max_seq, c.indexer_head_dim], "indexer keys")?, "indexer keys")?,
+                len: 0,
+            }),
+            ple: None,
+        })
+    }
+
+    fn mtp_fuse(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        streams: &Vec1,
+        token: u32,
+    ) -> Result<Vec1, ModelError> {
+        let h = cfg.hidden_size;
+        let start = token as usize * h * 2;
+        let row = embed.get(start..start + h * 2).ok_or_else(|| {
+            ModelError::Capacity(format!(
+                "token {token} is outside the embedding table of {} rows",
+                embed.len() / (h * 2)
+            ))
+        })?;
+        let emb: Vec<f32> = row.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect();
+        let mut out = vec![0.0f32; cfg.hc_count * h];
+        hyperconn::mtp_fuse(
+            streams,
+            &emb,
+            &w.pre_fc_norm_hidden,
+            &w.pre_fc_norm_embedding,
+            &w.fc_hidden,
+            &w.fc_embedding,
+            cfg.hc_count,
+            h,
+            cfg.rms_norm_eps,
+            &mut out,
+        );
+        Ok(out)
+    }
+
     fn reset_pass(&mut self, pass: &mut Pass) -> Result<(), ModelError> {
         if let Some(g) = &mut pass.gdn {
             g.conv.fill(0.0);
@@ -394,6 +587,14 @@ impl Qwen4Ops for CpuQwen4Ops {
             p.state.copy_from_slice(state);
         }
         Ok(())
+    }
+
+    fn snapshot_streams(&mut self, streams: &Vec1) -> Result<Vec<f32>, ModelError> {
+        Ok(streams.clone())
+    }
+
+    fn restore_streams(&mut self, data: &[f32]) -> Result<Vec1, ModelError> {
+        Ok(data.to_vec())
     }
 
     fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<Vec1, ModelError> {
@@ -623,6 +824,9 @@ fn argmax(logits: &[f32]) -> u32 {
 /// without re-prefilling.
 pub struct Qwen4Snapshot<O: Qwen4Ops> {
     passes: Vec<O::Snapshot>,
+    mtp_pass: Option<O::Snapshot>,
+    mtp_cached: usize,
+    last_streams: Option<Vec<f32>>,
     history: Vec<u32>,
     cached: usize,
 }
@@ -642,9 +846,14 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     final_mixer: Mixer,
     layers: Vec<Layer<'w>>,
     passes: Vec<O::Pass>,
+    mtp: Option<MtpWeights<'w>>,
+    mtp_pass: Option<O::Pass>,
+    mtp_active: bool,
+    mtp_cached: usize,
     /// The last `ngram_size - 1` tokens fed, which start the next token's window.
     history: Vec<u32>,
     last: Option<O::V>,
+    last_streams: Option<O::Streams>,
     cached: usize,
     max_seq: usize,
     ops: O,
@@ -787,8 +996,92 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         for i in 0..cfg.num_hidden_layers {
             passes.push(ops.new_pass(&cfg, i, max_seq)?);
         }
+        let (mtp, mtp_pass) = if cfg.mtp_num_hidden_layers == 1 {
+            let p = "mtp.layers.0";
+            let sa = format!("{p}.self_attn");
+            let mlp = format!("{p}.mlp");
+            let mtp_layer = Layer {
+                attention: Attention::Full(QsaWeights {
+                    q_proj: widen(w, &format!("{sa}.q_proj.weight"))?,
+                    k_proj: widen(w, &format!("{sa}.k_proj.weight"))?,
+                    v_proj: widen(w, &format!("{sa}.v_proj.weight"))?,
+                    o_proj: widen(w, &format!("{sa}.o_proj.weight"))?,
+                    q_norm: widen(w, &format!("{sa}.q_norm.weight"))?,
+                    k_norm: widen(w, &format!("{sa}.k_norm.weight"))?,
+                    index_qk_proj: widen(w, &format!("{sa}.indexer.index_qk_proj.weight"))?,
+                    index_q_norm: widen(w, &format!("{sa}.indexer.q_layernorm.weight"))?,
+                    index_k_norm: widen(w, &format!("{sa}.indexer.k_layernorm.weight"))?,
+                }),
+                ple: None,
+                attn_mixer: mixer(w, &format!("{p}.attn_hyper_connection"), true)?,
+                mlp_mixer: mixer(w, &format!("{p}.mlp_hyper_connection"), true)?,
+                moe: Moe {
+                    gate: w.bytes(&format!("{mlp}.gate.weight"))?,
+                    routed: RoutedExperts::Bf16 {
+                        gate_up: w.bytes(&format!("{mlp}.experts.gate_up_proj"))?,
+                        down: w.bytes(&format!("{mlp}.experts.down_proj"))?,
+                    },
+                    shared_gate: w.bytes(&format!("{mlp}.shared_expert.gate_proj.weight"))?,
+                    shared_up: w.bytes(&format!("{mlp}.shared_expert.up_proj.weight"))?,
+                    shared_down: w.bytes(&format!("{mlp}.shared_expert.down_proj.weight"))?,
+                    shared_expert_gate: w.bytes(&format!("{mlp}.shared_expert_gate.weight"))?,
+                },
+            };
+            let mtp_weights = MtpWeights {
+                pre_fc_norm_embedding: widen(w, "mtp.pre_fc_norm_embedding.weight")?,
+                pre_fc_norm_hidden: widen(w, "mtp.pre_fc_norm_hidden.weight")?,
+                fc_embedding: widen(w, "mtp.fc_embedding.weight")?,
+                fc_hidden: widen(w, "mtp.fc_hidden.weight")?,
+                layer: mtp_layer,
+                final_mixer: mixer(w, "mtp.hyper_connection_mixer", false)?,
+            };
+            let pass = ops.new_full_pass(&cfg, max_seq)?;
+            (Some(mtp_weights), Some(pass))
+        } else {
+            (None, None)
+        };
         let history = Vec::with_capacity(cfg.ngram_size);
-        Ok(Qwen4 { cfg, embed, unembed, final_mixer, layers, passes, history, last: None, cached: 0, max_seq, ops })
+        Ok(Qwen4 {
+            cfg,
+            embed,
+            unembed,
+            final_mixer,
+            layers,
+            passes,
+            mtp,
+            mtp_pass,
+            mtp_active: false,
+            mtp_cached: 0,
+            history,
+            last: None,
+            last_streams: None,
+            cached: 0,
+            max_seq,
+            ops,
+        })
+    }
+
+    /// Whether the checkpoint includes a built-in Multi-Token Prediction (MTP) head.
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// Whether the built-in MTP head is currently kept in step for speculative drafting.
+    pub fn mtp_active(&self) -> bool {
+        self.mtp_active
+    }
+
+    /// Enables or disables maintaining the MTP KV cache during `feed` and speculative drafting.
+    /// Must be called while the sequence is empty (`next_position() == 0`).
+    pub fn set_mtp_active(&mut self, active: bool) -> Result<(), ModelError> {
+        if active && self.mtp.is_none() {
+            return Err(ModelError::Unsupported("this checkpoint has no MTP head".into()));
+        }
+        if self.cached != 0 && self.mtp_active != active {
+            return Err(ModelError::Capacity("cannot toggle MTP mid-sequence; call reset() first".into()));
+        }
+        self.mtp_active = active;
+        Ok(())
     }
 
     /// Forgets every token fed so far.
@@ -797,9 +1090,14 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         for pass in passes.iter_mut() {
             ops.reset_pass(pass)?;
         }
+        if let Some(mtp_pass) = self.mtp_pass.as_mut() {
+            ops.reset_pass(mtp_pass)?;
+        }
         self.history.clear();
         self.cached = 0;
+        self.mtp_cached = 0;
         self.last = None;
+        self.last_streams = None;
         Ok(())
     }
 
@@ -811,7 +1109,22 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         for pass in passes {
             saved.push(ops.snapshot_pass(cfg, pass)?);
         }
-        Ok(Qwen4Snapshot { passes: saved, history: self.history.clone(), cached: self.cached })
+        let mtp_pass = match (self.mtp_active, self.mtp_pass.as_ref()) {
+            (true, Some(pass)) => Some(ops.snapshot_pass(cfg, pass)?),
+            _ => None,
+        };
+        let last_streams = match (self.mtp_active, self.last_streams.as_ref()) {
+            (true, Some(s)) => Some(ops.snapshot_streams(s)?),
+            _ => None,
+        };
+        Ok(Qwen4Snapshot {
+            passes: saved,
+            mtp_pass,
+            mtp_cached: self.mtp_cached,
+            last_streams,
+            history: self.history.clone(),
+            cached: self.cached,
+        })
     }
 
     /// Restores the model to a previously saved turn-boundary snapshot.
@@ -819,10 +1132,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         if snapshot.passes.len() != self.passes.len() || snapshot.cached > self.max_seq {
             return Err(ModelError::Capacity("snapshot does not match this model".into()));
         }
+        if self.mtp_active && snapshot.mtp_pass.is_none() {
+            return Err(ModelError::Capacity("snapshot has no MTP state while MTP is active".into()));
+        }
+        let mut restored_streams = None;
         let result = (|| -> Result<(), ModelError> {
             let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
             for (pass, saved) in passes.iter_mut().zip(&snapshot.passes) {
                 ops.restore_pass(cfg, pass, saved)?;
+            }
+            if let (Some(pass), Some(saved)) = (self.mtp_pass.as_mut(), snapshot.mtp_pass.as_ref()) {
+                ops.restore_pass(cfg, pass, saved)?;
+            }
+            if let Some(data) = snapshot.last_streams.as_deref() {
+                restored_streams = Some(ops.restore_streams(data)?);
             }
             Ok(())
         })();
@@ -832,6 +1155,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         }
         self.history = snapshot.history.clone();
         self.cached = snapshot.cached;
+        self.mtp_cached = snapshot.mtp_cached;
+        self.last_streams = restored_streams;
         self.last = None;
         Ok(())
     }
@@ -886,12 +1211,21 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
             }
             let last = ops.final_mix(cfg, final_mixer, &streams)?;
+            if self.mtp_active {
+                if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
+                    (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
+                {
+                    let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
+                    self.mtp_cached = pos;
+                }
+            }
             let keep = cfg.ngram_size.saturating_sub(1);
             if history.len() > keep {
                 let drop = history.len() - keep;
                 history.drain(..drop);
             }
             self.last = Some(last);
+            self.last_streams = Some(streams);
             self.cached = pos + 1;
             Ok(())
         })();
@@ -906,10 +1240,15 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     fn forget(&mut self) {
         self.history.clear();
         self.cached = 0;
+        self.mtp_cached = 0;
         self.last = None;
+        self.last_streams = None;
         let (ops, passes) = (&mut self.ops, &mut self.passes);
         for pass in passes.iter_mut() {
             let _ = ops.reset_pass(pass);
+        }
+        if let Some(mtp_pass) = self.mtp_pass.as_mut() {
+            let _ = ops.reset_pass(mtp_pass);
         }
     }
 
@@ -953,6 +1292,16 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if pos == 0 {
                 self.reset()?;
             }
+            let mtp_arg = if self.mtp_active {
+                match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
+                    (Some(weights), Some(pass)) => {
+                        Some(MtpFeed { weights, pass, prev_streams: self.last_streams.as_ref(), pos: self.mtp_cached })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             if let Some(res) = self.ops.feed_batch(
                 &self.cfg,
                 self.embed,
@@ -962,24 +1311,17 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 &self.history,
                 tokens,
                 pos,
+                mtp_arg,
             ) {
                 match res {
-                    Ok(last) => {
-                        let keep = self.cfg.ngram_size.saturating_sub(1);
-                        if keep == 0 {
-                            self.history.clear();
-                        } else if tokens.len() >= keep {
-                            self.history.clear();
-                            self.history.extend_from_slice(&tokens[tokens.len() - keep..]);
-                        } else {
-                            self.history.extend_from_slice(tokens);
-                            if self.history.len() > keep {
-                                let drop = self.history.len() - keep;
-                                self.history.drain(..drop);
-                            }
-                        }
+                    Ok((last, last_streams)) => {
+                        Self::push_history(&mut self.history, tokens, self.cfg.ngram_size.saturating_sub(1));
                         self.last = Some(last);
+                        self.last_streams = Some(last_streams);
                         self.cached = pos + tokens.len();
+                        if self.mtp_active {
+                            self.mtp_cached = self.cached.saturating_sub(1);
+                        }
                         return Ok(());
                     }
                     Err(e) => {
@@ -993,6 +1335,287 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             self.advance(token, pos + i)?;
         }
         Ok(())
+    }
+
+    fn push_history(history: &mut Vec<u32>, tokens: &[u32], keep: usize) {
+        if keep == 0 {
+            history.clear();
+        } else if tokens.len() >= keep {
+            history.clear();
+            history.extend_from_slice(&tokens[tokens.len() - keep..]);
+        } else {
+            history.extend_from_slice(tokens);
+            if history.len() > keep {
+                let drop = history.len() - keep;
+                history.drain(..drop);
+            }
+        }
+    }
+
+    /// Proposes `k` (`1..=MAX_DRAFT`) greedy draft tokens using the built-in MTP head after
+    /// `next` (which will be fed at `pos`). Leaves `mtp_pass` advanced through `(streams[pos-1], next)`
+    /// at position `pos - 1` (`mtp_cached == pos`), with any tentative drafts beyond `pos` unwound.
+    fn draft_mtp(&mut self, next: u32, pos: usize, k: usize) -> Result<Vec<u32>, ModelError> {
+        let Some(prev_streams) = self.last_streams.clone() else {
+            return Err(ModelError::Capacity("MTP drafting requires a fed token".into()));
+        };
+        let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) else {
+            return Err(ModelError::Unsupported("this model has no MTP head".into()));
+        };
+        let result = (|| -> Result<Vec<u32>, ModelError> {
+            let mut drafts = Vec::with_capacity(k);
+            // Step 0 uses true main-model streams[pos-1] and the already-accepted `next`:
+            // this slot in `mtp_pass` stays valid even if every draft is rejected.
+            let mut cur_streams =
+                self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &prev_streams, next, pos - 1)?;
+            self.mtp_cached = pos;
+            let snap = if k > 1 { Some(self.ops.snapshot_pass(&self.cfg, mtp_pass)?) } else { None };
+            let h0 = self.ops.final_mix(&self.cfg, &mtp_w.final_mixer, &cur_streams)?;
+            let mut d = argmax(&self.ops.lm_head(&self.cfg, self.unembed, &h0)?);
+            drafts.push(d);
+            for j in 1..k {
+                cur_streams =
+                    self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &cur_streams, d, pos - 1 + j)?;
+                let hj = self.ops.final_mix(&self.cfg, &mtp_w.final_mixer, &cur_streams)?;
+                d = argmax(&self.ops.lm_head(&self.cfg, self.unembed, &hj)?);
+                drafts.push(d);
+            }
+            if let Some(snap) = snap {
+                self.ops.restore_pass(&self.cfg, mtp_pass, &snap)?;
+            }
+            Ok(drafts)
+        })();
+        if result.is_err() {
+            self.forget();
+        }
+        result
+    }
+
+    /// Runs `batch` (`2..=MAX_DRAFT + 1` tokens) at `pos`, invokes `decide(&logits)` which
+    /// returns `keep` (`1..=batch.len()`), and commits the first `keep` tokens while rolling
+    /// back all mutable layer state for the rejected tail.
+    fn verify_and_commit(
+        &mut self,
+        batch: &[u32],
+        pos: usize,
+        catchup_mtp: bool,
+        decide: impl FnOnce(&[f32]) -> usize,
+    ) -> Result<(), ModelError> {
+        debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
+        let result = (|| -> Result<(), ModelError> {
+            let keep_len = self.cfg.ngram_size.saturating_sub(1);
+            let maybe = self.ops.verify_batch(
+                &self.cfg,
+                self.embed,
+                self.unembed,
+                &self.layers,
+                &self.final_mixer,
+                &mut self.passes,
+                &self.history,
+                batch,
+                pos,
+            );
+            let (keep, streams) = match maybe {
+                Some(res) => {
+                    let verified = res?;
+                    let keep = decide(&verified.logits);
+                    if keep == 0 || keep > batch.len() {
+                        return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
+                    }
+                    self.ops.commit_verify(&self.cfg, &mut self.passes, keep)?;
+                    (keep, verified.streams)
+                }
+                None => {
+                    // CPU oracle path: step one token at a time, saving a snapshot after each
+                    // non-final token so rollback restores exact layer state.
+                    let mut logits = Vec::with_capacity(batch.len() * self.cfg.vocab_size);
+                    let mut streams_all = Vec::with_capacity(batch.len());
+                    let mut snaps: Vec<Vec<O::Snapshot>> = Vec::with_capacity(batch.len() - 1);
+                    let mut cur_history = self.history.clone();
+                    for (i, &tok) in batch.iter().enumerate() {
+                        cur_history.push(tok);
+                        let mut s = self.ops.embed(self.embed, tok, &self.cfg)?;
+                        for (layer, pass) in self.layers.iter().zip(self.passes.iter_mut()) {
+                            if let Some(ple) = &layer.ple {
+                                self.ops.ple_step(&self.cfg, ple, pass, &cur_history, &mut s)?;
+                            }
+                            let x = self.ops.hc_mix(&self.cfg, &layer.attn_mixer, &s)?;
+                            let y = match &layer.attention {
+                                Attention::Linear(w) => self.ops.linear_attention_step(&self.cfg, w, pass, &x)?,
+                                Attention::Full(w) => self.ops.full_attention_step(&self.cfg, w, pass, &x, pos + i)?,
+                            };
+                            s = self.ops.hc_inject(&self.cfg, &layer.attn_mixer, &s, &y)?;
+                            let x = self.ops.hc_mix(&self.cfg, &layer.mlp_mixer, &s)?;
+                            let y = self.ops.moe_step(&self.cfg, &layer.moe, &x)?;
+                            s = self.ops.hc_inject(&self.cfg, &layer.mlp_mixer, &s, &y)?;
+                        }
+                        if cur_history.len() > keep_len {
+                            let drop = cur_history.len() - keep_len;
+                            cur_history.drain(..drop);
+                        }
+                        let final_v = self.ops.final_mix(&self.cfg, &self.final_mixer, &s)?;
+                        logits.extend_from_slice(&self.ops.lm_head(&self.cfg, self.unembed, &final_v)?);
+                        streams_all.push(s);
+                        if i + 1 < batch.len() {
+                            let mut snap_row = Vec::with_capacity(self.passes.len());
+                            for pass in &self.passes {
+                                snap_row.push(self.ops.snapshot_pass(&self.cfg, pass)?);
+                            }
+                            snaps.push(snap_row);
+                        }
+                    }
+                    let keep = decide(&logits);
+                    if keep == 0 || keep > batch.len() {
+                        return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
+                    }
+                    if keep < batch.len() {
+                        for (pass, saved) in self.passes.iter_mut().zip(&snaps[keep - 1]) {
+                            self.ops.restore_pass(&self.cfg, pass, saved)?;
+                        }
+                    }
+                    (keep, streams_all)
+                }
+            };
+            Self::push_history(&mut self.history, &batch[..keep], keep_len);
+            self.cached = pos + keep;
+            self.last = None;
+            self.last_streams = Some(streams[keep - 1].clone());
+            // Catch up MTP over any accepted drafts using true main-model streams so
+            // `mtp_cached == cached - 1` holds on exit (including before `snapshot()`).
+            if catchup_mtp && self.mtp_active && keep > 1 {
+                if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
+                    self.ops.mtp_catchup_batch(
+                        &self.cfg,
+                        self.embed,
+                        mtp_w,
+                        mtp_pass,
+                        &streams[..keep - 1],
+                        &batch[1..keep],
+                        pos,
+                    )?;
+                    self.mtp_cached = pos + keep - 1;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            self.forget();
+        }
+        result
+    }
+
+    /// Generates up to `max_new` tokens continuing `text`, using the built-in MTP head when
+    /// `guesses > 0` and MTP is active (`set_mtp_active(true)`).
+    ///
+    /// Every draft token is checked against `pick`, so the generated token sequence matches
+    /// single-token decoding for any deterministic or seeded `pick`. On return, the model has
+    /// been fed all of `text` except its last token (unless `max_new == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_drafted(
+        &mut self,
+        text: &mut Vec<u32>,
+        max_new: usize,
+        eos: u32,
+        guesses: usize,
+        pick: &mut dyn FnMut(&[f32]) -> u32,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Qwen4DraftStats, ModelError> {
+        self.continue_drafted_inner(text, max_new, eos, guesses, None, pick, on_token)
+    }
+
+    /// Like `continue_drafted`, with a custom draft callback proposing up to `room` tokens.
+    /// Useful for testing exact verify-and-rollback parity independently of MTP weights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_with_proposer(
+        &mut self,
+        text: &mut Vec<u32>,
+        max_new: usize,
+        eos: u32,
+        guesses: usize,
+        propose: &mut dyn FnMut(&[u32], usize) -> Vec<u32>,
+        pick: &mut dyn FnMut(&[f32]) -> u32,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Qwen4DraftStats, ModelError> {
+        self.continue_drafted_inner(text, max_new, eos, guesses, Some(propose), pick, on_token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn continue_drafted_inner(
+        &mut self,
+        text: &mut Vec<u32>,
+        max_new: usize,
+        eos: u32,
+        guesses: usize,
+        mut custom_propose: Option<DraftProposer<'_>>,
+        pick: &mut dyn FnMut(&[f32]) -> u32,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Qwen4DraftStats, ModelError> {
+        let mut stats = Qwen4DraftStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+        let mut pos = text.len();
+        if pos == 0 || pos != self.cached {
+            return Err(ModelError::Capacity(format!(
+                "generation continues a text of {pos} tokens, and the model has been fed {}",
+                self.cached
+            )));
+        }
+        if max_new > self.max_seq - pos {
+            return Err(ModelError::Capacity(format!(
+                "a text of {pos} tokens plus {max_new} new tokens exceeds the history of {} positions",
+                self.max_seq
+            )));
+        }
+        let vocab = self.cfg.vocab_size;
+        let mut generated = 1usize;
+        let mut next = pick(&self.logits()?);
+        text.push(next);
+        let mut go_on = on_token(next);
+        while go_on && next != eos && generated < max_new {
+            let room = (max_new - generated - 1).min(guesses).min(MAX_DRAFT).min(self.max_seq - pos - 1);
+            let mut batch = vec![next];
+            if room > 0 {
+                if let Some(propose) = custom_propose.as_deref_mut() {
+                    let proposed = propose(text, room);
+                    batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
+                } else if self.mtp_active {
+                    let proposed = self.draft_mtp(next, pos, room)?;
+                    batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
+                }
+            }
+            let guessed = batch.len() - 1;
+            if guessed == 0 {
+                self.advance(next, pos)?;
+                pos += 1;
+                stats.sweeps += 1;
+                next = pick(&self.logits()?);
+                generated += 1;
+                text.push(next);
+                go_on = on_token(next);
+                continue;
+            }
+            stats.sweeps += 1;
+            stats.drafted += guessed;
+            let mut kept = 0usize;
+            let use_mtp = custom_propose.is_none() && self.mtp_active;
+            self.verify_and_commit(&batch, pos, use_mtp, |scores| {
+                for (i, at) in scores.chunks_exact(vocab).enumerate() {
+                    next = pick(at);
+                    kept = i + 1;
+                    generated += 1;
+                    text.push(next);
+                    go_on = on_token(next);
+                    if !go_on || next == eos || generated == max_new || batch.get(i + 1) != Some(&next) {
+                        break;
+                    }
+                }
+                kept
+            })?;
+            stats.accepted += kept - 1;
+            pos += kept;
+        }
+        Ok(stats)
     }
 
     /// The scores for the token after the last one fed.

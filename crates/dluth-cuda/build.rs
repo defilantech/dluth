@@ -70,7 +70,7 @@ fn main() {
             "cuInit|cuDeviceGet|cuDeviceGetCount|cuDeviceGetAttribute|cuDevicePrimaryCtxRetain\
              |cuDevicePrimaryCtxRelease_v2|cuCtxSetCurrent|cuCtxSynchronize|cuModuleLoadData|cuModuleUnload\
              |cuModuleGetFunction|cuMemAlloc_v2|cuMemFree_v2|cuMemGetInfo_v2|cuMemcpyHtoD_v2|cuMemcpyDtoH_v2\
-             |cuLaunchKernel|cuGetErrorString",
+             |cuMemcpyDtoDAsync_v2|cuLaunchKernel|cuGetErrorString",
         )
         // Enum values keep the names the vendor documentation uses (CUDA_SUCCESS, ...).
         .prepend_enum_name(false)

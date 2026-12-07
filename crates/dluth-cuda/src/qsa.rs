@@ -426,6 +426,52 @@ impl<'m> Qsa<'m> {
         })
     }
 
+    /// Byte size of the partial-block indexer staging buffer for `c`.
+    pub fn staging_bytes(c: Config) -> usize {
+        c.compress_ratio * c.indexer_head_dim * 4
+    }
+
+    /// Asynchronously copies the indexer's partial-block staging buffer into `dst` on the device.
+    pub fn save_staging(&self, cache: &Cache, dst: &Buffer, c: Config) -> Result<(), CudaError> {
+        let what = "qsa::save_staging";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        self.dev
+            .copy_dto_d(dst, 0, &cache.staging, 0, Self::staging_bytes(c))
+            .map_err(|e| CudaError::Device(e.to_string()))
+    }
+
+    /// Rolls back a `Cache` after a speculative `step` at `pos` so only the first `keep`
+    /// tokens remain committed: restores `staging_before`, replays `index_compress` over the
+    /// first `keep` rows of the step's cached `qk_buf`, and sets `cache.written = pos + keep`.
+    pub fn rollback_after_step(
+        &self,
+        cache: &mut Cache,
+        c: Config,
+        pos: usize,
+        keep: usize,
+        staging_before: &Buffer,
+        index_k_norm: &Buffer,
+    ) -> Result<(), CudaError> {
+        let what = "qsa::rollback_after_step";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        if keep == 0 || pos + keep > cache.written {
+            return refuse(what, format!("keep {keep} at pos {pos} exceeds written {}", cache.written));
+        }
+        let Some(qk_buf) = cache.scratch.slots[4] else {
+            return refuse(what, "no cached qk_buf from a preceding step".into());
+        };
+        let qk_width = (c.indexer_heads + 1) * c.indexer_head_dim;
+        self.dev
+            .copy_dto_d(&cache.staging, 0, staging_before, 0, Self::staging_bytes(c))
+            .map_err(|e| CudaError::Device(e.to_string()))?;
+        let index_k_norm = Floats::first(index_k_norm, c.indexer_head_dim);
+        self.index_compress(Floats::first(&qk_buf, keep * qk_width), index_k_norm, cache, c, pos, keep)?;
+        cache.written = pos + keep;
+        Ok(())
+    }
+
     /// Saves the indexer's partial-block staging buffer and written watermark for a turn snapshot.
     pub fn snapshot(&self, cache: &Cache, c: Config) -> Result<(usize, Vec<u8>), CudaError> {
         let what = "qsa::snapshot";
