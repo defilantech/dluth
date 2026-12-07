@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_nvfp4 loads_and_matches_dequantized_bf16_cpu_pass
+# Bug: drop the per-table FP8 scale when gathering PLE n-gram rows on CPU.
+--- a/crates/dluth-kernels/src/ple.rs
++++ b/crates/dluth-kernels/src/ple.rs
+@@ -113,7 +113,7 @@ pub fn gather_fp8(
+         );
+         let bytes = &shards[shard][local * width..(local + 1) * width];
+         for i in 0..width {
+-            out[slot * width + i] = dluth_core::e4m3_to_f32(bytes[i]) * scale;
++            out[slot * width + i] = dluth_core::e4m3_to_f32(bytes[i]);
+         }
+     }
+ }

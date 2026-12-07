@@ -21,8 +21,8 @@
 //! Small fixtures are mapped instead: below [`PleOpts::mapped_below`] bytes the cost of the
 //! page cache is nil and the mapping saves the file descriptors and the reads.
 
-use dluth_core::bf16_to_f32;
-use dluth_model::qwen4::config::Qwen4Config;
+use dluth_core::{bf16_to_f32, e4m3_to_f32};
+use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
 use dluth_model::ModelError;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,6 +45,9 @@ pub enum PleMode {
     Positional,
     /// The caller's own slices, widened row by row.
     Mapped,
+    /// Loaded once into a contiguous host buffer (zero syscalls per token, clean file cache
+    /// advised away after loading). Used for FP8 PLE tables when unified memory headroom allows.
+    Resident,
 }
 
 /// Limits and read mode for one PLE layer's table.
@@ -204,8 +207,14 @@ pub struct PleIo {
     pages: u64,
     page_size: u64,
     advices: usize,
-    /// One row's bytes, rewritten by every gather.
+    /// One row's bytes, rewritten by every positional gather.
     row: Vec<u8>,
+    /// Full table bytes when `mode == PleMode::Resident`; empty otherwise.
+    resident: Vec<u8>,
+    /// `None` for BF16 shards (2 bytes/elem); `Some(scale)` for `F8_E4M3` shards (1 byte/elem).
+    fp8_scale: Option<f32>,
+    /// Total byte size of the table across every shard.
+    table_bytes: u64,
 }
 
 impl PleIo {
@@ -213,6 +222,18 @@ impl PleIo {
     /// table is under [`PleOpts::mapped_below`] bytes, in which case the caller's slices
     /// serve and this reader only knows the geometry.
     pub fn open(dir: &Path, cfg: &Qwen4Config, layer: usize, opts: PleOpts) -> Result<Self, ModelError> {
+        Self::open_with_budget(dir, cfg, layer, opts, 0)
+    }
+
+    /// Like [`PleIo::open`], except `Auto` also selects [`PleMode::Resident`] when the table
+    /// is at least [`PleOpts::mapped_below`] bytes and no larger than `resident_max`.
+    pub fn open_with_budget(
+        dir: &Path,
+        cfg: &Qwen4Config,
+        layer: usize,
+        opts: PleOpts,
+        resident_max: u64,
+    ) -> Result<Self, ModelError> {
         if cfg.ple_layer_index(layer).is_none() {
             return Err(ModelError::Unsupported(format!("layer {layer} has no PLE table")));
         }
@@ -235,6 +256,14 @@ impl PleIo {
         if cfg.split_ngram_parts == 0 {
             return Err(ModelError::Unsupported("split_ngram_parts is zero: the PLE table has no shards".into()));
         }
+        let expected_dtype = match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => "BF16",
+            Qwen4WeightFormat::ModelOptNvfp4 => "F8_E4M3",
+        };
+        let elem_bytes: usize = match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => 2,
+            Qwen4WeightFormat::ModelOptNvfp4 => 1,
+        };
         let index = Shards::open(dir)?;
         let mut headers: BTreeMap<String, Header> = BTreeMap::new();
         let mut located: Vec<(String, u64)> = Vec::with_capacity(cfg.split_ngram_parts);
@@ -252,12 +281,12 @@ impl PleIo {
                 let tensor = header.tensors.get(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
                 (header.data_start, tensor.dtype.clone(), tensor.shape.clone(), tensor.start, tensor.end)
             };
-            if dtype != "BF16" {
-                return Err(ModelError::Unsupported(format!("{name}: dtype {dtype}, expected BF16")));
+            if dtype != expected_dtype {
+                return Err(ModelError::Unsupported(format!("{name}: dtype {dtype}, expected {expected_dtype}")));
             }
             if shape.len() != 2 || shape[1] != width as u64 {
                 return Err(ModelError::Format(format!(
-                    "{name}: shape {shape:?}, expected rows of {width} BF16 values"
+                    "{name}: shape {shape:?}, expected rows of {width} {expected_dtype} values"
                 )));
             }
             let rows = usize::try_from(shape[0])
@@ -265,14 +294,13 @@ impl PleIo {
             if rows == 0 {
                 return Err(ModelError::Format(format!("{name}: no rows")));
             }
-            let stored = rows
-                .checked_mul(width)
-                .and_then(|v| v.checked_mul(2))
-                .ok_or_else(|| ModelError::Format(format!("{name}: {rows} rows of {width} BF16 values")))?
-                as u64;
+            let stored =
+                rows.checked_mul(width).and_then(|v| v.checked_mul(elem_bytes)).ok_or_else(|| {
+                    ModelError::Format(format!("{name}: {rows} rows of {width} {expected_dtype} values"))
+                })? as u64;
             if end - start != stored {
                 return Err(ModelError::Format(format!(
-                    "{name}: {} bytes for {rows} rows of {width} BF16 values",
+                    "{name}: {} bytes for {rows} rows of {width} {expected_dtype} values",
                     end - start
                 )));
             }
@@ -285,16 +313,51 @@ impl PleIo {
             }
             located.push((file, data_start + start));
         }
+        let fp8_scale = match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => None,
+            Qwen4WeightFormat::ModelOptNvfp4 => {
+                let name =
+                    format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight_scale");
+                let file = index.file_of(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?.to_string();
+                if !headers.contains_key(&file) {
+                    let path = dir.join(&file);
+                    headers.insert(file.clone(), open_header(&path)?);
+                }
+                let header = &headers[&file];
+                let tensor = header.tensors.get(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                if tensor.dtype != "F32" {
+                    return Err(ModelError::Unsupported(format!("{name}: dtype {}, expected F32", tensor.dtype)));
+                }
+                if tensor.end - tensor.start != 4 {
+                    return Err(ModelError::Format(format!(
+                        "{name}: {} bytes for one F32 scale",
+                        tensor.end - tensor.start
+                    )));
+                }
+                let path = dir.join(&file);
+                let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                let mut buf = [0u8; 4];
+                handle
+                    .read_exact_at(&mut buf, header.data_start + tensor.start)
+                    .map_err(|e| ModelError::Io { path, source: e })?;
+                let val = f32::from_le_bytes(buf);
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(ModelError::Format(format!("{name}: scale {val} must be finite and positive")));
+                }
+                Some(val)
+            }
+        };
         let rows_per_shard =
             rows_per_shard.ok_or_else(|| ModelError::Format("the PLE table named no shards".into()))?;
         let total = rows_per_shard
             .checked_mul(located.len())
             .and_then(|v| v.checked_mul(width))
-            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(elem_bytes))
             .ok_or_else(|| ModelError::Capacity(format!("a PLE table of {rows_per_shard} rows is too large")))?
             as u64;
         let mode = match opts.mode {
             PleMode::Auto if total < opts.mapped_below => PleMode::Mapped,
+            PleMode::Auto if total <= resident_max => PleMode::Resident,
             PleMode::Auto => PleMode::Positional,
             explicit => explicit,
         };
@@ -302,6 +365,7 @@ impl PleIo {
         // it and none is held for the life of the model.
         let mut files: Vec<(PathBuf, File)> = Vec::new();
         let mut shards = Vec::with_capacity(located.len());
+        let mut resident = Vec::new();
         if mode == PleMode::Positional {
             for (file, at) in located {
                 let path = dir.join(&file);
@@ -319,6 +383,30 @@ impl PleIo {
                 };
                 shards.push(Shard { file: slot, at });
             }
+        } else if mode == PleMode::Resident {
+            let total_usize = usize::try_from(total)
+                .map_err(|_| ModelError::Capacity("resident PLE table does not fit in memory".into()))?;
+            let shard_bytes = rows_per_shard * width * elem_bytes;
+            resident
+                .try_reserve_exact(total_usize)
+                .map_err(|_| ModelError::Capacity(format!("cannot reserve {total_usize} bytes for resident PLE")))?;
+            resident.resize(total_usize, 0);
+            let mut opened: BTreeMap<String, (PathBuf, File)> = BTreeMap::new();
+            for (s, (file, at)) in located.iter().enumerate() {
+                if !opened.contains_key(file) {
+                    let path = dir.join(file);
+                    let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                    opened.insert(file.clone(), (path, handle));
+                }
+                let (path, handle) = &opened[file];
+                handle
+                    .read_exact_at(&mut resident[s * shard_bytes..(s + 1) * shard_bytes], *at)
+                    .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+            }
+            // Drop clean file page cache so unified memory does not hold two copies.
+            for (_, (_, handle)) in opened {
+                advise_dont_need_file(&handle);
+            }
         }
         Ok(PleIo {
             files,
@@ -331,7 +419,10 @@ impl PleIo {
             pages: 0,
             page_size: page_size(),
             advices: 0,
-            row: vec![0u8; width * 2],
+            row: vec![0u8; width * elem_bytes],
+            resident,
+            fp8_scale,
+            table_bytes: total,
         })
     }
 
@@ -373,6 +464,11 @@ impl PleIo {
         self.files.len()
     }
 
+    /// Total bytes across all shards of this PLE table.
+    pub fn table_bytes(&self) -> u64 {
+        self.table_bytes
+    }
+
     /// Files advised since this table was opened.
     pub fn advices(&self) -> usize {
         self.advices
@@ -380,7 +476,7 @@ impl PleIo {
 
     /// Fills `out` with one row of `width` values per id, widened to `f32`.
     pub fn gather(&mut self, ids: &[usize], out: &mut [f32]) -> Result<(), ModelError> {
-        if self.mode != PleMode::Positional {
+        if self.mode == PleMode::Mapped {
             return Err(ModelError::Device("a mapped PLE table is read through its slices".into()));
         }
         if out.len() != ids.len() * self.width {
@@ -391,7 +487,32 @@ impl PleIo {
                 self.width
             )));
         }
-        let row_bytes = self.width * 2;
+        let elem_bytes = if self.fp8_scale.is_some() { 1 } else { 2 };
+        let row_bytes = self.width * elem_bytes;
+        if self.mode == PleMode::Resident {
+            let table = self.resident.len() / row_bytes;
+            for (slot, &id) in ids.iter().enumerate() {
+                let start = id
+                    .checked_mul(row_bytes)
+                    .filter(|&s| s + row_bytes <= self.resident.len())
+                    .ok_or_else(|| ModelError::Capacity(format!("PLE row {id} is outside the table of {table}")))?;
+                let bytes = &self.resident[start..start + row_bytes];
+                match self.fp8_scale {
+                    None => {
+                        for i in 0..self.width {
+                            out[slot * self.width + i] =
+                                bf16_to_f32(u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]));
+                        }
+                    }
+                    Some(scale) => {
+                        for i in 0..self.width {
+                            out[slot * self.width + i] = e4m3_to_f32(bytes[i]) * scale;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let table = self.rows_per_shard * self.shards.len();
         let mut faulted = 0u64;
         for (slot, &id) in ids.iter().enumerate() {
@@ -407,8 +528,18 @@ impl PleIo {
             // Each read faults the pages it touches, whatever their number, so the page
             // cache grows by pages and not by the bytes asked for.
             faulted = faulted.saturating_add(faulted_pages(at, row_bytes as u64, self.page_size));
-            for i in 0..self.width {
-                out[slot * self.width + i] = bf16_to_f32(u16::from_le_bytes([self.row[2 * i], self.row[2 * i + 1]]));
+            match self.fp8_scale {
+                None => {
+                    for i in 0..self.width {
+                        out[slot * self.width + i] =
+                            bf16_to_f32(u16::from_le_bytes([self.row[2 * i], self.row[2 * i + 1]]));
+                    }
+                }
+                Some(scale) => {
+                    for i in 0..self.width {
+                        out[slot * self.width + i] = e4m3_to_f32(self.row[i]) * scale;
+                    }
+                }
             }
         }
         // Both counters move only once every row has been read, so a failed read does not

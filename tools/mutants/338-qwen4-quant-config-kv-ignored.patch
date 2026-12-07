@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_nvfp4 refuses_unsupported_quant_configs
+# Bug: accept a non-null kv_cache_quant_algo in hf_quant_config.json without implementing it.
+--- a/crates/dluth-model/src/qwen4/config.rs
++++ b/crates/dluth-model/src/qwen4/config.rs
+@@ -227,9 +227,6 @@ fn load_weight_format(
+     if q.quant_algo != "MIXED_PRECISION" {
+         return refuse(format!("quant_algo is {:?}, only \"MIXED_PRECISION\" is supported", q.quant_algo));
+     }
+-    if let Some(kv) = q.kv_cache_quant_algo {
+-        return refuse(format!("kv_cache_quant_algo is {kv:?}, only null is supported"));
+-    }
+     if !hidden_size.is_multiple_of(16) || !moe_intermediate_size.is_multiple_of(16) {
+         return refuse(format!(
+             "NVFP4 requires hidden_size ({hidden_size}) and moe_intermediate_size ({moe_intermediate_size}) to be multiples of 16"

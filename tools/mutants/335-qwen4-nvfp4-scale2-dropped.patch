@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_nvfp4 loads_and_matches_dequantized_bf16_cpu_pass
+# Bug: drop the NVFP4 global scale2 on the routed expert down projection.
+--- a/crates/dluth-kernels/src/moe.rs
++++ b/crates/dluth-kernels/src/moe.rs
+@@ -161,7 +161,7 @@ pub fn step_nvfp4_with_routing(
+         blockfloat::matvec_nvfp4(
+             e.down_codes,
+             e.down_scales,
+-            e.down_scale2,
++            1.0,
+             d.hidden,
+             d.intermediate,
+             &gated,

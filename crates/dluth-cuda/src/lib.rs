@@ -22,6 +22,7 @@ pub mod inkling;
 pub mod matmat;
 mod module;
 pub mod moe_bf16;
+pub mod moe_nvfp4;
 pub mod ops;
 pub mod ple_io;
 pub mod probe;

@@ -6,7 +6,7 @@
 //! projections and mixer matrices to `f32` when the model is opened.
 
 use crate::error::ModelError;
-use crate::qwen4::config::{ngram_shard_shapes, validate_weights, Qwen4Config};
+use crate::qwen4::config::{ngram_shard_shapes, read_scalar_f32, validate_weights, Qwen4Config, Qwen4WeightFormat};
 use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
 use dluth_kernels::{cpu, gdn, hyperconn, moe, ple, qsa};
@@ -48,7 +48,7 @@ pub struct QsaWeights {
     pub index_k_norm: Vec<f32>,
 }
 
-/// One PLE layer: widened projections and the raw BF16 shard table.
+/// One PLE layer: widened projections and the raw BF16 or FP8-E4M3 shard table.
 pub struct PleWeights<'w> {
     pub key_proj: Vec<f32>,
     pub value_proj: Vec<f32>,
@@ -58,16 +58,37 @@ pub struct PleWeights<'w> {
     pub conv: Vec<f32>,
     pub shards: Vec<&'w [u8]>,
     pub rows_per_shard: usize,
+    /// `None` when `shards` are BF16; `Some(scale)` when `shards` are `F8_E4M3` scaled by `scale`.
+    pub fp8_scale: Option<f32>,
     pub multipliers: Vec<i64>,
     pub offsets: Vec<i64>,
     pub vocab_sizes: Vec<i64>,
 }
 
-/// The mixture-of-experts weights of one layer, kept as stored BF16 bytes.
+/// One routed expert stored in ModelOpt NVFP4 (`U8` codes, `F8_E4M3` block-16 scales, `f32` global scale).
+#[derive(Clone, Copy)]
+pub struct Nvfp4Expert<'w> {
+    pub gate_codes: &'w [u8],
+    pub gate_scales: &'w [u8],
+    pub gate_scale2: f32,
+    pub up_codes: &'w [u8],
+    pub up_scales: &'w [u8],
+    pub up_scale2: f32,
+    pub down_codes: &'w [u8],
+    pub down_scales: &'w [u8],
+    pub down_scale2: f32,
+}
+
+/// Routed expert storage: stacked BF16 tensors or unfused ModelOpt NVFP4 tensors.
+pub enum RoutedExperts<'w> {
+    Bf16 { gate_up: &'w [u8], down: &'w [u8] },
+    Nvfp4(Vec<Nvfp4Expert<'w>>),
+}
+
+/// The mixture-of-experts weights of one layer, kept as stored checkpoint bytes.
 pub struct Moe<'w> {
     pub gate: &'w [u8],
-    pub gate_up: &'w [u8],
-    pub down: &'w [u8],
+    pub routed: RoutedExperts<'w>,
     pub shared_gate: &'w [u8],
     pub shared_up: &'w [u8],
     pub shared_down: &'w [u8],
@@ -347,22 +368,41 @@ impl Qwen4Ops for CpuQwen4Ops {
             conv: &w.conv,
         };
         let mut out = vec![0.0f32; streams.len()];
-        ple::step(
-            streams,
-            window,
-            &n,
-            &w.shards,
-            w.rows_per_shard,
-            &weights,
-            cfg.hc_count,
-            cfg.hidden_size,
-            cfg.ple_embed_dim,
-            cfg.ple_conv_kernel_size,
-            cfg.ngram_size,
-            cfg.rms_norm_eps,
-            conv,
-            &mut out,
-        );
+        match w.fp8_scale {
+            None => ple::step(
+                streams,
+                window,
+                &n,
+                &w.shards,
+                w.rows_per_shard,
+                &weights,
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.ple_embed_dim,
+                cfg.ple_conv_kernel_size,
+                cfg.ngram_size,
+                cfg.rms_norm_eps,
+                conv,
+                &mut out,
+            ),
+            Some(scale) => ple::step_fp8(
+                streams,
+                window,
+                &n,
+                &w.shards,
+                w.rows_per_shard,
+                scale,
+                &weights,
+                cfg.hc_count,
+                cfg.hidden_size,
+                cfg.ple_embed_dim,
+                cfg.ple_conv_kernel_size,
+                cfg.ngram_size,
+                cfg.rms_norm_eps,
+                conv,
+                &mut out,
+            ),
+        }
         for (s, o) in streams.iter_mut().zip(out) {
             *s += o;
         }
@@ -444,16 +484,45 @@ impl Qwen4Ops for CpuQwen4Ops {
             intermediate: cfg.moe_intermediate_size,
             shared_intermediate: cfg.shared_expert_intermediate_size,
         };
-        let weights = moe::Weights {
-            gate: w.gate,
-            gate_up: w.gate_up,
-            down: w.down,
-            shared_gate: w.shared_gate,
-            shared_up: w.shared_up,
-            shared_down: w.shared_down,
-            shared_expert_gate: w.shared_expert_gate,
-        };
-        Ok(moe::step(x, &weights, dims, cfg.num_experts_per_tok))
+        match &w.routed {
+            RoutedExperts::Bf16 { gate_up, down } => {
+                let weights = moe::Weights {
+                    gate: w.gate,
+                    gate_up,
+                    down,
+                    shared_gate: w.shared_gate,
+                    shared_up: w.shared_up,
+                    shared_down: w.shared_down,
+                    shared_expert_gate: w.shared_expert_gate,
+                };
+                Ok(moe::step(x, &weights, dims, cfg.num_experts_per_tok))
+            }
+            RoutedExperts::Nvfp4(experts) => {
+                let list: Vec<moe::Nvfp4Expert> = experts
+                    .iter()
+                    .map(|e| moe::Nvfp4Expert {
+                        gate_codes: e.gate_codes,
+                        gate_scales: e.gate_scales,
+                        gate_scale2: e.gate_scale2,
+                        up_codes: e.up_codes,
+                        up_scales: e.up_scales,
+                        up_scale2: e.up_scale2,
+                        down_codes: e.down_codes,
+                        down_scales: e.down_scales,
+                        down_scale2: e.down_scale2,
+                    })
+                    .collect();
+                let weights = moe::Nvfp4Weights {
+                    gate: w.gate,
+                    experts: &list,
+                    shared_gate: w.shared_gate,
+                    shared_up: w.shared_up,
+                    shared_down: w.shared_down,
+                    shared_expert_gate: w.shared_expert_gate,
+                };
+                Ok(moe::step_nvfp4(x, &weights, dims, cfg.num_experts_per_tok))
+            }
+        }
     }
 
     fn final_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &Vec1) -> Result<Vec1, ModelError> {
@@ -561,6 +630,12 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         ModelError::Capacity(format!("layer {i}: the PLE table does not fit in memory"))
                     })?;
                     check_ple_metadata(i, heads, cfg.ngram_size, rows, &multipliers, &offsets, &vocab_sizes)?;
+                    let fp8_scale = match cfg.weight_format {
+                        Qwen4WeightFormat::Bf16 => None,
+                        Qwen4WeightFormat::ModelOptNvfp4 => {
+                            Some(read_scalar_f32(w, &format!("{x}.ple_embedding.ngram_embedding.weight_scale"))?)
+                        }
+                    };
                     Some(PleWeights {
                         key_proj: widen(w, &format!("{x}.key_proj.weight"))?,
                         value_proj: widen(w, &format!("{x}.value_proj.weight"))?,
@@ -570,6 +645,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         conv: widen(w, &format!("{x}.conv1d.weight"))?,
                         shards,
                         rows_per_shard,
+                        fp8_scale,
                         multipliers,
                         offsets,
                         vocab_sizes,
@@ -577,6 +653,30 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 }
             };
             let mlp = format!("{p}.mlp");
+            let routed = match cfg.weight_format {
+                Qwen4WeightFormat::Bf16 => RoutedExperts::Bf16 {
+                    gate_up: w.bytes(&format!("{mlp}.experts.gate_up_proj"))?,
+                    down: w.bytes(&format!("{mlp}.experts.down_proj"))?,
+                },
+                Qwen4WeightFormat::ModelOptNvfp4 => {
+                    let mut experts = Vec::with_capacity(cfg.num_experts);
+                    for e in 0..cfg.num_experts {
+                        let ep = format!("{mlp}.experts.{e}");
+                        experts.push(Nvfp4Expert {
+                            gate_codes: w.bytes(&format!("{ep}.gate_proj.weight"))?,
+                            gate_scales: w.bytes(&format!("{ep}.gate_proj.weight_scale"))?,
+                            gate_scale2: read_scalar_f32(w, &format!("{ep}.gate_proj.weight_scale_2"))?,
+                            up_codes: w.bytes(&format!("{ep}.up_proj.weight"))?,
+                            up_scales: w.bytes(&format!("{ep}.up_proj.weight_scale"))?,
+                            up_scale2: read_scalar_f32(w, &format!("{ep}.up_proj.weight_scale_2"))?,
+                            down_codes: w.bytes(&format!("{ep}.down_proj.weight"))?,
+                            down_scales: w.bytes(&format!("{ep}.down_proj.weight_scale"))?,
+                            down_scale2: read_scalar_f32(w, &format!("{ep}.down_proj.weight_scale_2"))?,
+                        });
+                    }
+                    RoutedExperts::Nvfp4(experts)
+                }
+            };
             layers.push(Layer {
                 attention,
                 ple,
@@ -584,8 +684,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 mlp_mixer: mixer(w, &format!("{p}.mlp_hyper_connection"), true)?,
                 moe: Moe {
                     gate: w.bytes(&format!("{mlp}.gate.weight"))?,
-                    gate_up: w.bytes(&format!("{mlp}.experts.gate_up_proj"))?,
-                    down: w.bytes(&format!("{mlp}.experts.down_proj"))?,
+                    routed,
                     shared_gate: w.bytes(&format!("{mlp}.shared_expert.gate_proj.weight"))?,
                     shared_up: w.bytes(&format!("{mlp}.shared_expert.up_proj.weight"))?,
                     shared_down: w.bytes(&format!("{mlp}.shared_expert.down_proj.weight"))?,

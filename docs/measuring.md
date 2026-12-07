@@ -267,6 +267,33 @@ prepended (`7,878` and `31,995` prompt tokens).
   [#92](https://github.com/defilantech/dluth/issues/92), and ModelOpt NVFP4 routed experts with resident FP8
   PLE in [#93](https://github.com/defilantech/dluth/issues/93).
 
+## Qwen4-35B-A3B ModelOpt NVFP4 on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8093`) with `dluth-cuda serve --context 32768` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` (`23.4 GB` of device weights uploaded in `66 s`, `20.5 GB` FP8 PLE held
+resident in unified memory, device-side `router_softmax_topk` eliminating per-layer host waits, same
+sequential prefill path as the BF16 baseline). Requests used the same three questions, temperature `0`,
+reasoning effort `high`, `--cold`, `--max-tokens 512`, and the same `31,500`-character 8K prefix (`7,878`
+prompt tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 9 | 65 | 512 | 2.59 | 25.2 | 19.5 |
+| 8K context | 1 | 7,878 | 512 | 738.68 | 10.7 | 8.3 |
+
+- **Device weight memory fell 3.0 times.** Device weights dropped from `69.7 GB` (`115 s` upload) to
+  `23.4 GB` (`66 s` upload). Available unified memory after the 8K run stood at `68.5 GiB` on the `121 GiB`
+  pool, with the `20.5 GB` FP8 PLE table resident and zero per-token disk reads.
+- **Empty-context decode rose 32% and 8K decode rose 17%.** Median empty-context generation rose from `14.8`
+  to `19.5` tokens/s (`22.4` tokens/s on a 32-token warm-up before hitting the 512-token sparse indexer
+  budget) and first-token time fell from `3.49 s` to `2.59 s`. At 8K context, first-token time fell from
+  `922.25 s` to `738.68 s` and generation rose from `7.1` to `8.3` tokens/s. Client and server logs agreed on
+  every run (`19.3` to `19.7` tokens/s at empty context, `8.4` tokens/s at 8K).
+- **Remaining bottlenecks are prefill and core BF16 bandwidth.** Sequential Gated DeltaNet prefill, BF16
+  indexer scans at long context, and BF16 `lm_head` dominate the remaining time, addressed next by
+  [#92](https://github.com/defilantech/dluth/issues/92) and
+  [#80](https://github.com/defilantech/dluth/issues/80).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

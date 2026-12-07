@@ -25,8 +25,10 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   within four times the reference's own difference from itself (about 0.00015; measured: 0.00005). A tiny
   model of the same architecture, small enough to exercise every rule, is checked the same way in CI.
 - **Qwen4-35B-A3B** (text input only, no images or tool calling): a hybrid Gated DeltaNet and sparse-attention
-  mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 on the
-  CPU and on the GB10 with a paged BF16 key and value store and bounded-RSS PLE reader.
+  mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 or in
+  NVIDIA ModelOpt mixed precision (NVFP4 routed experts with FP8 PLE and BF16 core weights) on the CPU and
+  on the GB10 with a paged BF16 key and value store, device-side top-k routing, and a bounded-RSS or resident
+  PLE reader.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -35,6 +37,9 @@ model checks several per sweep of the weights, it generates 30 to 39 tokens per 
 text, and the text is the same as without. Qwen4-35B-A3B in BF16 (sequential prefill baseline before chunked
 DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty context, 7.1 generated and 8.5
 prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
+With ModelOpt NVFP4 routed experts, resident FP8 PLE and device-side top-k routing, it holds 23.4 GB of device
+weights and serves at 19.5 generated and 25.2 prompt tokens per second at empty context and 8.3 generated and
+10.7 prompt tokens per second at 8K context.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"

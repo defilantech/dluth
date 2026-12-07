@@ -95,6 +95,29 @@ pub fn gather(shards: &[&[u8]], rows_per_shard: usize, width: usize, ids: &[usiz
     }
 }
 
+/// Reads one FP8-E4M3 row per row id across `shards` equal row-major shards and multiplies
+/// every value by the table's scalar `scale`.
+pub fn gather_fp8(shards: &[&[u8]], rows_per_shard: usize, width: usize, scale: f32, ids: &[usize], out: &mut [f32]) {
+    assert!(
+        !shards.is_empty() && rows_per_shard > 0 && width > 0 && out.len() == ids.len() * width,
+        "ple::gather_fp8: {} outputs for {} rows of width {width}",
+        out.len(),
+        ids.len()
+    );
+    for (slot, &row) in ids.iter().enumerate() {
+        let shard = row / rows_per_shard;
+        let local = row % rows_per_shard;
+        assert!(
+            shard < shards.len() && shards[shard].len() >= (local + 1) * width,
+            "ple::gather_fp8: row {row} is not in shard {shard}"
+        );
+        let bytes = &shards[shard][local * width..(local + 1) * width];
+        for i in 0..width {
+            out[slot * width + i] = dluth_core::e4m3_to_f32(bytes[i]) * scale;
+        }
+    }
+}
+
 /// Causal depthwise convolution over a whole sequence, with SiLU on the result.
 ///
 /// `weight` is `[channels, kernel]`; tap `j` reads the token `(kernel - 1 - j) * dilation` steps back.
@@ -181,15 +204,12 @@ pub struct Weights<'a> {
     pub conv: &'a [f32],
 }
 
-/// The per-token part of a PLE layer, shared by `layer` and `step`: gather the n-gram rows,
-/// project them to a key per stream and a shared value, gate the value by the normalized
-/// stream and normalized key, then normalize the gated value.
+/// Projects an already-gathered n-gram embedding, gates it against the streams, and
+/// normalizes the gated result for the convolution.
 #[allow(clippy::too_many_arguments)]
-fn features(
+fn features_from_embedding(
     hidden: &[f32],
-    ids: &[usize],
-    shards: &[&[u8]],
-    rows_per_shard: usize,
+    embedding: &[f32],
     w: &Weights,
     hc: usize,
     hidden_size: usize,
@@ -199,15 +219,10 @@ fn features(
     gated_normed: &mut [f32],
 ) {
     let hc_hidden = hc * hidden_size;
-    let heads = ids.len().max(1);
-    let width = ple_dim / heads;
-    let mut embedding = vec![0.0f32; ple_dim];
-    gather(shards, rows_per_shard, width, ids, &mut embedding);
-
     let mut key = vec![0.0f32; hc_hidden];
     let mut value = vec![0.0f32; hidden_size];
-    matvec(w.key_proj, hc_hidden, ple_dim, &embedding, &mut key);
-    matvec(w.value_proj, hidden_size, ple_dim, &embedding, &mut value);
+    matvec(w.key_proj, hc_hidden, ple_dim, embedding, &mut key);
+    matvec(w.value_proj, hidden_size, ple_dim, embedding, &mut value);
 
     let mut key_normed = vec![0.0f32; hc_hidden];
     let mut query_normed = vec![0.0f32; hc_hidden];
@@ -235,6 +250,30 @@ fn features(
         }
     }
     grouped_rmsnorm_one_plus_w(gated, w.norm_conv, hc, hidden_size, eps, gated_normed);
+}
+
+/// The per-token part of a PLE layer, shared by `layer` and `step`: gather the n-gram rows,
+/// project them to a key per stream and a shared value, gate the value by the normalized
+/// stream and normalized key, then normalize the gated value.
+#[allow(clippy::too_many_arguments)]
+fn features(
+    hidden: &[f32],
+    ids: &[usize],
+    shards: &[&[u8]],
+    rows_per_shard: usize,
+    w: &Weights,
+    hc: usize,
+    hidden_size: usize,
+    ple_dim: usize,
+    eps: f32,
+    gated: &mut [f32],
+    gated_normed: &mut [f32],
+) {
+    let heads = ids.len().max(1);
+    let width = ple_dim / heads;
+    let mut embedding = vec![0.0f32; ple_dim];
+    gather(shards, rows_per_shard, width, ids, &mut embedding);
+    features_from_embedding(hidden, &embedding, w, hc, hidden_size, ple_dim, eps, gated, gated_normed);
 }
 
 /// The PLE layer's contribution to the four-stream hidden state.
@@ -357,6 +396,65 @@ pub fn step(
     let mut gated = vec![0.0f32; hc_hidden];
     let mut gated_normed = vec![0.0f32; hc_hidden];
     features(hidden, last, shards, rows_per_shard, w, hc, hidden_size, ple_dim, eps, &mut gated, &mut gated_normed);
+    let mut convolved = vec![0.0f32; hc_hidden];
+    conv_step(&mut conv.state, &gated_normed, w.conv, hc_hidden, kernel, dilation, &mut convolved);
+    for i in 0..hc_hidden {
+        out[i] = gated[i] + convolved[i];
+    }
+}
+
+/// One decode step of a PLE layer whose n-gram table is stored as FP8-E4M3 with a single
+/// scalar `scale`.
+#[allow(clippy::too_many_arguments)]
+pub fn step_fp8(
+    hidden: &[f32],
+    window: &[u32],
+    n: &Ngram,
+    shards: &[&[u8]],
+    rows_per_shard: usize,
+    scale: f32,
+    w: &Weights,
+    hc: usize,
+    hidden_size: usize,
+    ple_dim: usize,
+    kernel: usize,
+    dilation: usize,
+    eps: f32,
+    conv: &mut ConvState,
+    out: &mut [f32],
+) {
+    let hc_hidden = hc * hidden_size;
+    let heads = n.heads();
+    assert!(
+        !window.is_empty() && ple_dim > 0 && heads > 0 && ple_dim.is_multiple_of(heads),
+        "ple::step_fp8: {ple_dim} columns for {heads} heads and {} tokens",
+        window.len()
+    );
+    assert!(
+        hidden.len() == hc_hidden
+            && out.len() == hc_hidden
+            && w.key_proj.len() == hc_hidden * ple_dim
+            && w.value_proj.len() == hidden_size * ple_dim
+            && w.norm_key.len() == hc_hidden
+            && w.norm_query.len() == hc_hidden
+            && w.norm_conv.len() == hc_hidden
+            && w.conv.len() == hc_hidden * kernel
+            && conv.state.len() == hc_hidden * (kernel - 1) * dilation,
+        "ple::step_fp8: hidden {}, out {}, conv {}, weights for {hc} streams of {hidden_size}",
+        hidden.len(),
+        out.len(),
+        conv.state.len()
+    );
+    assert!(window.len() <= n.size, "ple::step_fp8: a window of {} tokens for n-grams of {}", window.len(), n.size);
+    let mut ids = vec![0usize; window.len() * heads];
+    rows(window, n, &mut ids);
+    let last = &ids[(window.len() - 1) * heads..];
+    let width = ple_dim / heads;
+    let mut embedding = vec![0.0f32; ple_dim];
+    gather_fp8(shards, rows_per_shard, width, scale, last, &mut embedding);
+    let mut gated = vec![0.0f32; hc_hidden];
+    let mut gated_normed = vec![0.0f32; hc_hidden];
+    features_from_embedding(hidden, &embedding, w, hc, hidden_size, ple_dim, eps, &mut gated, &mut gated_normed);
     let mut convolved = vec![0.0f32; hc_hidden];
     conv_step(&mut conv.state, &gated_normed, w.conv, hc_hidden, kernel, dilation, &mut convolved);
     for i in 0..hc_hidden {
@@ -565,5 +663,19 @@ mod tests {
             );
         }
         golden::close(&got, &want, 1e-5, "ple::step");
+    }
+
+    #[test]
+    fn gather_fp8_scales_e4m3_across_shards() {
+        // Two shards of 2 rows x 2 columns: 0x38 = 1.0, 0x40 = 2.0, 0xB8 = -1.0, 0x30 = 0.5.
+        let shard0 = [0x38u8, 0x40, 0xB8, 0x30];
+        let shard1 = [0x44u8, 0xC4, 0x00, 0x48]; // 3.0, -3.0, 0.0, 4.0
+        let shards: [&[u8]; 2] = [&shard0, &shard1];
+        let mut out = [0.0f32; 6];
+        gather_fp8(&shards, 2, 2, 0.25, &[0, 2, 3], &mut out);
+        let want = [0.25, 0.5, 0.75, -0.75, 0.0, 1.0];
+        for (i, (&a, &b)) in out.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() < 1e-7, "index {i}: {a} vs {b}");
+        }
     }
 }

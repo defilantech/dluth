@@ -9,9 +9,20 @@
 
 use crate::error::ModelError;
 use crate::weights::Weights;
-use dluth_core::DType::{self, BF16, I64};
+use dluth_core::DType::{self, BF16, F32, F8E4M3, I64, U8};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// Which stored weight format a Qwen4 checkpoint uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen4WeightFormat {
+    /// Unquantized BF16 checkpoint (no `hf_quant_config.json`).
+    Bf16,
+    /// NVIDIA ModelOpt mixed-precision checkpoint: unfused NVFP4 (`group_size = 16`) routed
+    /// MoE experts, scalar-scaled `F8_E4M3` PLE n-gram shards, and BF16 core weights.
+    ModelOptNvfp4,
+}
 
 /// Which attention a layer uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +79,8 @@ pub struct Qwen4Config {
     pub eos_token_id: u32,
     /// Whether the router renormalizes the chosen experts' softmax weights.
     pub norm_topk_prob: bool,
+    /// Whether routed experts and PLE shards are BF16 or ModelOpt NVFP4 + FP8.
+    pub weight_format: Qwen4WeightFormat,
 }
 
 impl Qwen4Config {
@@ -169,6 +182,89 @@ struct RawText {
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Deserialize)]
+struct RawQuantLayer {
+    quant_algo: String,
+    #[serde(default)]
+    group_size: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawQuantization {
+    quant_algo: String,
+    #[serde(default)]
+    kv_cache_quant_algo: Option<String>,
+    #[serde(default)]
+    quantized_layers: BTreeMap<String, RawQuantLayer>,
+}
+
+#[derive(Deserialize)]
+struct RawQuantConfig {
+    quantization: RawQuantization,
+}
+
+/// Detects and validates `hf_quant_config.json` when present. Returns `Bf16` when the file
+/// is absent, `ModelOptNvfp4` for the supported ModelOpt mixed-precision schema, and refuses
+/// every other quantization format.
+fn load_weight_format(
+    dir: &Path,
+    num_hidden_layers: usize,
+    ple_layers: &[usize],
+    hidden_size: usize,
+    moe_intermediate_size: usize,
+) -> Result<Qwen4WeightFormat, ModelError> {
+    let path = dir.join("hf_quant_config.json");
+    if !path.exists() {
+        return Ok(Qwen4WeightFormat::Bf16);
+    }
+    let text = std::fs::read(&path).map_err(|e| ModelError::io(&path, e))?;
+    let raw: RawQuantConfig =
+        serde_json::from_slice(&text).map_err(|e| ModelError::Format(format!("hf_quant_config.json: {e}")))?;
+    let q = raw.quantization;
+    let refuse = |what: String| Err(ModelError::Unsupported(format!("hf_quant_config.json: {what}")));
+    if q.quant_algo != "MIXED_PRECISION" {
+        return refuse(format!("quant_algo is {:?}, only \"MIXED_PRECISION\" is supported", q.quant_algo));
+    }
+    if let Some(kv) = q.kv_cache_quant_algo {
+        return refuse(format!("kv_cache_quant_algo is {kv:?}, only null is supported"));
+    }
+    if !hidden_size.is_multiple_of(16) || !moe_intermediate_size.is_multiple_of(16) {
+        return refuse(format!(
+            "NVFP4 requires hidden_size ({hidden_size}) and moe_intermediate_size ({moe_intermediate_size}) to be multiples of 16"
+        ));
+    }
+    let mut expected = BTreeSet::new();
+    for layer in 0..num_hidden_layers {
+        let key = format!("model.language_model.layers.{layer}.mlp.experts");
+        let Some(entry) = q.quantized_layers.get(&key) else {
+            return refuse(format!("missing quantized_layers entry {key:?}"));
+        };
+        if entry.quant_algo != "NVFP4" || entry.group_size != Some(16) {
+            return refuse(format!(
+                "{key}: quant_algo {:?} with group_size {:?}; only NVFP4 with group_size 16 is supported",
+                entry.quant_algo, entry.group_size
+            ));
+        }
+        expected.insert(key);
+    }
+    for &layer in ple_layers {
+        let key = format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding");
+        let Some(entry) = q.quantized_layers.get(&key) else {
+            return refuse(format!("missing quantized_layers entry {key:?}"));
+        };
+        if entry.quant_algo != "FP8" {
+            return refuse(format!("{key}: quant_algo {:?}, only \"FP8\" is supported", entry.quant_algo));
+        }
+        expected.insert(key);
+    }
+    for key in q.quantized_layers.keys() {
+        if !expected.contains(key) {
+            return refuse(format!("quantized_layers contains unsupported module {key:?}"));
+        }
+    }
+    Ok(Qwen4WeightFormat::ModelOptNvfp4)
 }
 
 /// Reads `config.json` from a model directory and refuses anything that is not a Qwen4 text
@@ -366,6 +462,8 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         previous = *id;
         ple_layers.push(id - 1);
     }
+    let weight_format =
+        load_weight_format(dir, t.num_hidden_layers, &ple_layers, t.hidden_size, t.moe_intermediate_size)?;
 
     Ok(Qwen4Config {
         hidden_size: t.hidden_size,
@@ -408,6 +506,7 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         bos_token_id: t.bos_token_id,
         eos_token_id: t.eos_token_id,
         norm_topk_prob: t.norm_topk_prob,
+        weight_format,
     })
 }
 
@@ -494,6 +593,25 @@ fn need(w: &Weights, name: String, shape: &[usize], dtype: DType) -> Result<(), 
     Ok(())
 }
 
+/// Validates a scalar `f32` scale tensor (`shape == []` or `[1]`) and returns its value.
+pub(crate) fn read_scalar_f32(w: &Weights, name: &str) -> Result<f32, ModelError> {
+    let info = w.info(name)?;
+    if info.dtype != F32 {
+        return Err(ModelError::Unsupported(format!("{name}: stored as {:?}, expected F32", info.dtype)));
+    }
+    if !(info.shape.is_empty() || info.shape == [1]) {
+        return Err(ModelError::ShapeMismatch { name: name.to_string(), expected: vec![1], got: info.shape.clone() });
+    }
+    let bytes = w.bytes(name)?;
+    let val = f32::from_le_bytes(
+        bytes.try_into().map_err(|_| ModelError::Format(format!("{name}: {} bytes for one F32", bytes.len())))?,
+    );
+    if !val.is_finite() || val <= 0.0 {
+        return Err(ModelError::Format(format!("{name}: scale {val} must be finite and positive")));
+    }
+    Ok(val)
+}
+
 /// Checks that the weights hold every tensor the configuration implies, with the expected shape
 /// and stored type. Tensors are checked one at a time, so an absurd layer count fails at the
 /// first missing layer. `visual.*` and `mtp.*` tensors are not checked or loaded.
@@ -578,8 +696,26 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
 
         let mlp = format!("{p}.mlp");
         need(w, format!("{mlp}.gate.weight"), &[cfg.num_experts, h], BF16)?;
-        need(w, format!("{mlp}.experts.gate_up_proj"), &[cfg.num_experts, gate_up, h], BF16)?;
-        need(w, format!("{mlp}.experts.down_proj"), &[cfg.num_experts, h, cfg.moe_intermediate_size], BF16)?;
+        match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => {
+                need(w, format!("{mlp}.experts.gate_up_proj"), &[cfg.num_experts, gate_up, h], BF16)?;
+                need(w, format!("{mlp}.experts.down_proj"), &[cfg.num_experts, h, cfg.moe_intermediate_size], BF16)?;
+            }
+            Qwen4WeightFormat::ModelOptNvfp4 => {
+                let inter = cfg.moe_intermediate_size;
+                for e in 0..cfg.num_experts {
+                    let ep = format!("{mlp}.experts.{e}");
+                    for proj in ["gate_proj", "up_proj"] {
+                        need(w, format!("{ep}.{proj}.weight"), &[inter, h / 2], U8)?;
+                        need(w, format!("{ep}.{proj}.weight_scale"), &[inter, h / 16], F8E4M3)?;
+                        read_scalar_f32(w, &format!("{ep}.{proj}.weight_scale_2"))?;
+                    }
+                    need(w, format!("{ep}.down_proj.weight"), &[h, inter / 2], U8)?;
+                    need(w, format!("{ep}.down_proj.weight_scale"), &[h, inter / 16], F8E4M3)?;
+                    read_scalar_f32(w, &format!("{ep}.down_proj.weight_scale_2"))?;
+                }
+            }
+        }
         need(w, format!("{mlp}.shared_expert.gate_proj.weight"), &[cfg.shared_expert_intermediate_size, h], BF16)?;
         need(w, format!("{mlp}.shared_expert.up_proj.weight"), &[cfg.shared_expert_intermediate_size, h], BF16)?;
         need(w, format!("{mlp}.shared_expert.down_proj.weight"), &[h, cfg.shared_expert_intermediate_size], BF16)?;
@@ -598,8 +734,18 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
             need(w, format!("{embedding}.layer_multipliers"), &[cfg.ngram_size], I64)?;
             need(w, format!("{embedding}.ngram_heads_offsets"), &[ngram_heads], I64)?;
             need(w, format!("{embedding}.ngram_heads_vocab_sizes"), &[ngram_heads], I64)?;
-            for shard in 0..cfg.split_ngram_parts {
-                need(w, format!("{embedding}.ngram_embedding.shard_{shard}.weight"), &[rows, dim], BF16)?;
+            match cfg.weight_format {
+                Qwen4WeightFormat::Bf16 => {
+                    for shard in 0..cfg.split_ngram_parts {
+                        need(w, format!("{embedding}.ngram_embedding.shard_{shard}.weight"), &[rows, dim], BF16)?;
+                    }
+                }
+                Qwen4WeightFormat::ModelOptNvfp4 => {
+                    read_scalar_f32(w, &format!("{embedding}.ngram_embedding.weight_scale"))?;
+                    for shard in 0..cfg.split_ngram_parts {
+                        need(w, format!("{embedding}.ngram_embedding.shard_{shard}.weight"), &[rows, dim], F8E4M3)?;
+                    }
+                }
             }
         }
     }

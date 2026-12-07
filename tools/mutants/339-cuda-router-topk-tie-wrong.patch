@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda router_softmax_topk_matches_cpu
+# needs: gpu
+# Bug: break router top-k tie-breaking in favor of the higher index instead of the lower index.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -54,7 +54,7 @@ extern "C" __global__ void router_softmax_topk(const float* logits, unsigned int
+             float best_p = -1.0f;
+             for (unsigned int i = 0; i < experts; ++i) {
+                 float p = probs[i];
+-                if (p > best_p) {
++                if (p >= best_p) {
+                     best_p = p;
+                     best_i = i;
+                 }
