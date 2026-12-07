@@ -442,3 +442,105 @@ extern "C" __global__ void qsa_split_qkv_idx(const float* fused, float* qg, floa
         qk[(size_t)t * qk_w + (c - qg_w - 2u * kv_w)] = val;
     }
 }
+
+// GQA-grouped sparse attention for `dim == 256` and `heads / kv_heads == 8`: all 8 query heads
+// sharing one `(kv_head, token)` run in one 256-thread block and cooperatively stage 16-token
+// BF16 K/V tiles into shared memory, cutting global KV reads and page-table lookups by 8x while
+// executing the exact same per-warp online softmax summation order as `qsa_attend`.
+// Grid: `(kv_heads, batch, 1)`, block: `(256, 1, 1)`.
+extern "C" __global__ void qsa_attend_gqa8(const float* q, const unsigned int* tokens,
+                                           const unsigned long long* table, float* out,
+                                           unsigned int heads, unsigned int kv_heads, unsigned int dim,
+                                           unsigned long long page_tokens, unsigned int list_len,
+                                           float scale) {
+    __shared__ uint4 k_sh[16][32];
+    __shared__ uint4 v_sh[16][32];
+    __shared__ unsigned int p_sh[16];
+
+    unsigned int kv_head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int head = kv_head * 8u + warp;
+
+    const float* qv = q + ((size_t)t * heads + head) * 256u;
+    const unsigned int* list = tokens + (size_t)t * list_len;
+    size_t kv_stride = (size_t)kv_heads * (size_t)page_tokens * 256u;
+    float* dst = out + ((size_t)t * heads + head) * 256u;
+
+    unsigned int d0 = lane * 8u;
+    float4 qlo = *reinterpret_cast<const float4*>(qv + d0);
+    float4 qhi = *reinterpret_cast<const float4*>(qv + d0 + 4u);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+
+    bool pow2_page = (page_tokens & (page_tokens - 1ULL)) == 0ULL;
+    unsigned int page_shift = pow2_page ? (unsigned int)(__ffsll((long long)page_tokens) - 1) : 0u;
+    unsigned long long page_mask = page_tokens - 1ULL;
+
+    for (unsigned int i0 = 0u; i0 < list_len; i0 += 16u) {
+        if (tid < 16u) {
+            unsigned int idx = i0 + tid;
+            p_sh[tid] = (idx < list_len) ? list[idx] : 0xffffffffu;
+        }
+        __syncthreads();
+
+        // If the very first token of this tile is already the sentinel, all remaining entries are too.
+        if (p_sh[0] == 0xffffffffu) break;
+
+        // 8 warps cooperatively load up to 16 K/V rows (2 rows per warp).
+#pragma unroll
+        for (unsigned int pass = 0u; pass < 2u; ++pass) {
+            unsigned int local_i = warp + pass * 8u;
+            unsigned int p = p_sh[local_i];
+            if (p != 0xffffffffu) {
+                unsigned long long page = pow2_page ? ((unsigned long long)p >> page_shift)
+                                                    : ((unsigned long long)p / page_tokens);
+                unsigned long long slot = pow2_page ? ((unsigned long long)p & page_mask)
+                                                    : ((unsigned long long)p % page_tokens);
+                const unsigned short* base = (const unsigned short*)table[page];
+                size_t at = ((size_t)kv_head * (size_t)page_tokens + (size_t)slot) * 256u + d0;
+                k_sh[local_i][lane] = *reinterpret_cast<const uint4*>(base + at);
+                v_sh[local_i][lane] = *reinterpret_cast<const uint4*>(base + at + kv_stride);
+            }
+        }
+        __syncthreads();
+
+        for (unsigned int k = 0u; k < 16u; ++k) {
+            if (p_sh[k] == 0xffffffffu) break;
+            uint4 kbits = k_sh[k][lane];
+            float dot = qsa_dot8_bf16(kbits, qlo, qhi);
+            for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+            dot = __shfl_sync(0xffffffffu, dot, 0);
+            float score = dot * scale;
+            uint4 vbits = v_sh[k][lane];
+            if (score > running_max) {
+                float correction = expf(running_max - score);
+                running_sum = running_sum * correction + 1.0f;
+                qsa_acc8_bf16(vbits, correction, 1.0f, acc);
+                running_max = score;
+            } else {
+                float weight = expf(score - running_max);
+                running_sum += weight;
+                acc[0] += weight * __uint_as_float(vbits.x << 16);
+                acc[1] += weight * __uint_as_float(vbits.x & 0xffff0000u);
+                acc[2] += weight * __uint_as_float(vbits.y << 16);
+                acc[3] += weight * __uint_as_float(vbits.y & 0xffff0000u);
+                acc[4] += weight * __uint_as_float(vbits.z << 16);
+                acc[5] += weight * __uint_as_float(vbits.z & 0xffff0000u);
+                acc[6] += weight * __uint_as_float(vbits.w << 16);
+                acc[7] += weight * __uint_as_float(vbits.w & 0xffff0000u);
+            }
+        }
+        if (p_sh[15] == 0xffffffffu) break;
+        __syncthreads();
+    }
+
+    float inv = 1.0f / running_sum;
+    float4 olo = make_float4(acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+    float4 ohi = make_float4(acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
+    *reinterpret_cast<float4*>(dst + d0) = olo;
+    *reinterpret_cast<float4*>(dst + d0 + 4u) = ohi;
+}

@@ -430,3 +430,59 @@ fn requests_the_kernels_cannot_take_are_refused() {
     tiles.product(w(rows, cols, 32), &packed, n, y).unwrap();
     dev.synchronize().unwrap();
 }
+
+#[test]
+fn product_wide_matches_product_and_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let tiles = Bf16Tiles::new(&dev, &module).unwrap();
+    let mut seed = 700u64;
+    for (rows, cols) in [(64usize, 64usize), (129, 96), (256, 128), (320, 256)] {
+        for n in [65usize, 128, 129, 256] {
+            seed += 1;
+            let mut rng = Lcg(seed);
+            let bits: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(rng.next_f32() * 0.1)).collect();
+            let w_bytes: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+            let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 2.0).collect();
+
+            let dw = upload(&dev, &w_bytes);
+            let dx = upload(&dev, &f32_bytes(&x));
+            let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
+            let dy_ref = dev.alloc(n * rows * 4).unwrap();
+            let dy_wide = dev.alloc(n * rows * 4).unwrap();
+
+            tiles.pack(Floats::first(&dx, n * cols), cols, n, &packed).unwrap();
+            tiles
+                .product(
+                    Bf16Matrix { buffer: &dw, offset: 0, rows, cols },
+                    &packed,
+                    n,
+                    Floats::first(&dy_ref, n * rows),
+                )
+                .unwrap();
+            tiles
+                .product_wide(
+                    Bf16Matrix { buffer: &dw, offset: 0, rows, cols },
+                    &packed,
+                    n,
+                    Floats::first(&dy_wide, n * rows),
+                )
+                .unwrap();
+            dev.synchronize().unwrap();
+
+            let mut ref_b = vec![0u8; n * rows * 4];
+            let mut wide_b = vec![0u8; n * rows * 4];
+            dev.download(&dy_ref, &mut ref_b).unwrap();
+            dev.download(&dy_wide, &mut wide_b).unwrap();
+            let ref_f: Vec<f32> = ref_b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let wide_f: Vec<f32> = wide_b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            for (i, (&a, &b)) in ref_f.iter().zip(&wide_f).enumerate() {
+                assert!((a - b).abs() <= 1e-4, "product_wide ({rows}x{cols}, n={n}) idx {i}: wide {b} vs product {a}");
+            }
+            for buf in [dw, dx, packed, dy_ref, dy_wide] {
+                dev.free(buf).unwrap();
+            }
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

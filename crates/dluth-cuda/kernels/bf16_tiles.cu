@@ -188,3 +188,134 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
         }
     }
 }
+
+// BF16 tensor-core matmul covering 64 rows by 128 vectors (two consecutive 64-vector packed
+// groups from `bf16_pack`) per CTA with `BK = 32`. Each of the 8 warps keeps a 32x32 tile
+// (`acc[2][2]`, matching `bf16_tiles`'s ~80-register footprint and occupancy) while sharing
+// every 64-row weight tile across 128 vectors, halving weight DRAM reads for `n > 64` with
+// identical two-piece BF16 arithmetic.
+// Static shared memory: (64 * 40 + 4 * 32 * 80) * 2 = 25,600 bytes (< 48 KB).
+#define BFT128_BM 64
+#define BFT128_BK 32
+#define BFT128_APAD 8
+#define BFT128_ASTRIDE (BFT128_BK + BFT128_APAD)
+#define BFT128_BROW 80
+#define BFT128_AS (BFT128_BM * BFT128_ASTRIDE)
+#define BFT128_BS (4 * BFT128_BK * BFT128_BROW)
+#define BFT128_SMEM ((BFT128_AS + BFT128_BS) * 2)
+
+extern "C" __global__ void bf16_tiles_g128(const unsigned short* w, const unsigned short* packed, float* y,
+                                           unsigned int rows, unsigned int cols, unsigned int n) {
+    using namespace nvcuda;
+    __shared__ __align__(32) unsigned char smem[BFT128_SMEM];
+    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(smem);
+    __nv_bfloat16* Bs = As + BFT128_AS;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    // 8 warps = 2 row-warps (32 rows each) * 4 col-warps (32 vectors each across 2 64-vector groups).
+    unsigned int warp_row = warp >> 2;
+    unsigned int warp_col = warp & 3u;
+    unsigned int warp_grp = warp_col >> 1;
+    unsigned int warp_sub = warp_col & 1u;
+
+    unsigned int row_tiles = (rows + BFT128_BM - 1u) / BFT128_BM;
+    unsigned int num_groups = (n + BFT_GROUP - 1u) / BFT_GROUP;
+    unsigned int num_g128 = (num_groups + 1u) >> 1;
+    unsigned int row_tile = blockIdx.x % row_tiles;
+    unsigned int block_g128 = blockIdx.x / row_tiles;
+    if (block_g128 >= num_g128) return;
+
+    unsigned int first_row = row_tile * BFT128_BM;
+    unsigned int group0 = block_g128 * 2u;
+    unsigned long long block = (unsigned long long)num_groups * cols * BFT_GROUP;
+    const __nv_bfloat16* weights = reinterpret_cast<const __nv_bfloat16*>(w);
+    const __nv_bfloat16* packed_bf = reinterpret_cast<const __nv_bfloat16*>(packed);
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) wmma::fill_fragment(acc[s][t], 0.0f);
+    }
+
+    for (unsigned int c = 0u; c < cols; c += BFT128_BK) {
+        // 64 rows * 32 halfs = 256 16-byte loads -> 1 load per thread.
+        {
+            unsigned int row = tid >> 2;
+            unsigned int seg = tid & 3u;
+            unsigned int column = c + seg * 8u;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (first_row + row < rows && column + 8u <= cols)
+                v = *reinterpret_cast<const uint4*>(weights + (size_t)(first_row + row) * cols + column);
+            *reinterpret_cast<uint4*>(As + row * BFT128_ASTRIDE + seg * 8u) = v;
+        }
+        // 2 groups * 2 pieces * 32 cols * 64 vectors = 1024 16-byte loads -> 4 loads per thread.
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            unsigned int at = tid + (unsigned int)i * 256u;
+            unsigned int grp = at >> 9;
+            unsigned int rem = at & 511u;
+            unsigned int k_row = rem >> 4;
+            unsigned int rest = rem & 15u;
+            unsigned int piece = rest >> 3;
+            unsigned int seg = rest & 7u;
+            unsigned int column = c + k_row;
+            unsigned int g = group0 + grp;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (g < num_groups && column < cols)
+                v = *reinterpret_cast<const uint4*>(
+                    packed_bf + (size_t)piece * block + ((size_t)g * cols + column) * BFT_GROUP + seg * 8u);
+            *reinterpret_cast<uint4*>(
+                Bs + (((size_t)grp * 2u + piece) * BFT128_BK + k_row) * BFT128_BROW + seg * 8u) = v;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned int k = 0u; k < BFT128_BK; k += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                wmma::load_matrix_sync(
+                    a[s], As + (warp_row * 32u + (unsigned int)s * 16u) * BFT128_ASTRIDE + k, BFT128_ASTRIDE);
+            }
+#pragma unroll
+            for (unsigned int piece = 0u; piece < 2u; ++piece) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b[2];
+                __nv_bfloat16* b_base =
+                    Bs + (((size_t)warp_grp * 2u + piece) * BFT128_BK + k) * BFT128_BROW + warp_sub * 32u;
+#pragma unroll
+                for (int t = 0; t < 2; ++t) wmma::load_matrix_sync(b[t], b_base + (unsigned int)t * 16u, BFT128_BROW);
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) wmma::mma_sync(acc[s][t], a[s], b[t], acc[s][t]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    float* mine = reinterpret_cast<float*>(smem) + warp * 256u;
+    unsigned int my_group = group0 + warp_grp;
+    if (my_group < num_groups) {
+        for (int s = 0; s < 2; ++s) {
+            for (int t = 0; t < 2; ++t) {
+                wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_col_major);
+                __syncwarp();
+#pragma unroll
+                for (unsigned int i = 0; i < 8u; ++i) {
+                    unsigned int at = lane + i * 32u;
+                    unsigned int v = at >> 4;
+                    unsigned int r = at & 15u;
+                    unsigned long long vector =
+                        (unsigned long long)my_group * BFT_GROUP + warp_sub * 32u + (unsigned int)t * 16u + v;
+                    unsigned int row = first_row + warp_row * 32u + (unsigned int)s * 16u + r;
+                    if (vector < n && row < rows) y[vector * rows + row] = mine[at];
+                }
+                __syncwarp();
+            }
+        }
+    }
+}

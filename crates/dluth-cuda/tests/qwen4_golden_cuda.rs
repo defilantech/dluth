@@ -1174,8 +1174,9 @@ fn nvfp4_prefill_routed_device_matches_host_prefill() {
         down_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
     };
 
-    // Run two growing batch sizes to verify both first allocation and scratch growth/reuse.
-    for batch in [5usize, 19usize] {
+    // Run growing batch sizes (including > 2048 total slots) to verify scratch growth and
+    // the expanded 8,192-slot device MMA job builder.
+    for batch in [5usize, 19usize, 520usize] {
         let x_host: Vec<f32> = (0..batch * hidden).map(|_| next_f32(&mut rng) * 0.8).collect();
         let logits_host: Vec<f32> = (0..batch * experts).map(|_| next_f32(&mut rng) * 3.0).collect();
 

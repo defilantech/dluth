@@ -1234,12 +1234,12 @@ __device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* dow
 
 // Builds grouped sm_121a FP4 MMA prefill jobs (up to 16 tokens per job, `NVFP4_MMA_JOB_WORDS = 34`
 // u32s per job) entirely on the device with zero host syncs.
-// Requires `num_experts <= 256` and `batch * top_k <= 2048`.
+// Requires `num_experts <= 256` and `batch * top_k <= 8192`.
 // Grid: `(1, 1, 1)`, block: `(256, 1, 1)`.
 extern "C" __global__ void moe_nvfp4_build_mma_jobs(const unsigned int* expert_ids, unsigned int* jobs,
                                                     unsigned int* d_num_jobs, unsigned int batch, unsigned int top_k,
                                                     unsigned int num_experts) {
-    __shared__ unsigned int s_ids[2048];
+    __shared__ unsigned int s_ids[8192];
     __shared__ unsigned int s_cnt[256];
     __shared__ unsigned int s_off[256];
 

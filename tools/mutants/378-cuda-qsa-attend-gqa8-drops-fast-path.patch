@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa gqa8_attend_matches_cpu
+# needs: gpu
+# Bug: qsa_attend_gqa8 skips accumulating value rows on the non-maximum fast path.
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -523,7 +523,7 @@
+                 running_max = score;
+             } else {
+                 float weight = expf(score - running_max);
+-                running_sum += weight;
++                running_sum += weight; continue;
+                 acc[0] += weight * __uint_as_float(vbits.x << 16);
+                 acc[1] += weight * __uint_as_float(vbits.x & 0xffff0000u);
+                 acc[2] += weight * __uint_as_float(vbits.y << 16);

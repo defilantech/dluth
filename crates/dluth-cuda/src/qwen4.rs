@@ -62,7 +62,7 @@ fn matmat_segs(cols: usize) -> u32 {
 }
 
 /// Maximum tokens processed in one batched GPU prompt sweep.
-const PREFILL_SWEEP: usize = 256;
+const PREFILL_SWEEP: usize = 1024;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -535,22 +535,36 @@ impl<'m> CudaQwen4Ops<'m> {
             staging: Vec::new(),
             stats: Rc::default(),
         };
-        ops.upload_manifest(weights, cfg)?;
-        // Preload every PLE table in parallel, sharing shard headers and file descriptors, so
-        // `Qwen4::with_ops -> new_pass` claims them immediately without sequential I/O.
         let ple_layers: Vec<usize> = (0..cfg.num_hidden_layers).filter(|&i| cfg.ple_layer_index(i).is_some()).collect();
-        if !ple_layers.is_empty() {
-            let resident_budget = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
-                const HEADROOM: usize = 16 << 30;
-                dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
-            } else {
-                0
+        let resident_budget = if !ple_layers.is_empty() && cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+            const HEADROOM: usize = 16 << 30;
+            let est_weights = estimate_device_bytes(cfg, 0).unwrap_or(0);
+            dev.memory_info()
+                .ok()
+                .map(|(free, _)| free.saturating_sub(est_weights).saturating_sub(HEADROOM) as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        // Overlap resident PLE disk reads in a background thread with GPU weight upload so cold
+        // start is bounded by max(PLE I/O, GPU weight upload) instead of their sum.
+        let preloaded = std::thread::scope(|s| -> Result<Vec<(usize, PleIo)>, ModelError> {
+            let ple_handle = (!ple_layers.is_empty()).then(|| {
+                let ple_layers_ref = &ple_layers;
+                s.spawn(move || {
+                    PleIo::open_batch_with_budget(dir, cfg, ple_layers_ref, PleOpts::default(), resident_budget)
+                })
+            });
+            let upload_res = ops.upload_manifest(weights, cfg);
+            let ple_res = match ple_handle {
+                Some(h) => h.join().map_err(|_| ModelError::Device("PLE preloader thread panicked".into()))?,
+                None => Ok(Vec::new()),
             };
-            for (layer, io) in
-                PleIo::open_batch_with_budget(dir, cfg, &ple_layers, PleOpts::default(), resident_budget)?
-            {
-                ops.preloaded_ple.insert(layer, io);
-            }
+            upload_res?;
+            ple_res
+        })?;
+        for (layer, io) in preloaded {
+            ops.preloaded_ple.insert(layer, io);
         }
         // The stored weights are on the device now and their pages are clean, so the page
         // cache is worth more to the device's own allocations.
@@ -618,9 +632,15 @@ impl<'m> CudaQwen4Ops<'m> {
         w: &Weights,
         cfg: &Qwen4Config,
         layer: usize,
+        alt_staging: &mut Vec<u8>,
+        use_alt: &mut bool,
+        staging_busy: &mut [bool; 2],
     ) -> Result<moe_nvfp4::PackedLayer, ModelError> {
         let mut allocated: Vec<Buffer> = Vec::with_capacity(9);
         let mut pack_one = |ops: &mut Self,
+                            alt_staging: &mut Vec<u8>,
+                            use_alt: &mut bool,
+                            staging_busy: &mut [bool; 2],
                             proj: &str,
                             suffix: &str,
                             per_expert: usize|
@@ -635,10 +655,18 @@ impl<'m> CudaQwen4Ops<'m> {
                 }
                 slices.push(bytes);
             }
-            if ops.staging.len() < total {
-                ops.staging.resize(total, 0);
+            let buf = ops.dev.alloc(total).map_err(failed)?;
+            let slot_idx = usize::from(*use_alt);
+            *use_alt = !*use_alt;
+            if staging_busy[slot_idx] {
+                ops.dev.synchronize().map_err(failed)?;
+                *staging_busy = [false, false];
             }
-            let dst = &mut ops.staging[..total];
+            let staging = if slot_idx == 1 { alt_staging } else { &mut ops.staging };
+            if staging.len() < total {
+                staging.resize(total, 0);
+            }
+            let dst = &mut staging[..total];
             if total >= (4 << 20) && cfg.num_experts >= 8 {
                 let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8);
                 let chunk_experts = cfg.num_experts.div_ceil(workers);
@@ -658,11 +686,11 @@ impl<'m> CudaQwen4Ops<'m> {
                     slot.copy_from_slice(src);
                 }
             }
-            let buf = ops.dev.alloc(total).map_err(failed)?;
-            if let Err(e) = ops.dev.upload(&buf, &ops.staging[..total]) {
+            if let Err(e) = ops.dev.upload_async(&buf, &staging[..total]) {
                 let _ = ops.dev.free(buf);
                 return Err(failed(e));
             }
+            staging_busy[slot_idx] = true;
             ops.weight_bytes += buf.bytes;
             ops.eager_bytes += buf.bytes;
             allocated.push(buf);
@@ -673,15 +701,17 @@ impl<'m> CudaQwen4Ops<'m> {
         let dn_codes = cfg.hidden_size * (cfg.moe_intermediate_size / 2);
         let dn_scales = cfg.hidden_size * (cfg.moe_intermediate_size / 16);
         let result = (|| -> Result<moe_nvfp4::PackedLayer, ModelError> {
-            let gate_codes = pack_one(self, "gate_proj", "weight", gu_codes)?;
-            let gate_scales = pack_one(self, "gate_proj", "weight_scale", gu_scales)?;
-            let gate_scale2 = pack_one(self, "gate_proj", "weight_scale_2", 4)?;
-            let up_codes = pack_one(self, "up_proj", "weight", gu_codes)?;
-            let up_scales = pack_one(self, "up_proj", "weight_scale", gu_scales)?;
-            let up_scale2 = pack_one(self, "up_proj", "weight_scale_2", 4)?;
-            let down_codes = pack_one(self, "down_proj", "weight", dn_codes)?;
-            let down_scales = pack_one(self, "down_proj", "weight_scale", dn_scales)?;
-            let down_scale2 = pack_one(self, "down_proj", "weight_scale_2", 4)?;
+            let gate_codes = pack_one(self, alt_staging, use_alt, staging_busy, "gate_proj", "weight", gu_codes)?;
+            let gate_scales =
+                pack_one(self, alt_staging, use_alt, staging_busy, "gate_proj", "weight_scale", gu_scales)?;
+            let gate_scale2 = pack_one(self, alt_staging, use_alt, staging_busy, "gate_proj", "weight_scale_2", 4)?;
+            let up_codes = pack_one(self, alt_staging, use_alt, staging_busy, "up_proj", "weight", gu_codes)?;
+            let up_scales = pack_one(self, alt_staging, use_alt, staging_busy, "up_proj", "weight_scale", gu_scales)?;
+            let up_scale2 = pack_one(self, alt_staging, use_alt, staging_busy, "up_proj", "weight_scale_2", 4)?;
+            let down_codes = pack_one(self, alt_staging, use_alt, staging_busy, "down_proj", "weight", dn_codes)?;
+            let down_scales =
+                pack_one(self, alt_staging, use_alt, staging_busy, "down_proj", "weight_scale", dn_scales)?;
+            let down_scale2 = pack_one(self, alt_staging, use_alt, staging_busy, "down_proj", "weight_scale_2", 4)?;
             Ok(moe_nvfp4::PackedLayer {
                 gate_codes,
                 gate_scales,
@@ -772,6 +802,7 @@ impl<'m> CudaQwen4Ops<'m> {
     }
 
     fn upload_manifest(&mut self, w: &Weights, cfg: &Qwen4Config) -> Result<(), ModelError> {
+        let mut mapped_slices: Vec<&[u8]> = Vec::new();
         for name in lm_tensor_names(cfg) {
             let bytes = w.bytes(&name)?;
             let key = bytes.as_ptr() as usize;
@@ -784,29 +815,45 @@ impl<'m> CudaQwen4Ops<'m> {
                 return Err(ModelError::Format(format!("{name} starts where a tensor of another size starts")));
             }
             let buffer = self.dev.alloc(bytes.len()).map_err(failed)?;
-            if let Err(e) = self.dev.upload(&buffer, bytes) {
+            if let Err(e) = self.dev.upload_async(&buffer, bytes) {
                 let _ = self.dev.free(buffer);
                 return Err(failed(e));
             }
             self.weights.insert(key, buffer);
             self.weight_bytes += bytes.len();
             self.eager_bytes += bytes.len();
+            mapped_slices.push(bytes);
+        }
+        self.dev.synchronize().map_err(failed)?;
+        for bytes in mapped_slices {
             release_mapped_pages(bytes);
         }
         if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
-            for i in 0..cfg.num_hidden_layers {
-                let gate_name = format!("model.language_model.layers.{i}.mlp.gate.weight");
-                let key = w.bytes(&gate_name)?.as_ptr() as usize;
-                if self.nvfp4_layers.contains_key(&key) {
-                    continue;
+            let mut alt_staging = Vec::new();
+            let mut use_alt = false;
+            let mut staging_busy = [false, false];
+            let pack_res = (|| -> Result<(), ModelError> {
+                for i in 0..cfg.num_hidden_layers {
+                    let gate_name = format!("model.language_model.layers.{i}.mlp.gate.weight");
+                    let key = w.bytes(&gate_name)?.as_ptr() as usize;
+                    if self.nvfp4_layers.contains_key(&key) {
+                        continue;
+                    }
+                    let packed =
+                        self.pack_nvfp4_from_weights(w, cfg, i, &mut alt_staging, &mut use_alt, &mut staging_busy)?;
+                    self.nvfp4_layers.insert(key, packed);
+                    self.weights_gen += 1;
                 }
-                let packed = self.pack_nvfp4_from_weights(w, cfg, i)?;
-                self.nvfp4_layers.insert(key, packed);
-                self.weights_gen += 1;
-            }
-            // Drop the packing staging buffer so host RAM does not retain a 100+ MB scratch vec.
+                Ok(())
+            })();
+            // Always synchronize before dropping `alt_staging` or clearing `self.staging`.
+            let sync_res = self.dev.synchronize().map_err(failed);
+            // Drop the packing staging buffers so host RAM does not retain 100+ MB scratch vecs.
             self.staging.clear();
             self.staging.shrink_to_fit();
+            drop(alt_staging);
+            pack_res?;
+            sync_res?;
         }
         Ok(())
     }
@@ -1056,7 +1103,7 @@ impl<'m> CudaQwen4Ops<'m> {
         }
         let packed = self.vec(Bf16Tiles::packed_bytes(cols, batch).div_ceil(4))?;
         self.tiles.pack(x.floats(), cols, batch, packed.buffer()).map_err(failed)?;
-        self.tiles.product(w, packed.buffer(), batch, y.floats()).map_err(failed)?;
+        self.tiles.product_wide(w, packed.buffer(), batch, y.floats()).map_err(failed)?;
         Ok(y)
     }
 
@@ -1088,7 +1135,7 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
     ) -> Result<DevVec<'m>, ModelError> {
         let y = self.vec(batch * w.rows)?;
-        self.tiles.product(w, packed.buffer(), batch, y.floats()).map_err(failed)?;
+        self.tiles.product_wide(w, packed.buffer(), batch, y.floats()).map_err(failed)?;
         Ok(y)
     }
 
@@ -1959,7 +2006,7 @@ impl<'m> CudaQwen4Ops<'m> {
                     && dims.intermediate.is_multiple_of(64)
                     && dims.experts <= 256
                     && cfg.num_experts_per_tok <= 16
-                    && batch * cfg.num_experts_per_tok <= 2048;
+                    && batch * cfg.num_experts_per_tok <= 8192;
                 if can_dev_mma {
                     let packed = &self.nvfp4_layers[&key];
                     self.moe_nvfp4

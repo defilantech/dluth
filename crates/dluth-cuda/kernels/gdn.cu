@@ -304,30 +304,41 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
         }
     }
 
+    float a_scale = expf(a_log[h]);
+    float bias = dt_bias[h];
+    float inv_sqrt_k = 1.0f / sqrtf((float)k_dim);
+    float nw = threadIdx.x < v_dim ? norm_w[threadIdx.x] : 0.0f;
+
     for (unsigned int p = 0; p < positions; ++p) {
         const float* row = mixed + (size_t)p * conv_dim;
         float q = threadIdx.x < k_dim ? row[key_head * k_dim + threadIdx.x] : 0.0f;
         float k = threadIdx.x < k_dim ? row[key_width + key_head * k_dim + threadIdx.x] : 0.0f;
-        scratch[0][threadIdx.x] = q * q;
-        scratch[1][threadIdx.x] = k * k;
+        float q2 = q * q;
+        float k2 = k * k;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+            k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+        }
+        if (lane == 0u) {
+            scratch[0][warp] = q2;
+            scratch[1][warp] = k2;
+        }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float qs = 0.0f, ks = 0.0f;
-            for (unsigned int t = 0; t < k_dim; ++t) {
-                qs += scratch[0][t];
-                ks += scratch[1][t];
-            }
-            scratch[0][0] = 1.0f / sqrtf(qs + 1e-6f) / sqrtf((float)k_dim);
+        if (threadIdx.x == 0u) {
+            float qs = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
+            float ks = scratch[1][0] + scratch[1][1] + scratch[1][2] + scratch[1][3];
+            scratch[0][0] = (1.0f / sqrtf(qs + 1e-6f)) * inv_sqrt_k;
             scratch[1][0] = 1.0f / sqrtf(ks + 1e-6f);
-            float gate = a[(size_t)p * ab_stride + h] + dt_bias[h];
+            float gate = a[(size_t)p * ab_stride + h] + bias;
             float softplus = gate > 20.0f ? gate : logf(1.0f + expf(gate));
-            scalars[0] = expf(-expf(a_log[h]) * softplus);
+            scalars[0] = expf(-a_scale * softplus);
             scalars[1] = 1.0f / (1.0f + expf(-b[(size_t)p * ab_stride + h]));
         }
         __syncthreads();
         if (threadIdx.x < k_dim) {
-            qn[threadIdx.x] = row[key_head * k_dim + threadIdx.x] * scratch[0][0];
-            kn[threadIdx.x] = row[key_width + key_head * k_dim + threadIdx.x] * scratch[1][0];
+            qn[threadIdx.x] = q * scratch[0][0];
+            kn[threadIdx.x] = k * scratch[1][0];
         }
         float decay = scalars[0];
         float beta = scalars[1];
@@ -353,6 +364,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
         __syncthreads();
         if (threadIdx.x < v_dim) {
             float total = 0.0f;
+#pragma unroll
             for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
             float v = row[2 * key_width + h * v_dim + threadIdx.x];
             delta[threadIdx.x] = (v - total) * beta;
@@ -380,25 +392,26 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
         for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = value[c];
         __syncthreads();
 
-        // Fused per-head gated RMS norm (bit-identical to gdn_gated_norm).
+        // Fused per-head gated RMS norm (warp-reduced across v_dim <= 128).
         float head_val = 0.0f;
         if (threadIdx.x < v_dim) {
+#pragma unroll
             for (unsigned int w = 0; w < GDN_WARPS; ++w) head_val += part[w][threadIdx.x];
-            scratch[0][threadIdx.x] = head_val * head_val;
-        } else {
-            scratch[0][threadIdx.x] = 0.0f;
         }
+        float sq_w = head_val * head_val;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq_w += __shfl_xor_sync(0xffffffffu, sq_w, off);
+        if (lane == 0u) scratch[0][warp] = sq_w;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            float sq = 0.0f;
-            for (unsigned int t = 0; t < v_dim; ++t) sq += scratch[0][t];
+        if (threadIdx.x == 0u) {
+            float sq = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
             scratch[0][0] = 1.0f / sqrtf(sq / (float)v_dim + eps);
         }
         __syncthreads();
         if (threadIdx.x < v_dim) {
             float zv = z[(size_t)p * z_stride + h * v_dim + threadIdx.x];
             out[(size_t)p * value_dim + h * v_dim + threadIdx.x] =
-                head_val * scratch[0][0] * norm_w[threadIdx.x] / (1.0f + expf(-zv));
+                head_val * scratch[0][0] * nw / (1.0f + expf(-zv));
         }
 
         // Write intermediate state checkpoint directly from registers for verify rollback.

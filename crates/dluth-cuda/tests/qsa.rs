@@ -1361,3 +1361,21 @@ fn qsa_snapshot_and_restore_reproduces_continuation() {
     layer.free(cache).unwrap();
     f.drop_device(&dev);
 }
+
+#[test]
+fn gqa8_attend_matches_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    // REAL has heads=16, kv_heads=2 (group=8), head_dim=256, exercising qsa_attend_gqa8.
+    let c = REAL;
+    let f = Fixture::new(&dev, c, 509);
+    for seq in [20usize, 80] {
+        let input = inputs(511 + seq as u64, seq, c.hidden);
+        let want = reference(&f, &input, seq);
+        let (got, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);
+        compare_against_cpu(&layer, &dev, &f, &cache, &input, &want, &got, seq, &format!("gqa8 seq={seq}"));
+        layer.free(cache).unwrap();
+    }
+    f.drop_device(&dev);
+}

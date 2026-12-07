@@ -37,11 +37,17 @@ pub struct Bf16Tiles<'m> {
     dev: &'m CudaDevice,
     pack: Kernel<'m>,
     tiles: Kernel<'m>,
+    tiles_g128: Kernel<'m>,
 }
 
 impl<'m> Bf16Tiles<'m> {
     pub fn new(dev: &'m CudaDevice, module: &'m Module<'m>) -> Result<Self, CudaError> {
-        Ok(Bf16Tiles { dev, pack: module.kernel("bf16_pack")?, tiles: module.kernel("bf16_tiles")? })
+        Ok(Bf16Tiles {
+            dev,
+            pack: module.kernel("bf16_pack")?,
+            tiles: module.kernel("bf16_tiles")?,
+            tiles_g128: module.kernel("bf16_tiles_g128")?,
+        })
     }
 
     /// Whether the kernels take matrices of this many columns: whole tiles of 16.
@@ -146,5 +152,52 @@ impl<'m> Bf16Tiles<'m> {
         // checked; it writes rows below `rows` of vectors below `n` of `y`, each element one
         // block. A block is WARPS warps.
         unsafe { self.tiles.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
+    }
+
+    /// Like [`product`](Self::product), using the two-stage `cp.async` 128-vector kernel
+    /// (`bf16_tiles_g128`) whenever `n > GROUP` to halve weight DRAM reads.
+    pub fn product_wide(&self, w: Bf16Matrix, packed: &Buffer, n: usize, y: Floats) -> Result<(), CudaError> {
+        if n <= GROUP {
+            return self.product(w, packed, n, y);
+        }
+        let what = "bf16_tiles_g128";
+        self.check_packed(what, packed, w.cols, n)?;
+        if w.rows == 0 || w.rows > 1 << 24 {
+            return Err(CudaError::Refused(format!("{what}: a matrix of {} rows", w.rows)));
+        }
+        let have = self.dev.size_of(w.buffer).map_err(unknown)?;
+        if w.offset > have || w.rows * w.cols * 2 > have - w.offset {
+            return Err(CudaError::Refused(format!(
+                "{what}: {} by {} at byte {} of a buffer of {have} bytes",
+                w.rows, w.cols, w.offset
+            )));
+        }
+        let address = w.buffer.handle + w.offset as u64;
+        if !address.is_multiple_of(32) {
+            return Err(CudaError::Refused(format!(
+                "{what}: {} by {} at byte {} of a buffer of {have} bytes, or not 32-byte aligned",
+                w.rows, w.cols, w.offset
+            )));
+        }
+        y.check(self.dev, what, n * w.rows)?;
+        if y.buffer.handle == packed.handle || y.buffer.handle == w.buffer.handle {
+            return Err(CudaError::Refused(format!("{what}: the output is in the weights' or the inputs' buffer")));
+        }
+        let (mut pw, mut pp, mut py) = (address, packed.handle, y.address());
+        let (mut rows, mut cols, mut count) = (w.rows as u32, w.cols as u32, n as u32);
+        let mut args = [
+            &mut pw as *mut u64 as *mut c_void,
+            &mut pp as *mut u64 as *mut c_void,
+            &mut py as *mut u64 as *mut c_void,
+            &mut rows as *mut u32 as *mut c_void,
+            &mut cols as *mut u32 as *mut c_void,
+            &mut count as *mut u32 as *mut c_void,
+        ];
+        let num_g128 = n.div_ceil(GROUP).div_ceil(2);
+        let blocks = (num_g128 * w.rows.div_ceil(64)) as u64;
+        // SAFETY: arguments match bf16_tiles_g128(const unsigned short*, const unsigned short*,
+        // float*, unsigned x3). Buffer bounds, 32-byte alignment, and cols % 16 == 0 were
+        // verified above; each block covers up to 64 rows and 2 consecutive 64-vector packed groups.
+        unsafe { self.tiles_g128.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
     }
 }

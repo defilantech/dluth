@@ -831,7 +831,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                 let src = Floats { buffer: tapped.buffer(), at: skip * in_width, len: keep * in_width };
                 self.tiles.pack(src, in_width, keep, &packed_in).map_err(failed)?;
                 self.tiles
-                    .product(
+                    .product_wide(
                         Bf16Matrix { buffer: &self.fc, offset: 0, rows: h, cols: in_width },
                         &packed_in,
                         keep,
@@ -842,7 +842,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                 self.tiles.pack(Floats::first(&ctx_b, keep * h), h, keep, &packed_ctx).map_err(failed)?;
                 for (li, layer) in self.layers.iter().enumerate() {
                     self.tiles
-                        .product(
+                        .product_wide(
                             Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.k_offset, rows: kv_w, cols: h },
                             &packed_ctx,
                             keep,
@@ -850,7 +850,7 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
                         )
                         .map_err(failed)?;
                     self.tiles
-                        .product(
+                        .product_wide(
                             Bf16Matrix { buffer: &layer.qkv_proj, offset: layer.v_offset, rows: kv_w, cols: h },
                             &packed_ctx,
                             keep,

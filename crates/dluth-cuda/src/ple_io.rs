@@ -209,8 +209,8 @@ pub struct PleIo {
     advices: usize,
     /// One row's bytes, rewritten by every positional gather.
     row: Vec<u8>,
-    /// Full table bytes when `mode == PleMode::Resident`; empty otherwise.
-    resident: Vec<u8>,
+    /// Per-shard table bytes when `mode == PleMode::Resident`; empty otherwise.
+    resident_shards: Vec<Vec<u8>>,
     /// `None` for BF16 shards (2 bytes/elem); `Some(scale)` for `F8_E4M3` shards (1 byte/elem).
     fp8_scale: Option<f32>,
     /// Total byte size of the table across every shard.
@@ -365,7 +365,7 @@ impl PleIo {
         // it and none is held for the life of the model.
         let mut files: Vec<(PathBuf, File)> = Vec::new();
         let mut shards = Vec::with_capacity(located.len());
-        let mut resident = Vec::new();
+        let mut resident_shards: Vec<Vec<u8>> = Vec::new();
         if mode == PleMode::Positional {
             for (file, at) in located {
                 let path = dir.join(&file);
@@ -387,41 +387,16 @@ impl PleIo {
             let total_usize = usize::try_from(total)
                 .map_err(|_| ModelError::Capacity("resident PLE table does not fit in memory".into()))?;
             let shard_bytes = rows_per_shard * width * elem_bytes;
-            resident
-                .try_reserve_exact(total_usize)
-                .map_err(|_| ModelError::Capacity(format!("cannot reserve {total_usize} bytes for resident PLE")))?;
-            resident.resize(total_usize, 0);
             let mut opened: BTreeMap<String, (PathBuf, File)> = BTreeMap::new();
             for (file, _) in &located {
                 if !opened.contains_key(file) {
                     let path = dir.join(file);
                     let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                    advise_sequential(&handle);
                     opened.insert(file.clone(), (path, handle));
                 }
             }
-            if located.len() >= 2 && total_usize >= (16 << 20) {
-                std::thread::scope(|s| -> Result<(), ModelError> {
-                    let mut handles = Vec::with_capacity(located.len());
-                    for ((file, at), dst) in located.iter().zip(resident.chunks_mut(shard_bytes)) {
-                        let (path, handle) = &opened[file];
-                        let at = *at;
-                        handles.push(s.spawn(move || {
-                            handle.read_exact_at(dst, at).map_err(|e| ModelError::Io { path: path.clone(), source: e })
-                        }));
-                    }
-                    for h in handles {
-                        h.join().map_err(|_| ModelError::Device("PLE shard reader panicked".into()))??;
-                    }
-                    Ok(())
-                })?;
-            } else {
-                for (s, (file, at)) in located.iter().enumerate() {
-                    let (path, handle) = &opened[file];
-                    handle
-                        .read_exact_at(&mut resident[s * shard_bytes..(s + 1) * shard_bytes], *at)
-                        .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
-                }
-            }
+            resident_shards = read_resident_shards(&located, shard_bytes, total_usize, &opened)?;
             // Drop clean file page cache so unified memory does not hold two copies.
             for (_, (_, handle)) in opened {
                 advise_dont_need_file(&handle);
@@ -439,7 +414,7 @@ impl PleIo {
             page_size: page_size(),
             advices: 0,
             row: vec![0u8; width * elem_bytes],
-            resident,
+            resident_shards,
             fp8_scale,
             table_bytes: total,
         })
@@ -606,7 +581,10 @@ impl PleIo {
                     if !opened.contains_key(file) {
                         let path = dir.join(file);
                         let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                        advise_sequential(&handle);
                         opened.insert(file.clone(), (path, handle));
+                    } else {
+                        advise_sequential(&opened[file].1);
                     }
                 }
             }
@@ -614,78 +592,54 @@ impl PleIo {
         }
 
         let ps = page_size();
-        let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8);
-        let chunk = plans.len().div_ceil(workers).max(1);
-        let results: Vec<(usize, Self)> = std::thread::scope(|s| -> Result<Vec<(usize, Self)>, ModelError> {
-            let mut handles = Vec::new();
-            let opened_ref = &opened;
-            for slice in plans.chunks(chunk) {
-                handles.push(s.spawn(move || -> Result<Vec<(usize, Self)>, ModelError> {
-                    let mut part = Vec::with_capacity(slice.len());
-                    for plan in slice {
-                        let mut files: Vec<(PathBuf, File)> = Vec::new();
-                        let mut shards = Vec::with_capacity(plan.located.len());
-                        let mut resident = Vec::new();
-                        if plan.mode == PleMode::Positional {
-                            for (file, at) in &plan.located {
-                                let path = dir.join(file);
-                                let slot = match files.iter().position(|(p, _)| *p == path) {
-                                    Some(i) => i,
-                                    None => {
-                                        let handle = File::open(&path)
-                                            .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
-                                        advise_random(&handle);
-                                        files.push((path, handle));
-                                        files.len() - 1
-                                    }
-                                };
-                                shards.push(Shard { file: slot, at: *at });
-                            }
-                        } else if plan.mode == PleMode::Resident {
-                            let total_usize = usize::try_from(plan.total).map_err(|_| {
-                                ModelError::Capacity("resident PLE table does not fit in memory".into())
-                            })?;
-                            let shard_bytes = plan.rows_per_shard * width * elem_bytes;
-                            resident.try_reserve_exact(total_usize).map_err(|_| {
-                                ModelError::Capacity(format!("cannot reserve {total_usize} bytes for resident PLE"))
-                            })?;
-                            resident.resize(total_usize, 0);
-                            for (idx, (file, at)) in plan.located.iter().enumerate() {
-                                let (path, handle) = &opened_ref[file];
-                                handle
-                                    .read_exact_at(&mut resident[idx * shard_bytes..(idx + 1) * shard_bytes], *at)
-                                    .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
-                            }
+        // Parallelize across shards inside each resident layer (so a single 32-shard layer still
+        // fans out across all workers) while also reading multiple layers cleanly.
+        let mut results: Vec<(usize, Self)> = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let mut files: Vec<(PathBuf, File)> = Vec::new();
+            let mut shards = Vec::with_capacity(plan.located.len());
+            let mut resident_shards: Vec<Vec<u8>> = Vec::new();
+            if plan.mode == PleMode::Positional {
+                for (file, at) in &plan.located {
+                    let path = dir.join(file);
+                    let slot = match files.iter().position(|(p, _)| *p == path) {
+                        Some(i) => i,
+                        None => {
+                            let handle =
+                                File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                            advise_random(&handle);
+                            files.push((path, handle));
+                            files.len() - 1
                         }
-                        part.push((
-                            plan.layer,
-                            PleIo {
-                                files,
-                                shards,
-                                rows_per_shard: plan.rows_per_shard,
-                                width,
-                                mode: plan.mode,
-                                advise_every: opts.advise_every,
-                                read: 0,
-                                pages: 0,
-                                page_size: ps,
-                                advices: 0,
-                                row: vec![0u8; width * elem_bytes],
-                                resident,
-                                fp8_scale: plan.fp8_scale,
-                                table_bytes: plan.total,
-                            },
-                        ));
-                    }
-                    Ok(part)
-                }));
+                    };
+                    shards.push(Shard { file: slot, at: *at });
+                }
+            } else if plan.mode == PleMode::Resident {
+                let total_usize = usize::try_from(plan.total)
+                    .map_err(|_| ModelError::Capacity("resident PLE table does not fit in memory".into()))?;
+                let shard_bytes = plan.rows_per_shard * width * elem_bytes;
+                resident_shards = read_resident_shards(&plan.located, shard_bytes, total_usize, &opened)?;
             }
-            let mut out = Vec::with_capacity(plans.len());
-            for h in handles {
-                out.extend(h.join().map_err(|_| ModelError::Device("PLE loader worker panicked".into()))??);
-            }
-            Ok(out)
-        })?;
+            results.push((
+                plan.layer,
+                PleIo {
+                    files,
+                    shards,
+                    rows_per_shard: plan.rows_per_shard,
+                    width,
+                    mode: plan.mode,
+                    advise_every: opts.advise_every,
+                    read: 0,
+                    pages: 0,
+                    page_size: ps,
+                    advices: 0,
+                    row: vec![0u8; width * elem_bytes],
+                    resident_shards,
+                    fp8_scale: plan.fp8_scale,
+                    table_bytes: plan.total,
+                },
+            ));
+        }
 
         for (_, (_, handle)) in opened {
             advise_dont_need_file(&handle);
@@ -757,13 +711,16 @@ impl PleIo {
         let elem_bytes = if self.fp8_scale.is_some() { 1 } else { 2 };
         let row_bytes = self.width * elem_bytes;
         if self.mode == PleMode::Resident {
-            let table = self.resident.len() / row_bytes;
+            let table = self.rows_per_shard * self.resident_shards.len();
             for (slot, &id) in ids.iter().enumerate() {
-                let start = id
-                    .checked_mul(row_bytes)
-                    .filter(|&s| s + row_bytes <= self.resident.len())
+                let shard = id / self.rows_per_shard;
+                let shard_row = id % self.rows_per_shard;
+                let buf = self
+                    .resident_shards
+                    .get(shard)
                     .ok_or_else(|| ModelError::Capacity(format!("PLE row {id} is outside the table of {table}")))?;
-                let bytes = &self.resident[start..start + row_bytes];
+                let start = shard_row * row_bytes;
+                let bytes = &buf[start..start + row_bytes];
                 match self.fp8_scale {
                     None => {
                         for i in 0..self.width {
@@ -855,6 +812,61 @@ pub(crate) fn page_size() -> u64 {
     } else {
         4096
     }
+}
+
+/// Reads each resident PLE shard into its own buffer in parallel across worker threads,
+/// parallelizing both anonymous page faulting and NVMe I/O even for a single-layer table.
+fn read_resident_shards(
+    located: &[(String, u64)],
+    shard_bytes: usize,
+    total_usize: usize,
+    opened: &BTreeMap<String, (PathBuf, File)>,
+) -> Result<Vec<Vec<u8>>, ModelError> {
+    let read_one = |(file, at): &(String, u64)| -> Result<Vec<u8>, ModelError> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(shard_bytes)
+            .map_err(|_| ModelError::Capacity(format!("cannot reserve {shard_bytes} bytes for resident PLE shard")))?;
+        buf.resize(shard_bytes, 0);
+        let (path, handle) = &opened[file];
+        handle.read_exact_at(&mut buf, *at).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+        Ok(buf)
+    };
+    if located.len() >= 2 && total_usize >= (16 << 20) {
+        let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8).min(located.len());
+        let chunk = located.len().div_ceil(workers);
+        std::thread::scope(|s| -> Result<Vec<Vec<u8>>, ModelError> {
+            let mut handles = Vec::new();
+            for group in located.chunks(chunk) {
+                handles.push(s.spawn(move || -> Result<Vec<Vec<u8>>, ModelError> {
+                    let mut out = Vec::with_capacity(group.len());
+                    for item in group {
+                        out.push(read_one(item)?);
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut shards = Vec::with_capacity(located.len());
+            for h in handles {
+                shards.extend(h.join().map_err(|_| ModelError::Device("PLE shard reader panicked".into()))??);
+            }
+            Ok(shards)
+        })
+    } else {
+        located.iter().map(read_one).collect()
+    }
+}
+
+/// Tells the kernel the file will be read sequentially so readahead pipelines full NVMe bandwidth.
+fn advise_sequential(_file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: the descriptor is owned by the caller's `File` and outlives the call;
+        // offset 0 with length 0 advises the whole file, and the advice is advisory.
+        unsafe { libc::posix_fadvise(_file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) == 0 }
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Tells the kernel the file will be read in random order, so it does not read ahead.

@@ -343,6 +343,7 @@ pub struct Qsa<'m> {
     prep_kv: Kernel<'m>,
     append: Kernel<'m>,
     attend: Kernel<'m>,
+    attend_gqa8: Kernel<'m>,
     attend_split: Kernel<'m>,
     attend_reduce: Kernel<'m>,
     index_q: Kernel<'m>,
@@ -364,6 +365,7 @@ impl<'m> Qsa<'m> {
         let prep_kv = module.kernel("qsa_prep_kv")?;
         let append = module.kernel("qsa_append")?;
         let attend = module.kernel("qsa_attend")?;
+        let attend_gqa8 = module.kernel("qsa_attend_gqa8")?;
         let attend_split = module.kernel("qsa_attend_split")?;
         let attend_reduce = module.kernel("qsa_attend_reduce")?;
         let index_q = module.kernel("qsa_index_q")?;
@@ -385,6 +387,7 @@ impl<'m> Qsa<'m> {
             prep_kv,
             append,
             attend,
+            attend_gqa8,
             attend_split,
             attend_reduce,
             index_q,
@@ -1034,7 +1037,12 @@ impl<'m> Qsa<'m> {
                 let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
                 let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
                 self.tiles.pack(x, c.hidden, batch, &packed)?;
-                self.tiles.product(fused_mat, &packed, batch, Floats::first(&fused_out, batch * total_qkv_idx_rows))?;
+                self.tiles.product_wide(
+                    fused_mat,
+                    &packed,
+                    batch,
+                    Floats::first(&fused_out, batch * total_qkv_idx_rows),
+                )?;
             }
             let (mut pf, mut pqg, mut pk, mut pv, mut pqk) =
                 (fused_out.handle, qg_buf.handle, k_raw_buf.handle, v_raw_buf.handle, qk_buf.handle);
@@ -1073,10 +1081,10 @@ impl<'m> Qsa<'m> {
                 let packed_rows = Bf16Tiles::packed_bytes(c.hidden, batch);
                 let packed = cache.scratch.ensure(self.dev, 0, packed_rows)?;
                 self.tiles.pack(x, c.hidden, batch, &packed)?;
-                self.tiles.product(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
-                self.tiles.product(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
-                self.tiles.product(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
-                self.tiles.product(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
+                self.tiles.product_wide(w.q_proj, &packed, batch, Floats::first(&qg_buf, batch * 2 * q_width))?;
+                self.tiles.product_wide(w.k_proj, &packed, batch, Floats::first(&k_raw_buf, batch * kv_width))?;
+                self.tiles.product_wide(w.v_proj, &packed, batch, Floats::first(&v_raw_buf, batch * kv_width))?;
+                self.tiles.product_wide(w.index_qk_proj, &packed, batch, Floats::first(&qk_buf, batch * qk_width))?;
             }
             (
                 Floats::first(&qg_buf, batch * 2 * q_width),
@@ -1195,7 +1203,7 @@ impl<'m> Qsa<'m> {
         } else {
             let packed_out = cache.scratch.ensure(self.dev, 13, Bf16Tiles::packed_bytes(q_width, batch))?;
             self.tiles.pack(Floats::first(&attended_buf, batch * q_width), q_width, batch, &packed_out)?;
-            self.tiles.product(w.o_proj, &packed_out, batch, out)?;
+            self.tiles.product_wide(w.o_proj, &packed_out, batch, out)?;
         }
 
         cache.written = end;
@@ -1371,12 +1379,19 @@ impl<'m> Qsa<'m> {
             num(&mut len),
             real(&mut scale),
         ];
-        // SAFETY: the arguments match qsa_attend(const float*, const unsigned int*, const
-        // unsigned long long*, float*, unsigned x3, unsigned long long, unsigned, float). One
-        // warp per (head, token) reads head_dim floats of the query and list_len indices, and
-        // for each a key and a value of head_dim from a page the table names, writing
-        // head_dim floats of `out`.
-        unsafe { self.attend.launch((c.heads as u32, batch as u32, 1), (32, 1, 1), &mut args) }
+        if c.head_dim == 256 && c.heads == c.kv_heads * 8 && batch >= 4 {
+            // SAFETY: the arguments match qsa_attend_gqa8 (identical signature to qsa_attend).
+            // Each 256-thread block covers all 8 query heads of one `(kv_head, token)` pair and
+            // reads only valid page-table entries for indices below `list_len`.
+            unsafe { self.attend_gqa8.launch((c.kv_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+        } else {
+            // SAFETY: the arguments match qsa_attend(const float*, const unsigned int*, const
+            // unsigned long long*, float*, unsigned x3, unsigned long long, unsigned, float). One
+            // warp per (head, token) reads head_dim floats of the query and list_len indices, and
+            // for each a key and a value of head_dim from a page the table names, writing
+            // head_dim floats of `out`.
+            unsafe { self.attend.launch((c.heads as u32, batch as u32, 1), (32, 1, 1), &mut args) }
+        }
     }
 
     /// FlashDecoding split-K attention for small batches with long sparse token lists.

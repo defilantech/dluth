@@ -102,7 +102,7 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
 fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 256;
+        args.options.prompt_batch = 512;
     }
     let cfg = qwen4::load_config(&args.model).map_err(|e| text(&e))?;
     let context = if args.context_given {
