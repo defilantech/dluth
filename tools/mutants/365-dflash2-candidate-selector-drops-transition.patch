@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-kernels dflash2::tests::candidate_selector_transitions_override_unary_and_chain_predecessors
+# Bug: drop the low-rank bilinear transition score in DFlash2 candidate selector.
+--- a/crates/dluth-kernels/src/dflash2.rs
++++ b/crates/dluth-kernels/src/dflash2.rs
+@@ -113,7 +113,7 @@ pub fn candidate_selector_step(
+         for r in 0..rank {
+             transition += (pred_row[r] * h_proj[r]) * succ[r];
+         }
+-        let score = unary_logits[c] + transition;
++        let score = unary_logits[c];
+         if score > best_score {
+             best_score = score;
+             best_idx = c;

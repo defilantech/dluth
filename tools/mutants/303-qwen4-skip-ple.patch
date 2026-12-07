@@ -3,13 +3,13 @@
 diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -1244,9 +1244,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
-                     for i in 0..layers.len() {
-                         let layer = &layers[i];
-                         let pass = &mut passes[i];
--                        if let Some(ple) = &layer.ple {
--                            ops.ple_step(cfg, ple, pass, history, &mut streams)?;
--                        }
-                         let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
-                         let y = match &layer.attention {
-                             Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+@@ -1340,9 +1340,6 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+                 for i in 0..layers.len() {
+                     let layer = &layers[i];
+                     let pass = &mut passes[i];
+-                    if let Some(ple) = &layer.ple {
+-                        ops.ple_step(cfg, ple, pass, history, &mut streams)?;
+-                    }
+                     let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
+                     let y = match &layer.attention {
+                         Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,

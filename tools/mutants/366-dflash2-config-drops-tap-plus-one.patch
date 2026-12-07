@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model qwen4::dflash2::tests::config_rejects_unsupported_fields_and_maps_tap_layers_with_plus_one
+# Bug: omit the +1 offset when mapping DFlash2 target_layer_ids to pre-layer tap_layers.
+--- a/crates/dluth-model/src/qwen4/dflash2.rs
++++ b/crates/dluth-model/src/qwen4/dflash2.rs
+@@ -267,7 +267,7 @@ pub fn load_dflash2_config(dir: &Path, target: &Qwen4Config) -> Result<DFlash2Co
+             .as_u64()
+             .map(|n| n as usize)
+             .ok_or_else(|| ModelError::Format("dflash2 target_layer_ids must be non-negative integers".into()))?;
+-        let tap = id.checked_add(1).ok_or_else(|| ModelError::Format("target_layer_id overflow".into()))?;
++        let tap = id;
+         if tap >= target.num_hidden_layers {
+             return Err(ModelError::Unsupported(format!(
+                 "dflash2 target_layer_id {id} requires tapping layer {tap}, outside target's {} layers",

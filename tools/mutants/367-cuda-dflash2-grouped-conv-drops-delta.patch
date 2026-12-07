@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test dflash2 cuda_dflash2_matches_cpu_oracle_and_drafts_losslessly_with_qwen4
+# needs: gpu
+# Bug: drop the dynamic projection delta in CUDA dflash2_grouped_conv.
+--- a/crates/dluth-cuda/kernels/dflash2.cu
++++ b/crates/dluth-cuda/kernels/dflash2.cu
+@@ -91,7 +91,7 @@ extern "C" __global__ void dflash2_grouped_conv(const float* x, const float* pro
+     for (unsigned int tap = 0; tap < taps; ++tap) {
+         float b = base_side[(size_t)tap * hidden + c];
+         float d = proj[(((size_t)t * 2u + side) * kernel_size + tap) * num_groups + g];
+-        sum += (b + d) * x[(size_t)(t - tap) * hidden + c];
++        sum += b * x[(size_t)(t - tap) * hidden + c];
+     }
+     out[idx] = residual ? (residual[idx] + sum) : sum;
+ }

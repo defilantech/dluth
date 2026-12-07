@@ -4,12 +4,12 @@
 diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
 --- a/crates/dluth-cuda/kernels/gdn.cu
 +++ b/crates/dluth-cuda/kernels/gdn.cu
-@@ -348,7 +348,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
+@@ -377,7 +377,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
          }
  
          // Write intermediate state checkpoint directly from registers for verify rollback.
--        if (p + 1u < positions && p < 4u && ckpts[p] != nullptr) {
-+        if (false && p + 1u < positions && p < 4u && ckpts[p] != nullptr) {
+-        if (p + 1u < positions && p < 8u && ckpts[p] != nullptr) {
++        if (false && p + 1u < positions && p < 8u && ckpts[p] != nullptr) {
              float* cbase = ckpts[p] + head_offset;
  #pragma unroll
              for (int r = 0; r < GDN_ROWS; ++r) {

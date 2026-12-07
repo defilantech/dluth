@@ -3,11 +3,12 @@
 # Bug: CUDA commit_verify skips restoring GDN recurrent state on rejected speculative guesses.
 --- a/crates/dluth-cuda/src/qwen4.rs
 +++ b/crates/dluth-cuda/src/qwen4.rs
-@@ -2346,6 +2346,6 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+@@ -3647,7 +3647,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+             if let Some((state_idx, _)) = pass.state {
                  let live = &self.states[state_idx];
-                 let (ckpt_conv, ckpt_rec) = self.verify_gdn[&state_idx][slot];
-                 self.dev.copy_dto_d(&live.conv, 0, &ckpt_conv, 0, live.conv.bytes).map_err(failed)?;
+                 let ckpt_rec = self.verify_gdn[&state_idx][slot];
 -                self.dev.copy_dto_d(&live.recurrent, 0, &ckpt_rec, 0, live.recurrent.bytes).map_err(failed)?;
 +                let _ = ckpt_rec;
                  pass.positions = pending.pos + keep;
              }
+             if let Some(ple) = pass.ple.as_ref() {

@@ -345,7 +345,7 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
 impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     pub fn new(mut model: Qwen4<'w, O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
         let markers = Qwen4Markers::of(tokenizer);
-        if options.guesses > 0 && model.has_mtp() {
+        if options.guesses > 0 && model.has_mtp() && !model.has_dflash() {
             let _ = model.set_mtp_active(true);
         }
         Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), snapshot: None, served: None, requests: 0 }
@@ -504,7 +504,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let mut ended_im_end = false;
         let mut ended_eos = false;
         let eos_id = self.model.config().eos_token_id;
-        let guesses = if self.model.mtp_active() { self.options.guesses } else { 0 };
+        let guesses = if self.model.has_dflash() || self.model.mtp_active() { self.options.guesses } else { 0 };
         let markers = self.markers;
         let started = Instant::now();
         let stats = match self.model.continue_drafted(

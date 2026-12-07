@@ -425,6 +425,50 @@ catchup/draft sweeps, and CUDA Graph capture/replay with device-side `d_pos` for
   after the 8K run. Every persistent recurrent state stays `f32`, core projections and `lm_head` stay BF16, and
   `real_qwen4_mtp_speculative_matches_greedy_on_gb10` matches `--guesses 0` token for token.
 
+## Qwen4-35B-A3B ModelOpt NVFP4 with DFlash2 block-diffusion drafting on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8098`) with `dluth-cuda serve --draft` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` paired with `RadixArk/Qwen4-35B-A3B-Dflash2` at defaults
+(`--context 262144`, `--prompt-batch 256`, `--guesses 7`). Changes extending
+[#46](https://github.com/defilantech/dluth/issues/46): optional DFlash2 parallel block-diffusion drafter
+(`block_size = 8`, 5 dense layers with grouped causal convolution, BF16 sliding-window KV ring, shared target
+`lm_head`, and low-rank bilinear candidate selector captured in a CUDA Graph), zero-sync device-side
+expert-grouped NVFP4 verify for up to 8 tokens (`moe_nvfp4_build_verify_jobs` / `gate_up_verify_jobs` /
+`down_verify_jobs`), 8-checkpoint fused GDN verify with single-launch `gdn_conv_strided`, unrolled register
+batch paths in HyperConn, and four-rows-per-warp `Matmat` for `batch` 4 to 8. Requests used the same three
+questions, temperature `0`, reasoning effort `high`, `--cold`, `--max-tokens 512`, and the same
+`31,500`-character 8K prefix (`7,882` prompt tokens) after a warm-up request, plus one code prompt and one
+prose prompt at reasoning effort `off` (`512` tokens each).
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--draft`, effort high) | 9 | 65 | 512 | 0.25 | 260.1 | 64.3 |
+| 8K context (`--draft`, effort high) | 1 | 7,882 | 512 | 15.08 | 522.8 | 52.0 |
+| code prompt (`--draft`, effort off) | 1 | 71 | 512 | 0.26 | 274.9 | 99.5 |
+| prose prompt (`--draft`, effort off) | 1 | 69 | 512 | 0.25 | 277.5 | 47.6 |
+
+- **Empty-context median decode rose 27% over MTP and 67% over non-speculative NVFP4.** Across the nine
+  empty-context runs, generation reached `64.3` tokens/s median (`49.9` to `73.3` tokens/s, `4.3` times the
+  `14.8` tokens/s BF16 baseline), accepting `325` to `383` guesses per 512-token reply (`2.75` to `4.00`
+  committed tokens per sweep).
+- **8K prompt reading pays no MTP prefill overhead.** Because DFlash2 taps only the trailing `2,048`-token
+  sliding window of the target trunk, 8K first-token time stood at `15.08 s` (`522.8` prompt tokens/s,
+  compared with `18.32 s` for MTP and `15.57 s` for `--guesses 0`), and 8K generation reached `52.0` tokens/s
+  (`362` of `1,027` guesses accepted, `3.44` tokens per sweep).
+- **Acceptance scales strongly on structured code.** At reasoning effort `off` (`512` tokens), the Rust LRU
+  cache code prompt ran at `99.5` tokens/s (`93` sweeps, `418` of `646` guesses accepted, `5.51` tokens per
+  sweep), while the garbage-collection prose prompt ran at `47.6` tokens/s (`190` sweeps, `321` of `1,327`
+  guesses accepted, `2.69` tokens per sweep).
+- **Guess depth comparison.** Across single 512-token runs of questions 1 to 3 at effort `high`, `--guesses 7`
+  ran at `56.2` ms/sweep (`65.4`, `53.1`, and `70.6` tokens/s) and `--guesses 5` ran at `50.2` ms/sweep
+  (`72.9`, `47.0`, and `69.9` tokens/s). Defaulting `--guesses` to `7` (`block_size - 1`) preserves full
+  acceptance runs on code while keeping `--guesses` configurable at startup.
+- **Memory headroom, snapshots, and exactness are preserved.** Device weights rose by `0.7 GB` to `25.2 GB`
+  (uploaded in `77 s`), with `66.6 GiB` `MemAvailable` after boot and `65.3 GiB` after the 8K run. Multi-turn
+  snapshot reuse carried `41` of `62` prompt tokens on turn 2 with exact continuation, and
+  `real_qwen4_dflash2_matches_greedy_and_measures_acceptance_on_gb10` matches `--guesses 0` token for token
+  with zero leaked device buffers.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

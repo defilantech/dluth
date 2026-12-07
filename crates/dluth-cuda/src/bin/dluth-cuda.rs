@@ -6,6 +6,7 @@
 //! through the model, which copies every layer's weights to the device, so that the first
 //! request does not pay for that.
 
+use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
@@ -22,6 +23,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.draft.is_some() {
+        return Err("--draft is only supported with Qwen4 models".into());
+    }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
@@ -127,16 +131,49 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
     let started = Instant::now();
-    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &args.model).map_err(|e| text(&e))?;
+    let mut ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &args.model).map_err(|e| text(&e))?;
+    let mut dflash_weight_bytes = 0usize;
+    let dflash = if let Some(draft_dir) = &args.draft {
+        let draft_cfg = qwen4::dflash2::load_dflash2_config(draft_dir, &cfg).map_err(|e| text(&e))?;
+        let max_proposals = draft_cfg.max_proposals();
+        if !args.guesses_given {
+            args.options.guesses = max_proposals;
+        } else if args.options.guesses > max_proposals {
+            return Err(format!(
+                "--guesses {} exceeds the DFlash2 drafter's limit of {max_proposals}",
+                args.options.guesses
+            ));
+        }
+        if args.options.guesses > 0 {
+            let draft_weights = Weights::open_dir(draft_dir).map_err(|e| text(&e))?;
+            let unembed_dev =
+                ops.device_weight(weights.bytes("lm_head.weight").map_err(|e| text(&e))?).map_err(|e| text(&e))?;
+            let embed_host = weights.bytes("model.language_model.embed_tokens.weight").map_err(|e| text(&e))?;
+            let drafter = CudaDFlash2Drafter::new(&dev, &module, draft_cfg, &draft_weights, embed_host, unembed_dev)
+                .map_err(|e| text(&e))?;
+            dflash_weight_bytes = drafter.weight_bytes();
+            Some(drafter)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut model = Qwen4::with_ops(cfg, &weights, context, ops).map_err(|e| text(&e))?;
-    let use_mtp = args.head && model.has_mtp();
-    if !use_mtp {
+    let use_dflash = dflash.is_some();
+    if let Some(drafter) = dflash {
+        model.set_dflash(Some(Box::new(drafter))).map_err(|e| text(&e))?;
+    }
+    let use_mtp = !use_dflash && args.head && model.has_mtp();
+    if !use_dflash && !use_mtp {
         args.options.guesses = 0;
-    } else if !args.guesses_given {
+    } else if use_mtp && !args.guesses_given {
         // Measured on GB10: 1 guess per sweep maximizes median throughput across reasoning and code.
         args.options.guesses = 1;
     }
-    if use_mtp && args.options.guesses > 0 {
+    if use_dflash {
+        model.feed(&[0], 0).map_err(|e| text(&e))?;
+    } else if use_mtp && args.options.guesses > 0 {
         model.set_mtp_active(true).map_err(|e| text(&e))?;
         // Warm up two tokens so both the main layers and the MTP head land on the device.
         model.feed(&[0, 0], 0).map_err(|e| text(&e))?;
@@ -147,10 +184,13 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     model.reset().map_err(|e| text(&e))?;
     eprintln!(
         "{:.1} GB of weights on the device after {:.0} s",
-        model.ops().weight_bytes() as f64 / 1e9,
+        (model.ops().weight_bytes() + dflash_weight_bytes) as f64 / 1e9,
         started.elapsed().as_secs_f64()
     );
-    let summary = if use_mtp && args.options.guesses > 0 {
+    let summary = if use_dflash && args.options.guesses > 0 {
+        let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+        format!("context {context} tokens, {} {noun} per sweep from DFlash2", args.options.guesses)
+    } else if use_mtp && args.options.guesses > 0 {
         let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
         format!("context {context} tokens, {} {noun} per sweep from the model's MTP head", args.options.guesses)
     } else {

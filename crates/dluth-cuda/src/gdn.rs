@@ -45,6 +45,7 @@ pub struct State {
 pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
+    conv_strided: Kernel<'m>,
     recurrent: Kernel<'m>,
     recurrent_gated_norm: Kernel<'m>,
     chunk_prep: Kernel<'m>,
@@ -57,6 +58,7 @@ impl<'m> Gdn<'m> {
         Ok(Gdn {
             dev,
             conv: module.kernel("gdn_conv_step")?,
+            conv_strided: module.kernel("gdn_conv_strided")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
             recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
@@ -248,6 +250,77 @@ impl<'m> Gdn<'m> {
         self.conv_inner(state, x, weight, out, d, 0, batch, Some(d_pos), pos_offset)
     }
 
+    /// Causal convolution and SiLU for `batch` tokens whose `channels` inputs sit at stride
+    /// `x_stride` in `x` (e.g. a fused `[qkv, z, b, a]` projection buffer). Runs the whole batch
+    /// in a single launch; `state.conv`'s `kernel - 1 + MAX_CHUNK` ring never overwrites the
+    /// pre-batch history slots while `batch <= MAX_CHUNK`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_strided(
+        &self,
+        state: &State,
+        x: Floats,
+        x_stride: usize,
+        weight: Floats,
+        out: Floats,
+        d: Dims,
+        pos: u64,
+        batch: usize,
+        d_pos: Option<&Buffer>,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_conv_strided";
+        Self::checked_dims(what, d)?;
+        let channels = d.conv_dim();
+        if batch == 0 || batch > MAX_CHUNK {
+            return refuse(what, format!("{} channels for {batch} positions", channels));
+        }
+        if x_stride < channels {
+            return refuse(what, format!("x_stride {x_stride} < channels {channels}"));
+        }
+        let x_span = (batch - 1) * x_stride + channels;
+        x.check(self.dev, what, x_span)?;
+        weight.check(self.dev, what, channels * d.kernel)?;
+        out.check(self.dev, what, batch * channels)?;
+        if x.overlaps(&out) || weight.overlaps(&out) {
+            return refuse(what, "the output overlaps an input".into());
+        }
+        let ring = Floats::first(&state.conv, channels * Self::slots(d));
+        ring.check(self.dev, what, channels * Self::slots(d))?;
+        if ring.overlaps(&x) || ring.overlaps(&weight) || ring.overlaps(&out) {
+            return refuse(what, "the ring overlaps an input or the output".into());
+        }
+        let mut pdpos = match d_pos {
+            Some(buf) => {
+                let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+                if have < 8 {
+                    return refuse(what, format!("d_pos buffer has {have} bytes, need 8"));
+                }
+                buf.handle
+            }
+            None => 0u64,
+        };
+        let (mut px, mut pr, mut pw, mut po) = (x.address(), ring.address(), weight.address(), out.address());
+        let (mut c, mut xs, mut n, mut p, mut b, mut s) =
+            (channels as u32, x_stride as u32, d.kernel as u32, pos, batch as u32, Self::slots(d) as u32);
+        let mut args = [
+            ptr(&mut px),
+            ptr(&mut pr),
+            ptr(&mut pw),
+            ptr(&mut po),
+            num(&mut c),
+            num(&mut xs),
+            num(&mut n),
+            ptr(&mut p),
+            num(&mut b),
+            num(&mut s),
+            ptr(&mut pdpos),
+        ];
+        // SAFETY: arguments match gdn_conv_strided(const float*, float*, const float*, float*,
+        // unsigned, unsigned, unsigned, unsigned long long, unsigned, unsigned,
+        // const unsigned long long*). Every buffer extent and non-overlap invariant was checked
+        // above.
+        unsafe { self.conv_strided.launch(((channels as u32).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn conv_inner(
         &self,
@@ -425,8 +498,8 @@ impl<'m> Gdn<'m> {
         if positions == 0 || positions > MAX_CHUNK {
             return refuse(what, format!("{positions} positions; at most {MAX_CHUNK}"));
         }
-        if ckpts.len() > 4 || (positions > 1 && !ckpts.is_empty() && positions - 1 > 4) {
-            return refuse(what, format!("{} checkpoints for {positions} positions (max 4)", ckpts.len()));
+        if ckpts.len() > 8 || (positions > 1 && !ckpts.is_empty() && positions - 1 > 8) {
+            return refuse(what, format!("{} checkpoints for {positions} positions (max 8)", ckpts.len()));
         }
         if ab_stride < d.heads_v || z_stride < value_dim || eps < 0.0 || !eps.is_finite() {
             return refuse(what, format!("strides ({ab_stride}, {z_stride}), eps {eps}"));
@@ -453,7 +526,7 @@ impl<'m> Gdn<'m> {
         {
             return refuse(what, "the output or state overlaps an input".into());
         }
-        let mut ckpt_addrs = [0u64; 4];
+        let mut ckpt_addrs = [0u64; 8];
         for (i, buf) in ckpts.iter().enumerate() {
             let cf = Floats::first(buf, state_elems);
             cf.check(self.dev, what, state_elems)?;
@@ -465,7 +538,7 @@ impl<'m> Gdn<'m> {
         let (mut pm, mut pa, mut pb, mut pz) = (mixed.address(), a.address(), b.address(), z.address());
         let (mut pl, mut pd, mut pnw) = (a_log.address(), dt_bias.address(), norm_w.address());
         let (mut ps, mut po) = (recurrent.address(), out.address());
-        let [mut c0, mut c1, mut c2, mut c3] = ckpt_addrs;
+        let [mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7] = ckpt_addrs;
         let (mut hk, mut hv, mut kd, mut vd, mut cd) =
             (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
         let (mut abs, mut zs, mut n, mut e) = (ab_stride as u32, z_stride as u32, positions as u32, eps);
@@ -482,6 +555,10 @@ impl<'m> Gdn<'m> {
             ptr(&mut c1),
             ptr(&mut c2),
             ptr(&mut c3),
+            ptr(&mut c4),
+            ptr(&mut c5),
+            ptr(&mut c6),
+            ptr(&mut c7),
             ptr(&mut po),
             num(&mut hk),
             num(&mut hv),

@@ -205,6 +205,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
     match kind {
         ModelKind::Inkling2Loop => {
+            if args.draft.is_some() {
+                return Err(Failure::Refused("--draft is only supported with Qwen4 models".into()));
+            }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
@@ -226,15 +229,48 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 dluth_serve::cli::QWEN4_DEFAULT_CONTEXT.min(cfg.max_position_embeddings)
             };
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let draft_weights = match &args.draft {
+                Some(dir) => Some(Weights::open_dir(dir).map_err(refused)?),
+                None => None,
+            };
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
-            let model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
-            let use_mtp = args.head && model.has_mtp();
-            if !use_mtp {
+            let dflash = match (&args.draft, &draft_weights) {
+                (Some(draft_dir), Some(dw)) => {
+                    let draft_cfg = qwen4::dflash2::load_dflash2_config(draft_dir, &cfg).map_err(refused)?;
+                    let max_proposals = draft_cfg.max_proposals();
+                    if !args.guesses_given {
+                        args.options.guesses = max_proposals;
+                    } else if args.options.guesses > max_proposals {
+                        return Err(Failure::Refused(format!(
+                            "--guesses {} exceeds the DFlash2 drafter's limit of {max_proposals}",
+                            args.options.guesses
+                        )));
+                    }
+                    if args.options.guesses > 0 {
+                        let embed = weights.bytes("model.language_model.embed_tokens.weight").map_err(refused)?;
+                        let unembed = weights.bytes("lm_head.weight").map_err(refused)?;
+                        Some(qwen4::dflash2::CpuDFlash2Drafter::new(draft_cfg, dw, embed, unembed).map_err(refused)?)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let mut model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
+            let use_dflash = dflash.is_some();
+            if let Some(drafter) = dflash {
+                model.set_dflash(Some(Box::new(drafter))).map_err(refused)?;
+            }
+            let use_mtp = !use_dflash && args.head && model.has_mtp();
+            if !use_dflash && !use_mtp {
                 args.options.guesses = 0;
-            } else if !args.guesses_given {
+            } else if use_mtp && !args.guesses_given {
                 args.options.guesses = 1;
             }
-            let summary = if use_mtp && args.options.guesses > 0 {
+            let summary = if use_dflash && args.options.guesses > 0 {
+                let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+                format!("context {context} tokens, {} {noun} per sweep from DFlash2", args.options.guesses)
+            } else if use_mtp && args.options.guesses > 0 {
                 let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
                 format!("context {context} tokens, {} {noun} per sweep from the model's MTP head", args.options.guesses)
             } else {
