@@ -1,43 +1,36 @@
-//! Serves an Inkling 2 model from a CUDA device in the chat-completions format.
+//! Serves an Inkling 2 or Qwen4 model from a CUDA device in the chat-completions format.
 //!
 //!     dluth-cuda serve --model <directory> [--listen <address:port>] [--context <tokens>] ...
 //!
-//! The arguments are those of `dluth serve`. A prompt is read 256 tokens per sweep unless
-//! `--prompt-batch` says otherwise: in a wide sweep many positions choose the same expert,
-//! and the tensor cores multiply its matrix by all of them at once. Before it listens, the program runs one token
+//! The arguments are those of `dluth serve`. Before it listens, the program runs one token
 //! through the model, which copies every layer's weights to the device, so that the first
 //! request does not pay for that.
 
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::ops::CudaOps;
+use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
 use dluth_cuda::wide::{WideOps, WideVec, MAX_SWEEP};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_model::inkling::mtp::load_mtp_config;
 use dluth_model::inkling::{load_config, model_kind, Drafter, Inkling, ModelKind};
+use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
+use dluth_serve::engine::Qwen4Engine;
 use std::process::ExitCode;
 use std::time::Instant;
 
-fn run(args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) != Some("serve") {
-        return Err(format!("usage: dluth-cuda {}", cli::USAGE));
-    }
-    let args = cli::parse(&args[1..])?;
+fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
-    if model_kind(&args.model).map_err(|e| text(&e))? != ModelKind::Inkling2Loop {
-        return Err("serve takes an Inkling 2 model".into());
-    }
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
-    let tokenizer = Tokenizer::from_file(&args.model.join("tokenizer.json")).map_err(|e| text(&e))?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
     let cfg = load_config(&args.model).map_err(|e| text(&e))?;
     let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
     let mut ops = CudaOps::new(&dev, &module).map_err(|e| text(&e))?;
     // The model's own draft head, if the checkpoint has one: it proposes tokens that the
     // model then checks several at a time. It reads the model's output table on the device.
-    let mut args = args;
     if !args.prompt_batch_given {
         // Measured on the GB10: reading gets faster up to here and no faster beyond.
         args.options.prompt_batch = 256;
@@ -100,6 +93,62 @@ fn run(args: &[String]) -> Result<(), String> {
         started.elapsed().as_secs_f64()
     );
     cli::run(model, &tokenizer, &args, head)
+}
+
+fn serve_qwen4(args: cli::ServeArgs) -> Result<(), String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = qwen4::load_config(&args.model).map_err(|e| text(&e))?;
+    let context = if args.context_given {
+        if args.context > cfg.max_position_embeddings {
+            return Err(format!(
+                "--context {} exceeds the model's limit of {}",
+                args.context, cfg.max_position_embeddings
+            ));
+        }
+        args.context
+    } else {
+        cli::QWEN4_DEFAULT_CONTEXT.min(cfg.max_position_embeddings)
+    };
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let needed = estimate_device_bytes(&cfg, context).map_err(|e| text(&e))?;
+    let (free, total) = dev.memory_info().map_err(|e| text(&e))?;
+    if needed > free {
+        return Err(format!(
+            "estimated {:.1} GB for weights and {context}-token context exceeds {:.1} GB free on the device ({:.1} GB total)",
+            needed as f64 / 1e9,
+            free as f64 / 1e9,
+            total as f64 / 1e9,
+        ));
+    }
+    let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+    let started = Instant::now();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &args.model).map_err(|e| text(&e))?;
+    let mut model = Qwen4::with_ops(cfg, &weights, context, ops).map_err(|e| text(&e))?;
+    // Warm up one token so every lazily-converted weight matrix is on the device before listening.
+    model.forward_token(0, 0).map_err(|e| text(&e))?;
+    model.reset().map_err(|e| text(&e))?;
+    eprintln!(
+        "{:.1} GB of weights on the device after {:.0} s",
+        model.ops().weight_bytes() as f64 / 1e9,
+        started.elapsed().as_secs_f64()
+    );
+    let mut engine = Qwen4Engine::new(model, &tokenizer, args.options.clone());
+    cli::serve_engine(&mut engine, &args, &format!("context {context} tokens"))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) != Some("serve") {
+        return Err(format!("usage: dluth-cuda {}", cli::USAGE));
+    }
+    let args = cli::parse(&args[1..])?;
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    match model_kind(&args.model).map_err(|e| text(&e))? {
+        ModelKind::Inkling2Loop => serve_inkling(args),
+        ModelKind::Qwen4Moe => serve_qwen4(args),
+        ModelKind::Qwen3 => Err("serve takes an Inkling 2 or Qwen4 model".into()),
+    }
 }
 
 fn main() -> ExitCode {

@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --lib a_minimal_request_has_no_settings
+# Bug: reasoning_effort="off" is not accepted by parse_effort.
+diff --git a/crates/dluth-serve/src/api.rs b/crates/dluth-serve/src/api.rs
+--- a/crates/dluth-serve/src/api.rs
++++ b/crates/dluth-serve/src/api.rs
+@@ -53,9 +53,6 @@ fn number<T>(root: &Value, name: &str, read: impl Fn(&Value) -> Option<T>) -> Re
+ /// Reads a `reasoning_effort` value accepted by any model the server runs.
+ /// `"off"` is Qwen4's name for no thinking and maps to `Effort::None`.
+ pub fn parse_effort(name: &str) -> Result<Effort, String> {
+-    if name == "off" {
+-        return Ok(Effort::None);
+-    }
+     Effort::parse(name)
+         .map_err(|_| format!("reasoning effort {name:?}; use off, none, minimal, low, medium, high, xhigh or max"))
+ }

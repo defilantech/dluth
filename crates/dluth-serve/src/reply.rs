@@ -164,6 +164,103 @@ impl StopFilter {
     }
 }
 
+/// The ids of the Qwen4 tokens that structure a reply. One a tokenizer does not have is
+/// None and never matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Qwen4Markers {
+    pub think_open: Option<u32>,
+    pub think_close: Option<u32>,
+    pub im_end: Option<u32>,
+    pub end_of_text: Option<u32>,
+}
+
+impl Qwen4Markers {
+    pub fn of(tokenizer: &Tokenizer) -> Self {
+        Qwen4Markers {
+            think_open: tokenizer.token_id("<think>"),
+            think_close: tokenizer.token_id("</think>"),
+            im_end: tokenizer.token_id("<|im_end|>"),
+            end_of_text: tokenizer.token_id("<|endoftext|>"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Qwen4Channel {
+    Thinking,
+    Text,
+    Done,
+}
+
+/// Turns a Qwen4 reply's tokens into reasoning and text pieces.
+///
+/// When `thinking` is true (the prompt ended with `<think>`), tokens emit `Delta::Reasoning`
+/// until `</think>`, then `Delta::Content` until `<|im_end|>` or `<|endoftext|>`. When
+/// `thinking` is false (`reasoning_effort == off`), tokens emit `Delta::Content` from the start.
+/// Matches `encoding_qwen4.py`'s `parse_assistant_response_ids`: whitespace after `</think>`
+/// is preserved as emitted.
+pub struct Qwen4ReplyReader<'t> {
+    tokenizer: &'t Tokenizer,
+    markers: Qwen4Markers,
+    channel: Qwen4Channel,
+    pending: Vec<u32>,
+}
+
+impl<'t> Qwen4ReplyReader<'t> {
+    pub fn new(tokenizer: &'t Tokenizer, markers: Qwen4Markers, thinking: bool) -> Self {
+        let channel = if thinking { Qwen4Channel::Thinking } else { Qwen4Channel::Text };
+        Qwen4ReplyReader { tokenizer, markers, channel, pending: Vec::new() }
+    }
+
+    fn flush(&mut self) -> Option<Delta> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = self.tokenizer.decode(&self.pending);
+        self.pending.clear();
+        match self.channel {
+            Qwen4Channel::Thinking => Some(Delta::Reasoning(text)),
+            Qwen4Channel::Text => Some(Delta::Content(text)),
+            Qwen4Channel::Done => None,
+        }
+    }
+
+    /// The next token of the reply. Returns the text that is now complete, if any.
+    pub fn push(&mut self, token: u32) -> Option<Delta> {
+        if self.channel == Qwen4Channel::Done {
+            return None;
+        }
+        let is = |marker: Option<u32>| marker == Some(token);
+        let m = self.markers;
+        if is(m.im_end) || is(m.end_of_text) {
+            let out = self.flush();
+            self.channel = Qwen4Channel::Done;
+            return out;
+        }
+        if is(m.think_close) {
+            let out = self.flush();
+            if self.channel == Qwen4Channel::Thinking {
+                self.channel = Qwen4Channel::Text;
+            }
+            return out;
+        }
+        if is(m.think_open) {
+            return None;
+        }
+        self.pending.push(token);
+        let text = self.tokenizer.decode(&self.pending);
+        if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+            return None;
+        }
+        self.flush()
+    }
+
+    /// The end of the reply: whatever was still held back.
+    pub fn finish(&mut self) -> Option<Delta> {
+        self.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,5 +392,90 @@ mod tests {
         assert_eq!(filter.push("hello"), ("hel".to_string(), false));
         assert_eq!(filter.push("!"), ("l".to_string(), false));
         assert_eq!(filter.finish(), "o!");
+    }
+
+    fn tiny_qwen4() -> (Tokenizer, Qwen4Markers) {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4/tokenizer.json");
+        let tokenizer = Tokenizer::from_file(&path).unwrap();
+        let mut markers = Qwen4Markers::of(&tokenizer);
+        assert_eq!(
+            (markers.think_open, markers.think_close, markers.im_end, markers.end_of_text),
+            (Some(258), Some(259), Some(257), None)
+        );
+        markers.end_of_text = Some(QWEN4_EOT);
+        (tokenizer, markers)
+    }
+    const QWEN4_EOT: u32 = 270;
+
+    fn read_qwen4(tokens: &[u32], thinking: bool) -> Vec<Delta> {
+        let (tokenizer, markers) = tiny_qwen4();
+        let mut reader = Qwen4ReplyReader::new(&tokenizer, markers, thinking);
+        let mut out: Vec<Delta> = tokens.iter().filter_map(|t| reader.push(*t)).collect();
+        out.extend(reader.finish());
+        out
+    }
+
+    #[test]
+    fn qwen4_reply_splits_thinking_and_content() {
+        // Prompt ended with <think>, or stream itself begins with <think>: both split cleanly.
+        let mut tokens = vec![258];
+        tokens.extend(bytes("hm"));
+        tokens.push(259);
+        tokens.extend(bytes(" ok"));
+        tokens.push(257);
+        tokens.extend(bytes("trailing"));
+        assert_eq!(
+            read_qwen4(&tokens, true),
+            [reasoning("h"), reasoning("m"), content(" "), content("o"), content("k")]
+        );
+        // Without a leading <think> token (as generated after prompt-prefilled <think>).
+        let mut body = bytes("plan");
+        body.push(259);
+        body.extend(bytes("ans"));
+        body.push(QWEN4_EOT);
+        assert_eq!(
+            read_qwen4(&body, true),
+            [reasoning("p"), reasoning("l"), reasoning("a"), reasoning("n"), content("a"), content("n"), content("s"),]
+        );
+    }
+
+    #[test]
+    fn qwen4_reply_without_thinking_emits_only_content() {
+        let mut tokens = bytes("hi");
+        tokens.push(257);
+        assert_eq!(read_qwen4(&tokens, false), [content("h"), content("i")]);
+        // Even if stray think tags appear when thinking is off, only content is emitted.
+        let mut with_tags = vec![258];
+        with_tags.extend(bytes("a"));
+        with_tags.push(259);
+        with_tags.extend(bytes("b"));
+        assert_eq!(read_qwen4(&with_tags, false), [content("a"), content("b")]);
+    }
+
+    #[test]
+    fn qwen4_reply_handles_empty_think_and_utf8_splits() {
+        // Empty <think></think> emits no reasoning and delivers content cleanly.
+        let mut empty = vec![258, 259];
+        empty.extend(bytes("ok"));
+        empty.push(257);
+        assert_eq!(read_qwen4(&empty, true), [content("o"), content("k")]);
+        // Multi-byte UTF-8 characters split across single-byte tokens in both channels.
+        let mut split = bytes("é");
+        split.push(259);
+        split.extend(bytes("🚀"));
+        split.push(257);
+        assert_eq!(read_qwen4(&split, true), [reasoning("é"), content("🚀")]);
+        // Unfinished character at </think> flushes cleanly as U+FFFD on the thinking channel.
+        let mut cut = vec![0xC3, 259];
+        cut.extend(bytes("x"));
+        assert_eq!(read_qwen4(&cut, true), [reasoning("\u{FFFD}"), content("x")]);
+        // Invalid byte runs are not held back forever.
+        let junk = vec![0xC3; 20];
+        let out = read_qwen4(&junk, false);
+        assert!(
+            out.len() >= 2 && out.iter().all(|d| matches!(d, Delta::Content(t) if t.contains('\u{FFFD}'))),
+            "{out:?}"
+        );
     }
 }

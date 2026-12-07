@@ -50,6 +50,16 @@ fn number<T>(root: &Value, name: &str, read: impl Fn(&Value) -> Option<T>) -> Re
     }
 }
 
+/// Reads a `reasoning_effort` value accepted by any model the server runs.
+/// `"off"` is Qwen4's name for no thinking and maps to `Effort::None`.
+pub fn parse_effort(name: &str) -> Result<Effort, String> {
+    if name == "off" {
+        return Ok(Effort::None);
+    }
+    Effort::parse(name)
+        .map_err(|_| format!("reasoning effort {name:?}; use off, none, minimal, low, medium, high, xhigh or max"))
+}
+
 /// Reads a chat-completions request. The error is a sentence for the client.
 pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
     let root: Value = serde_json::from_slice(body).map_err(|e| format!("the body is not JSON: {e}"))?;
@@ -101,7 +111,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
     };
     let effort = match root.get("reasoning_effort") {
         None | Some(Value::Null) => None,
-        Some(Value::String(name)) => Some(Effort::parse(name).map_err(|e| e.to_string())?),
+        Some(Value::String(name)) => Some(parse_effort(name)?),
         Some(_) => return Err("`reasoning_effort` is not a string".into()),
     };
     Ok(ChatRequest {
@@ -250,6 +260,8 @@ mod tests {
         let r = parse(r#"{"messages":[{"role":"user","content":"hi"}],"stop":"END","max_tokens":3}"#).unwrap();
         assert_eq!((r.model, r.temperature, r.top_p, r.seed, r.effort), (None, None, None, None, None));
         assert_eq!((r.max_tokens, r.stop, r.stream, r.include_usage), (Some(3), vec!["END".to_string()], false, false));
+        let off = parse(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#).unwrap();
+        assert_eq!(off.effort, Some(Effort::None));
     }
 
     #[test]

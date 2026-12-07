@@ -107,6 +107,16 @@ impl CudaDevice {
         self.live.borrow().len()
     }
 
+    /// Free and total memory on this device, in bytes, as reported by the CUDA driver.
+    pub fn memory_info(&self) -> Result<(usize, usize), CudaError> {
+        self.make_current()?;
+        let (mut free, mut total) = (0usize, 0usize);
+        // SAFETY: the context is current, and `free` and `total` are valid places for the
+        // two byte counts the driver writes.
+        check("cuMemGetInfo", unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) }, "")?;
+        Ok((free, total))
+    }
+
     /// Refuses to go on if kernels built for `built_for` would run on a different architecture.
     /// A cubin holds machine code for exactly one, so this is checked before any kernel loads.
     pub fn preflight(&self, built_for: (u32, u32)) -> Result<(), CudaError> {

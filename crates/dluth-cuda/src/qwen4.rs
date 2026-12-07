@@ -227,6 +227,91 @@ pub fn lm_tensor_names(cfg: &Qwen4Config) -> Vec<String> {
     names
 }
 
+/// Estimates the device bytes a Qwen4 model needs for `context` tokens: every LM weight
+/// kept on the device (excluding PLE n-gram shards streamed from disk), the fixed GDN and
+/// PLE states, and the full paged BF16 KV cache plus indexer slabs at `context` positions.
+pub fn estimate_device_bytes(cfg: &Qwen4Config, context: usize) -> Result<usize, ModelError> {
+    let mul = |a: usize, b: usize| {
+        a.checked_mul(b).ok_or_else(|| ModelError::Capacity("estimated device memory overflows".into()))
+    };
+    let add = |a: usize, b: usize| {
+        a.checked_add(b).ok_or_else(|| ModelError::Capacity("estimated device memory overflows".into()))
+    };
+    let h = cfg.hidden_size;
+    let hc = mul(cfg.hc_count, h)?;
+    let q = mul(cfg.num_attention_heads, cfg.head_dim)?;
+    let kv = mul(cfg.num_key_value_heads, cfg.head_dim)?;
+    let linear_key = mul(cfg.linear_num_key_heads, cfg.linear_key_head_dim)?;
+    let linear_value = mul(cfg.linear_num_value_heads, cfg.linear_value_head_dim)?;
+    let conv_dim = add(mul(linear_key, 2)?, linear_value)?;
+    let idx_w = mul(add(cfg.indexer_n_heads, cfg.indexer_kv_heads)?, cfg.indexer_head_dim)?;
+
+    // lm_head (BF16) + final mixer (f32: norm + down + up).
+    let mut total = mul(mul(cfg.vocab_size, h)?, 2)?;
+    let final_mixer_elems = add(hc, mul(mul(hc, cfg.hc_lowrank)?, 2)?)?;
+    total = add(total, mul(final_mixer_elems, 4)?)?;
+
+    // Per-layer mixers (2 per layer: norm + down + up + block, all f32).
+    let layer_mixer_elems = add(final_mixer_elems, mul(cfg.hc_count, hc)?)?;
+    let mixers_per_layer = mul(mul(layer_mixer_elems, 2)?, 4)?;
+
+    // Per-layer MoE weights (BF16).
+    let gate = mul(mul(cfg.num_experts, h)?, 2)?;
+    let gate_up = mul(mul(mul(cfg.num_experts, mul(cfg.moe_intermediate_size, 2)?)?, h)?, 2)?;
+    let down = mul(mul(mul(cfg.num_experts, h)?, cfg.moe_intermediate_size)?, 2)?;
+    let shared = mul(mul(mul(cfg.shared_expert_intermediate_size, 3)?, h)?, 2)?;
+    let shared_gate = mul(h, 2)?;
+    let moe_per_layer = add(add(add(gate, gate_up)?, down)?, add(shared, shared_gate)?)?;
+
+    // Full-attention KV cache worst-case bytes at `context` tokens.
+    let pages = context.div_ceil(qsa::PAGE_TOKENS);
+    let page_bytes = mul(mul(mul(mul(2, cfg.num_key_value_heads)?, qsa::PAGE_TOKENS)?, cfg.head_dim)?, 2)?;
+    let kv_pages = mul(pages, page_bytes)?;
+    let slabs = context.div_ceil(cfg.indexer_compress_ratio).div_ceil(qsa::SLAB_BLOCKS).max(1);
+    let slab_bytes = mul(mul(qsa::SLAB_BLOCKS, cfg.indexer_head_dim)?, 2)?;
+    let idx_slabs = mul(slabs, slab_bytes)?;
+    let tables = add(mul(add(pages, slabs)?, 8)?, mul(mul(cfg.indexer_compress_ratio, cfg.indexer_head_dim)?, 4)?)?;
+    let kv_per_full_layer = add(add(kv_pages, idx_slabs)?, tables)?;
+
+    // Full-attention projections (BF16) + norms (f32).
+    let full_proj_rows = add(add(mul(q, 2)?, mul(kv, 2)?)?, add(q, idx_w)?)?;
+    let full_weights =
+        add(mul(mul(full_proj_rows, h)?, 2)?, mul(add(mul(cfg.head_dim, 2)?, mul(cfg.indexer_head_dim, 2)?)?, 4)?)?;
+
+    // Linear-attention projections (BF16) + params (f32) + state (f32).
+    let lin_proj_rows = add(add(conv_dim, mul(linear_value, 2)?)?, mul(cfg.linear_num_value_heads, 2)?)?;
+    let lin_params = add(
+        add(mul(conv_dim, cfg.linear_conv_kernel_dim)?, mul(cfg.linear_num_value_heads, 2)?)?,
+        cfg.linear_value_head_dim,
+    )?;
+    let lin_state = add(
+        mul(conv_dim, cfg.linear_conv_kernel_dim.saturating_sub(1))?,
+        mul(mul(cfg.linear_num_value_heads, cfg.linear_key_head_dim)?, cfg.linear_value_head_dim)?,
+    )?;
+    let lin_total = add(mul(mul(lin_proj_rows, h)?, 2)?, mul(add(lin_params, lin_state)?, 4)?)?;
+
+    // PLE projections (BF16) + norms/conv (f32) + dilated conv state (f32).
+    let ple_proj = mul(mul(add(hc, h)?, cfg.ple_embed_dim)?, 2)?;
+    let ple_params = mul(add(mul(hc, 3)?, mul(hc, cfg.ple_conv_kernel_size)?)?, 4)?;
+    let ple_state = mul(mul(mul(hc, cfg.ple_conv_kernel_size.saturating_sub(1))?, cfg.ngram_size)?, 4)?;
+    let ple_per_layer = add(add(ple_proj, ple_params)?, ple_state)?;
+
+    for i in 0..cfg.num_hidden_layers {
+        total = add(total, mixers_per_layer)?;
+        total = add(total, moe_per_layer)?;
+        if cfg.is_full(i) {
+            total = add(total, full_weights)?;
+            total = add(total, kv_per_full_layer)?;
+        } else {
+            total = add(total, lin_total)?;
+        }
+        if cfg.ple_layer_index(i).is_some() {
+            total = add(total, ple_per_layer)?;
+        }
+    }
+    Ok(total)
+}
+
 impl<'m> CudaQwen4Ops<'m> {
     /// Checks the checkpoint, then copies the stored BF16 weights to the device in model
     /// order and gives back the page cache they were read through. `dir` is where the shard

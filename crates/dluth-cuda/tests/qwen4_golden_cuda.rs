@@ -7,7 +7,7 @@
 mod common;
 
 use dluth_cuda::ple_io::{PleIo, PleMode, PleOpts};
-use dluth_cuda::qwen4::{lm_tensor_names, CudaQwen4Ops};
+use dluth_cuda::qwen4::{estimate_device_bytes, lm_tensor_names, CudaQwen4Ops};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_model::qwen4::model::Mixer;
 use dluth_model::qwen4::{load_config, Qwen4, Qwen4Config, Qwen4Cpu, Qwen4Ops};
@@ -722,4 +722,16 @@ fn real_ple_gather_matches_mapped_slice() {
             cfg.split_ngram_parts
         );
     }
+}
+
+#[test]
+fn device_memory_estimate_covers_tiny_qwen4_and_scales_with_context() {
+    let (_, cfg) = open();
+    let small = estimate_device_bytes(&cfg, 64).unwrap();
+    let large = estimate_device_bytes(&cfg, 4096).unwrap();
+    assert!(large > small, "larger context must estimate more KV bytes: {small} vs {large}");
+    let dev = CudaDevice::open(0).expect("GPU");
+    let (free, total) = dev.memory_info().unwrap();
+    assert!(total > 0 && free <= total, "free={free}, total={total}");
+    assert!(small < free, "tiny-qwen4 estimate {small} should fit in {free}");
 }
