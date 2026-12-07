@@ -999,6 +999,137 @@ fn router_softmax_topk_matches_cpu() {
 }
 
 #[test]
+fn nvfp4_mma_prefill_matches_decode_across_shapes_and_counts() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let nvfp4 = MoeNvfp4::new(&dev, &module).unwrap();
+
+    fn next(rng: &mut u64) -> u64 {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    }
+    let rand_bytes = |rng: &mut u64, n: usize| -> Vec<u8> { (0..n).map(|_| next(rng) as u8).collect() };
+    let rand_scales =
+        |rng: &mut u64, n: usize| -> Vec<u8> { (0..n).map(|_| 0x18u8 + ((next(rng) as u8) % 0x41)).collect() };
+    let rand_s2 = |rng: &mut u64, n: usize| -> Vec<f32> {
+        (0..n).map(|_| 0.01f32 + ((next(rng) % 1000) as f32) * 1e-4).collect()
+    };
+    let upload = |bytes: &[u8]| {
+        let b = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&b, bytes).unwrap();
+        b
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+
+    for (hidden, intermediate, experts, top_k) in [(64usize, 64usize, 4usize, 2usize), (256, 128, 6, 2)] {
+        let dims = dluth_kernels::moe::Dims { hidden, experts, intermediate, shared_intermediate: 0 };
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ ((hidden as u64) << 16) ^ (intermediate as u64);
+        let gu_codes = experts * intermediate * (hidden / 2);
+        let gu_scales = experts * intermediate * (hidden / 16);
+        let dn_codes = experts * hidden * (intermediate / 2);
+        let dn_scales = experts * hidden * (intermediate / 16);
+
+        let layer = dluth_cuda::moe_nvfp4::PackedLayer {
+            gate_codes: upload(&rand_bytes(&mut rng, gu_codes)),
+            gate_scales: upload(&rand_scales(&mut rng, gu_scales)),
+            gate_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+            up_codes: upload(&rand_bytes(&mut rng, gu_codes)),
+            up_scales: upload(&rand_scales(&mut rng, gu_scales)),
+            up_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+            down_codes: upload(&rand_bytes(&mut rng, dn_codes)),
+            down_scales: upload(&rand_scales(&mut rng, dn_scales)),
+            down_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
+        };
+
+        for batch in [1usize, 7, 8, 9, 16, 17, 25] {
+            let mut x_host = vec![0.0f32; batch * hidden];
+            for (i, v) in x_host.iter_mut().enumerate() {
+                let raw = ((next(&mut rng) % 2001) as f32 / 1000.0) - 1.0;
+                *v = raw * 2.0;
+                if i < 16 {
+                    *v = 0.0;
+                } else if i == 17 {
+                    *v = 200.0;
+                }
+            }
+            let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
+            for t in 0..batch {
+                let e0 = (t % experts) as u32;
+                let e1 = ((t + 1) % experts) as u32;
+                let (a, b) = if e0 < e1 { (e0, e1) } else { (e1, e0) };
+                chosen.push(vec![(a, 0.6), (b, 0.4)]);
+            }
+
+            let d_x = upload(&f32_bytes(&x_host));
+            let d_out = dev.alloc(batch * hidden * 4).unwrap();
+            nvfp4
+                .prefill_routed(
+                    dims,
+                    &layer,
+                    Floats::first(&d_x, batch * hidden),
+                    &chosen,
+                    Floats::first(&d_out, batch * hidden),
+                )
+                .unwrap();
+            dev.synchronize().unwrap();
+            let mut got_bytes = vec![0u8; batch * hidden * 4];
+            dev.download(&d_out, &mut got_bytes).unwrap();
+            let got: Vec<f32> = got_bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+
+            let d_ids = dev.alloc(top_k * 4).unwrap();
+            let d_ws = dev.alloc(top_k * 4).unwrap();
+            let d_gated = dev.alloc(top_k * intermediate * 4).unwrap();
+            let d_ref_out = dev.alloc(hidden * 4).unwrap();
+            let mut worst_rel = 0.0f32;
+            let mut worst_tok = 0usize;
+            for t in 0..batch {
+                let ids_b: Vec<u8> = chosen[t].iter().flat_map(|&(e, _)| e.to_le_bytes()).collect();
+                let ws_b: Vec<u8> = chosen[t].iter().flat_map(|&(_, w)| w.to_le_bytes()).collect();
+                dev.upload(&d_ids, &ids_b).unwrap();
+                dev.upload(&d_ws, &ws_b).unwrap();
+                nvfp4
+                    .decode_routed(
+                        dims,
+                        &layer,
+                        Floats { buffer: &d_x, at: t * hidden, len: hidden },
+                        &d_ids,
+                        &d_ws,
+                        &d_gated,
+                        top_k,
+                        Floats::first(&d_ref_out, hidden),
+                    )
+                    .unwrap();
+                dev.synchronize().unwrap();
+                let mut ref_b = vec![0u8; hidden * 4];
+                dev.download(&d_ref_out, &mut ref_b).unwrap();
+                let want: Vec<f32> = ref_b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+                let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                for r in 0..hidden {
+                    let rel = (got[t * hidden + r] - want[r]).abs() / scale;
+                    if rel > worst_rel {
+                        worst_rel = rel;
+                        worst_tok = t;
+                    }
+                }
+            }
+            eprintln!("nvfp4 MMA ({hidden}x{intermediate}) batch={batch:2}: worst rel diff = {worst_rel:.6} (tok {worst_tok})");
+            assert!(
+                worst_rel < 8e-3,
+                "({hidden}x{intermediate}) batch={batch}: worst rel diff {worst_rel} at tok {worst_tok}"
+            );
+            for b in [d_x, d_out, d_ids, d_ws, d_gated, d_ref_out] {
+                dev.free(b).unwrap();
+            }
+        }
+        for b in layer.buffers() {
+            dev.free(b).unwrap();
+        }
+    }
+}
+
+#[test]
 fn tiny_qwen4_nvfp4_gpu_matches_cpu() {
     let dir = build_tiny_nvfp4("gpu-parity");
     let cfg = load_config(&dir.0).unwrap();
@@ -1344,4 +1475,43 @@ fn real_qwen4_256k_context_fits_and_decodes_on_gb10() {
     );
     drop(model);
     assert_eq!(dev.live_buffers(), base_bufs, "256K model must leak zero device buffers");
+}
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn real_qwen4_nvfp4_batched_mma_matches_single_token() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut model = Qwen4::with_ops(cfg, &weights, 4096, ops).unwrap();
+
+    let tok = dluth_model::tokenizer::Tokenizer::from_dir(&dir).unwrap();
+    let prompt = tok
+        .encode("Explain how inserting into a B-tree works, then write the insert in Rust with unit tests and clear comments.")
+        .unwrap();
+    let n = prompt.len();
+    let mut ref_logits = Vec::new();
+    for (i, &t) in prompt.iter().enumerate() {
+        ref_logits = model.forward_token(t, i).unwrap();
+    }
+    model.reset().unwrap();
+    model.feed(&prompt[..n - 1], 0).unwrap();
+    let batch_logits = model.forward_token(prompt[n - 1], n - 1).unwrap();
+    let (a, b) = (log_softmax(&batch_logits), log_softmax(&ref_logits));
+    let mut ord: Vec<usize> = (0..b.len()).collect();
+    ord.sort_by(|&i, &j| b[j].total_cmp(&b[i]));
+    let top_batch = argmax(&a);
+    let top1 = (a[ord[0]] - b[ord[0]]).abs();
+    let top5 = ord[..5].iter().map(|&i| (a[i] - b[i]).abs()).fold(0.0f32, f32::max);
+    eprintln!("real BE-NVFP4 sm_121a MMA batched parity ({n} tok): top1={top1:.5}, top5={top5:.5}");
+    assert_eq!(top_batch as usize, ord[0], "batched sm_121a MMA argmax must match single-token decode");
+    assert!(top1 < 0.02, "top-1 log-prob diff {top1} >= 0.02");
+    assert!(top5 < 0.10, "top-5 log-prob diff {top5} >= 0.10");
 }

@@ -6,7 +6,8 @@ use crate::device::CudaDevice;
 use crate::error::CudaError;
 use crate::floats::Floats;
 use crate::module::{Kernel, Module};
-use dluth_core::Backend;
+use dluth_core::{Backend, Buffer};
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 fn refuse<T>(what: &str, why: String) -> Result<T, CudaError> {
@@ -27,14 +28,36 @@ fn grid(n: usize) -> (u32, u32, u32) {
     ((n as u32).div_ceil(256), 1, 1)
 }
 
+/// Reusable scratch buffers for `mix` and `inject`, grown on demand and freed on `Drop`.
+#[derive(Default)]
+struct Scratch {
+    normed: Option<Buffer>,
+    aux: Option<Buffer>,
+    weights: Option<Buffer>,
+}
+
 /// The hyper-connection kernels of a loaded module.
 pub struct Hyper<'m> {
     dev: &'m CudaDevice,
     init: Kernel<'m>,
     norm: Kernel<'m>,
-    matvec: Kernel<'m>,
+    matvec_narrow: Kernel<'m>,
+    matvec_wide: Kernel<'m>,
+    act_inplace: Kernel<'m>,
     mean: Kernel<'m>,
     inject: Kernel<'m>,
+    scratch: RefCell<Scratch>,
+}
+
+impl Drop for Hyper<'_> {
+    fn drop(&mut self) {
+        let s = self.scratch.get_mut();
+        for slot in [&mut s.normed, &mut s.aux, &mut s.weights] {
+            if let Some(buf) = slot.take() {
+                let _ = self.dev.free(buf);
+            }
+        }
+    }
 }
 
 impl<'m> Hyper<'m> {
@@ -43,10 +66,26 @@ impl<'m> Hyper<'m> {
             dev,
             init: module.kernel("hc_init_streams")?,
             norm: module.kernel("hc_group_norm")?,
-            matvec: module.kernel("hc_matvec")?,
+            matvec_narrow: module.kernel("hc_matvec_narrow")?,
+            matvec_wide: module.kernel("hc_matvec_wide")?,
+            act_inplace: module.kernel("hc_act_inplace")?,
             mean: module.kernel("hc_mean")?,
             inject: module.kernel("hc_inject")?,
+            scratch: RefCell::new(Scratch::default()),
         })
+    }
+
+    fn ensure_buf(&self, slot: &mut Option<Buffer>, bytes: usize) -> Result<Buffer, CudaError> {
+        if let Some(buf) = *slot {
+            if buf.bytes >= bytes {
+                return Ok(buf);
+            }
+            let _ = self.dev.free(buf);
+            *slot = None;
+        }
+        let buf = self.dev.alloc(bytes).map_err(|e| CudaError::Refused(e.to_string()))?;
+        *slot = Some(buf);
+        Ok(buf)
     }
 
     /// The token embedding of every position copied into every stream: `out` holds `batch`
@@ -133,21 +172,44 @@ impl<'m> Hyper<'m> {
         }
         let (mut pw, mut px, mut po) = (w.address(), x.address(), out.address());
         let (mut r, mut c, mut s, mut a, mut b) = (rows as u32, cols as u32, scale, act, batch as u32);
-        let mut args = [
-            ptr(&mut pw),
-            ptr(&mut px),
-            ptr(&mut po),
-            num(&mut r),
-            num(&mut c),
-            real(&mut s),
-            num(&mut a),
-            num(&mut b),
-        ];
-        // SAFETY: the arguments match hc_matvec(const float*, const float*, float*, unsigned,
-        // unsigned, float, unsigned, unsigned). One block of 256 threads per (position, row)
-        // reads `cols` floats of the row and of the position and writes one float to `out`,
-        // all checked.
-        unsafe { self.matvec.launch((rows as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+        if cols <= 256 {
+            let mut args = [
+                ptr(&mut pw),
+                ptr(&mut px),
+                ptr(&mut po),
+                num(&mut r),
+                num(&mut c),
+                real(&mut s),
+                num(&mut a),
+                num(&mut b),
+            ];
+            let grid_x = (rows as u32).div_ceil(256);
+            let grid_y = (batch as u32).div_ceil(8);
+            // SAFETY: the arguments match hc_matvec_narrow(const float*, const float*, float*,
+            // unsigned, unsigned, float, unsigned, unsigned). `cols <= 256` fits the 8x256
+            // shared input tile; every row and batch index is bounds-checked against `rows` and
+            // `batch` and the buffers were checked above.
+            unsafe { self.matvec_narrow.launch((grid_x, grid_y, 1), (256, 1, 1), &mut args) }
+        } else {
+            let mut wide = u32::from(cols.is_multiple_of(4) && pw.is_multiple_of(16) && px.is_multiple_of(16));
+            let mut args = [
+                ptr(&mut pw),
+                ptr(&mut px),
+                ptr(&mut po),
+                num(&mut r),
+                num(&mut c),
+                real(&mut s),
+                num(&mut a),
+                num(&mut b),
+                num(&mut wide),
+            ];
+            let grid_y = (batch as u32).div_ceil(8);
+            // SAFETY: the arguments match hc_matvec_wide(const float*, const float*, float*,
+            // unsigned, unsigned, float, unsigned, unsigned, unsigned). One block of 256 threads
+            // computes one row across up to 8 positions, using 16-byte float4 loads only when
+            // `wide == 1` confirms alignment and divisibility by 4, all within the checked extents.
+            unsafe { self.matvec_wide.launch((rows as u32, grid_y, 1), (256, 1, 1), &mut args) }
+        }
     }
 
     /// `out[i] = (1 / hc) * sum over g of weights[g * hidden + i] * normed[g * hidden + i]`,
@@ -208,54 +270,42 @@ impl<'m> Hyper<'m> {
         if hyper.overlaps(&out) || norm_weight.overlaps(&out) || down.overlaps(&out) || up.overlaps(&out) {
             return refuse(what, "the output overlaps an input".into());
         }
-        let allocated = [
-            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
-            self.dev.alloc(batch * lowrank * 4).map_err(|e| CudaError::Refused(e.to_string())),
-            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
-        ];
-        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
-            let why = e.to_string();
-            for buffer in allocated.into_iter().flatten() {
-                let _ = self.dev.free(buffer);
-            }
-            return Err(CudaError::Refused(why));
-        }
-        let [normed, low, weights] = allocated.map(|r| r.expect("checked above"));
-        let result = (|| {
-            self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
-            self.matvec_into(
-                down,
-                Floats::first(&normed, batch * hc * hidden),
-                Floats::first(&low, batch * lowrank),
-                lowrank,
-                hc * hidden,
-                1.0 / hc as f32,
-                1,
-                batch,
-            )?;
-            self.matvec_into(
-                up,
-                Floats::first(&low, batch * lowrank),
-                Floats::first(&weights, batch * hc * hidden),
-                hc * hidden,
-                lowrank,
-                1.0,
-                2,
-                batch,
-            )?;
-            self.mean_into(
-                Floats::first(&weights, batch * hc * hidden),
-                Floats::first(&normed, batch * hc * hidden),
-                out,
-                hc,
-                hidden,
-                batch,
-            )
-        })();
-        for buffer in [normed, low, weights] {
-            let _ = self.dev.free(buffer);
-        }
-        result
+        let (normed, low, weights) = {
+            let mut s = self.scratch.borrow_mut();
+            let normed = self.ensure_buf(&mut s.normed, batch * hc * hidden * 4)?;
+            let low = self.ensure_buf(&mut s.aux, batch * lowrank * 4)?;
+            let weights = self.ensure_buf(&mut s.weights, batch * hc * hidden * 4)?;
+            (normed, low, weights)
+        };
+        self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
+        self.matvec_into(
+            down,
+            Floats::first(&normed, batch * hc * hidden),
+            Floats::first(&low, batch * lowrank),
+            lowrank,
+            hc * hidden,
+            1.0 / hc as f32,
+            1,
+            batch,
+        )?;
+        self.matvec_into(
+            up,
+            Floats::first(&low, batch * lowrank),
+            Floats::first(&weights, batch * hc * hidden),
+            hc * hidden,
+            lowrank,
+            1.0,
+            2,
+            batch,
+        )?;
+        self.mean_into(
+            Floats::first(&weights, batch * hc * hidden),
+            Floats::first(&normed, batch * hc * hidden),
+            out,
+            hc,
+            hidden,
+            batch,
+        )
     }
 
     /// A sublayer output written back into every stream, for `batch` positions. `block` is
@@ -285,44 +335,89 @@ impl<'m> Hyper<'m> {
         if hyper.overlaps(&out) || y.overlaps(&out) || norm_weight.overlaps(&out) || block.overlaps(&out) {
             return refuse(what, "the output overlaps an input".into());
         }
-        let allocated = [
-            self.dev.alloc(batch * hc * hidden * 4).map_err(|e| CudaError::Refused(e.to_string())),
-            self.dev.alloc(batch * hc * 4).map_err(|e| CudaError::Refused(e.to_string())),
-        ];
-        if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
-            let why = e.to_string();
-            for buffer in allocated.into_iter().flatten() {
-                let _ = self.dev.free(buffer);
-            }
-            return Err(CudaError::Refused(why));
+        let (normed, logits) = {
+            let mut s = self.scratch.borrow_mut();
+            let normed = self.ensure_buf(&mut s.normed, batch * hc * hidden * 4)?;
+            let logits = self.ensure_buf(&mut s.aux, batch * hc * 4)?;
+            (normed, logits)
+        };
+        self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
+        self.matvec_into(
+            block,
+            Floats::first(&normed, batch * hc * hidden),
+            Floats::first(&logits, batch * hc),
+            hc,
+            hc * hidden,
+            1.0,
+            0,
+            batch,
+        )?;
+        let (mut ph, mut py, mut pl, mut po) = (hyper.address(), y.address(), logits.handle, out.address());
+        let (mut s, mut h, mut b) = (hc as u32, hidden as u32, batch as u32);
+        let mut args = [ptr(&mut ph), ptr(&mut py), ptr(&mut pl), ptr(&mut po), num(&mut s), num(&mut h), num(&mut b)];
+        // SAFETY: the arguments match hc_inject(const float*, const float*, const float*,
+        // float*, unsigned, unsigned, unsigned). It reads batch * hc * hidden floats of
+        // `hyper`, batch * hidden of `y` and batch * hc of the logits, and writes
+        // batch * hc * hidden floats of `out`, all checked.
+        unsafe { self.inject.launch(grid(batch * hc * hidden), (256, 1, 1), &mut args) }
+    }
+
+    /// Applies `act` in place to `x`: `1` = `silu(v * scale)`, `2` = `sigmoid(v)`.
+    pub fn apply_act_inplace(&self, x: Floats, scale: f32, act: u32) -> Result<(), CudaError> {
+        let what = "hc_act_inplace";
+        if x.len == 0 || act > 2 {
+            return refuse(what, format!("{} elements, act {act}", x.len));
         }
-        let [normed, logits] = allocated.map(|r| r.expect("checked above"));
-        let result = (|| {
-            self.norm_into(hyper, norm_weight, Floats::first(&normed, batch * hc * hidden), hc, hidden, batch, eps)?;
-            self.matvec_into(
-                block,
-                Floats::first(&normed, batch * hc * hidden),
-                Floats::first(&logits, batch * hc),
-                hc,
-                hc * hidden,
-                1.0,
-                0,
-                batch,
-            )?;
-            let (mut ph, mut py, mut pl, mut po) = (hyper.address(), y.address(), logits.handle, out.address());
-            let (mut s, mut h, mut b) = (hc as u32, hidden as u32, batch as u32);
-            let mut args =
-                [ptr(&mut ph), ptr(&mut py), ptr(&mut pl), ptr(&mut po), num(&mut s), num(&mut h), num(&mut b)];
-            // SAFETY: the arguments match hc_inject(const float*, const float*, const float*,
-            // float*, unsigned, unsigned, unsigned). It reads batch * hc * hidden floats of
-            // `hyper`, batch * hidden of `y` and batch * hc of the logits, and writes
-            // batch * hc * hidden floats of `out`, all checked.
-            unsafe { self.inject.launch(grid(batch * hc * hidden), (256, 1, 1), &mut args) }
-        })();
-        for buffer in [normed, logits] {
-            let _ = self.dev.free(buffer);
+        x.check(self.dev, what, x.len)?;
+        let (mut px, mut s, mut a, mut n) = (x.address(), scale, act, x.len as u64);
+        let mut args = [ptr(&mut px), real(&mut s), num(&mut a), &mut n as *mut u64 as *mut c_void];
+        // SAFETY: the arguments match hc_act_inplace(float*, float, unsigned, unsigned long long);
+        // `x` holds `n` floats, verified above.
+        unsafe { self.act_inplace.launch(grid(x.len), (256, 1, 1), &mut args) }
+    }
+
+    /// Public entry to `hc_mean` for BF16 mixer projection paths.
+    pub fn mean(
+        &self,
+        weights: Floats,
+        normed: Floats,
+        out: Floats,
+        hc: usize,
+        hidden: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        self.mean_into(weights, normed, out, hc, hidden, batch)
+    }
+
+    /// Public entry to `hc_inject` given precomputed `logits[batch, hc]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_logits(
+        &self,
+        hyper: Floats,
+        y: Floats,
+        logits: Floats,
+        out: Floats,
+        hc: usize,
+        hidden: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "hc_inject";
+        if hc == 0 || hidden == 0 || batch == 0 {
+            return refuse(what, format!("{hc} streams of {hidden} for {batch} positions"));
         }
-        result
+        hyper.check(self.dev, what, batch * hc * hidden)?;
+        y.check(self.dev, what, batch * hidden)?;
+        logits.check(self.dev, what, batch * hc)?;
+        out.check(self.dev, what, batch * hc * hidden)?;
+        if hyper.overlaps(&out) || y.overlaps(&out) || logits.overlaps(&out) {
+            return refuse(what, "the output overlaps an input".into());
+        }
+        let (mut ph, mut py, mut pl, mut po) = (hyper.address(), y.address(), logits.address(), out.address());
+        let (mut s, mut h, mut b) = (hc as u32, hidden as u32, batch as u32);
+        let mut args = [ptr(&mut ph), ptr(&mut py), ptr(&mut pl), ptr(&mut po), num(&mut s), num(&mut h), num(&mut b)];
+        // SAFETY: the arguments match hc_inject(const float*, const float*, const float*, float*,
+        // unsigned, unsigned, unsigned); every buffer extent was checked above.
+        unsafe { self.inject.launch(grid(batch * hc * hidden), (256, 1, 1), &mut args) }
     }
 
     /// The final mixer, which has no injection path: the same arithmetic as `mix`.

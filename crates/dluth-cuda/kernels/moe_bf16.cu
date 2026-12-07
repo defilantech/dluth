@@ -119,13 +119,25 @@ extern "C" __global__ void moe_matvec(const unsigned short* w, const float* x, f
     unsigned long long row = thread / segs;
     unsigned int seg = (unsigned int)(thread % segs);
     unsigned int t = blockIdx.y;
-    unsigned int begin = (unsigned int)((unsigned long long)seg * cols / segs);
-    unsigned int end = (unsigned int)((unsigned long long)(seg + 1) * cols / segs);
     float sum = 0.0f;
     if (row < rows) {
         const unsigned short* wr = w + (size_t)row * cols;
         const float* xv = x + (size_t)t * cols;
-        for (unsigned int c = begin; c < end; ++c) sum += __uint_as_float((unsigned int)wr[c] << 16) * xv[c];
+        if ((cols & 7u) == 0u && (((size_t)wr | (size_t)xv) & 15u) == 0u) {
+            for (unsigned int c = seg * 8; c < cols; c += segs * 8) {
+                uint4 bits = *reinterpret_cast<const uint4*>(wr + c);
+                const float4* xb = reinterpret_cast<const float4*>(xv + c);
+                float4 lo = xb[0], hi = xb[1];
+                sum += __uint_as_float(bits.x << 16) * lo.x + __uint_as_float(bits.x & 0xffff0000u) * lo.y
+                     + __uint_as_float(bits.y << 16) * lo.z + __uint_as_float(bits.y & 0xffff0000u) * lo.w
+                     + __uint_as_float(bits.z << 16) * hi.x + __uint_as_float(bits.z & 0xffff0000u) * hi.y
+                     + __uint_as_float(bits.w << 16) * hi.z + __uint_as_float(bits.w & 0xffff0000u) * hi.w;
+            }
+        } else {
+            unsigned int begin = (unsigned int)((unsigned long long)seg * cols / segs);
+            unsigned int end = (unsigned int)((unsigned long long)(seg + 1) * cols / segs);
+            for (unsigned int c = begin; c < end; ++c) sum += __uint_as_float((unsigned int)wr[c] << 16) * xv[c];
+        }
     }
     for (unsigned int offset = segs / 2; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffffu, sum, offset);
     if (seg == 0 && row < rows) out[(size_t)t * rows + row] = sum;

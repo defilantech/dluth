@@ -18,6 +18,8 @@ use std::ffi::c_void;
 const SEGS: u32 = 16;
 const GROUP_VECTORS: usize = 8;
 const JOB_WORDS: usize = 2 + 2 * GROUP_VECTORS;
+const MMA_VECTORS: usize = 16;
+const MMA_JOB_WORDS: usize = 2 + 2 * MMA_VECTORS;
 
 /// Limits of `router_softmax_topk`'s shared memory tables.
 pub const MAX_ROUTER_EXPERTS: usize = 1024;
@@ -76,6 +78,9 @@ pub struct MoeNvfp4<'m> {
     down_sum: Kernel<'m>,
     gate_up_jobs: Kernel<'m>,
     down_jobs: Kernel<'m>,
+    quantize_acts: Kernel<'m>,
+    gate_up_mma: Kernel<'m>,
+    down_mma: Kernel<'m>,
     weighted_reduce: Kernel<'m>,
     /// The 256 values of an E4M3 byte, as floats.
     e4m3: Buffer,
@@ -90,6 +95,9 @@ impl<'m> MoeNvfp4<'m> {
         let down_sum = module.kernel("moe_nvfp4_down_sum")?;
         let gate_up_jobs = module.kernel("moe_nvfp4_gate_up_jobs")?;
         let down_jobs = module.kernel("moe_nvfp4_down_jobs")?;
+        let quantize_acts = module.kernel("moe_nvfp4_quantize_acts")?;
+        let gate_up_mma = module.kernel("moe_nvfp4_gate_up_mma")?;
+        let down_mma = module.kernel("moe_nvfp4_down_mma")?;
         let weighted_reduce = module.kernel("moe_nvfp4_weighted_reduce")?;
         let store = |floats: Vec<f32>| -> Result<Buffer, CudaError> {
             let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
@@ -109,7 +117,20 @@ impl<'m> MoeNvfp4<'m> {
                     return Err(e);
                 }
             };
-        Ok(MoeNvfp4 { dev, router_topk, gate_up, down_sum, gate_up_jobs, down_jobs, weighted_reduce, e4m3, pairs })
+        Ok(MoeNvfp4 {
+            dev,
+            router_topk,
+            gate_up,
+            down_sum,
+            gate_up_jobs,
+            down_jobs,
+            quantize_acts,
+            gate_up_mma,
+            down_mma,
+            weighted_reduce,
+            e4m3,
+            pairs,
+        })
     }
 
     /// Runs Qwen4's softmax top-k selection on the device, writing `top_k` zero token indices,
@@ -327,7 +348,9 @@ impl<'m> MoeNvfp4<'m> {
         check_buf("down_scales", &layer.down_scales, dn_scales)?;
         check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
 
-        // Group `(token_id, slot_id)` by expert id and pack into fixed-size jobs of up to 8 tokens.
+        // Group `(token_id, slot_id)` by expert id. When both `hidden` and `intermediate` are
+        // multiples of 64, run Blackwell sm_121a native block-scaled FP4 MMA (`m16n8k64`) in
+        // jobs of up to 16 tokens; otherwise fall back to the CUDA-core grouped kernel.
         let mut by_expert: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
         let mut weights_bytes = Vec::with_capacity(batch * top_k * 4);
         for (t, row) in chosen.iter().enumerate() {
@@ -336,6 +359,167 @@ impl<'m> MoeNvfp4<'m> {
                 by_expert.entry(e).or_default().push((t as u32, slot));
                 weights_bytes.extend_from_slice(&w.to_le_bytes());
             }
+        }
+        let use_mma = d.hidden.is_multiple_of(64) && d.intermediate.is_multiple_of(64);
+        let total_slots = batch * top_k;
+        if use_mma {
+            let mut jobs_words: Vec<u32> = Vec::new();
+            let mut n_jobs = 0usize;
+            for (e, list) in by_expert {
+                for chunk in list.chunks(MMA_VECTORS) {
+                    let mut rec = [0u32; MMA_JOB_WORDS];
+                    rec[0] = e;
+                    rec[1] = chunk.len() as u32;
+                    for (v, &(tok, slot)) in chunk.iter().enumerate() {
+                        rec[2 + v] = tok;
+                        rec[2 + MMA_VECTORS + v] = slot;
+                    }
+                    jobs_words.extend_from_slice(&rec);
+                    n_jobs += 1;
+                }
+            }
+            let jobs_bytes: Vec<u8> = jobs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            const ACT_PIECES: usize = 3;
+            let sizes = [
+                jobs_bytes.len(),
+                weights_bytes.len(),
+                total_slots * d.intermediate * 4,
+                total_slots * d.hidden * 4,
+                ACT_PIECES * batch * (d.hidden / 2),
+                ACT_PIECES * batch * (d.hidden / 16),
+                batch * 8,
+                ACT_PIECES * total_slots * (d.intermediate / 2),
+                ACT_PIECES * total_slots * (d.intermediate / 16),
+                total_slots * 8,
+            ];
+            let allocated: Vec<Result<Buffer, CudaError>> =
+                sizes.iter().map(|&sz| self.dev.alloc(sz).map_err(|e| CudaError::Device(e.to_string()))).collect();
+            if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+                let why = e.to_string();
+                for buf in allocated.into_iter().flatten() {
+                    let _ = self.dev.free(buf);
+                }
+                return Err(CudaError::Device(why));
+            }
+            let bufs: Vec<Buffer> = allocated.into_iter().map(|r| r.expect("checked")).collect();
+            let [jobs_buf, weights_buf, gated_buf, down_buf, act_codes, act_scales, act_gscales, gated_codes, gated_scales, gated_gscales] =
+                [bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8], bufs[9]];
+
+            let run = (|| -> Result<(), CudaError> {
+                self.dev.upload(&jobs_buf, &jobs_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+                self.dev.upload(&weights_buf, &weights_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+
+                // 1. Dynamically quantize input activations `x` (`[batch, hidden]`) into 3-piece NVFP4.
+                let (mut px, mut pe4, mut pac, mut pas, mut pag) =
+                    (x.address(), self.e4m3.handle, act_codes.handle, act_scales.handle, act_gscales.handle);
+                let (mut nv, mut cols) = (batch as u32, d.hidden as u32);
+                let mut args = [
+                    ptr(&mut px),
+                    ptr(&mut pe4),
+                    ptr(&mut pac),
+                    ptr(&mut pas),
+                    ptr(&mut pag),
+                    num(&mut nv),
+                    num(&mut cols),
+                ];
+                // SAFETY: the arguments match moe_nvfp4_quantize_acts(...). `x` holds `batch * hidden`
+                // 16-byte-aligned floats and `act_*` buffers hold 3 residual pieces for `batch` vectors.
+                unsafe { self.quantize_acts.launch((batch as u32, 1, 1), (256, 1, 1), &mut args)? };
+
+                // 2. Native sm_121a FP4 block-scaled MMA for gate + up + SwiGLU.
+                let (mut pgc, mut pgs, mut pgs2) =
+                    (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
+                let (mut puc, mut pus, mut pus2) =
+                    (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
+                let (mut pac, mut pas, mut pag) = (act_codes.handle, act_scales.handle, act_gscales.handle);
+                let (mut pjobs, mut pgated) = (jobs_buf.handle, gated_buf.handle);
+                let (mut inter, mut hidden, mut nv, mut nj) =
+                    (d.intermediate as u32, d.hidden as u32, batch as u32, n_jobs as u32);
+                let mut args = [
+                    ptr(&mut pgc),
+                    ptr(&mut pgs),
+                    ptr(&mut pgs2),
+                    ptr(&mut puc),
+                    ptr(&mut pus),
+                    ptr(&mut pus2),
+                    ptr(&mut pac),
+                    ptr(&mut pas),
+                    ptr(&mut pag),
+                    ptr(&mut pjobs),
+                    ptr(&mut pgated),
+                    num(&mut inter),
+                    num(&mut hidden),
+                    num(&mut nv),
+                    num(&mut nj),
+                ];
+                let gu_warps = n_jobs as u64 * (d.intermediate / 16) as u64;
+                // SAFETY: the arguments match moe_nvfp4_gate_up_mma(...). `intermediate % 16 == 0`,
+                // `hidden % 64 == 0`, and all weight, quantized activation, job, and gated buffers
+                // were checked or allocated above.
+                unsafe { self.gate_up_mma.launch((gu_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut args)? };
+
+                // 3. Dynamically quantize `gated` (`[total_slots, intermediate]`) into 3-piece NVFP4.
+                let (mut pg, mut pe4, mut pgc2, mut pgs2b, mut pgg) =
+                    (gated_buf.handle, self.e4m3.handle, gated_codes.handle, gated_scales.handle, gated_gscales.handle);
+                let (mut nv2, mut cols2) = (total_slots as u32, d.intermediate as u32);
+                let mut args = [
+                    ptr(&mut pg),
+                    ptr(&mut pe4),
+                    ptr(&mut pgc2),
+                    ptr(&mut pgs2b),
+                    ptr(&mut pgg),
+                    num(&mut nv2),
+                    num(&mut cols2),
+                ];
+                // SAFETY: the arguments match moe_nvfp4_quantize_acts(...). `gated_buf` holds
+                // `total_slots * intermediate` 16-byte-aligned floats and `gated_*` buffers hold 3 pieces.
+                unsafe { self.quantize_acts.launch((total_slots as u32, 1, 1), (256, 1, 1), &mut args)? };
+
+                // 4. Native sm_121a FP4 block-scaled MMA for down projection.
+                let (mut pdc, mut pds, mut pds2) =
+                    (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
+                let (mut pgc2, mut pgs2b, mut pgg) = (gated_codes.handle, gated_scales.handle, gated_gscales.handle);
+                let (mut pjobs, mut pdown) = (jobs_buf.handle, down_buf.handle);
+                let (mut rows, mut cols, mut nv2, mut nj) =
+                    (d.hidden as u32, d.intermediate as u32, total_slots as u32, n_jobs as u32);
+                let mut args = [
+                    ptr(&mut pdc),
+                    ptr(&mut pds),
+                    ptr(&mut pds2),
+                    ptr(&mut pgc2),
+                    ptr(&mut pgs2b),
+                    ptr(&mut pgg),
+                    ptr(&mut pjobs),
+                    ptr(&mut pdown),
+                    num(&mut rows),
+                    num(&mut cols),
+                    num(&mut nv2),
+                    num(&mut nj),
+                ];
+                let dn_warps = n_jobs as u64 * (d.hidden / 16) as u64;
+                // SAFETY: the arguments match moe_nvfp4_down_mma(...). `hidden % 16 == 0`,
+                // `intermediate % 64 == 0`, and every buffer extent was checked or allocated above.
+                unsafe { self.down_mma.launch((dn_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut args)? };
+
+                // 5. Deterministic ascending weighted sum across each token's `top_k` slots.
+                let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
+                let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
+                let mut args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
+                // SAFETY: the arguments match moe_nvfp4_weighted_reduce(const float*, const float*,
+                // float*, unsigned, unsigned). Extents were checked or allocated above.
+                unsafe {
+                    self.weighted_reduce.launch(
+                        ((d.hidden as u32).div_ceil(256), batch as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                    )
+                }
+            })();
+            let _ = self.dev.synchronize();
+            for buf in bufs {
+                let _ = self.dev.free(buf);
+            }
+            return run;
         }
         let mut jobs_words: Vec<u32> = Vec::new();
         let mut n_jobs = 0usize;
@@ -353,7 +537,6 @@ impl<'m> MoeNvfp4<'m> {
             }
         }
         let jobs_bytes: Vec<u8> = jobs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let total_slots = batch * top_k;
         let sizes =
             [jobs_bytes.len(), weights_bytes.len(), total_slots * d.intermediate * 4, total_slots * d.hidden * 4];
         let allocated: Vec<Result<Buffer, CudaError>> =

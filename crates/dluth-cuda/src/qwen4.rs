@@ -1227,24 +1227,26 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
     ) -> Result<DevVec<'m>, ModelError> {
         let (hc, hidden, lowrank) = (cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank);
+        let hc_hidden = hc * hidden;
         let norm = self.param(&mixer.norm)?;
-        let down = self.param(&mixer.down)?;
-        let up = self.param(&mixer.up)?;
+        let down = self.matrix(&mixer.down, lowrank, hc_hidden)?;
+        let up = self.matrix(&mixer.up, hc_hidden, lowrank)?;
+        let normed = self.vec(batch * hc_hidden)?;
+        self.group_norm(
+            streams.floats(),
+            Floats::first(&norm, hc_hidden),
+            normed.floats(),
+            hc,
+            hidden,
+            batch,
+            cfg.rms_norm_eps,
+        )?;
+        let low = self.product_batch(down, lowrank, hc_hidden, &normed, batch)?;
+        self.hyper.apply_act_inplace(low.floats(), 1.0 / hc as f32, 1).map_err(failed)?;
+        let weights = self.product_batch(up, hc_hidden, lowrank, &low, batch)?;
+        self.hyper.apply_act_inplace(weights.floats(), 1.0, 2).map_err(failed)?;
         let out = self.vec(batch * hidden)?;
-        self.hyper
-            .mix(
-                streams.floats(),
-                Floats::first(&norm, hc * hidden),
-                Floats::first(&down, lowrank * hc * hidden),
-                Floats::first(&up, hc * hidden * lowrank),
-                out.floats(),
-                hc,
-                hidden,
-                lowrank,
-                batch,
-                cfg.rms_norm_eps,
-            )
-            .map_err(failed)?;
+        self.hyper.mean(weights.floats(), normed.floats(), out.floats(), hc, hidden, batch).map_err(failed)?;
         Ok(out)
     }
 
@@ -1257,21 +1259,23 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
     ) -> Result<DevVec<'m>, ModelError> {
         let (hc, hidden) = (cfg.hc_count, cfg.hidden_size);
+        let hc_hidden = hc * hidden;
         let norm = self.param(&mixer.norm)?;
-        let block = self.param(&mixer.block)?;
-        let out = self.vec(batch * hc * hidden)?;
+        let block = self.matrix(&mixer.block, hc, hc_hidden)?;
+        let normed = self.vec(batch * hc_hidden)?;
+        self.group_norm(
+            streams.floats(),
+            Floats::first(&norm, hc_hidden),
+            normed.floats(),
+            hc,
+            hidden,
+            batch,
+            cfg.rms_norm_eps,
+        )?;
+        let logits = self.product_batch(block, hc, hc_hidden, &normed, batch)?;
+        let out = self.vec(batch * hc_hidden)?;
         self.hyper
-            .inject(
-                streams.floats(),
-                y.floats(),
-                Floats::first(&norm, hc * hidden),
-                Floats::first(&block, hc * hc * hidden),
-                out.floats(),
-                hc,
-                hidden,
-                batch,
-                cfg.rms_norm_eps,
-            )
+            .inject_logits(streams.floats(), y.floats(), logits.floats(), out.floats(), hc, hidden, batch)
             .map_err(failed)?;
         Ok(out)
     }
@@ -1874,26 +1878,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
     }
 
     fn hc_mix(&mut self, cfg: &Qwen4Config, mixer: &Mixer, streams: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
-        let (hc, hidden, lowrank) = (cfg.hc_count, cfg.hidden_size, cfg.hc_lowrank);
-        let norm = self.param(&mixer.norm)?;
-        let down = self.param(&mixer.down)?;
-        let up = self.param(&mixer.up)?;
-        let out = self.vec(hidden)?;
-        self.hyper
-            .mix(
-                streams.floats(),
-                Floats::first(&norm, hc * hidden),
-                Floats::first(&down, lowrank * hc * hidden),
-                Floats::first(&up, hc * hidden * lowrank),
-                out.floats(),
-                hc,
-                hidden,
-                lowrank,
-                1,
-                cfg.rms_norm_eps,
-            )
-            .map_err(failed)?;
-        Ok(out)
+        self.hc_mix_batch(cfg, mixer, streams, 1)
     }
 
     fn hc_inject(
@@ -1903,24 +1888,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         streams: &DevVec<'m>,
         y: &DevVec<'m>,
     ) -> Result<DevVec<'m>, ModelError> {
-        let (hc, hidden) = (cfg.hc_count, cfg.hidden_size);
-        let norm = self.param(&mixer.norm)?;
-        let block = self.param(&mixer.block)?;
-        let out = self.vec(hc * hidden)?;
-        self.hyper
-            .inject(
-                streams.floats(),
-                y.floats(),
-                Floats::first(&norm, hc * hidden),
-                Floats::first(&block, hc * hc * hidden),
-                out.floats(),
-                hc,
-                hidden,
-                1,
-                cfg.rms_norm_eps,
-            )
-            .map_err(failed)?;
-        Ok(out)
+        self.hc_inject_batch(cfg, mixer, streams, y, 1)
     }
 
     fn linear_attention_step(

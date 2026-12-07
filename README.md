@@ -38,11 +38,12 @@ model checks several per sweep of the weights, it generates 30 to 39 tokens per 
 text, and the text is the same as without. Qwen4-35B-A3B in BF16 (sequential prefill baseline before chunked
 DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty context, 7.1 generated and 8.5
 prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
-With ModelOpt NVFP4 routed experts, resident FP8 PLE, chunked WY Gated DeltaNet prefill, parallel FP8-E4M3
-indexer scans, and 256-token batched sweeps (default context 262,144 tokens, 524,288 verified), it holds
-23.4 GB of device weights and serves at 18.4 generated and 144.6 prompt tokens per second at empty context,
-10.9 generated and 179.6 prompt tokens per second at 8K context (43.80 s first token), and 10.5 generated and
-176.9 prompt tokens per second at 32K context (180.83 s first token).
+With ModelOpt NVFP4 routed experts, resident FP8 PLE, `sm_121a` native NVFP4 block-scaled MMA prefill,
+FlashDecoding split-K sparse attention, BF16 hyper-connection projections, chunked WY Gated DeltaNet
+prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it holds
+22.8 GB of device weights and serves at 29.9 generated and 257.2 prompt tokens per second at empty context,
+29.6 generated and 508.3 prompt tokens per second at 8K context (15.48 s first token), and 29.3 generated
+and 496.6 prompt tokens per second at 32K context (64.40 s first token).
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -111,7 +112,7 @@ toolkit (found through `CUDA_HOME`, default `/usr/local/cuda`) and libclang:
 
     cargo test -p dluth-cuda
 
-Its kernels are compiled for one GPU architecture, currently `sm_121` (the GB10). Loading the built-in
+Its kernels are compiled for one GPU architecture, currently `sm_121a` (the GB10). Loading the built-in
 kernels checks the device first and refuses any other architecture.
 
 Design notes written for readers new to inference engines are in `docs/learning/`.

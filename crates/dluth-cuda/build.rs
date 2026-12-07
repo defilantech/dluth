@@ -19,7 +19,8 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
 
-    let arch = format!("sm_{}{}", BUILT_FOR.0, BUILT_FOR.1);
+    let arch = format!("compute_{}{}a", BUILT_FOR.0, BUILT_FOR.1);
+    let code = format!("sm_{}{}a", BUILT_FOR.0, BUILT_FOR.1);
     std::fs::write(
         out.join("built_for.rs"),
         format!(
@@ -46,12 +47,12 @@ fn main() {
 
     let nvcc = format!("{cuda}/bin/nvcc");
     let status = Command::new(&nvcc)
-        .args(["-cubin", "-O3", &format!("-arch={arch}"), "-o"])
+        .args(["-cubin", "-O3", &format!("-arch={arch}"), &format!("-code={code}"), "-o"])
         .arg(out.join("kernels.cubin"))
         .arg(&all_path)
         .status()
         .unwrap_or_else(|e| panic!("could not run {nvcc}: {e}. Set CUDA_HOME to the CUDA toolkit directory."));
-    assert!(status.success(), "nvcc failed to compile the kernels in kernels/ for {arch}");
+    assert!(status.success(), "nvcc failed to compile the kernels in kernels/ for {code}");
 
     let mut builder = bindgen::Builder::default().header("wrapper.h").clang_arg(format!("-I{cuda}/include"));
     // A machine with only the libclang runtime lacks clang's own freestanding headers

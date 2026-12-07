@@ -326,6 +326,38 @@ tokens) after a warm-up request.
   turn 1 read `7,837` prompt tokens (`0` cached) in `43.47 s`, and turn 2 reused `7,894` of `7,913` prompt
   tokens from the committed GDN/QSA/PLE snapshot in `0.23 s`.
 
+## Qwen4-35B-A3B ModelOpt NVFP4 with `sm_121a` FP4 MMA and FlashDecoding on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:8095`) with `dluth-cuda serve` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` at defaults (`--context 262144`, `--prompt-batch 256`) after five
+kernel and backend changes: AOT compilation for `sm_121a` (`compute_121a`/`sm_121a`, `BUILT_FOR = (12, 1)`),
+3-piece 2-scale residual `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X` for
+routed NVFP4 prefill (related to [#80](https://github.com/defilantech/dluth/issues/80)), FlashDecoding
+split-K with coalesced 16-byte BF16 loads plus `Matmat` decode projections and cached scratch in QSA, BF16
+hyper-connection mixer projections on `Matmat`/`Bf16Tiles`, and vectorized `moe_matvec`. Requests used the
+same three questions, temperature `0`, reasoning effort `high`, `--cold`, `--max-tokens 512`, and the same
+`31,500`- and `125,000`-character prefixes (`7,868` and `31,982` prompt tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 9 | 65 | 512 | 0.25 | 257.2 | 29.9 |
+| 8K context | 1 | 7,868 | 512 | 15.48 | 508.3 | 29.6 |
+| 32K context | 1 | 31,982 | 512 | 64.40 | 496.6 | 29.3 |
+
+- **Long-prompt prefill rose 2.8 times over batched CUDA-core NVFP4 and 79 times over BF16.** First-token
+  time fell from `0.45 s` to `0.25 s` at empty context, from `43.80 s` to `15.48 s` at 8K (`179.6` to `508.3`
+  prompt tokens/s), and from `180.83 s` to `64.40 s` at 32K (`176.9` to `496.6` prompt tokens/s; `5,105.27 s`
+  on the BF16 baseline).
+- **Decode stays flat near 30 tokens/s from empty context through 32K.** Empty-context generation rose from
+  `18.4` to `29.9` tokens/s (+63%), 8K generation rose from `10.9` to `29.6` tokens/s (2.7 times), and 32K
+  generation rose from `10.5` to `29.3` tokens/s (2.8 times; 6.4 times over the `4.6` tokens/s BF16 baseline).
+  FlashDecoding split-K plus coalesced loads cut `qsa_attend` at 8K from `46.3` ms/token to `0.76` ms/token.
+- **BF16 mixer projections cut device weight memory to 22.8 GB.** Upload took `71 s` with `69.2 GiB`
+  `MemAvailable` after boot and `68.1 GiB` after the 32K run.
+- **2-scale 3-piece residual FP4 MMA preserves real-model accuracy.** On a 23-token real prompt, batched
+  `sm_121a` MMA matched single-token decode argmax with `0.00020` top-1 and `0.02560` top-5 log-probability
+  difference (inside the `0.02` / `0.10` bar).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

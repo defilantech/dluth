@@ -96,3 +96,92 @@ extern "C" __global__ void hc_inject(const float* hyper, const float* y, const f
     float weight = 2.0f / (1.0f + expf(-logits[b * hc + g] / (float)hc));
     out[index] = hyper[index] + y[b * hidden + i] * weight;
 }
+
+__device__ __forceinline__ float hc_apply_act(float sum, float scale, unsigned int act) {
+    if (act == 1) {
+        float v = sum * scale;
+        return v / (1.0f + expf(-v));
+    }
+    if (act == 2) return 1.0f / (1.0f + expf(-sum));
+    return sum;
+}
+
+// Fast matrix product for narrow matrices (cols <= 256, e.g. up projection [hc*hidden, lowrank]).
+// One block of 256 threads computes 256 rows across up to 8 tokens, staging the tokens' inputs in
+// shared memory so each weight row is read once per 8 tokens.
+// Grid: (rows.div_ceil(256), batch.div_ceil(8), 1), block: (256, 1, 1).
+extern "C" __global__ void hc_matvec_narrow(const float* w, const float* x, float* out, unsigned int rows,
+                                            unsigned int cols, float scale, unsigned int act, unsigned int batch) {
+    __shared__ float xs[8][256];
+    unsigned int b0 = blockIdx.y * 8;
+    unsigned int nb = batch - b0;
+    if (nb > 8) nb = 8;
+    unsigned int total_in = nb * cols;
+    for (unsigned int idx = threadIdx.x; idx < total_in; idx += blockDim.x) {
+        unsigned int v = idx / cols;
+        unsigned int c = idx % cols;
+        xs[v][c] = x[(size_t)(b0 + v) * cols + c];
+    }
+    __syncthreads();
+    unsigned int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const float* wr = w + (size_t)row * cols;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int c = 0; c < cols; ++c) {
+        float wv = wr[c];
+        for (unsigned int v = 0; v < nb; ++v) acc[v] += wv * xs[v][c];
+    }
+    for (unsigned int v = 0; v < nb; ++v) out[(size_t)(b0 + v) * rows + row] = hc_apply_act(acc[v], scale, act);
+}
+
+// Fast matrix product for wide matrices (cols > 256, e.g. down [lowrank, hc*hidden] and block
+// [hc, hc*hidden]). One block of 256 threads computes one row across up to 8 tokens, reading each
+// weight row once with vectorized float4 loads when aligned and reducing with warp shuffles.
+// Grid: (rows, batch.div_ceil(8), 1), block: (256, 1, 1).
+extern "C" __global__ void hc_matvec_wide(const float* w, const float* x, float* out, unsigned int rows,
+                                          unsigned int cols, float scale, unsigned int act, unsigned int batch,
+                                          unsigned int wide) {
+    __shared__ float part[8][8];
+    unsigned int row = blockIdx.x;
+    unsigned int b0 = blockIdx.y * 8;
+    if (row >= rows || b0 >= batch) return;
+    unsigned int nb = batch - b0;
+    if (nb > 8) nb = 8;
+    const float* wr = w + (size_t)row * cols;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (wide) {
+        for (unsigned int c = threadIdx.x * 4; c < cols; c += blockDim.x * 4) {
+            float4 wv = *reinterpret_cast<const float4*>(wr + c);
+            for (unsigned int v = 0; v < nb; ++v) {
+                float4 xv = *reinterpret_cast<const float4*>(x + (size_t)(b0 + v) * cols + c);
+                acc[v] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+            }
+        }
+    } else {
+        for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
+            float wv = wr[c];
+            for (unsigned int v = 0; v < nb; ++v) acc[v] += wv * x[(size_t)(b0 + v) * cols + c];
+        }
+    }
+    for (unsigned int v = 0; v < nb; ++v) {
+        for (int o = 16; o > 0; o >>= 1) acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], o);
+    }
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int warp = threadIdx.x >> 5;
+    if (lane == 0) {
+        for (unsigned int v = 0; v < nb; ++v) part[warp][v] = acc[v];
+    }
+    __syncthreads();
+    if (threadIdx.x < nb) {
+        unsigned int v = threadIdx.x;
+        float sum = 0.0f;
+        for (unsigned int ww = 0; ww < 8; ++ww) sum += part[ww][v];
+        out[(size_t)(b0 + v) * rows + row] = hc_apply_act(sum, scale, act);
+    }
+}
+
+// Applies `hc_apply_act(x[i], scale, act)` in place (used after BF16 Matmat/Bf16Tiles projections).
+extern "C" __global__ void hc_act_inplace(float* x, float scale, unsigned int act, unsigned long long n) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = hc_apply_act(x[i], scale, act);
+}

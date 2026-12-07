@@ -136,9 +136,27 @@ extern "C" __global__ void qsa_append(const float* k, const float* v, unsigned l
     }
 }
 
+// Helper: load 8 BF16 elements via one 16-byte uint4 load, compute dot with 8 q floats.
+__device__ __forceinline__ float qsa_dot8_bf16(const uint4 bits, const float4 qlo, const float4 qhi) {
+    return __uint_as_float(bits.x << 16) * qlo.x + __uint_as_float(bits.x & 0xffff0000u) * qlo.y
+         + __uint_as_float(bits.y << 16) * qlo.z + __uint_as_float(bits.y & 0xffff0000u) * qlo.w
+         + __uint_as_float(bits.z << 16) * qhi.x + __uint_as_float(bits.z & 0xffff0000u) * qhi.y
+         + __uint_as_float(bits.w << 16) * qhi.z + __uint_as_float(bits.w & 0xffff0000u) * qhi.w;
+}
+
+__device__ __forceinline__ void qsa_acc8_bf16(const uint4 bits, float corr, float w, float* acc) {
+    acc[0] = acc[0] * corr + w * __uint_as_float(bits.x << 16);
+    acc[1] = acc[1] * corr + w * __uint_as_float(bits.x & 0xffff0000u);
+    acc[2] = acc[2] * corr + w * __uint_as_float(bits.y << 16);
+    acc[3] = acc[3] * corr + w * __uint_as_float(bits.y & 0xffff0000u);
+    acc[4] = acc[4] * corr + w * __uint_as_float(bits.z << 16);
+    acc[5] = acc[5] * corr + w * __uint_as_float(bits.z & 0xffff0000u);
+    acc[6] = acc[6] * corr + w * __uint_as_float(bits.w << 16);
+    acc[7] = acc[7] * corr + w * __uint_as_float(bits.w & 0xffff0000u);
+}
+
 // One query head's attention over the tokens `tokens` names, read from the page table, with
-// an online softmax so the list is seen once. One warp per (token, head): lane `l` holds
-// elements `l`, `l + 32`, ... of the head, up to `QSA_GROUP`.
+// an online softmax so the list is seen once. One warp per (token, head).
 //
 // The token list is ascending and padded with `0xffffffff`, the same list `qsa_select`
 // writes; the softmax's running maximum is rescaled as the list grows, which is the plain
@@ -156,6 +174,42 @@ extern "C" __global__ void qsa_attend(const float* q, const unsigned int* tokens
     const float* qv = q + ((size_t)t * heads + head) * dim;
     const unsigned int* list = tokens + (size_t)t * list_len;
     size_t kv_stride = (size_t)kv_heads * page_tokens * dim;
+    float* dst = out + ((size_t)t * heads + head) * dim;
+
+    if (dim == 256) {
+        unsigned int d0 = lane * 8;
+        float4 qlo = *reinterpret_cast<const float4*>(qv + d0);
+        float4 qhi = *reinterpret_cast<const float4*>(qv + d0 + 4);
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float running_max = -INFINITY;
+        float running_sum = 0.0f;
+        for (unsigned int i = 0; i < list_len; ++i) {
+            unsigned int p = list[i];
+            if (p == 0xffffffffu) break;
+            unsigned long long page = p / page_tokens;
+            unsigned long long slot = p % page_tokens;
+            const unsigned short* base = (const unsigned short*)table[page];
+            size_t at = ((size_t)kv_head * page_tokens + (size_t)slot) * 256 + d0;
+            uint4 kbits = *reinterpret_cast<const uint4*>(base + at);
+            float dot = qsa_dot8_bf16(kbits, qlo, qhi);
+            for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+            dot = __shfl_sync(0xffffffffu, dot, 0);
+            float score = dot * scale;
+            float next = fmaxf(running_max, score);
+            float correction = expf(running_max - next);
+            float weight = expf(score - next);
+            running_sum = running_sum * correction + weight;
+            uint4 vbits = *reinterpret_cast<const uint4*>(base + at + kv_stride);
+            qsa_acc8_bf16(vbits, correction, weight, acc);
+            running_max = next;
+        }
+        float inv = 1.0f / running_sum;
+        float4 olo = make_float4(acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv);
+        float4 ohi = make_float4(acc[4] * inv, acc[5] * inv, acc[6] * inv, acc[7] * inv);
+        *reinterpret_cast<float4*>(dst + d0) = olo;
+        *reinterpret_cast<float4*>(dst + d0 + 4) = ohi;
+        return;
+    }
 
     float qreg[QSA_GROUP];
     float acc[QSA_GROUP];
@@ -196,10 +250,163 @@ extern "C" __global__ void qsa_attend(const float* q, const unsigned int* tokens
         running_max = next;
     }
 
-    float* dst = out + ((size_t)t * heads + head) * dim;
 #pragma unroll
     for (int j = 0; j < QSA_GROUP; ++j) {
         unsigned int d = lane + QSA_LANES * j;
         if (d < dim) dst[d] = acc[j] / running_sum;
+    }
+}
+
+// FlashDecoding split-K stage 1: each warp handles a slice of `list_len` tokens and writes
+// its partial online-softmax state `(partial_m, partial_l, partial_o)`.
+// Grid: (heads, batch, splits), block: (32, 1, 1).
+extern "C" __global__ void qsa_attend_split(const float* q, const unsigned int* tokens,
+                                            const unsigned long long* table, float* partial_m,
+                                            float* partial_l, float* partial_o, unsigned int heads,
+                                            unsigned int kv_heads, unsigned int dim,
+                                            unsigned long long page_tokens, unsigned int list_len,
+                                            unsigned int active_len, unsigned int splits, float scale) {
+    unsigned int head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int split = blockIdx.z;
+    unsigned int lane = threadIdx.x;
+    unsigned int group = heads / kv_heads;
+    unsigned int kv_head = head / group;
+    const float* qv = q + ((size_t)t * heads + head) * dim;
+    const unsigned int* list = tokens + (size_t)t * list_len;
+    size_t kv_stride = (size_t)kv_heads * page_tokens * dim;
+
+    unsigned int chunk = (active_len + splits - 1) / splits;
+    unsigned int start = split * chunk;
+    unsigned int end = start + chunk;
+    if (end > active_len) end = active_len;
+
+    size_t slot_idx = ((size_t)t * heads + head) * splits + split;
+    float* odst = partial_o + slot_idx * dim;
+
+    if (dim == 256) {
+        unsigned int d0 = lane * 8;
+        float4 qlo = *reinterpret_cast<const float4*>(qv + d0);
+        float4 qhi = *reinterpret_cast<const float4*>(qv + d0 + 4);
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float running_max = -INFINITY;
+        float running_sum = 0.0f;
+        for (unsigned int i = start; i < end; ++i) {
+            unsigned int p = list[i];
+            if (p == 0xffffffffu) break;
+            unsigned long long page = p / page_tokens;
+            unsigned long long slot = p % page_tokens;
+            const unsigned short* base = (const unsigned short*)table[page];
+            size_t at = ((size_t)kv_head * page_tokens + (size_t)slot) * 256 + d0;
+            uint4 kbits = *reinterpret_cast<const uint4*>(base + at);
+            float dot = qsa_dot8_bf16(kbits, qlo, qhi);
+            for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+            dot = __shfl_sync(0xffffffffu, dot, 0);
+            float score = dot * scale;
+            float next = fmaxf(running_max, score);
+            float correction = expf(running_max - next);
+            float weight = expf(score - next);
+            running_sum = running_sum * correction + weight;
+            uint4 vbits = *reinterpret_cast<const uint4*>(base + at + kv_stride);
+            qsa_acc8_bf16(vbits, correction, weight, acc);
+            running_max = next;
+        }
+        if (lane == 0) {
+            partial_m[slot_idx] = running_max;
+            partial_l[slot_idx] = running_sum;
+        }
+        *reinterpret_cast<float4*>(odst + d0) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        *reinterpret_cast<float4*>(odst + d0 + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+        return;
+    }
+
+    float qreg[QSA_GROUP];
+    float acc[QSA_GROUP];
+#pragma unroll
+    for (int j = 0; j < QSA_GROUP; ++j) {
+        unsigned int d = lane + QSA_LANES * j;
+        qreg[j] = d < dim ? qv[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    for (unsigned int i = start; i < end; ++i) {
+        unsigned int p = list[i];
+        if (p == 0xffffffffu) break;
+        unsigned long long page = p / page_tokens;
+        unsigned long long slot = p % page_tokens;
+        const unsigned short* base = (const unsigned short*)table[page];
+        size_t at = ((size_t)kv_head * page_tokens + (size_t)slot) * dim;
+        float dot = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QSA_GROUP; ++j) {
+            unsigned int d = lane + QSA_LANES * j;
+            if (d < dim) dot += qreg[j] * qsa_f32(base[at + d]);
+        }
+        for (int o = QSA_LANES / 2; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+        dot = __shfl_sync(0xffffffffu, dot, 0);
+        float score = dot * scale;
+        float next = fmaxf(running_max, score);
+        float correction = expf(running_max - next);
+        float weight = expf(score - next);
+        running_sum = running_sum * correction + weight;
+#pragma unroll
+        for (int j = 0; j < QSA_GROUP; ++j) {
+            unsigned int d = lane + QSA_LANES * j;
+            if (d < dim) acc[j] = acc[j] * correction + weight * qsa_f32(base[at + kv_stride + d]);
+        }
+        running_max = next;
+    }
+    if (lane == 0) {
+        partial_m[slot_idx] = running_max;
+        partial_l[slot_idx] = running_sum;
+    }
+#pragma unroll
+    for (int j = 0; j < QSA_GROUP; ++j) {
+        unsigned int d = lane + QSA_LANES * j;
+        if (d < dim) odst[d] = acc[j];
+    }
+}
+
+// FlashDecoding split-K stage 2: combines `splits` partial online-softmax states in ascending
+// order and writes the normalized output head.
+// Grid: (heads, batch, 1), block: (32, 1, 1).
+extern "C" __global__ void qsa_attend_reduce(const float* partial_m, const float* partial_l,
+                                             const float* partial_o, float* out, unsigned int heads,
+                                             unsigned int dim, unsigned int splits) {
+    unsigned int head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int lane = threadIdx.x;
+    size_t base_slot = ((size_t)t * heads + head) * splits;
+    float* dst = out + ((size_t)t * heads + head) * dim;
+
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+    float acc[QSA_GROUP];
+#pragma unroll
+    for (int j = 0; j < QSA_GROUP; ++j) acc[j] = 0.0f;
+
+    for (unsigned int s = 0; s < splits; ++s) {
+        float ls = partial_l[base_slot + s];
+        if (ls <= 0.0f) continue;
+        float ms = partial_m[base_slot + s];
+        float next = fmaxf(running_max, ms);
+        float corr = running_sum > 0.0f ? expf(running_max - next) : 0.0f;
+        float w = expf(ms - next);
+        running_sum = running_sum * corr + ls * w;
+        const float* po = partial_o + (base_slot + s) * dim;
+#pragma unroll
+        for (int j = 0; j < QSA_GROUP; ++j) {
+            unsigned int d = lane + QSA_LANES * j;
+            if (d < dim) acc[j] = acc[j] * corr + po[d] * w;
+        }
+        running_max = next;
+    }
+
+    float inv = 1.0f / running_sum;
+#pragma unroll
+    for (int j = 0; j < QSA_GROUP; ++j) {
+        unsigned int d = lane + QSA_LANES * j;
+        if (d < dim) dst[d] = acc[j] * inv;
     }
 }
