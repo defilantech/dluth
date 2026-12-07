@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test dflash2 cuda_nvfp4_verify_routed_grouped_matches_decode_and_cpu
+# needs: gpu
+# Bug: drop appending a subsequent token to an already-opened expert job in moe_nvfp4_build_verify_jobs.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -1007,7 +1007,6 @@ extern "C" __global__ void moe_nvfp4_build_verify_jobs(const unsigned int* exper
+                     unsigned int c = rec[1];
+                     rec[2u + c] = tok;
+                     rec[10u + c] = slot;
+-                    rec[1] = c + 1u;
+                 }
+             }
+             s_n_jobs = n_jobs;

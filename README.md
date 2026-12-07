@@ -39,11 +39,12 @@ text, and the text is the same as without. Qwen4-35B-A3B in BF16 (sequential pre
 DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty context, 7.1 generated and 8.5
 prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
 With ModelOpt NVFP4 routed experts, resident FP8 PLE, `sm_121a` native NVFP4 block-scaled MMA prefill,
-FlashDecoding split-K sparse attention, BF16 hyper-connection projections, chunked WY Gated DeltaNet
-prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it holds
-22.8 GB of device weights and serves at 29.9 generated and 257.2 prompt tokens per second at empty context,
-29.6 generated and 508.3 prompt tokens per second at 8K context (15.48 s first token), and 29.3 generated
-and 496.6 prompt tokens per second at 32K context (64.40 s first token).
+FlashDecoding split-K sparse attention, fused decode kernels with CUDA Graph replay, chunked WY Gated DeltaNet
+prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it serves at
+38.5 generated tokens per second without drafting (35.7 at 8K context), 50.5 generated tokens per second with
+its built-in MTP draft head (49.4 at 8K, 24.5 GB device weights), and 64.3 median generated tokens per second
+with an optional DFlash2 drafter via `--draft` (52.0 at 8K with 15.08 s first token, 99.5 on structured Rust
+code, 25.2 GB device weights), matching `--guesses 0` token for token.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -65,8 +66,9 @@ whole, `GET /v1/models` and `GET /health`.
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 7 with Qwen4 `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
+| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
@@ -88,7 +90,7 @@ What to know before relying on it:
 - The server keeps the conversation it answered last. A request that continues it (the same messages, the
   reply as it was given, apart from spaces around it, then more) only reads the new messages; `usage.prompt_tokens_details.cached_tokens`
   says how many tokens were not read again. For Qwen4, a committed turn-boundary snapshot restores Gated
-  DeltaNet, conv1d, PLE, sparse-attention, and MTP state on continuation, and any divergence, failure, or
+  DeltaNet, conv1d, PLE, sparse-attention, and MTP or DFlash2 state on continuation, and any divergence, failure, or
   client disconnect drops the snapshot and resets the state cleanly before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people

@@ -7,6 +7,7 @@
 
 use crate::error::ModelError;
 use crate::qwen4::config::{ngram_shard_shapes, read_scalar_f32, validate_weights, Qwen4Config, Qwen4WeightFormat};
+use crate::qwen4::dflash2::Qwen4DFlash;
 use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
 use dluth_kernels::{cpu, gdn, hyperconn, moe, ple, qsa};
@@ -125,14 +126,23 @@ pub struct MtpWeights<'w> {
     pub final_mixer: Mixer,
 }
 
-/// Output of a speculative verify batch: vocabulary scores and pre-final-mixer streams for
-/// every token in the verified batch.
-pub struct VerifyBatch<S> {
+/// Output of a speculative verify batch: vocabulary scores, pre-final-mixer streams for
+/// every token in the verified batch, and optional concatenated tapped target hidden states
+/// for a DFlash2 drafter.
+pub struct VerifyBatch<S, T = Vec<f32>> {
     /// `[batch, vocab_size]`, row-major.
     pub logits: Vec<f32>,
     /// One `[hc_count, hidden]` stream state per token in the batch.
     pub streams: Vec<S>,
+    /// Optional `[batch, tap_layers.len() * hidden]` tapped features when a DFlash2 drafter is attached.
+    pub tapped: Option<T>,
 }
+
+/// Return type of `Qwen4Ops::verify_batch`.
+pub type VerifyBatchResult<S, T> = Option<Result<VerifyBatch<S, T>, ModelError>>;
+
+/// Return type of `Qwen4Ops::step_one`.
+pub type StepOneResult<V, S, T> = Option<Result<(V, S, Option<T>), ModelError>>;
 
 /// Optional MTP state passed into `Qwen4Ops::feed_batch` so the backend can advance the MTP
 /// KV cache in batch alongside the main trunk.
@@ -190,6 +200,8 @@ pub trait Qwen4Ops {
     type Pass;
     /// Saved mutable state of one layer at a turn boundary.
     type Snapshot;
+    /// Concatenated tapped target hidden states (`[count, num_taps * hidden]`) for DFlash2.
+    type Tapped;
 
     /// Memory for one layer's application, empty, with room for `max_seq` positions.
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<Self::Pass, ModelError>;
@@ -212,14 +224,21 @@ pub trait Qwen4Ops {
     /// Uploads host floats captured by `snapshot_streams` back into a backend stream value.
     fn restore_streams(&mut self, data: &[f32]) -> Result<Self::Streams, ModelError>;
 
+    /// Packs one token's tapped attention-stage inputs (`num_taps` vectors of `hidden`) into
+    /// a single `Tapped` row.
+    fn pack_tapped(&mut self, taps: &[Self::V]) -> Result<Self::Tapped, ModelError>;
+
+    /// Concatenates `rows` single-token `Tapped` buffers into a `[rows.len(), tap_width]` batch.
+    fn concat_tapped(&mut self, rows: &[Self::Tapped]) -> Result<Self::Tapped, ModelError>;
+
     /// Optional batched forward pass for `tokens.len() > 1` starting at `pos`. `history` holds
     /// the up to `ngram_size - 1` tokens immediately preceding `tokens[0]`. When `mtp` is
-    /// `Some((w, pass, prev_streams, mtp_pos))`, the backend also advances the MTP KV cache
-    /// over `(prev_streams, tokens[0])` and `(streams[0..n-1], tokens[1..n])`. Returns
-    /// `Some(Ok((last, last_streams)))` when handled in batch, or `None` to fall back to
-    /// single-token `advance`.
+    /// `Some(...)`, the backend also advances the MTP KV cache. When `dflash` is `Some(...)`,
+    /// the backend captures `dflash.tap_layers()` over chunks overlapping the trailing sliding
+    /// window and ingests them directly into the drafter. Returns `Some(Ok((last, last_streams)))`
+    /// when handled in batch, or `None` to fall back to single-token `advance`.
     #[allow(clippy::too_many_arguments)]
-    fn feed_batch(
+    fn feed_batch<'d>(
         &mut self,
         _cfg: &Qwen4Config,
         _embed: &[u8],
@@ -230,13 +249,14 @@ pub trait Qwen4Ops {
         _tokens: &[u32],
         _pos: usize,
         _mtp: Option<MtpFeed<'_, '_, Self::Pass, Self::Streams>>,
+        _dflash: Option<&mut (dyn Qwen4DFlash<Self::Tapped> + 'd)>,
     ) -> FeedBatchResult<Self::V, Self::Streams> {
         None
     }
 
     /// Optional single-token forward pass through every layer and `final_mixer` at `pos`,
-    /// returning `(last_hidden, post_layer_streams)`. Backends may override this to capture
-    /// and replay the full decode pass as a CUDA graph.
+    /// returning `(last_hidden, post_layer_streams, optional_tapped)`. Backends may override
+    /// this to capture and replay the full decode pass as a CUDA graph.
     #[allow(clippy::too_many_arguments)]
     fn step_one(
         &mut self,
@@ -248,14 +268,15 @@ pub trait Qwen4Ops {
         _history: &[u32],
         _token: u32,
         _pos: usize,
-    ) -> FeedBatchResult<Self::V, Self::Streams> {
+        _tap_layers: &[usize],
+    ) -> StepOneResult<Self::V, Self::Streams, Self::Tapped> {
         None
     }
 
     /// Optional batched speculative verification for `2 <= tokens.len() <= MAX_DRAFT + 1`
-    /// starting at `pos`. Computes logits and pre-final-mixer streams for every token while
-    /// retaining per-token checkpoints so `commit_verify(keep)` can keep the first `keep`
-    /// (`1..=tokens.len()`) tokens and roll back the rest.
+    /// starting at `pos`. Computes logits, pre-final-mixer streams, and optional tapped target
+    /// features for every token while retaining per-token checkpoints so `commit_verify(keep)`
+    /// can keep the first `keep` (`1..=tokens.len()`) tokens and roll back the rest.
     #[allow(clippy::too_many_arguments)]
     fn verify_batch(
         &mut self,
@@ -268,7 +289,8 @@ pub trait Qwen4Ops {
         _history: &[u32],
         _tokens: &[u32],
         _pos: usize,
-    ) -> Option<Result<VerifyBatch<Self::Streams>, ModelError>> {
+        _tap_layers: &[usize],
+    ) -> VerifyBatchResult<Self::Streams, Self::Tapped> {
         None
     }
 
@@ -506,6 +528,25 @@ impl Qwen4Ops for CpuQwen4Ops {
     type Streams = Vec1;
     type Pass = Pass;
     type Snapshot = CpuPassSnapshot;
+    type Tapped = Vec<f32>;
+
+    fn pack_tapped(&mut self, taps: &[Vec1]) -> Result<Vec<f32>, ModelError> {
+        let total: usize = taps.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for v in taps {
+            out.extend_from_slice(v);
+        }
+        Ok(out)
+    }
+
+    fn concat_tapped(&mut self, rows: &[Vec<f32>]) -> Result<Vec<f32>, ModelError> {
+        let total: usize = rows.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for r in rows {
+            out.extend_from_slice(r);
+        }
+        Ok(out)
+    }
 
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<Pass, ModelError> {
         let mut pass = Pass { gdn: None, qsa: None, ple: None };
@@ -870,6 +911,7 @@ pub struct Qwen4Snapshot<O: Qwen4Ops> {
     mtp_pass: Option<O::Snapshot>,
     mtp_cached: usize,
     last_streams: Option<Vec<f32>>,
+    dflash: Option<Vec<u8>>,
     history: Vec<u32>,
     cached: usize,
 }
@@ -893,6 +935,7 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     mtp_pass: Option<O::Pass>,
     mtp_active: bool,
     mtp_cached: usize,
+    dflash: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>,
     /// The last `ngram_size - 1` tokens fed, which start the next token's window.
     history: Vec<u32>,
     last: Option<O::V>,
@@ -1095,6 +1138,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             mtp_pass,
             mtp_active: false,
             mtp_cached: 0,
+            dflash: None,
             history,
             last: None,
             last_streams: None,
@@ -1112,6 +1156,41 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// Whether the built-in MTP head is currently kept in step for speculative drafting.
     pub fn mtp_active(&self) -> bool {
         self.mtp_active
+    }
+
+    /// Whether an external DFlash2 drafter is currently attached.
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    /// Maximum proposals per sweep supported by the attached DFlash2 drafter, if any.
+    pub fn dflash_max_proposals(&self) -> Option<usize> {
+        self.dflash.as_deref().map(|d| d.max_proposals())
+    }
+
+    /// Attaches or detaches a DFlash2 parallel block-diffusion drafter. Must be called while
+    /// the sequence is empty (`next_position() == 0`). Attaching a DFlash2 drafter disables
+    /// the built-in MTP head so only one drafter runs.
+    pub fn set_dflash(&mut self, drafter: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>) -> Result<(), ModelError> {
+        if self.cached != 0 {
+            return Err(ModelError::Capacity("cannot change DFlash2 drafter mid-sequence; call reset() first".into()));
+        }
+        if let Some(ref d) = drafter {
+            if d.tap_layers().is_empty() {
+                return Err(ModelError::Format("DFlash2 drafter has no tap layers".into()));
+            }
+            for &layer in d.tap_layers() {
+                if layer >= self.layers.len() {
+                    return Err(ModelError::Unsupported(format!(
+                        "DFlash2 tap layer {layer} is outside model's {} layers",
+                        self.layers.len()
+                    )));
+                }
+            }
+            self.mtp_active = false;
+        }
+        self.dflash = drafter;
+        Ok(())
     }
 
     /// Enables or disables maintaining the MTP KV cache during `feed` and speculative drafting.
@@ -1135,6 +1214,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         }
         if let Some(mtp_pass) = self.mtp_pass.as_mut() {
             ops.reset_pass(mtp_pass)?;
+        }
+        if let Some(dflash) = self.dflash.as_deref_mut() {
+            dflash.reset()?;
         }
         self.history.clear();
         self.cached = 0;
@@ -1160,11 +1242,16 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             (true, Some(s)) => Some(ops.snapshot_streams(s)?),
             _ => None,
         };
+        let dflash = match self.dflash.as_deref_mut() {
+            Some(df) => Some(df.snapshot()?),
+            None => None,
+        };
         Ok(Qwen4Snapshot {
             passes: saved,
             mtp_pass,
             mtp_cached: self.mtp_cached,
             last_streams,
+            dflash,
             history: self.history.clone(),
             cached: self.cached,
         })
@@ -1178,6 +1265,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         if self.mtp_active && snapshot.mtp_pass.is_none() {
             return Err(ModelError::Capacity("snapshot has no MTP state while MTP is active".into()));
         }
+        if self.dflash.is_some() && snapshot.dflash.is_none() {
+            return Err(ModelError::Capacity("snapshot has no DFlash2 state while DFlash2 is attached".into()));
+        }
         let mut restored_streams = None;
         let result = (|| -> Result<(), ModelError> {
             let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
@@ -1189,6 +1279,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             }
             if let Some(data) = snapshot.last_streams.as_deref() {
                 restored_streams = Some(ops.restore_streams(data)?);
+            }
+            if let (Some(df), Some(saved)) = (self.dflash.as_deref_mut(), snapshot.dflash.as_deref()) {
+                df.restore(saved)?;
             }
             Ok(())
         })();
@@ -1236,30 +1329,47 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let ops = &mut self.ops;
 
             history.push(token);
-            let (last, streams) =
-                if let Some(res) = ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos) {
-                    res?
-                } else {
-                    let mut streams = ops.embed(embed, token, cfg)?;
-                    for i in 0..layers.len() {
-                        let layer = &layers[i];
-                        let pass = &mut passes[i];
-                        if let Some(ple) = &layer.ple {
-                            ops.ple_step(cfg, ple, pass, history, &mut streams)?;
-                        }
-                        let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
-                        let y = match &layer.attention {
-                            Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
-                            Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
-                        };
-                        streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
-                        let x = ops.hc_mix(cfg, &layer.mlp_mixer, &streams)?;
-                        let y = ops.moe_step(cfg, &layer.moe, &x)?;
-                        streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
+            let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
+            let (last, streams, tapped) = if let Some(res) =
+                ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos, &tap_layers)
+            {
+                res?
+            } else {
+                let mut streams = ops.embed(embed, token, cfg)?;
+                let mut captured: Vec<Option<O::V>> = vec![None; tap_layers.len()];
+                for i in 0..layers.len() {
+                    let layer = &layers[i];
+                    let pass = &mut passes[i];
+                    if let Some(ple) = &layer.ple {
+                        ops.ple_step(cfg, ple, pass, history, &mut streams)?;
                     }
-                    let last = ops.final_mix(cfg, final_mixer, &streams)?;
-                    (last, streams)
+                    let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
+                    let y = match &layer.attention {
+                        Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+                        Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
+                    };
+                    for (slot, &target_l) in tap_layers.iter().enumerate() {
+                        if target_l == i {
+                            captured[slot] = Some(x.clone());
+                        }
+                    }
+                    streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
+                    let x = ops.hc_mix(cfg, &layer.mlp_mixer, &streams)?;
+                    let y = ops.moe_step(cfg, &layer.moe, &x)?;
+                    streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
+                }
+                let tapped = if tap_layers.is_empty() {
+                    None
+                } else {
+                    let ordered: Vec<O::V> = captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
+                    Some(ops.pack_tapped(&ordered)?)
                 };
+                let last = ops.final_mix(cfg, final_mixer, &streams)?;
+                (last, streams, tapped)
+            };
+            if let (Some(df), Some(t)) = (self.dflash.as_deref_mut(), tapped.as_ref()) {
+                df.ingest_context(t, pos, 1)?;
+            }
             if self.mtp_active {
                 if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
                     (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
@@ -1298,6 +1408,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         }
         if let Some(mtp_pass) = self.mtp_pass.as_mut() {
             let _ = ops.reset_pass(mtp_pass);
+        }
+        if let Some(df) = self.dflash.as_deref_mut() {
+            let _ = df.reset();
         }
     }
 
@@ -1361,6 +1474,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 tokens,
                 pos,
                 mtp_arg,
+                self.dflash.as_deref_mut(),
             ) {
                 match res {
                     Ok((last, last_streams)) => {
@@ -1471,6 +1585,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
         let result = (|| -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
             let keep_len = self.cfg.ngram_size.saturating_sub(1);
+            let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
             let maybe = self.ops.verify_batch(
                 &self.cfg,
                 self.embed,
@@ -1481,8 +1596,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 &self.history,
                 batch,
                 pos,
+                &tap_layers,
             );
-            let (keep, streams) = match maybe {
+            let (keep, streams, tapped) = match maybe {
                 Some(res) => {
                     let verified = res?;
                     let keep = decide(&verified.logits);
@@ -1490,19 +1606,21 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
                     self.ops.commit_verify(&self.cfg, &mut self.passes, keep)?;
-                    (keep, verified.streams)
+                    (keep, verified.streams, verified.tapped)
                 }
                 None => {
                     // CPU oracle path: step one token at a time, saving a snapshot after each
                     // non-final token so rollback restores exact layer state.
                     let mut logits = Vec::with_capacity(batch.len() * self.cfg.vocab_size);
                     let mut streams_all = Vec::with_capacity(batch.len());
+                    let mut tapped_rows = Vec::with_capacity(batch.len());
                     let mut snaps: Vec<Vec<O::Snapshot>> = Vec::with_capacity(batch.len() - 1);
                     let mut cur_history = self.history.clone();
                     for (i, &tok) in batch.iter().enumerate() {
                         cur_history.push(tok);
                         let mut s = self.ops.embed(self.embed, tok, &self.cfg)?;
-                        for (layer, pass) in self.layers.iter().zip(self.passes.iter_mut()) {
+                        let mut captured: Vec<Option<O::V>> = vec![None; tap_layers.len()];
+                        for (layer_idx, (layer, pass)) in self.layers.iter().zip(self.passes.iter_mut()).enumerate() {
                             if let Some(ple) = &layer.ple {
                                 self.ops.ple_step(&self.cfg, ple, pass, &cur_history, &mut s)?;
                             }
@@ -1511,10 +1629,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                                 Attention::Linear(w) => self.ops.linear_attention_step(&self.cfg, w, pass, &x)?,
                                 Attention::Full(w) => self.ops.full_attention_step(&self.cfg, w, pass, &x, pos + i)?,
                             };
+                            for (slot, &target_l) in tap_layers.iter().enumerate() {
+                                if target_l == layer_idx {
+                                    captured[slot] = Some(x.clone());
+                                }
+                            }
                             s = self.ops.hc_inject(&self.cfg, &layer.attn_mixer, &s, &y)?;
                             let x = self.ops.hc_mix(&self.cfg, &layer.mlp_mixer, &s)?;
                             let y = self.ops.moe_step(&self.cfg, &layer.moe, &x)?;
                             s = self.ops.hc_inject(&self.cfg, &layer.mlp_mixer, &s, &y)?;
+                        }
+                        if !tap_layers.is_empty() {
+                            let ordered: Vec<O::V> =
+                                captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
+                            tapped_rows.push(self.ops.pack_tapped(&ordered)?);
                         }
                         if cur_history.len() > keep_len {
                             let drop = cur_history.len() - keep_len;
@@ -1540,9 +1668,14 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                             self.ops.restore_pass(&self.cfg, pass, saved)?;
                         }
                     }
-                    (keep, streams_all)
+                    let tapped =
+                        if tap_layers.is_empty() { None } else { Some(self.ops.concat_tapped(&tapped_rows[..keep])?) };
+                    (keep, streams_all, tapped)
                 }
             };
+            if let (Some(df), Some(t)) = (self.dflash.as_deref_mut(), tapped.as_ref()) {
+                df.ingest_context(t, pos, keep)?;
+            }
             Self::push_history(&mut self.history, &batch[..keep], keep_len);
             self.cached = pos + keep;
             self.last = None;
@@ -1633,6 +1766,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if room > 0 {
                 if let Some(propose) = custom_propose.as_deref_mut() {
                     let proposed = propose(text, room);
+                    batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
+                } else if let Some(df) = self.dflash.as_deref_mut() {
+                    let proposed = df.draft(next, pos, room.min(df.max_proposals()))?;
                     batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
                 } else if self.mtp_active {
                     let proposed = self.draft_mtp(next, pos, room, deferred_mtp.take())?;

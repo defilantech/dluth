@@ -15,7 +15,7 @@ pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
-[--temperature <default>] [--effort <default>] [--queue <requests>] [--head on|off]";
+[--temperature <default>] [--effort <default>] [--queue <requests>] [--head on|off] [--draft <directory>]";
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -38,6 +38,8 @@ pub struct ServeArgs {
     pub prompt_batch_given: bool,
     /// Whether the model's own draft head is to be used where there is one.
     pub head: bool,
+    /// Optional external draft model directory (e.g. a Qwen4 DFlash2 checkpoint).
+    pub draft: Option<PathBuf>,
 }
 
 /// Reads the arguments after `serve`. The error is a sentence for the person who typed them.
@@ -52,6 +54,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         guesses_given: false,
         prompt_batch_given: false,
         head: true,
+        draft: None,
     };
     let mut name = None;
     let mut it = args.iter();
@@ -83,6 +86,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     other => return Err(format!("--head {other}: on or off is needed")),
                 }
             }
+            "--draft" => out.draft = Some(PathBuf::from(value)),
             "--match" => out.options.match_run = count(1)?,
             "--prompt-batch" => {
                 out.options.prompt_batch = count(1)?;
@@ -172,9 +176,10 @@ mod tests {
         assert!(a.context_given && a.guesses_given && a.prompt_batch_given);
         assert_eq!((a.options.temperature, a.options.effort), (0.0, Effort::Low));
         assert!(a.guesses_given && a.head);
-        let a = parse(&args("--model m --head off --effort off")).unwrap();
+        let a = parse(&args("--model m --head off --effort off --draft /models/dflash2")).unwrap();
         assert!(!a.context_given && !a.guesses_given && !a.head);
         assert_eq!(a.options.effort, Effort::None);
+        assert_eq!(a.draft, Some(PathBuf::from("/models/dflash2")));
     }
 
     #[test]

@@ -78,6 +78,9 @@ pub struct MoeNvfp4<'m> {
     down_sum: Kernel<'m>,
     gate_up_jobs: Kernel<'m>,
     down_jobs: Kernel<'m>,
+    build_verify_jobs: Kernel<'m>,
+    gate_up_verify_jobs: Kernel<'m>,
+    down_verify_jobs: Kernel<'m>,
     quantize_acts: Kernel<'m>,
     gate_up_mma: Kernel<'m>,
     down_mma: Kernel<'m>,
@@ -95,6 +98,9 @@ impl<'m> MoeNvfp4<'m> {
         let down_sum = module.kernel("moe_nvfp4_down_sum")?;
         let gate_up_jobs = module.kernel("moe_nvfp4_gate_up_jobs")?;
         let down_jobs = module.kernel("moe_nvfp4_down_jobs")?;
+        let build_verify_jobs = module.kernel("moe_nvfp4_build_verify_jobs")?;
+        let gate_up_verify_jobs = module.kernel("moe_nvfp4_gate_up_verify_jobs")?;
+        let down_verify_jobs = module.kernel("moe_nvfp4_down_verify_jobs")?;
         let quantize_acts = module.kernel("moe_nvfp4_quantize_acts")?;
         let gate_up_mma = module.kernel("moe_nvfp4_gate_up_mma")?;
         let down_mma = module.kernel("moe_nvfp4_down_mma")?;
@@ -124,6 +130,9 @@ impl<'m> MoeNvfp4<'m> {
             down_sum,
             gate_up_jobs,
             down_jobs,
+            build_verify_jobs,
+            gate_up_verify_jobs,
+            down_verify_jobs,
             quantize_acts,
             gate_up_mma,
             down_mma,
@@ -310,6 +319,159 @@ impl<'m> MoeNvfp4<'m> {
         // SAFETY: the arguments match moe_nvfp4_down_sum(...). Every buffer extent and
         // alignment was verified above, and each block writes its own disjoint rows of `out`.
         unsafe { self.down_sum.launch((down_blocks, batch as u32, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Size in bytes required for the `jobs` scratch buffer in `verify_routed_grouped`.
+    pub fn verify_jobs_bytes(batch: usize, top_k: usize) -> usize {
+        batch * top_k * JOB_WORDS * 4
+    }
+
+    /// Zero-sync device-side expert-grouped NVFP4 routed experts for speculative verify
+    /// (`1 <= batch <= 8`). Groups `(token, expert)` pairs on the device so each active expert's
+    /// gate/up/down weights are read once across all routed tokens, then reduces deterministically
+    /// into `out`. Uses caller-supplied scratch buffers so the entire sequence can be captured
+    /// inside a CUDA Graph.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_routed_grouped(
+        &self,
+        d: Dims,
+        layer: &PackedLayer,
+        x: Floats,
+        expert_ids: &Buffer,
+        expert_weights: &Buffer,
+        jobs: &Buffer,
+        d_num_jobs: &Buffer,
+        gated: &Buffer,
+        down_out: &Buffer,
+        top_k: usize,
+        out: Floats,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "moe_nvfp4::verify_routed_grouped";
+        if batch == 0 || batch > GROUP_VECTORS {
+            return refuse(what, format!("batch {batch} outside 1..={GROUP_VECTORS}"));
+        }
+        if top_k == 0 || top_k > d.experts {
+            return refuse(what, format!("top_k {top_k} outside 1..={}", d.experts));
+        }
+        if d.hidden == 0
+            || d.experts == 0
+            || d.intermediate == 0
+            || !d.hidden.is_multiple_of(16)
+            || !d.intermediate.is_multiple_of(16)
+        {
+            return refuse(
+                what,
+                format!("hidden {} and intermediate {} must be positive multiples of 16", d.hidden, d.intermediate),
+            );
+        }
+        x.check(self.dev, what, batch * d.hidden)?;
+        out.check(self.dev, what, batch * d.hidden)?;
+        if x.overlaps(&out) {
+            return refuse(what, "the output overlaps the input".into());
+        }
+        if !x.address().is_multiple_of(16) {
+            return refuse(what, "x must be 16-byte aligned".into());
+        }
+        let check_buf = |name: &str, buf: &Buffer, need: usize| -> Result<(), CudaError> {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need {
+                return refuse(what, format!("{name} has {have} bytes, need {need}"));
+            }
+            Ok(())
+        };
+        let total_slots = batch * top_k;
+        let gu_codes = d.experts * d.intermediate * (d.hidden / 2);
+        let gu_scales = d.experts * d.intermediate * (d.hidden / 16);
+        let dn_codes = d.experts * d.hidden * (d.intermediate / 2);
+        let dn_scales = d.experts * d.hidden * (d.intermediate / 16);
+        let scale2_bytes = d.experts * 4;
+        check_buf("gate_codes", &layer.gate_codes, gu_codes)?;
+        check_buf("gate_scales", &layer.gate_scales, gu_scales)?;
+        check_buf("gate_scale2", &layer.gate_scale2, scale2_bytes)?;
+        check_buf("up_codes", &layer.up_codes, gu_codes)?;
+        check_buf("up_scales", &layer.up_scales, gu_scales)?;
+        check_buf("up_scale2", &layer.up_scale2, scale2_bytes)?;
+        check_buf("down_codes", &layer.down_codes, dn_codes)?;
+        check_buf("down_scales", &layer.down_scales, dn_scales)?;
+        check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
+        check_buf("expert_ids", expert_ids, total_slots * 4)?;
+        check_buf("expert_weights", expert_weights, total_slots * 4)?;
+        check_buf("jobs", jobs, Self::verify_jobs_bytes(batch, top_k))?;
+        check_buf("d_num_jobs", d_num_jobs, 4)?;
+        check_buf("gated", gated, total_slots * d.intermediate * 4)?;
+        check_buf("down_out", down_out, total_slots * d.hidden * 4)?;
+
+        let (mut pids, mut pjobs, mut pnj) = (expert_ids.handle, jobs.handle, d_num_jobs.handle);
+        let (mut b_u, mut k_u) = (batch as u32, top_k as u32);
+        let mut build_args = [ptr(&mut pids), ptr(&mut pjobs), ptr(&mut pnj), num(&mut b_u), num(&mut k_u)];
+        // SAFETY: arguments match moe_nvfp4_build_verify_jobs(const unsigned*, unsigned*,
+        // unsigned*, unsigned, unsigned). `jobs` holds `batch * top_k * JOB_WORDS` u32s and
+        // `d_num_jobs` holds at least 1 u32, all verified above.
+        unsafe { self.build_verify_jobs.launch((1, 1, 1), (64, 1, 1), &mut build_args)? };
+
+        let (mut pgc, mut pgs, mut pgs2) =
+            (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
+        let (mut puc, mut pus, mut pus2) = (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
+        let (mut px, mut pjobs, mut pnj, mut pgated) = (x.address(), jobs.handle, d_num_jobs.handle, gated.handle);
+        let (mut inter, mut hidden, mut segs) = (d.intermediate as u32, d.hidden as u32, SEGS);
+        let mut gu_args = [
+            ptr(&mut pgc),
+            ptr(&mut pgs),
+            ptr(&mut pgs2),
+            ptr(&mut puc),
+            ptr(&mut pus),
+            ptr(&mut pus2),
+            ptr(&mut px),
+            ptr(&mut pjobs),
+            ptr(&mut pnj),
+            ptr(&mut pgated),
+            num(&mut inter),
+            num(&mut hidden),
+            num(&mut segs),
+        ];
+        // SAFETY: arguments match moe_nvfp4_gate_up_verify_jobs(...). Every weight, input, job,
+        // counter, and gated buffer extent and alignment was checked above.
+        unsafe {
+            self.gate_up_verify_jobs.launch(
+                (blocks(d.intermediate), total_slots as u32, 1),
+                (256, 1, 1),
+                &mut gu_args,
+            )?
+        };
+
+        let (mut pdc, mut pds, mut pds2) =
+            (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
+        let (mut pgated, mut pjobs, mut pnj, mut pdown) =
+            (gated.handle, jobs.handle, d_num_jobs.handle, down_out.handle);
+        let down_segs: u32 = if d.hidden >= 1024 && d.intermediate <= 512 { 8 } else { SEGS };
+        let down_blocks = ((d.hidden as u64 * down_segs as u64).div_ceil(256)) as u32;
+        let (mut rows, mut cols, mut segs) = (d.hidden as u32, d.intermediate as u32, down_segs);
+        let mut dn_args = [
+            ptr(&mut pdc),
+            ptr(&mut pds),
+            ptr(&mut pds2),
+            ptr(&mut pgated),
+            ptr(&mut pjobs),
+            ptr(&mut pnj),
+            ptr(&mut pdown),
+            num(&mut rows),
+            num(&mut cols),
+            num(&mut segs),
+        ];
+        // SAFETY: arguments match moe_nvfp4_down_verify_jobs(...). Every weight, gated, job,
+        // counter, and down_out buffer extent was checked above.
+        unsafe { self.down_verify_jobs.launch((down_blocks, total_slots as u32, 1), (256, 1, 1), &mut dn_args)? };
+
+        let (mut pdown, mut pw, mut pout) = (down_out.handle, expert_weights.handle, out.address());
+        let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
+        let mut red_args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
+        // SAFETY: arguments match moe_nvfp4_weighted_reduce(const float*, const float*, float*,
+        // unsigned, unsigned). `down_out` holds `batch * top_k * hidden`, `expert_weights` holds
+        // `batch * top_k`, and `out` holds `batch * hidden`, all checked above.
+        unsafe {
+            self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut red_args)
+        }
     }
 
     /// Runs the NVFP4 routed experts for one token using `expert_ids` and `expert_weights`

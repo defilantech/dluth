@@ -951,3 +951,319 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
         }
     }
 }
+
+// --- Zero-sync device-side expert-grouped NVFP4 verify (`batch <= 8`, CUDA-Graph-safe) ---
+
+// Groups `batch * top_k` (`batch <= 8`) routed `(token, slot)` pairs by unique `expert_id`
+// entirely on the device with zero host syncs. Emits `d_num_jobs[0]` records of
+// `NVFP4_JOB_WORDS = 18` u32 words:
+//   [0] = expert_id, [1] = count (1..=8), [2..10] = token_ids, [10..18] = slot_ids.
+// Launched as 1 block of 64 threads.
+extern "C" __global__ void moe_nvfp4_build_verify_jobs(const unsigned int* expert_ids, unsigned int* jobs,
+                                                       unsigned int* d_num_jobs, unsigned int batch,
+                                                       unsigned int top_k) {
+    __shared__ unsigned int s_ids[128];
+    __shared__ unsigned int s_jobs[128 * NVFP4_JOB_WORDS];
+    __shared__ short s_map[256];
+    __shared__ unsigned int s_n_jobs;
+
+    unsigned int total = batch * top_k;
+    if (total <= 128u) {
+        for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) s_map[i] = -1;
+        for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) s_ids[i] = expert_ids[i];
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            unsigned int n_jobs = 0u;
+            for (unsigned int slot = 0u; slot < total; ++slot) {
+                unsigned int e = s_ids[slot];
+                unsigned int tok = slot / top_k;
+                unsigned int found = n_jobs;
+                if (e < 256u) {
+                    short mapped = s_map[e];
+                    if (mapped >= 0) {
+                        unsigned int j = (unsigned int)mapped;
+                        if (s_jobs[j * NVFP4_JOB_WORDS + 1u] < NVFP4_GROUP_VECTORS) found = j;
+                    }
+                } else {
+                    for (unsigned int j = 0u; j < n_jobs; ++j) {
+                        unsigned int* rec = s_jobs + j * NVFP4_JOB_WORDS;
+                        if (rec[0] == e && rec[1] < NVFP4_GROUP_VECTORS) {
+                            found = j;
+                            break;
+                        }
+                    }
+                }
+                unsigned int* rec = s_jobs + found * NVFP4_JOB_WORDS;
+                if (found == n_jobs) {
+                    rec[0] = e;
+                    rec[1] = 1u;
+                    rec[2] = tok;
+                    rec[10] = slot;
+                    if (e < 256u) s_map[e] = (short)n_jobs;
+                    ++n_jobs;
+                } else {
+                    unsigned int c = rec[1];
+                    rec[2u + c] = tok;
+                    rec[10u + c] = slot;
+                    rec[1] = c + 1u;
+                }
+            }
+            s_n_jobs = n_jobs;
+            *d_num_jobs = n_jobs;
+        }
+        __syncthreads();
+        unsigned int words = s_n_jobs * NVFP4_JOB_WORDS;
+        for (unsigned int i = threadIdx.x; i < words; i += blockDim.x) jobs[i] = s_jobs[i];
+        return;
+    }
+
+    if (threadIdx.x != 0u) return;
+    unsigned int n_jobs = 0u;
+    for (unsigned int slot = 0u; slot < total; ++slot) {
+        unsigned int e = expert_ids[slot];
+        unsigned int tok = slot / top_k;
+        unsigned int found = n_jobs;
+        for (unsigned int j = 0u; j < n_jobs; ++j) {
+            unsigned int* rec = jobs + (size_t)j * NVFP4_JOB_WORDS;
+            if (rec[0] == e && rec[1] < NVFP4_GROUP_VECTORS) {
+                found = j;
+                break;
+            }
+        }
+        unsigned int* rec = jobs + (size_t)found * NVFP4_JOB_WORDS;
+        if (found == n_jobs) {
+            rec[0] = e;
+            rec[1] = 1u;
+            rec[2] = tok;
+            rec[10] = slot;
+            ++n_jobs;
+        } else {
+            unsigned int c = rec[1];
+            rec[2u + c] = tok;
+            rec[10u + c] = slot;
+            rec[1] = c + 1u;
+        }
+    }
+    *d_num_jobs = n_jobs;
+}
+
+template <int C>
+__device__ __forceinline__ void moe_nvfp4_gate_up_verify_c(const unsigned char* gate_codes,
+                                                           const unsigned char* gate_scales, const float* gate_scale2,
+                                                           const unsigned char* up_codes, const unsigned char* up_scales,
+                                                           const float* up_scale2, const float* x,
+                                                           const unsigned int* rec, float* gated,
+                                                           unsigned int intermediate, unsigned int cols,
+                                                           unsigned int segs, unsigned int row, unsigned int seg,
+                                                           unsigned int e, unsigned int count) {
+    unsigned int toks[C];
+    unsigned int slots[C];
+    float acc_g[C];
+    float acc_u[C];
+#pragma unroll
+    for (int v = 0; v < C; ++v) {
+        toks[v] = (v < (int)count) ? rec[2 + v] : 0u;
+        slots[v] = (v < (int)count) ? rec[10 + v] : 0u;
+        acc_g[v] = 0.0f;
+        acc_u[v] = 0.0f;
+    }
+    if (row < intermediate) {
+        unsigned int blocks = cols / 16u;
+        size_t expert_code_stride = (size_t)intermediate * (cols / 2u);
+        size_t expert_scale_stride = (size_t)intermediate * blocks;
+        const uint2* gc = reinterpret_cast<const uint2*>(
+            gate_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2u));
+        const unsigned char* gs = gate_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        const uint2* uc = reinterpret_cast<const uint2*>(
+            up_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2u));
+        const unsigned char* us = up_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        for (unsigned int k = seg; k < blocks; k += segs) {
+            float2 sc = decode_e4m3x2(gs[k], us[k]);
+            uint2 gbits = gc[k];
+            float2 gw0, gw1, gw2, gw3, gw4, gw5, gw6, gw7;
+            decode_e2m1x8(gbits.x, gw0, gw1, gw2, gw3);
+            decode_e2m1x8(gbits.y, gw4, gw5, gw6, gw7);
+            uint2 ubits = uc[k];
+            float2 uw0, uw1, uw2, uw3, uw4, uw5, uw6, uw7;
+            decode_e2m1x8(ubits.x, uw0, uw1, uw2, uw3);
+            decode_e2m1x8(ubits.y, uw4, uw5, uw6, uw7);
+#pragma unroll
+            for (int v = 0; v < C; ++v) {
+                if (v < (int)count) {
+                    const float4* xb = reinterpret_cast<const float4*>(x + (size_t)toks[v] * cols + 16u * k);
+                    float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+                    float pg = (gw0.x * f0.x + gw0.y * f0.y + gw1.x * f0.z + gw1.y * f0.w)
+                             + (gw2.x * f1.x + gw2.y * f1.y + gw3.x * f1.z + gw3.y * f1.w)
+                             + (gw4.x * f2.x + gw4.y * f2.y + gw5.x * f2.z + gw5.y * f2.w)
+                             + (gw6.x * f3.x + gw6.y * f3.y + gw7.x * f3.z + gw7.y * f3.w);
+                    float pu = (uw0.x * f0.x + uw0.y * f0.y + uw1.x * f0.z + uw1.y * f0.w)
+                             + (uw2.x * f1.x + uw2.y * f1.y + uw3.x * f1.z + uw3.y * f1.w)
+                             + (uw4.x * f2.x + uw4.y * f2.y + uw5.x * f2.z + uw5.y * f2.w)
+                             + (uw6.x * f3.x + uw6.y * f3.y + uw7.x * f3.z + uw7.y * f3.w);
+                    acc_g[v] += pg * sc.x;
+                    acc_u[v] += pu * sc.y;
+                }
+            }
+        }
+    }
+    for (unsigned int offset = segs / 2u; offset > 0u; offset /= 2u) {
+#pragma unroll
+        for (int v = 0; v < C; ++v) {
+            if (v < (int)count) {
+                acc_g[v] += __shfl_xor_sync(0xffffffffu, acc_g[v], offset);
+                acc_u[v] += __shfl_xor_sync(0xffffffffu, acc_u[v], offset);
+            }
+        }
+    }
+    if (seg == 0u && row < intermediate) {
+        float gs2 = gate_scale2[e];
+        float us2 = up_scale2[e];
+#pragma unroll
+        for (int v = 0; v < C; ++v) {
+            if (v < (int)count) {
+                float g = acc_g[v] * gs2;
+                float u = acc_u[v] * us2;
+                gated[(size_t)slots[v] * intermediate + row] = (g / (1.0f + expf(-g))) * u;
+            }
+        }
+    }
+}
+
+// Device-driven grouped NVFP4 gate/up/SwiGLU for verify (`batch <= 8`).
+// Grid: `(blocks(intermediate), max_jobs, 1)`, block: `(256, 1, 1)`.
+// Blocks with `blockIdx.y >= *d_num_jobs` return immediately so the grid is fixed for CUDA Graph
+// capture while reading each active expert's weights exactly once across all routed tokens.
+extern "C" __global__ void moe_nvfp4_gate_up_verify_jobs(const unsigned char* gate_codes,
+                                                         const unsigned char* gate_scales, const float* gate_scale2,
+                                                         const unsigned char* up_codes, const unsigned char* up_scales,
+                                                         const float* up_scale2, const float* x,
+                                                         const unsigned int* jobs, const unsigned int* d_num_jobs,
+                                                         float* gated, unsigned int intermediate, unsigned int cols,
+                                                         unsigned int segs) {
+    unsigned int job = blockIdx.y;
+    if (job >= *d_num_jobs) return;
+    unsigned int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = thread / segs;
+    unsigned int seg = thread % segs;
+    const unsigned int* rec = jobs + (size_t)job * NVFP4_JOB_WORDS;
+    unsigned int e = rec[0];
+    unsigned int count = rec[1];
+    switch (count) {
+        case 1u:
+            moe_nvfp4_gate_up_verify_c<1>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2, x, rec,
+                                          gated, intermediate, cols, segs, row, seg, e, 1u);
+            break;
+        case 2u:
+            moe_nvfp4_gate_up_verify_c<2>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2, x, rec,
+                                          gated, intermediate, cols, segs, row, seg, e, 2u);
+            break;
+        case 3u:
+            moe_nvfp4_gate_up_verify_c<3>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2, x, rec,
+                                          gated, intermediate, cols, segs, row, seg, e, 3u);
+            break;
+        case 4u:
+            moe_nvfp4_gate_up_verify_c<4>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2, x, rec,
+                                          gated, intermediate, cols, segs, row, seg, e, 4u);
+            break;
+        default:
+            moe_nvfp4_gate_up_verify_c<NVFP4_GROUP_VECTORS>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales,
+                                                            up_scale2, x, rec, gated, intermediate, cols, segs, row,
+                                                            seg, e, count);
+            break;
+    }
+}
+
+template <int C>
+__device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* down_codes,
+                                                        const unsigned char* down_scales, const float* down_scale2,
+                                                        const float* gated, const unsigned int* rec, float* down_out,
+                                                        unsigned int rows, unsigned int cols, unsigned int segs,
+                                                        unsigned int row, unsigned int seg, unsigned int e,
+                                                        unsigned int count) {
+    unsigned int slots[C];
+    float acc[C];
+#pragma unroll
+    for (int v = 0; v < C; ++v) {
+        slots[v] = (v < (int)count) ? rec[10 + v] : 0u;
+        acc[v] = 0.0f;
+    }
+    if (row < rows) {
+        unsigned int blocks = cols / 16u;
+        size_t expert_code_stride = (size_t)rows * (cols / 2u);
+        size_t expert_scale_stride = (size_t)rows * blocks;
+        const uint2* dc = reinterpret_cast<const uint2*>(
+            down_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2u));
+        const unsigned char* ds = down_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
+        for (unsigned int k = seg; k < blocks; k += segs) {
+            float dscale = decode_e4m3x2(ds[k], 0u).x;
+            uint2 dbits = dc[k];
+            float2 w0, w1, w2, w3, w4, w5, w6, w7;
+            decode_e2m1x8(dbits.x, w0, w1, w2, w3);
+            decode_e2m1x8(dbits.y, w4, w5, w6, w7);
+#pragma unroll
+            for (int v = 0; v < C; ++v) {
+                if (v < (int)count) {
+                    const float4* gb = reinterpret_cast<const float4*>(gated + (size_t)slots[v] * cols + 16u * k);
+                    float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
+                    float p = (w0.x * f0.x + w0.y * f0.y + w1.x * f0.z + w1.y * f0.w)
+                            + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
+                            + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
+                            + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
+                    acc[v] += p * dscale;
+                }
+            }
+        }
+    }
+    for (unsigned int offset = segs / 2u; offset > 0u; offset /= 2u) {
+#pragma unroll
+        for (int v = 0; v < C; ++v) {
+            if (v < (int)count) acc[v] += __shfl_xor_sync(0xffffffffu, acc[v], offset);
+        }
+    }
+    if (seg == 0u && row < rows) {
+        float ds2 = down_scale2[e];
+#pragma unroll
+        for (int v = 0; v < C; ++v) {
+            if (v < (int)count) down_out[(size_t)slots[v] * rows + row] = acc[v] * ds2;
+        }
+    }
+}
+
+// Device-driven grouped NVFP4 down projection for verify (`batch <= 8`).
+// Grid: `(blocks(rows), max_jobs, 1)`, block: `(256, 1, 1)`.
+extern "C" __global__ void moe_nvfp4_down_verify_jobs(const unsigned char* down_codes,
+                                                      const unsigned char* down_scales, const float* down_scale2,
+                                                      const float* gated, const unsigned int* jobs,
+                                                      const unsigned int* d_num_jobs, float* down_out,
+                                                      unsigned int rows, unsigned int cols, unsigned int segs) {
+    unsigned int job = blockIdx.y;
+    if (job >= *d_num_jobs) return;
+    unsigned int thread = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int row = thread / segs;
+    unsigned int seg = thread % segs;
+    const unsigned int* rec = jobs + (size_t)job * NVFP4_JOB_WORDS;
+    unsigned int e = rec[0];
+    unsigned int count = rec[1];
+    switch (count) {
+        case 1u:
+            moe_nvfp4_down_verify_c<1>(down_codes, down_scales, down_scale2, gated, rec, down_out, rows, cols, segs,
+                                       row, seg, e, 1u);
+            break;
+        case 2u:
+            moe_nvfp4_down_verify_c<2>(down_codes, down_scales, down_scale2, gated, rec, down_out, rows, cols, segs,
+                                       row, seg, e, 2u);
+            break;
+        case 3u:
+            moe_nvfp4_down_verify_c<3>(down_codes, down_scales, down_scale2, gated, rec, down_out, rows, cols, segs,
+                                       row, seg, e, 3u);
+            break;
+        case 4u:
+            moe_nvfp4_down_verify_c<4>(down_codes, down_scales, down_scale2, gated, rec, down_out, rows, cols, segs,
+                                       row, seg, e, 4u);
+            break;
+        default:
+            moe_nvfp4_down_verify_c<NVFP4_GROUP_VECTORS>(down_codes, down_scales, down_scale2, gated, rec, down_out,
+                                                         rows, cols, segs, row, seg, e, count);
+            break;
+    }
+}

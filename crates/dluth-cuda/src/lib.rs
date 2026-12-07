@@ -11,6 +11,7 @@ pub mod attention;
 pub mod bf16_tiles;
 pub mod blockmat;
 mod device;
+pub mod dflash2;
 pub mod draft_head;
 mod error;
 pub mod expert_ops;

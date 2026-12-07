@@ -696,3 +696,157 @@ fn qwen4_engine_mtp_matches_plain_and_reports_guesses() {
     assert_eq!((got_r, got_c, got_fin), (want_r, want_c, want_fin));
     assert!(got_u.guessed > 0, "Qwen4Engine with MTP must propose draft tokens");
 }
+
+#[test]
+fn qwen4_engine_dflash2_matches_plain_and_reports_guesses() {
+    use dluth_model::qwen4::dflash2::{load_dflash2_config, CpuDFlash2Drafter};
+    use serde_json::{json, Map, Value};
+
+    let dir = tiny_qwen4();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let draft_dir = std::env::temp_dir().join(format!("dluth-serve-dflash2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&draft_dir);
+    std::fs::create_dir_all(&draft_dir).unwrap();
+
+    let h = cfg.hidden_size;
+    let draft_json = json!({
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "dflash2_draft",
+        "hidden_size": h,
+        "vocab_size": cfg.vocab_size,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": h / 4,
+        "intermediate_size": h * 2,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1_000_000.0,
+        "sliding_window": 32,
+        "max_position_embeddings": 128,
+        "qk_norm": true,
+        "attention_bias": false,
+        "mlp_bias": false,
+        "use_gemma_norm": false,
+        "block_size": 4,
+        "dflash_config": {
+            "block_size": 4,
+            "target_layer_ids": [0, 2],
+            "mask_token_id": cfg.vocab_size - 1,
+            "attention_mode": "gqa",
+            "conv_kernel_size": 2,
+            "conv_group_size": 8,
+            "selector_rank": 8,
+            "selector_top_k": 4,
+            "output_multiplier": 1.0,
+            "final_logit_softcapping": null,
+            "projector_type": null,
+            "attention_sink_bias": false,
+            "attention_value_scale": null
+        }
+    });
+    std::fs::write(draft_dir.join("config.json"), draft_json.to_string()).unwrap();
+    let draft_cfg = load_dflash2_config(&draft_dir, &cfg).unwrap();
+
+    let bf16_bytes = |n: usize, seed: u64| -> Vec<u8> {
+        let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let v = ((s & 0xFFFF) as f32 / 65535.0 - 0.5) * 0.2;
+            let bits = (v.to_bits() >> 16) as u16;
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        out
+    };
+    let q_w = draft_cfg.num_attention_heads * draft_cfg.head_dim;
+    let kv_w = draft_cfg.num_key_value_heads * draft_cfg.head_dim;
+    let conv_out = 2 * draft_cfg.conv_kernel_size * draft_cfg.num_conv_groups();
+    let tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+        ("fc.weight".into(), vec![h, 2 * h], bf16_bytes(2 * h * h, 1)),
+        ("hidden_norm.weight".into(), vec![h], bf16_bytes(h, 2)),
+        ("norm.weight".into(), vec![h], bf16_bytes(h, 3)),
+        (
+            "candidate_selector.hidden_projection.weight".into(),
+            vec![draft_cfg.selector_rank, h],
+            bf16_bytes(draft_cfg.selector_rank * h, 4),
+        ),
+        (
+            "candidate_selector.predecessor_codebook".into(),
+            vec![draft_cfg.vocab_size, draft_cfg.selector_rank],
+            bf16_bytes(draft_cfg.vocab_size * draft_cfg.selector_rank, 5),
+        ),
+        (
+            "candidate_selector.successor_codebook".into(),
+            vec![draft_cfg.vocab_size, draft_cfg.selector_rank],
+            bf16_bytes(draft_cfg.vocab_size * draft_cfg.selector_rank, 6),
+        ),
+        ("layers.0.input_layernorm.weight".into(), vec![h], bf16_bytes(h, 11)),
+        ("layers.0.post_attention_layernorm.weight".into(), vec![h], bf16_bytes(h, 12)),
+        ("layers.0.self_attn.q_proj.weight".into(), vec![q_w, h], bf16_bytes(q_w * h, 13)),
+        ("layers.0.self_attn.k_proj.weight".into(), vec![kv_w, h], bf16_bytes(kv_w * h, 14)),
+        ("layers.0.self_attn.v_proj.weight".into(), vec![kv_w, h], bf16_bytes(kv_w * h, 15)),
+        ("layers.0.self_attn.o_proj.weight".into(), vec![h, q_w], bf16_bytes(h * q_w, 16)),
+        ("layers.0.self_attn.q_norm.weight".into(), vec![draft_cfg.head_dim], bf16_bytes(draft_cfg.head_dim, 17)),
+        ("layers.0.self_attn.k_norm.weight".into(), vec![draft_cfg.head_dim], bf16_bytes(draft_cfg.head_dim, 18)),
+        ("layers.0.attention_conv.base_kernel".into(), vec![2, 2, h], bf16_bytes(4 * h, 19)),
+        ("layers.0.attention_conv.kernel_projection.weight".into(), vec![conv_out, h], bf16_bytes(conv_out * h, 20)),
+        (
+            "layers.0.mlp.gate_proj.weight".into(),
+            vec![draft_cfg.intermediate_size, h],
+            bf16_bytes(draft_cfg.intermediate_size * h, 21),
+        ),
+        (
+            "layers.0.mlp.up_proj.weight".into(),
+            vec![draft_cfg.intermediate_size, h],
+            bf16_bytes(draft_cfg.intermediate_size * h, 22),
+        ),
+        (
+            "layers.0.mlp.down_proj.weight".into(),
+            vec![h, draft_cfg.intermediate_size],
+            bf16_bytes(h * draft_cfg.intermediate_size, 23),
+        ),
+        ("layers.0.mlp_conv.base_kernel".into(), vec![2, 2, h], bf16_bytes(4 * h, 24)),
+        ("layers.0.mlp_conv.kernel_projection.weight".into(), vec![conv_out, h], bf16_bytes(conv_out * h, 25)),
+    ];
+    let mut header = Map::new();
+    let mut data = Vec::new();
+    for (name, shape, bytes) in &tensors {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(name.clone(), json!({ "dtype": "BF16", "shape": shape, "data_offsets": [start, data.len()] }));
+    }
+    let hb = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut raw = Vec::with_capacity(8 + hb.len() + data.len());
+    raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&data);
+    std::fs::write(draft_dir.join("model.safetensors"), raw).unwrap();
+
+    let draft_weights = Weights::open_dir(&draft_dir).unwrap();
+    let embed = weights.bytes("model.language_model.embed_tokens.weight").unwrap();
+    let unembed = weights.bytes("lm_head.weight").unwrap();
+    let drafter = CpuDFlash2Drafter::new(draft_cfg, &draft_weights, embed, unembed).unwrap();
+
+    let mut req = request(vec![user("hello")], 12, 0.0, 0);
+    req.effort = Some(Effort::High);
+
+    let plain_opts = Options { guesses: 0, ..Options::default() };
+    let mut plain_engine = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, plain_opts);
+    let (want_r, want_c, want_fin, _) = ask_split(&mut plain_engine, &req);
+
+    let mut df_model = Qwen4Cpu::new(cfg, &weights, 128).unwrap();
+    df_model.set_dflash(Some(Box::new(drafter))).unwrap();
+    let df_opts = Options { guesses: 3, ..Options::default() };
+    let mut df_engine = Qwen4Engine::new(df_model, &tokenizer, df_opts);
+    let (got_r, got_c, got_fin, got_u) = ask_split(&mut df_engine, &req);
+    assert_eq!((got_r, got_c, got_fin), (want_r, want_c, want_fin));
+    assert!(got_u.guessed > 0, "Qwen4Engine with DFlash2 must propose draft tokens");
+
+    let _ = std::fs::remove_dir_all(&draft_dir);
+}

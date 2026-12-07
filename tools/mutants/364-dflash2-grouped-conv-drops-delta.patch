@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-kernels dflash2::tests::grouped_causal_conv_identity_and_two_tap_causal
+# Bug: drop the delta term in DFlash2 grouped causal convolution.
+--- a/crates/dluth-kernels/src/dflash2.rs
++++ b/crates/dluth-kernels/src/dflash2.rs
+@@ -42,7 +42,7 @@ pub fn grouped_causal_conv(
+                 let mut sum = 0.0f32;
+                 let taps = kernel_size.min(t + 1);
+                 for tap in 0..taps {
+-                    let coeff = base_kernel[tap * hidden_size + c] + delta[(t * kernel_size + tap) * num_groups + g];
++                    let coeff = base_kernel[tap * hidden_size + c];
+                     sum += coeff * hidden[(t - tap) * hidden_size + c];
+                 }
+                 out[t * hidden_size + c] = sum;

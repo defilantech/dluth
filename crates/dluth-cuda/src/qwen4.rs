@@ -36,9 +36,10 @@ use crate::small::Small;
 use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
 use dluth_kernels::{moe as moe_ref, ple, router};
 use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
+use dluth_model::qwen4::dflash2::Qwen4DFlash;
 use dluth_model::qwen4::model::{
     Attention, FeedBatchResult, GdnWeights, Layer, Mixer, Moe as MoeWeights, MtpFeed, MtpWeights, Nvfp4Expert,
-    PleWeights, QsaWeights, Qwen4Ops, RoutedExperts, VerifyBatch, MAX_DRAFT,
+    PleWeights, QsaWeights, Qwen4Ops, RoutedExperts, StepOneResult, VerifyBatch, VerifyBatchResult, MAX_DRAFT,
 };
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -107,8 +108,17 @@ struct GraphKey {
     sparse: bool,
     score_blocks_cap: usize,
     splits: usize,
+    tap_hash: u64,
     qsa_gen: u64,
     weights_gen: u64,
+}
+
+fn hash_taps(taps: &[usize]) -> u64 {
+    let mut h = taps.len() as u64;
+    for &l in taps {
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(l as u64 + 1);
+    }
+    h
 }
 
 /// Owned device I/O buffers, private intermediate pool, and instantiated `CUgraphExec` for
@@ -125,6 +135,8 @@ struct GraphSlot<'m> {
     streams_out: Buffer,
     last_out: Option<Buffer>,
     logits_out: Option<Buffer>,
+    tapped_out: Option<Buffer>,
+    tap_count: usize,
     exec: Option<CudaGraphExec>,
     qsa_norms: QsaNorms,
     matmat_count: usize,
@@ -145,6 +157,9 @@ impl GraphSlot<'_> {
             let _ = dev.free(b);
         }
         if let Some(b) = self.logits_out.take() {
+            let _ = dev.free(b);
+        }
+        if let Some(b) = self.tapped_out.take() {
             let _ = dev.free(b);
         }
         // `self.pool` drops here and frees every pooled scratch buffer it owns.
@@ -214,11 +229,11 @@ impl<'m> DevVec<'m> {
         self.0.len == 0
     }
 
-    fn buffer(&self) -> &Buffer {
+    pub(crate) fn buffer(&self) -> &Buffer {
         &self.0.buffer
     }
 
-    fn floats(&self) -> Floats<'_> {
+    pub(crate) fn floats(&self) -> Floats<'_> {
         Floats::first(&self.0.buffer, self.0.len)
     }
 }
@@ -277,6 +292,7 @@ pub struct CudaQwen4Ops<'m> {
     ple_conv: Kernel<'m>,
     ple_conv_batch: Kernel<'m>,
     group_norm: Kernel<'m>,
+    dflash2_scatter_tap: Kernel<'m>,
     /// BF16 matrices on the device, by where their bytes start in the model's memory.
     weights: HashMap<usize, Buffer>,
     /// Packed ModelOpt NVFP4 routed-expert layers on the device, keyed by the layer's router
@@ -302,7 +318,10 @@ pub struct CudaQwen4Ops<'m> {
     states: Vec<gdn::State>,
     ple_convs: Vec<Buffer>,
     /// Lazily allocated device rollback slots for `verify_batch`, indexed by state/ple/cache id.
-    verify_gdn: HashMap<usize, Vec<(Buffer, Buffer)>>,
+    /// Device-resident GDN recurrent checkpoints for speculative verify rollback (one per `0..batch-1`).
+    /// The conv ring has `kernel - 1 + MAX_CHUNK` slots, so a verify batch (`<= MAX_DRAFT + 1`)
+    /// never overwrites the pre-batch history slots and needs no conv checkpoint copy.
+    verify_gdn: HashMap<usize, Vec<Buffer>>,
     verify_ple: HashMap<usize, Vec<Buffer>>,
     verify_qsa: HashMap<usize, Buffer>,
     pending_verify: Option<PendingVerify>,
@@ -489,6 +508,7 @@ impl<'m> CudaQwen4Ops<'m> {
             // The same image holds hyperconn's group norm; hyperconn keeps it private, so it
             // is fetched by name.
             group_norm: module.kernel("hc_group_norm").map_err(failed)?,
+            dflash2_scatter_tap: module.kernel("dflash2_scatter_tap").map_err(failed)?,
             weights: HashMap::new(),
             nvfp4_layers: HashMap::new(),
             params: HashMap::new(),
@@ -535,6 +555,31 @@ impl<'m> CudaQwen4Ops<'m> {
     /// Bytes the eager pass copied, before any operation asked for a weight of its own.
     pub fn eager_bytes(&self) -> usize {
         self.eager_bytes
+    }
+
+    /// Returns the device buffer holding a checkpoint BF16 weight slice (uploading it once
+    /// if not already resident). Used by `CudaDFlash2Drafter` to share `lm_head.weight`
+    /// without duplicating it.
+    pub fn device_weight(&mut self, bytes: &[u8]) -> Result<Buffer, ModelError> {
+        self.on_device(bytes)
+    }
+
+    fn scatter_tap(
+        &self,
+        src: &Buffer,
+        dst: &Buffer,
+        batch: usize,
+        hidden: usize,
+        num_taps: usize,
+        tap_slot: usize,
+    ) -> Result<(), ModelError> {
+        let (mut ps, mut pd) = (src.handle, dst.handle);
+        let (mut b, mut h, mut nt, mut slot) = (batch as u32, hidden as u32, num_taps as u32, tap_slot as u32);
+        let mut args = [ptr(&mut ps), ptr(&mut pd), num(&mut b), num(&mut h), num(&mut nt), num(&mut slot)];
+        let total = (batch * hidden) as u32;
+        // SAFETY: arguments match dflash2_scatter_tap(const float*, float*, unsigned x4).
+        // `src` holds `batch * hidden` floats and `dst` holds `batch * num_taps * hidden` floats.
+        unsafe { self.dflash2_scatter_tap.launch((total.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
     }
 
     fn upload_staging(&mut self, eager: bool) -> Result<Buffer, ModelError> {
@@ -1897,14 +1942,24 @@ impl<'m> CudaQwen4Ops<'m> {
         window: &[u32],
         tokens: &[u32],
         pos: usize,
-    ) -> Result<DevVec<'m>, ModelError> {
+        tap_layers: &[usize],
+    ) -> Result<(DevVec<'m>, Option<DevVec<'m>>), ModelError> {
         let batch = tokens.len();
         let mut streams = self.embed_batch(embed, tokens, cfg)?;
-        for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+        let tapped =
+            if tap_layers.is_empty() { None } else { Some(self.vec(batch * tap_layers.len() * cfg.hidden_size)?) };
+        for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
             if let Some(ple) = &layer.ple {
                 self.ple_step_batch(cfg, ple, pass, window, batch, &mut streams)?;
             }
             let x = self.hc_mix_batch(cfg, &layer.attn_mixer, &streams, batch)?;
+            if let Some(ref tap_buf) = tapped {
+                for (slot, &target_l) in tap_layers.iter().enumerate() {
+                    if target_l == layer_idx {
+                        self.scatter_tap(x.buffer(), tap_buf.buffer(), batch, cfg.hidden_size, tap_layers.len(), slot)?;
+                    }
+                }
+            }
             let y = match &layer.attention {
                 Attention::Linear(w) => {
                     let Some((state, _)) = pass.state else {
@@ -1921,7 +1976,7 @@ impl<'m> CudaQwen4Ops<'m> {
             let y = self.moe_batch(cfg, &layer.moe, &x, batch)?;
             streams = self.hc_inject_batch(cfg, &layer.mlp_mixer, &streams, &y, batch)?;
         }
-        Ok(streams)
+        Ok((streams, tapped))
     }
 
     fn upload_embeddings(&mut self, table: &[u8], tokens: &[u32], cfg: &Qwen4Config) -> Result<DevVec<'m>, ModelError> {
@@ -2023,19 +2078,10 @@ impl<'m> CudaQwen4Ops<'m> {
     fn ensure_verify_checkpoints(&mut self, passes: &[CudaPass], slots: usize) -> Result<(), ModelError> {
         for pass in passes {
             if let Some((state_idx, _)) = pass.state {
-                let conv_bytes = self.states[state_idx].conv.bytes;
                 let rec_bytes = self.states[state_idx].recurrent.bytes;
                 let entry = self.verify_gdn.entry(state_idx).or_default();
                 while entry.len() < slots {
-                    let conv = self.dev.alloc(conv_bytes).map_err(failed)?;
-                    let rec = match self.dev.alloc(rec_bytes) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            let _ = self.dev.free(conv);
-                            return Err(failed(e));
-                        }
-                    };
-                    entry.push((conv, rec));
+                    entry.push(self.dev.alloc(rec_bytes).map_err(failed)?);
                 }
             }
             if let Some(ple) = pass.ple.as_ref() {
@@ -2270,41 +2316,21 @@ impl<'m> CudaQwen4Ops<'m> {
         let normed = self.vec(batch * value_dim)?;
         let live = &self.states[state];
         let ckpts = &self.verify_gdn[&state];
-        for t in 0..batch {
-            let base = t * total_rows;
-            if let Some(dp) = d_pos {
-                self.gdn
-                    .conv_dpos(
-                        live,
-                        Floats { buffer: packed_in.buffer(), at: base, len: conv_dim },
-                        Floats::first(&conv_w, conv_dim * d.kernel),
-                        Floats { buffer: mixed.buffer(), at: t * conv_dim, len: conv_dim },
-                        d,
-                        dp,
-                        t as u32,
-                        1,
-                    )
-                    .map_err(failed)?;
-            } else {
-                self.gdn
-                    .conv(
-                        live,
-                        Floats { buffer: packed_in.buffer(), at: base, len: conv_dim },
-                        Floats::first(&conv_w, conv_dim * d.kernel),
-                        Floats { buffer: mixed.buffer(), at: t * conv_dim, len: conv_dim },
-                        d,
-                        (pos + t) as u64,
-                        1,
-                    )
-                    .map_err(failed)?;
-            }
-            if t + 1 < batch {
-                if let Some(&(ckpt_conv, _)) = ckpts.get(t) {
-                    self.dev.copy_dto_d(&ckpt_conv, 0, &live.conv, 0, live.conv.bytes).map_err(failed)?;
-                }
-            }
-        }
-        let rec_ckpts: Vec<Buffer> = ckpts.iter().take(batch - 1).map(|&(_, r)| r).collect();
+        let qkv_span = (batch - 1) * total_rows + conv_dim;
+        self.gdn
+            .conv_strided(
+                live,
+                Floats { buffer: packed_in.buffer(), at: 0, len: qkv_span },
+                total_rows,
+                Floats::first(&conv_w, conv_dim * d.kernel),
+                mixed.floats(),
+                d,
+                pos as u64,
+                batch,
+                d_pos,
+            )
+            .map_err(failed)?;
+        let rec_ckpts: Vec<Buffer> = ckpts.iter().take(batch - 1).copied().collect();
         let ab_span = (batch - 1) * total_rows + d.heads_v;
         let z_span = (batch - 1) * total_rows + value_dim;
         self.gdn
@@ -2379,19 +2405,41 @@ impl<'m> CudaQwen4Ops<'m> {
                         batch,
                     )
                     .map_err(failed)?;
-                self.moe_nvfp4
-                    .decode_routed_batch(
-                        dims,
-                        packed,
-                        x.floats(),
-                        expert_ids.buffer(),
-                        expert_weights.buffer(),
-                        gated.buffer(),
-                        top_k,
-                        out.floats(),
-                        batch,
-                    )
-                    .map_err(failed)?;
+                if (3..=8).contains(&batch) {
+                    let jobs = self.vec(MoeNvfp4::verify_jobs_bytes(batch, top_k) / 4)?;
+                    let num_jobs = self.vec(1)?;
+                    let down_out = self.vec(batch * top_k * cfg.hidden_size)?;
+                    self.moe_nvfp4
+                        .verify_routed_grouped(
+                            dims,
+                            packed,
+                            x.floats(),
+                            expert_ids.buffer(),
+                            expert_weights.buffer(),
+                            jobs.buffer(),
+                            num_jobs.buffer(),
+                            gated.buffer(),
+                            down_out.buffer(),
+                            top_k,
+                            out.floats(),
+                            batch,
+                        )
+                        .map_err(failed)?;
+                } else {
+                    self.moe_nvfp4
+                        .decode_routed_batch(
+                            dims,
+                            packed,
+                            x.floats(),
+                            expert_ids.buffer(),
+                            expert_weights.buffer(),
+                            gated.buffer(),
+                            top_k,
+                            out.floats(),
+                            batch,
+                        )
+                        .map_err(failed)?;
+                }
                 let si = cfg.shared_expert_intermediate_size;
                 if batch <= 8 {
                     let sg = self.vec(batch * si)?;
@@ -2553,6 +2601,7 @@ impl<'m> CudaQwen4Ops<'m> {
         layers: &[Layer<'_>],
         batch: usize,
         with_logits: bool,
+        tap_count: usize,
         key: GraphKey,
     ) -> Result<GraphSlot<'m>, ModelError> {
         let hc_hidden = cfg.hc_count * cfg.hidden_size;
@@ -2573,6 +2622,8 @@ impl<'m> CudaQwen4Ops<'m> {
             let streams_out = alloc_one(batch * hc_hidden * 4)?;
             let last_out = if with_logits { None } else { Some(alloc_one(batch * cfg.hidden_size * 4)?) };
             let logits_out = if with_logits { Some(alloc_one(batch * cfg.vocab_size * 4)?) } else { None };
+            let tapped_out =
+                if tap_count > 0 { Some(alloc_one(batch * tap_count * cfg.hidden_size * 4)?) } else { None };
             Ok(GraphSlot {
                 key,
                 warm: false,
@@ -2583,6 +2634,8 @@ impl<'m> CudaQwen4Ops<'m> {
                 streams_out,
                 last_out,
                 logits_out,
+                tapped_out,
+                tap_count,
                 exec: None,
                 qsa_norms: Vec::new(),
                 matmat_count: 0,
@@ -2668,6 +2721,8 @@ impl<'m> CudaQwen4Ops<'m> {
         d_pos: &Buffer,
         streams_out: &Buffer,
         last_out: &Buffer,
+        tap_layers: &[usize],
+        tapped_out: Option<&Buffer>,
     ) -> Result<(), ModelError> {
         let hc_hidden = cfg.hc_count * cfg.hidden_size;
         let mut streams = self.vec(hc_hidden)?;
@@ -2675,12 +2730,19 @@ impl<'m> CudaQwen4Ops<'m> {
             .init_streams(Floats::first(embed_in, cfg.hidden_size), streams.floats(), cfg.hc_count, 1)
             .map_err(failed)?;
         let mut ple_idx = 0usize;
-        for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+        for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
             if let Some(ple_w) = &layer.ple {
                 self.ple_step_from_buf(cfg, ple_w, pass, &ple_ins[ple_idx], 1, false, &mut streams)?;
                 ple_idx += 1;
             }
             let x = self.hc_mix_batch(cfg, &layer.attn_mixer, &streams, 1)?;
+            if let Some(tap_buf) = tapped_out {
+                for (slot, &target_l) in tap_layers.iter().enumerate() {
+                    if target_l == layer_idx {
+                        self.scatter_tap(x.buffer(), tap_buf, 1, cfg.hidden_size, tap_layers.len(), slot)?;
+                    }
+                }
+            }
             let y = match &layer.attention {
                 Attention::Linear(w) => {
                     let Some((state, _)) = pass.state else {
@@ -2722,6 +2784,8 @@ impl<'m> CudaQwen4Ops<'m> {
         d_pos: &Buffer,
         streams_out: &Buffer,
         logits_out: &Buffer,
+        tap_layers: &[usize],
+        tapped_out: Option<&Buffer>,
     ) -> Result<Vec<(usize, qsa::Config, Buffer)>, ModelError> {
         let hc_hidden = cfg.hc_count * cfg.hidden_size;
         let mut streams = self.vec(batch * hc_hidden)?;
@@ -2730,12 +2794,19 @@ impl<'m> CudaQwen4Ops<'m> {
             .map_err(failed)?;
         let mut qsa_norms = Vec::new();
         let mut ple_idx = 0usize;
-        for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+        for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
             if let Some(ple_w) = &layer.ple {
                 self.ple_step_from_buf(cfg, ple_w, pass, &ple_ins[ple_idx], batch, true, &mut streams)?;
                 ple_idx += 1;
             }
             let x = self.hc_mix_batch(cfg, &layer.attn_mixer, &streams, batch)?;
+            if let Some(tap_buf) = tapped_out {
+                for (slot, &target_l) in tap_layers.iter().enumerate() {
+                    if target_l == layer_idx {
+                        self.scatter_tap(x.buffer(), tap_buf, batch, cfg.hidden_size, tap_layers.len(), slot)?;
+                    }
+                }
+            }
             let y = match &layer.attention {
                 Attention::Linear(w) => {
                     let Some((state, _)) = pass.state else {
@@ -2791,6 +2862,23 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
     type Streams = DevVec<'m>;
     type Pass = CudaPass;
     type Snapshot = CudaPassSnapshot;
+    type Tapped = DevVec<'m>;
+
+    fn pack_tapped(&mut self, taps: &[DevVec<'m>]) -> Result<DevVec<'m>, ModelError> {
+        let total: usize = taps.iter().map(DevVec::len).sum();
+        let out = self.vec(total)?;
+        let mut off = 0usize;
+        for v in taps {
+            let bytes = v.len() * 4;
+            self.dev.copy_dto_d(out.buffer(), off, v.buffer(), 0, bytes).map_err(failed)?;
+            off += bytes;
+        }
+        Ok(out)
+    }
+
+    fn concat_tapped(&mut self, rows: &[DevVec<'m>]) -> Result<DevVec<'m>, ModelError> {
+        self.pack_tapped(rows)
+    }
 
     fn new_pass(&mut self, cfg: &Qwen4Config, layer: usize, max_seq: usize) -> Result<CudaPass, ModelError> {
         let mut pass = CudaPass { cache: None, state: None, ple: None, positions: 0 };
@@ -2963,7 +3051,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         self.upload_floats(data)
     }
 
-    fn feed_batch(
+    fn feed_batch<'d>(
         &mut self,
         cfg: &Qwen4Config,
         embed: &[u8],
@@ -2974,6 +3062,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         tokens: &[u32],
         pos: usize,
         mut mtp: Option<MtpFeed<'_, '_, CudaPass, DevVec<'m>>>,
+        mut dflash: Option<&mut (dyn Qwen4DFlash<DevVec<'m>> + 'd)>,
     ) -> FeedBatchResult<DevVec<'m>, DevVec<'m>> {
         if tokens.len() <= 1 {
             return None;
@@ -2986,19 +3075,32 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             let mut prev_tail: Option<DevVec<'m>> = mtp.as_ref().and_then(|m| m.prev_streams.cloned());
             let mut mtp_pos = mtp.as_ref().map_or(0, |m| m.pos);
             let mut last_streams: Option<(DevVec<'m>, usize)> = None;
+            let total_end = pos + tokens.len();
+            let (df_taps, df_min_pos) = match dflash.as_deref() {
+                Some(df) => (df.tap_layers().to_vec(), total_end.saturating_sub(df.sliding_window())),
+                None => (Vec::new(), usize::MAX),
+            };
 
             for chunk in tokens.chunks(PREFILL_SWEEP) {
                 let mut window = Vec::with_capacity(win_hist.len() + chunk.len());
                 window.extend_from_slice(&win_hist);
                 window.extend_from_slice(chunk);
+                let chunk_needs_taps = !df_taps.is_empty() && cur_pos + chunk.len() > df_min_pos;
+                let chunk_taps: &[usize] = if chunk_needs_taps { &df_taps } else { &[] };
 
-                let streams = if chunk.len() == 1 {
+                let (streams, tapped) = if chunk.len() == 1 {
                     let mut s = self.embed(embed, chunk[0], cfg)?;
-                    for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+                    let mut captured: Vec<Option<DevVec<'m>>> = vec![None; chunk_taps.len()];
+                    for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
                         if let Some(ple) = &layer.ple {
                             self.ple_step(cfg, ple, pass, &window, &mut s)?;
                         }
                         let x = self.hc_mix(cfg, &layer.attn_mixer, &s)?;
+                        for (slot, &target_l) in chunk_taps.iter().enumerate() {
+                            if target_l == layer_idx {
+                                captured[slot] = Some(x.clone());
+                            }
+                        }
                         let y = match &layer.attention {
                             Attention::Linear(w) => self.linear_attention_step(cfg, w, pass, &x)?,
                             Attention::Full(w) => self.full_attention_step(cfg, w, pass, &x, cur_pos)?,
@@ -3008,10 +3110,21 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                         let y = self.moe_step(cfg, &layer.moe, &x)?;
                         s = self.hc_inject(cfg, &layer.mlp_mixer, &s, &y)?;
                     }
-                    s
+                    let tap = if chunk_taps.is_empty() {
+                        None
+                    } else {
+                        let ordered: Vec<DevVec<'m>> =
+                            captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
+                        Some(self.pack_tapped(&ordered)?)
+                    };
+                    (s, tap)
                 } else {
-                    self.run_sweep(cfg, embed, layers, passes, &window, chunk, cur_pos)?
+                    self.run_sweep(cfg, embed, layers, passes, &window, chunk, cur_pos, chunk_taps)?
                 };
+
+                if let (Some(df), Some(t)) = (dflash.as_deref_mut(), tapped.as_ref()) {
+                    df.ingest_context(t, cur_pos, chunk.len())?;
+                }
 
                 if let Some(mtp_feed) = mtp.as_mut() {
                     if let Some(prev) = prev_tail.as_ref() {
@@ -3115,13 +3228,15 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         history: &[u32],
         token: u32,
         pos: usize,
-    ) -> FeedBatchResult<DevVec<'m>, DevVec<'m>> {
+        tap_layers: &[usize],
+    ) -> StepOneResult<DevVec<'m>, DevVec<'m>, DevVec<'m>> {
         if self.dev.timing() || !passes.iter().all(|p| p.state.is_none() || p.positions == pos) {
             return None;
         }
-        Some((|| -> Result<(DevVec<'m>, DevVec<'m>), ModelError> {
+        Some((|| -> Result<(DevVec<'m>, DevVec<'m>, Option<DevVec<'m>>), ModelError> {
             let (sparse, score_blocks_cap, splits) = Self::graph_qsa_shape(cfg, pos, 1);
             let qsa_gen = self.prepare_qsa_for_graph(passes, pos, 1, score_blocks_cap, splits)?;
+            let tap_count = tap_layers.len();
             let key = GraphKey {
                 batch: 1,
                 layers_ptr: layers.as_ptr() as usize,
@@ -3130,21 +3245,22 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                 sparse,
                 score_blocks_cap,
                 splits,
+                tap_hash: hash_taps(tap_layers),
                 qsa_gen,
                 weights_gen: self.weights_gen,
             };
             let hc_hidden = cfg.hc_count * cfg.hidden_size;
             let ple_count = layers.iter().filter(|l| l.ple.is_some()).count();
             let mut slot = match self.graphs.remove(&1) {
-                Some(s) if s.ple_ins.len() == ple_count && s.last_out.is_some() => s,
+                Some(s) if s.ple_ins.len() == ple_count && s.last_out.is_some() && s.tap_count == tap_count => s,
                 Some(old) => {
                     old.free(self.dev);
-                    self.alloc_graph_slot(cfg, layers, 1, false, key)?
+                    self.alloc_graph_slot(cfg, layers, 1, false, tap_count, key)?
                 }
-                None => self.alloc_graph_slot(cfg, layers, 1, false, key)?,
+                None => self.alloc_graph_slot(cfg, layers, 1, false, tap_count, key)?,
             };
 
-            let res = (|| -> Result<(DevVec<'m>, DevVec<'m>), ModelError> {
+            let res = (|| -> Result<(DevVec<'m>, DevVec<'m>, Option<DevVec<'m>>), ModelError> {
                 self.upload_graph_inputs(
                     cfg,
                     embed,
@@ -3158,6 +3274,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                     &slot.d_pos,
                 )?;
                 let last_out = slot.last_out.expect("step_one slot has last_out");
+                let tapped_out = slot.tapped_out;
                 if slot.warm && slot.key == key {
                     if let Some(exec) = slot.exec.as_ref() {
                         self.dev.launch_graph(exec).map_err(failed)?;
@@ -3188,6 +3305,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                                 &slot.d_pos,
                                 &slot.streams_out,
                                 &last_out,
+                                tap_layers,
+                                tapped_out.as_ref(),
                             );
                             if let Err(e) = body_res {
                                 self.dev.abort_capture();
@@ -3220,6 +3339,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                         &slot.d_pos,
                         &slot.streams_out,
                         &last_out,
+                        tap_layers,
+                        tapped_out.as_ref(),
                     );
                     self.last_hc_logits = None;
                     std::mem::swap(&mut self.pool, &mut slot.pool);
@@ -3231,7 +3352,17 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                 let streams = self.vec(hc_hidden)?;
                 self.dev.copy_dto_d(last.buffer(), 0, &last_out, 0, cfg.hidden_size * 4).map_err(failed)?;
                 self.dev.copy_dto_d(streams.buffer(), 0, &slot.streams_out, 0, hc_hidden * 4).map_err(failed)?;
-                Ok((last, streams))
+                let tapped = match tapped_out {
+                    Some(tb) => {
+                        let out = self.vec(tap_count * cfg.hidden_size)?;
+                        self.dev
+                            .copy_dto_d(out.buffer(), 0, &tb, 0, tap_count * cfg.hidden_size * 4)
+                            .map_err(failed)?;
+                        Some(out)
+                    }
+                    None => None,
+                };
+                Ok((last, streams, tapped))
             })();
 
             match res {
@@ -3258,16 +3389,18 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         history: &[u32],
         tokens: &[u32],
         pos: usize,
-    ) -> Option<Result<VerifyBatch<DevVec<'m>>, ModelError>> {
+        tap_layers: &[usize],
+    ) -> VerifyBatchResult<DevVec<'m>, DevVec<'m>> {
         let batch = tokens.len();
         if !(2..=MAX_DRAFT + 1).contains(&batch) {
             return None;
         }
-        Some((|| -> Result<VerifyBatch<DevVec<'m>>, ModelError> {
+        Some((|| -> Result<VerifyBatch<DevVec<'m>, DevVec<'m>>, ModelError> {
             self.ensure_verify_checkpoints(passes, batch - 1)?;
             let mut window = Vec::with_capacity(history.len() + batch);
             window.extend_from_slice(history);
             window.extend_from_slice(tokens);
+            let tap_count = tap_layers.len();
 
             let can_graph = !self.dev.timing() && passes.iter().all(|p| p.state.is_none() || p.positions == pos);
             if can_graph {
@@ -3281,21 +3414,22 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                     sparse,
                     score_blocks_cap,
                     splits,
+                    tap_hash: hash_taps(tap_layers),
                     qsa_gen,
                     weights_gen: self.weights_gen,
                 };
                 let hc_hidden = cfg.hc_count * cfg.hidden_size;
                 let ple_count = layers.iter().filter(|l| l.ple.is_some()).count();
                 let mut slot = match self.graphs.remove(&batch) {
-                    Some(s) if s.ple_ins.len() == ple_count && s.logits_out.is_some() => s,
+                    Some(s) if s.ple_ins.len() == ple_count && s.logits_out.is_some() && s.tap_count == tap_count => s,
                     Some(old) => {
                         old.free(self.dev);
-                        self.alloc_graph_slot(cfg, layers, batch, true, key)?
+                        self.alloc_graph_slot(cfg, layers, batch, true, tap_count, key)?
                     }
-                    None => self.alloc_graph_slot(cfg, layers, batch, true, key)?,
+                    None => self.alloc_graph_slot(cfg, layers, batch, true, tap_count, key)?,
                 };
 
-                let res = (|| -> Result<VerifyBatch<DevVec<'m>>, ModelError> {
+                let res = (|| -> Result<VerifyBatch<DevVec<'m>, DevVec<'m>>, ModelError> {
                     self.upload_graph_inputs(
                         cfg,
                         embed,
@@ -3309,6 +3443,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                         &slot.d_pos,
                     )?;
                     let logits_out = slot.logits_out.expect("verify slot has logits_out");
+                    let tapped_out = slot.tapped_out;
                     if slot.warm && slot.key == key {
                         if let Some(exec) = slot.exec.as_ref() {
                             self.dev.launch_graph(exec).map_err(failed)?;
@@ -3341,6 +3476,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                                     &slot.d_pos,
                                     &slot.streams_out,
                                     &logits_out,
+                                    tap_layers,
+                                    tapped_out.as_ref(),
                                 ) {
                                     Ok(n) => n,
                                     Err(e) => {
@@ -3379,6 +3516,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                             &slot.d_pos,
                             &slot.streams_out,
                             &logits_out,
+                            tap_layers,
+                            tapped_out.as_ref(),
                         );
                         self.last_hc_logits = None;
                         std::mem::swap(&mut self.pool, &mut slot.pool);
@@ -3395,9 +3534,19 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                             .map_err(failed)?;
                         per_token_streams.push(row);
                     }
+                    let tapped = match tapped_out {
+                        Some(tb) => {
+                            let out = self.vec(batch * tap_count * cfg.hidden_size)?;
+                            self.dev
+                                .copy_dto_d(out.buffer(), 0, &tb, 0, batch * tap_count * cfg.hidden_size * 4)
+                                .map_err(failed)?;
+                            Some(out)
+                        }
+                        None => None,
+                    };
                     let logits = self.fetch(&logits_out, batch * cfg.vocab_size)?;
                     self.pending_verify = Some(PendingVerify { pos, batch, qsa_norms: slot.qsa_norms.clone() });
-                    Ok(VerifyBatch { logits, streams: per_token_streams })
+                    Ok(VerifyBatch { logits, streams: per_token_streams, tapped })
                 })();
 
                 return match res {
@@ -3414,11 +3563,19 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
 
             let mut streams = self.embed_batch(embed, tokens, cfg)?;
             let mut qsa_norms = Vec::new();
-            for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
+            let tapped = if tap_count == 0 { None } else { Some(self.vec(batch * tap_count * cfg.hidden_size)?) };
+            for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
                 if let Some(ple) = &layer.ple {
                     self.ple_step_verify(cfg, ple, pass, &window, batch, &mut streams)?;
                 }
                 let x = self.hc_mix_batch(cfg, &layer.attn_mixer, &streams, batch)?;
+                if let Some(ref tap_buf) = tapped {
+                    for (slot, &target_l) in tap_layers.iter().enumerate() {
+                        if target_l == layer_idx {
+                            self.scatter_tap(x.buffer(), tap_buf.buffer(), batch, cfg.hidden_size, tap_count, slot)?;
+                        }
+                    }
+                }
                 let y = match &layer.attention {
                     Attention::Linear(w) => {
                         let Some((state, _)) = pass.state else {
@@ -3459,7 +3616,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             let logits_dev = self.product_batch(unembed_buf, cfg.vocab_size, cfg.hidden_size, &final_h, batch)?;
             let logits = self.fetch(logits_dev.buffer(), batch * cfg.vocab_size)?;
             self.pending_verify = Some(PendingVerify { pos, batch, qsa_norms });
-            Ok(VerifyBatch { logits, streams: per_token_streams })
+            Ok(VerifyBatch { logits, streams: per_token_streams, tapped })
         })())
     }
 
@@ -3477,8 +3634,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         for pass in passes.iter_mut() {
             if let Some((state_idx, _)) = pass.state {
                 let live = &self.states[state_idx];
-                let (ckpt_conv, ckpt_rec) = self.verify_gdn[&state_idx][slot];
-                self.dev.copy_dto_d(&live.conv, 0, &ckpt_conv, 0, live.conv.bytes).map_err(failed)?;
+                let ckpt_rec = self.verify_gdn[&state_idx][slot];
                 self.dev.copy_dto_d(&live.recurrent, 0, &ckpt_rec, 0, live.recurrent.bytes).map_err(failed)?;
                 pass.positions = pending.pos + keep;
             }
@@ -3886,7 +4042,7 @@ impl Drop for CudaQwen4Ops<'_> {
             .chain(self.converted.values().copied())
             .chain(self.fused_matrices.values().copied())
             .chain(std::mem::take(&mut self.ple_convs))
-            .chain(std::mem::take(&mut self.verify_gdn).into_values().flatten().flat_map(|(a, b)| [a, b]))
+            .chain(std::mem::take(&mut self.verify_gdn).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_ple).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_qsa).into_values())
             .collect();

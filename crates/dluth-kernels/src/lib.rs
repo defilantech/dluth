@@ -3,6 +3,7 @@
 pub mod blockfloat;
 pub mod cpu;
 pub mod depthmix;
+pub mod dflash2;
 pub mod gdn;
 pub mod hyperconn;
 pub mod moe;

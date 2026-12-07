@@ -42,6 +42,35 @@ extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const floa
         ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * channels + c];
 }
 
+// Same causal convolution and SiLU as `gdn_conv_step`, reading each token's `channels` inputs
+// from a strided packed buffer (`x[b * x_stride + c]`) so a whole verify batch runs in one launch.
+extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const float* weight, float* out,
+                                            unsigned int channels, unsigned int x_stride, unsigned int kernel,
+                                            unsigned long long pos, unsigned int batch, unsigned int slots,
+                                            const unsigned long long* d_pos) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
+    const float* w = weight + (size_t)c * kernel;
+    for (unsigned int b = 0; b < batch; ++b) {
+        float sum = w[kernel - 1u] * x[(size_t)b * x_stride + c];
+        for (unsigned int j = 0; j + 1u < kernel; ++j) {
+            unsigned int lag = kernel - 1u - j;
+            float prev;
+            if (b >= lag) {
+                prev = x[(size_t)(b - lag) * x_stride + c];
+            } else {
+                unsigned long long at = base_pos + b;
+                prev = at >= lag ? ring[((at - lag) % slots) * channels + c] : 0.0f;
+            }
+            sum += w[j] * prev;
+        }
+        out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
+    }
+    for (unsigned int b = 0; b < batch; ++b)
+        ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * x_stride + c];
+}
+
 // The gated root-mean-square normalization of one head's `v_dim` values, with the stored
 // weight and the gate's sigmoid:
 //     out = x / sqrt(mean(x^2) + eps) * weight * sigmoid(gate)
@@ -215,14 +244,15 @@ extern "C" __global__ void gdn_recurrent_step(const float* mixed, const float* a
 }
 
 // Fused delta-rule recurrent step + per-head gated RMS norm + optional intermediate state
-// checkpoints for speculative verify (`positions <= 5`). Reads `a`, `b`, `z` with arbitrary
+// checkpoints for speculative verify (`positions <= 9`). Reads `a`, `b`, `z` with arbitrary
 // per-token strides so callers can pass views directly into a fused input projection buffer
-// with zero copies, and writes `ckpt0..ckpt3` straight from registers (halving state traffic).
+// with zero copies, and writes `ckpt0..ckpt7` straight from registers (halving state traffic).
 extern "C" __global__ void gdn_recurrent_gated_norm(
     const float* mixed, const float* a, const float* b, const float* z, const float* a_log, const float* dt_bias,
-    const float* norm_w, float* state, float* ckpt0, float* ckpt1, float* ckpt2, float* ckpt3, float* out,
-    unsigned int heads_k, unsigned int heads_v, unsigned int k_dim, unsigned int v_dim, unsigned int conv_dim,
-    unsigned int ab_stride, unsigned int z_stride, unsigned int positions, float eps) {
+    const float* norm_w, float* state, float* ckpt0, float* ckpt1, float* ckpt2, float* ckpt3, float* ckpt4,
+    float* ckpt5, float* ckpt6, float* ckpt7, float* out, unsigned int heads_k, unsigned int heads_v,
+    unsigned int k_dim, unsigned int v_dim, unsigned int conv_dim, unsigned int ab_stride, unsigned int z_stride,
+    unsigned int positions, float eps) {
     __shared__ float qn[GDN_KDIM_MAX];
     __shared__ float kn[GDN_KDIM_MAX];
     __shared__ float delta[GDN_VDIM_MAX];
@@ -237,7 +267,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
     unsigned int lane = threadIdx.x % 32;
     size_t head_offset = (size_t)h * k_dim * v_dim;
     float* base = state + head_offset;
-    float* ckpts[4] = {ckpt0, ckpt1, ckpt2, ckpt3};
+    float* ckpts[8] = {ckpt0, ckpt1, ckpt2, ckpt3, ckpt4, ckpt5, ckpt6, ckpt7};
 
     float s[GDN_ROWS][GDN_COLS];
 #pragma unroll
@@ -348,7 +378,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
         }
 
         // Write intermediate state checkpoint directly from registers for verify rollback.
-        if (p + 1u < positions && p < 4u && ckpts[p] != nullptr) {
+        if (p + 1u < positions && p < 8u && ckpts[p] != nullptr) {
             float* cbase = ckpts[p] + head_offset;
 #pragma unroll
             for (int r = 0; r < GDN_ROWS; ++r) {
