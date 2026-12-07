@@ -967,8 +967,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         validate_weights(&cfg, w)?;
         let (shapes, heads) = ngram_shard_shapes(&cfg)?;
         let m = "model.language_model";
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
+        let build_layer = |i: usize| -> Result<Layer<'w>, ModelError> {
             let p = format!("{m}.layers.{i}");
             let attention = if cfg.is_full(i) {
                 let x = format!("{p}.self_attn");
@@ -1060,7 +1059,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     RoutedExperts::Nvfp4(experts)
                 }
             };
-            layers.push(Layer {
+            Ok(Layer {
                 attention,
                 ple,
                 attn_mixer: mixer(w, &format!("{p}.attn_hyper_connection"), true)?,
@@ -1073,8 +1072,30 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     shared_down: w.bytes(&format!("{mlp}.shared_expert.down_proj.weight"))?,
                     shared_expert_gate: w.bytes(&format!("{mlp}.shared_expert_gate.weight"))?,
                 },
-            });
-        }
+            })
+        };
+        let n_layers = cfg.num_hidden_layers;
+        let workers =
+            std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8).min(n_layers.max(1));
+        let layers: Vec<Layer<'w>> = if workers <= 1 || n_layers < 4 {
+            (0..n_layers).map(build_layer).collect::<Result<Vec<_>, _>>()?
+        } else {
+            let chunk = n_layers.div_ceil(workers);
+            std::thread::scope(|s| -> Result<Vec<Layer<'w>>, ModelError> {
+                let mut handles = Vec::with_capacity(workers);
+                for start in (0..n_layers).step_by(chunk) {
+                    let end = (start + chunk).min(n_layers);
+                    let f = &build_layer;
+                    handles.push(s.spawn(move || (start..end).map(f).collect::<Result<Vec<_>, _>>()));
+                }
+                let mut out = Vec::with_capacity(n_layers);
+                for h in handles {
+                    let part = h.join().map_err(|_| ModelError::Device("layer load worker panicked".into()))??;
+                    out.extend(part);
+                }
+                Ok(out)
+            })?
+        };
         let final_mixer = mixer(w, &format!("{m}.hyper_connection_mixer"), false)?;
         let embed = w.bytes(&format!("{m}.embed_tokens.weight"))?;
         let unembed = w.bytes("lm_head.weight")?;

@@ -40,11 +40,11 @@ DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty co
 prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
 With ModelOpt NVFP4 routed experts, resident FP8 PLE, `sm_121a` native NVFP4 block-scaled MMA prefill,
 FlashDecoding split-K sparse attention, fused decode kernels with CUDA Graph replay, chunked WY Gated DeltaNet
-prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it serves at
-38.5 generated tokens per second without drafting (35.7 at 8K context), 50.5 generated tokens per second with
-its built-in MTP draft head (49.4 at 8K, 24.5 GB device weights), and 64.3 median generated tokens per second
-with an optional DFlash2 drafter via `--draft` (52.0 at 8K with 15.08 s first token, 99.5 on structured Rust
-code, 25.2 GB device weights), matching `--guesses 0` token for token.
+prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it boots in
+39 s (43 s with `--draft`) and serves at 38.5 generated tokens per second without drafting (35.7 at 8K context),
+50.5 generated tokens per second with its built-in MTP draft head (49.4 at 8K, 24.5 GB device weights), and
+68.7 median generated tokens per second with an optional DFlash2 drafter via `--draft` (60.4 at 8K with 10.16 s
+first token and 775.6 prompt tokens per second, 25.2 GB device weights), matching `--guesses 0` token for token.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"

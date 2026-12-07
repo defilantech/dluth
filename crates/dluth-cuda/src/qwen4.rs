@@ -329,6 +329,9 @@ pub struct CudaQwen4Ops<'m> {
     graphs: HashMap<usize, GraphSlot<'m>>,
     /// Bumped whenever a lazy weight/param/matrix/NVFP4 buffer is allocated.
     weights_gen: u64,
+    /// Preloaded PLE table readers opened in parallel during `CudaQwen4Ops::new` and claimed
+    /// by `new_pass`.
+    preloaded_ple: HashMap<usize, PleIo>,
     staging: Vec<u8>,
     stats: Rc<RefCell<Stats>>,
 }
@@ -528,14 +531,29 @@ impl<'m> CudaQwen4Ops<'m> {
             pending_verify: None,
             graphs: HashMap::new(),
             weights_gen: 0,
+            preloaded_ple: HashMap::new(),
             staging: Vec::new(),
             stats: Rc::default(),
         };
         ops.upload_manifest(weights, cfg)?;
+        // Preload every PLE table in parallel, sharing shard headers and file descriptors, so
+        // `Qwen4::with_ops -> new_pass` claims them immediately without sequential I/O.
+        let ple_layers: Vec<usize> = (0..cfg.num_hidden_layers).filter(|&i| cfg.ple_layer_index(i).is_some()).collect();
+        if !ple_layers.is_empty() {
+            let resident_budget = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+                const HEADROOM: usize = 16 << 30;
+                dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
+            } else {
+                0
+            };
+            for (layer, io) in
+                PleIo::open_batch_with_budget(dir, cfg, &ple_layers, PleOpts::default(), resident_budget)?
+            {
+                ops.preloaded_ple.insert(layer, io);
+            }
+        }
         // The stored weights are on the device now and their pages are clean, so the page
-        // cache is worth more to the device's own allocations. (The model widens the
-        // attention, GDN, PLE and mixer matrices just after this, which reads part of those
-        // pages once more; that is the model's own representation, not a copy kept here.)
+        // cache is worth more to the device's own allocations.
         for path in PleIo::shard_paths(dir)? {
             ple_io::advise_dont_need(&path);
         }
@@ -607,18 +625,46 @@ impl<'m> CudaQwen4Ops<'m> {
                             suffix: &str,
                             per_expert: usize|
          -> Result<Buffer, ModelError> {
-            ops.staging.clear();
-            ops.staging.reserve(cfg.num_experts * per_expert);
+            let total = cfg.num_experts * per_expert;
+            let mut slices: Vec<&[u8]> = Vec::with_capacity(cfg.num_experts);
             for e in 0..cfg.num_experts {
                 let name = format!("model.language_model.layers.{layer}.mlp.experts.{e}.{proj}.{suffix}");
                 let bytes = w.bytes(&name)?;
                 if bytes.len() != per_expert {
                     return Err(ModelError::Format(format!("{name}: {} bytes, expected {per_expert}", bytes.len())));
                 }
-                ops.staging.extend_from_slice(bytes);
-                release_mapped_pages(bytes);
+                slices.push(bytes);
             }
-            let buf = ops.upload_staging(true)?;
+            if ops.staging.len() < total {
+                ops.staging.resize(total, 0);
+            }
+            let dst = &mut ops.staging[..total];
+            if total >= (4 << 20) && cfg.num_experts >= 8 {
+                let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8);
+                let chunk_experts = cfg.num_experts.div_ceil(workers);
+                std::thread::scope(|s| {
+                    for (src_chunk, dst_chunk) in
+                        slices.chunks(chunk_experts).zip(dst.chunks_mut(chunk_experts * per_expert))
+                    {
+                        s.spawn(move || {
+                            for (src, slot) in src_chunk.iter().zip(dst_chunk.chunks_exact_mut(per_expert)) {
+                                slot.copy_from_slice(src);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (src, slot) in slices.iter().zip(dst.chunks_exact_mut(per_expert)) {
+                    slot.copy_from_slice(src);
+                }
+            }
+            let buf = ops.dev.alloc(total).map_err(failed)?;
+            if let Err(e) = ops.dev.upload(&buf, &ops.staging[..total]) {
+                let _ = ops.dev.free(buf);
+                return Err(failed(e));
+            }
+            ops.weight_bytes += buf.bytes;
+            ops.eager_bytes += buf.bytes;
             allocated.push(buf);
             Ok(buf)
         };
@@ -1526,17 +1572,28 @@ impl<'m> CudaQwen4Ops<'m> {
             return Ok(out);
         }
         let low = match fused_down_block {
-            Some(ref db) => self.product_matrix_batch(
-                Bf16Matrix { buffer: db, offset: 0, rows: lowrank, cols: hc_hidden },
-                &normed,
-                batch,
-            )?,
+            Some(ref db) => {
+                let total_rows = lowrank + hc;
+                let fused_out = self.product_matrix_batch(
+                    Bf16Matrix { buffer: db, offset: 0, rows: total_rows, cols: hc_hidden },
+                    &normed,
+                    batch,
+                )?;
+                let low = self.vec(batch * lowrank)?;
+                let logits = self.vec(batch * hc)?;
+                self.hyper
+                    .split_down_block_silu(fused_out.floats(), low.floats(), logits.floats(), lowrank, hc, hc, batch)
+                    .map_err(failed)?;
+                self.last_hc_logits = Some((streams.buffer().handle, mixer.norm.as_ptr() as usize, batch, logits));
+                low
+            }
             None => {
                 let down = self.matrix(&mixer.down, lowrank, hc_hidden)?;
-                self.product_batch(down, lowrank, hc_hidden, &normed, batch)?
+                let low = self.product_batch(down, lowrank, hc_hidden, &normed, batch)?;
+                self.hyper.apply_act_inplace(low.floats(), 1.0 / hc as f32, 1).map_err(failed)?;
+                low
             }
         };
-        self.hyper.apply_act_inplace(low.floats(), 1.0 / hc as f32, 1).map_err(failed)?;
         let weights = self.product_batch(up, hc_hidden, lowrank, &low, batch)?;
         self.hyper.apply_act_inplace(weights.floats(), 1.0, 2).map_err(failed)?;
         let out = self.vec(batch * hidden)?;
@@ -1621,37 +1678,21 @@ impl<'m> CudaQwen4Ops<'m> {
         let norm = self.param(&w.norm)?;
 
         let (qkv, z, b, a) = if pack_aligned {
+            let total_rows = conv_dim + value_dim + 2 * d.heads_v;
             let fused_in = self.fused_matrix(
                 w.in_qkv.as_ptr() as usize,
                 &[(&w.in_qkv, conv_dim), (&w.in_z, value_dim), (&w.in_b, d.heads_v), (&w.in_a, d.heads_v)],
                 cfg.hidden_size,
             )?;
-            let m_qkv = Bf16Matrix { buffer: &fused_in, offset: 0, rows: conv_dim, cols: cfg.hidden_size };
-            let m_z = Bf16Matrix { buffer: &fused_in, offset: qkv_bytes, rows: value_dim, cols: cfg.hidden_size };
-            let m_b =
-                Bf16Matrix { buffer: &fused_in, offset: qkv_bytes + z_bytes, rows: d.heads_v, cols: cfg.hidden_size };
-            let m_a = Bf16Matrix {
-                buffer: &fused_in,
-                offset: qkv_bytes + z_bytes + b_bytes,
-                rows: d.heads_v,
-                cols: cfg.hidden_size,
-            };
-            if batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(cfg.hidden_size) {
-                let packed = self.pack_tiles(x, cfg.hidden_size, batch)?;
-                (
-                    self.product_matrix_packed(m_qkv, &packed, batch)?,
-                    self.product_matrix_packed(m_z, &packed, batch)?,
-                    self.product_matrix_packed(m_b, &packed, batch)?,
-                    self.product_matrix_packed(m_a, &packed, batch)?,
-                )
-            } else {
-                (
-                    self.product_matrix_batch(m_qkv, x, batch)?,
-                    self.product_matrix_batch(m_z, x, batch)?,
-                    self.product_matrix_batch(m_b, x, batch)?,
-                    self.product_matrix_batch(m_a, x, batch)?,
-                )
-            }
+            let fused_out = self.product_batch(fused_in, total_rows, cfg.hidden_size, x, batch)?;
+            let qkv = self.vec(batch * conv_dim)?;
+            let z = self.vec(batch * value_dim)?;
+            let b = self.vec(batch * d.heads_v)?;
+            let a = self.vec(batch * d.heads_v)?;
+            self.gdn
+                .split_in(fused_out.floats(), qkv.floats(), z.floats(), b.floats(), a.floats(), d, batch)
+                .map_err(failed)?;
+            (qkv, z, b, a)
         } else {
             let in_qkv = self.matrix(&w.in_qkv, conv_dim, cfg.hidden_size)?;
             let in_z = self.matrix(&w.in_z, value_dim, cfg.hidden_size)?;
@@ -1840,19 +1881,27 @@ impl<'m> CudaQwen4Ops<'m> {
         let shared_down = self.on_device(w.shared_down)?;
         let shared_expert_gate = self.on_device(w.shared_expert_gate)?;
 
-        let logits = self.product_batch(gate, cfg.num_experts, cfg.hidden_size, x, batch)?;
-        let scores = self.fetch(logits.buffer(), batch * cfg.num_experts)?;
-        let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
-        for t in 0..batch {
-            let row = &scores[t * cfg.num_experts..(t + 1) * cfg.num_experts];
-            chosen.push(
-                router::softmax_topk(row, cfg.num_experts_per_tok).into_iter().map(|(e, p)| (e as u32, p)).collect(),
-            );
-        }
+        let use_tiles = batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(cfg.hidden_size);
+        let packed_x = if use_tiles { Some(self.pack_tiles(x, cfg.hidden_size, batch)?) } else { None };
+        let logits = match packed_x.as_ref() {
+            Some(px) => self.product_packed(gate, cfg.num_experts, cfg.hidden_size, px, batch)?,
+            None => self.product_batch(gate, cfg.num_experts, cfg.hidden_size, x, batch)?,
+        };
 
         let out = self.vec(batch * cfg.hidden_size)?;
         match &w.routed {
             RoutedExperts::Bf16 { gate_up, down } => {
+                let scores = self.fetch(logits.buffer(), batch * cfg.num_experts)?;
+                let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
+                for t in 0..batch {
+                    let row = &scores[t * cfg.num_experts..(t + 1) * cfg.num_experts];
+                    chosen.push(
+                        router::softmax_topk(row, cfg.num_experts_per_tok)
+                            .into_iter()
+                            .map(|(e, p)| (e as u32, p))
+                            .collect(),
+                    );
+                }
                 let gate_up = self.on_device(gate_up)?;
                 let down = self.on_device(down)?;
                 let weights = moe_bf16::Weights {
@@ -1906,23 +1955,53 @@ impl<'m> CudaQwen4Ops<'m> {
                     self.nvfp4_layers.insert(key, packed);
                     self.weights_gen += 1;
                 }
-                let packed = &self.nvfp4_layers[&key];
-                self.moe_nvfp4.prefill_routed(dims, packed, x.floats(), &chosen, out.floats()).map_err(failed)?;
-                // Shared expert on tensor cores (`Bf16Tiles` for batch > 16, `Matmat` otherwise).
-                let si = cfg.shared_expert_intermediate_size;
-                let (sg, su, ss) = if batch > MATMAT_MAX_BATCH && Bf16Tiles::takes(cfg.hidden_size) {
-                    let px = self.pack_tiles(x, cfg.hidden_size, batch)?;
-                    (
-                        self.product_packed(shared_gate, si, cfg.hidden_size, &px, batch)?,
-                        self.product_packed(shared_up, si, cfg.hidden_size, &px, batch)?,
-                        self.product_packed(shared_expert_gate, 1, cfg.hidden_size, &px, batch)?,
-                    )
+                let can_dev_mma = dims.hidden.is_multiple_of(64)
+                    && dims.intermediate.is_multiple_of(64)
+                    && dims.experts <= 256
+                    && cfg.num_experts_per_tok <= 16
+                    && batch * cfg.num_experts_per_tok <= 2048;
+                if can_dev_mma {
+                    let packed = &self.nvfp4_layers[&key];
+                    self.moe_nvfp4
+                        .prefill_routed_device(
+                            dims,
+                            packed,
+                            x.floats(),
+                            logits.floats(),
+                            cfg.num_experts_per_tok,
+                            batch,
+                            out.floats(),
+                        )
+                        .map_err(failed)?;
                 } else {
-                    (
+                    let scores = self.fetch(logits.buffer(), batch * cfg.num_experts)?;
+                    let mut chosen: Vec<Vec<(u32, f32)>> = Vec::with_capacity(batch);
+                    for t in 0..batch {
+                        let row = &scores[t * cfg.num_experts..(t + 1) * cfg.num_experts];
+                        chosen.push(
+                            router::softmax_topk(row, cfg.num_experts_per_tok)
+                                .into_iter()
+                                .map(|(e, p)| (e as u32, p))
+                                .collect(),
+                        );
+                    }
+                    let packed = &self.nvfp4_layers[&key];
+                    self.moe_nvfp4.prefill_routed(dims, packed, x.floats(), &chosen, out.floats()).map_err(failed)?;
+                }
+                // Shared expert on tensor cores (`Bf16Tiles` for batch > 16, `Matmat` otherwise),
+                // reusing `packed_x` that was already packed for the router gate.
+                let si = cfg.shared_expert_intermediate_size;
+                let (sg, su, ss) = match packed_x.as_ref() {
+                    Some(px) => (
+                        self.product_packed(shared_gate, si, cfg.hidden_size, px, batch)?,
+                        self.product_packed(shared_up, si, cfg.hidden_size, px, batch)?,
+                        self.product_packed(shared_expert_gate, 1, cfg.hidden_size, px, batch)?,
+                    ),
+                    None => (
                         self.product_batch(shared_gate, si, cfg.hidden_size, x, batch)?,
                         self.product_batch(shared_up, si, cfg.hidden_size, x, batch)?,
                         self.product_batch(shared_expert_gate, 1, cfg.hidden_size, x, batch)?,
-                    )
+                    ),
                 };
                 self.moe.silu_mul(sg.floats(), su.floats(), sg.floats()).map_err(failed)?;
                 let sd = self.product_batch(shared_down, cfg.hidden_size, si, &sg, batch)?;
@@ -2892,15 +2971,20 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             pass.state = Some((self.states.len() - 1, Self::dims(cfg)));
         }
         if cfg.ple_layer_index(layer).is_some() {
-            let resident_max = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
-                // Keep the FP8 PLE table resident when unified memory has at least 16 GiB left
-                // after holding it, avoiding per-token pread syscalls and page-cache churn.
-                const HEADROOM: usize = 16 << 30;
-                self.dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
-            } else {
-                0
+            let io = match self.preloaded_ple.remove(&layer) {
+                Some(io) => io,
+                None => {
+                    let resident_max = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+                        // Keep the FP8 PLE table resident when unified memory has at least 16 GiB left
+                        // after holding it, avoiding per-token pread syscalls and page-cache churn.
+                        const HEADROOM: usize = 16 << 30;
+                        self.dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    PleIo::open_with_budget(&self.dir, cfg, layer, PleOpts::default(), resident_max)?
+                }
             };
-            let io = PleIo::open_with_budget(&self.dir, cfg, layer, PleOpts::default(), resident_max)?;
             let channels = cfg.hc_count * cfg.hidden_size;
             let taps = channels * cfg.ple_conv_kernel_size.saturating_sub(1) * cfg.ngram_size;
             let conv = self.dev.alloc(taps.max(1) * 4).map_err(failed)?;

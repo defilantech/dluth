@@ -392,16 +392,35 @@ impl PleIo {
                 .map_err(|_| ModelError::Capacity(format!("cannot reserve {total_usize} bytes for resident PLE")))?;
             resident.resize(total_usize, 0);
             let mut opened: BTreeMap<String, (PathBuf, File)> = BTreeMap::new();
-            for (s, (file, at)) in located.iter().enumerate() {
+            for (file, _) in &located {
                 if !opened.contains_key(file) {
                     let path = dir.join(file);
                     let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
                     opened.insert(file.clone(), (path, handle));
                 }
-                let (path, handle) = &opened[file];
-                handle
-                    .read_exact_at(&mut resident[s * shard_bytes..(s + 1) * shard_bytes], *at)
-                    .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+            }
+            if located.len() >= 2 && total_usize >= (16 << 20) {
+                std::thread::scope(|s| -> Result<(), ModelError> {
+                    let mut handles = Vec::with_capacity(located.len());
+                    for ((file, at), dst) in located.iter().zip(resident.chunks_mut(shard_bytes)) {
+                        let (path, handle) = &opened[file];
+                        let at = *at;
+                        handles.push(s.spawn(move || {
+                            handle.read_exact_at(dst, at).map_err(|e| ModelError::Io { path: path.clone(), source: e })
+                        }));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| ModelError::Device("PLE shard reader panicked".into()))??;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for (s, (file, at)) in located.iter().enumerate() {
+                    let (path, handle) = &opened[file];
+                    handle
+                        .read_exact_at(&mut resident[s * shard_bytes..(s + 1) * shard_bytes], *at)
+                        .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                }
             }
             // Drop clean file page cache so unified memory does not hold two copies.
             for (_, (_, handle)) in opened {
@@ -424,6 +443,254 @@ impl PleIo {
             fp8_scale,
             table_bytes: total,
         })
+    }
+
+    /// Opens every PLE layer in `layers` sharing parsed shard headers and open file descriptors,
+    /// reading resident tables in parallel across worker threads so cold start scales with I/O
+    /// and memory bandwidth.
+    pub fn open_batch_with_budget(
+        dir: &Path,
+        cfg: &Qwen4Config,
+        layers: &[usize],
+        opts: PleOpts,
+        resident_budget: u64,
+    ) -> Result<Vec<(usize, Self)>, ModelError> {
+        if layers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let heads = cfg
+            .ngram_size
+            .saturating_sub(1)
+            .checked_mul(cfg.heads_per_ngram)
+            .filter(|h| *h > 0)
+            .ok_or_else(|| ModelError::Unsupported("ngram_size and heads_per_ngram give no n-gram heads".into()))?;
+        if cfg.ple_embed_dim == 0 || !cfg.ple_embed_dim.is_multiple_of(heads) || cfg.split_ngram_parts == 0 {
+            return layers
+                .iter()
+                .map(|&l| Self::open_with_budget(dir, cfg, l, opts, resident_budget).map(|io| (l, io)))
+                .collect();
+        }
+        let width = cfg.ple_embed_dim / heads;
+        let expected_dtype = match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => "BF16",
+            Qwen4WeightFormat::ModelOptNvfp4 => "F8_E4M3",
+        };
+        let elem_bytes: usize = match cfg.weight_format {
+            Qwen4WeightFormat::Bf16 => 2,
+            Qwen4WeightFormat::ModelOptNvfp4 => 1,
+        };
+        let index = Shards::open(dir)?;
+        let mut headers: BTreeMap<String, Header> = BTreeMap::new();
+        let mut opened: BTreeMap<String, (PathBuf, File)> = BTreeMap::new();
+
+        struct Plan {
+            layer: usize,
+            located: Vec<(String, u64)>,
+            rows_per_shard: usize,
+            fp8_scale: Option<f32>,
+            total: u64,
+            mode: PleMode,
+        }
+
+        let mut remaining_budget = resident_budget;
+        let mut plans = Vec::with_capacity(layers.len());
+        for &layer in layers {
+            if cfg.ple_layer_index(layer).is_none() {
+                return Err(ModelError::Unsupported(format!("layer {layer} has no PLE table")));
+            }
+            let mut located = Vec::with_capacity(cfg.split_ngram_parts);
+            let mut rows_per_shard = None;
+            for s in 0..cfg.split_ngram_parts {
+                let name =
+                    format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_{s}.weight");
+                let file = index.file_of(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?.to_string();
+                if !headers.contains_key(&file) {
+                    headers.insert(file.clone(), open_header(&dir.join(&file))?);
+                }
+                let header = &headers[&file];
+                let tensor = header.tensors.get(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                if tensor.dtype != expected_dtype {
+                    return Err(ModelError::Unsupported(format!(
+                        "{name}: dtype {}, expected {expected_dtype}",
+                        tensor.dtype
+                    )));
+                }
+                if tensor.shape.len() != 2 || tensor.shape[1] != width as u64 {
+                    return Err(ModelError::Format(format!(
+                        "{name}: shape {:?}, expected rows of {width} {expected_dtype} values",
+                        tensor.shape
+                    )));
+                }
+                let rows = usize::try_from(tensor.shape[0]).map_err(|_| {
+                    ModelError::Format(format!("{name}: {} rows will not fit this machine", tensor.shape[0]))
+                })?;
+                if rows == 0 {
+                    return Err(ModelError::Format(format!("{name}: no rows")));
+                }
+                let stored = rows.checked_mul(width).and_then(|v| v.checked_mul(elem_bytes)).ok_or_else(|| {
+                    ModelError::Format(format!("{name}: {rows} rows of {width} {expected_dtype} values"))
+                })? as u64;
+                if tensor.end - tensor.start != stored {
+                    return Err(ModelError::Format(format!(
+                        "{name}: {} bytes for {rows} rows of {width} {expected_dtype} values",
+                        tensor.end - tensor.start
+                    )));
+                }
+                match rows_per_shard {
+                    None => rows_per_shard = Some(rows),
+                    Some(r) if r == rows => {}
+                    Some(r) => {
+                        return Err(ModelError::Format(format!(
+                            "{name}: {rows} rows, where every other shard has {r}"
+                        )));
+                    }
+                }
+                located.push((file, header.data_start + tensor.start));
+            }
+            let fp8_scale = match cfg.weight_format {
+                Qwen4WeightFormat::Bf16 => None,
+                Qwen4WeightFormat::ModelOptNvfp4 => {
+                    let name =
+                        format!("model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.weight_scale");
+                    let file = index.file_of(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?.to_string();
+                    if !headers.contains_key(&file) {
+                        headers.insert(file.clone(), open_header(&dir.join(&file))?);
+                    }
+                    let header = &headers[&file];
+                    let tensor = header.tensors.get(&name).ok_or_else(|| ModelError::MissingTensor(name.clone()))?;
+                    if tensor.dtype != "F32" {
+                        return Err(ModelError::Unsupported(format!("{name}: dtype {}, expected F32", tensor.dtype)));
+                    }
+                    if tensor.end - tensor.start != 4 {
+                        return Err(ModelError::Format(format!(
+                            "{name}: {} bytes for one F32 scale",
+                            tensor.end - tensor.start
+                        )));
+                    }
+                    if !opened.contains_key(&file) {
+                        let path = dir.join(&file);
+                        let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                        opened.insert(file.clone(), (path, handle));
+                    }
+                    let (path, handle) = &opened[&file];
+                    let mut buf = [0u8; 4];
+                    handle
+                        .read_exact_at(&mut buf, header.data_start + tensor.start)
+                        .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                    let val = f32::from_le_bytes(buf);
+                    if !val.is_finite() || val <= 0.0 {
+                        return Err(ModelError::Format(format!("{name}: scale {val} must be finite and positive")));
+                    }
+                    Some(val)
+                }
+            };
+            let rows_per_shard =
+                rows_per_shard.ok_or_else(|| ModelError::Format("the PLE table named no shards".into()))?;
+            let total = rows_per_shard
+                .checked_mul(located.len())
+                .and_then(|v| v.checked_mul(width))
+                .and_then(|v| v.checked_mul(elem_bytes))
+                .ok_or_else(|| ModelError::Capacity(format!("a PLE table of {rows_per_shard} rows is too large")))?
+                as u64;
+            let mode = match opts.mode {
+                PleMode::Auto if total < opts.mapped_below => PleMode::Mapped,
+                PleMode::Auto if total <= remaining_budget => {
+                    remaining_budget -= total;
+                    PleMode::Resident
+                }
+                PleMode::Auto => PleMode::Positional,
+                explicit => explicit,
+            };
+            if mode == PleMode::Resident {
+                for (file, _) in &located {
+                    if !opened.contains_key(file) {
+                        let path = dir.join(file);
+                        let handle = File::open(&path).map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                        opened.insert(file.clone(), (path, handle));
+                    }
+                }
+            }
+            plans.push(Plan { layer, located, rows_per_shard, fp8_scale, total, mode });
+        }
+
+        let ps = page_size();
+        let workers = std::thread::available_parallelism().map(usize::from).unwrap_or(1).clamp(1, 8);
+        let chunk = plans.len().div_ceil(workers).max(1);
+        let results: Vec<(usize, Self)> = std::thread::scope(|s| -> Result<Vec<(usize, Self)>, ModelError> {
+            let mut handles = Vec::new();
+            let opened_ref = &opened;
+            for slice in plans.chunks(chunk) {
+                handles.push(s.spawn(move || -> Result<Vec<(usize, Self)>, ModelError> {
+                    let mut part = Vec::with_capacity(slice.len());
+                    for plan in slice {
+                        let mut files: Vec<(PathBuf, File)> = Vec::new();
+                        let mut shards = Vec::with_capacity(plan.located.len());
+                        let mut resident = Vec::new();
+                        if plan.mode == PleMode::Positional {
+                            for (file, at) in &plan.located {
+                                let path = dir.join(file);
+                                let slot = match files.iter().position(|(p, _)| *p == path) {
+                                    Some(i) => i,
+                                    None => {
+                                        let handle = File::open(&path)
+                                            .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                                        advise_random(&handle);
+                                        files.push((path, handle));
+                                        files.len() - 1
+                                    }
+                                };
+                                shards.push(Shard { file: slot, at: *at });
+                            }
+                        } else if plan.mode == PleMode::Resident {
+                            let total_usize = usize::try_from(plan.total).map_err(|_| {
+                                ModelError::Capacity("resident PLE table does not fit in memory".into())
+                            })?;
+                            let shard_bytes = plan.rows_per_shard * width * elem_bytes;
+                            resident.try_reserve_exact(total_usize).map_err(|_| {
+                                ModelError::Capacity(format!("cannot reserve {total_usize} bytes for resident PLE"))
+                            })?;
+                            resident.resize(total_usize, 0);
+                            for (idx, (file, at)) in plan.located.iter().enumerate() {
+                                let (path, handle) = &opened_ref[file];
+                                handle
+                                    .read_exact_at(&mut resident[idx * shard_bytes..(idx + 1) * shard_bytes], *at)
+                                    .map_err(|e| ModelError::Io { path: path.clone(), source: e })?;
+                            }
+                        }
+                        part.push((
+                            plan.layer,
+                            PleIo {
+                                files,
+                                shards,
+                                rows_per_shard: plan.rows_per_shard,
+                                width,
+                                mode: plan.mode,
+                                advise_every: opts.advise_every,
+                                read: 0,
+                                pages: 0,
+                                page_size: ps,
+                                advices: 0,
+                                row: vec![0u8; width * elem_bytes],
+                                resident,
+                                fp8_scale: plan.fp8_scale,
+                                table_bytes: plan.total,
+                            },
+                        ));
+                    }
+                    Ok(part)
+                }));
+            }
+            let mut out = Vec::with_capacity(plans.len());
+            for h in handles {
+                out.extend(h.join().map_err(|_| ModelError::Device("PLE loader worker panicked".into()))??);
+            }
+            Ok(out)
+        })?;
+
+        for (_, (_, handle)) in opened {
+            advise_dont_need_file(&handle);
+        }
+        Ok(results)
     }
 
     /// The shard files a checkpoint names, for page-cache advice after a weight upload.

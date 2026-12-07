@@ -126,8 +126,8 @@ fn write_tiny_dflash2(dir: &Path, target: &Qwen4Config) -> DFlash2Config {
             vec![h, cfg.target_layer_ids.len() * h],
             bf16_bytes(h * cfg.target_layer_ids.len() * h, 1),
         ),
-        ("hidden_norm.weight".into(), vec![h], bf16_bytes(h, 2)),
-        ("norm.weight".into(), vec![h], bf16_bytes(h, 3)),
+        ("hidden_norm.weight".into(), vec![h], bf16_bytes_scaled(h, 2, 1.5)),
+        ("norm.weight".into(), vec![h], bf16_bytes_scaled(h, 3, 1.5)),
         (
             "candidate_selector.hidden_projection.weight".into(),
             vec![cfg.selector_rank, h],
@@ -147,13 +147,15 @@ fn write_tiny_dflash2(dir: &Path, target: &Qwen4Config) -> DFlash2Config {
     let mut seed = 10u64;
     for i in 0..cfg.num_hidden_layers {
         let p = format!("layers.{i}");
+        seed += 1;
+        owned.push((format!("{p}.input_layernorm.weight"), vec![h], bf16_bytes_scaled(h, seed, 1.5)));
+        seed += 1;
+        owned.push((format!("{p}.post_attention_layernorm.weight"), vec![h], bf16_bytes_scaled(h, seed, 1.5)));
         let mut add = |name: String, shape: Vec<usize>| {
             let n: usize = shape.iter().product();
             seed += 1;
             owned.push((name, shape, bf16_bytes(n, seed)));
         };
-        add(format!("{p}.input_layernorm.weight"), vec![h]);
-        add(format!("{p}.post_attention_layernorm.weight"), vec![h]);
         add(format!("{p}.self_attn.q_proj.weight"), vec![q_w, h]);
         add(format!("{p}.self_attn.k_proj.weight"), vec![kv_w, h]);
         add(format!("{p}.self_attn.v_proj.weight"), vec![kv_w, h]);

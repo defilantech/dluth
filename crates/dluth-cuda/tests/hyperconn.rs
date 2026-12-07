@@ -437,3 +437,53 @@ fn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu() {
     }
     assert_eq!(dev.live_buffers(), 0);
 }
+
+#[test]
+fn split_down_block_silu_matches_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+    let mut rng = Lcg(1337);
+    let (hc, lowrank, batch) = (4, 64, 5);
+    let block_rows = hc;
+    let total_rows = lowrank + block_rows;
+    let combined = rng.vec(batch * total_rows, 2.0);
+    let d_combined = upload(&dev, &combined);
+    let d_low = sentinel(&dev, batch * lowrank);
+    let d_logits = sentinel(&dev, batch * block_rows);
+
+    hyper
+        .split_down_block_silu(
+            Floats::first(&d_combined, batch * total_rows),
+            Floats::first(&d_low, batch * lowrank),
+            Floats::first(&d_logits, batch * block_rows),
+            lowrank,
+            block_rows,
+            hc,
+            batch,
+        )
+        .unwrap();
+
+    let got_low = download(&dev, &d_low, batch * lowrank);
+    let got_logits = download(&dev, &d_logits, batch * block_rows);
+    tail_is_intact(&dev, &d_low, batch * lowrank, "hc_split_down_block_silu low");
+    tail_is_intact(&dev, &d_logits, batch * block_rows, "hc_split_down_block_silu logits");
+
+    let mut want_low = vec![0.0f32; batch * lowrank];
+    let mut want_logits = vec![0.0f32; batch * block_rows];
+    for b in 0..batch {
+        let row = &combined[b * total_rows..(b + 1) * total_rows];
+        for r in 0..lowrank {
+            let v = row[r] / hc as f32;
+            want_low[b * lowrank + r] = v / (1.0 + (-v).exp());
+        }
+        want_logits[b * block_rows..(b + 1) * block_rows].copy_from_slice(&row[lowrank..total_rows]);
+    }
+    close(&got_low, &want_low, 1e-5, "hc_split_down_block_silu low");
+    close(&got_logits, &want_logits, 1e-6, "hc_split_down_block_silu logits");
+
+    for b in [d_combined, d_low, d_logits] {
+        dev.free(b).unwrap();
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

@@ -16,9 +16,9 @@
 #define GDN_WY_C 64
 #define GDN_WY_WARPS 8
 #define GDN_WY_ROWS 16
-#define GDN_WY_COLS 4
+#define GDN_WY_VTILE 32
+#define GDN_WY_STEP 8
 #define GDN_WY_KMAX 128
-#define GDN_WY_VMAX 128
 
 // Stage 1: runs fully in parallel across (value_head, chunk).
 // Grid: (heads_v, num_chunks, 1), block: (256, 1, 1).
@@ -28,8 +28,11 @@ extern "C" __global__ void gdn_chunk_prep(const float* mixed, const float* a, co
                                           unsigned int heads_v, unsigned int k_dim, unsigned int v_dim,
                                           unsigned int conv_dim) {
     __shared__ float mat[GDN_WY_C][GDN_WY_C];
+    // +1 stride avoids 32-way shared-memory bank conflicts when adjacent lanes read down a column.
+    __shared__ float tile[GDN_WY_C][65];
     __shared__ float g_sh[GDN_WY_C];
     __shared__ float beta_sh[GDN_WY_C];
+    __shared__ float beta_exp_g[GDN_WY_C];
 
     unsigned int h = blockIdx.x;
     unsigned int c_idx = blockIdx.y;
@@ -86,18 +89,44 @@ extern "C" __global__ void gdn_chunk_prep(const float* mixed, const float* a, co
         for (unsigned int t = 1; t < GDN_WY_C; ++t) g_sh[t] += g_sh[t - 1];
     }
     __syncthreads();
-    if (tid < GDN_WY_C) g_out[tid] = g_sh[tid];
+    if (tid < GDN_WY_C) {
+        g_out[tid] = g_sh[tid];
+        beta_exp_g[tid] = beta_sh[tid] * expf(g_sh[tid]);
+    }
 
     // 3. Strictly lower-triangular M[t][j] = beta[t] * exp(G[t] - G[j]) * (k[t] . k[j]).
-    for (unsigned int idx = tid; idx < GDN_WY_C * GDN_WY_C; idx += blockDim.x) {
-        unsigned int t = idx / GDN_WY_C;
-        unsigned int j = idx % GDN_WY_C;
+    float dot_acc[16];
+#pragma unroll
+    for (int iter = 0; iter < 16; ++iter) dot_acc[iter] = 0.0f;
+    for (unsigned int d0 = 0; d0 < k_dim; d0 += 64u) {
+        unsigned int d_tile = (k_dim - d0 < 64u) ? (k_dim - d0) : 64u;
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int row = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            tile[row][col] = kn[(size_t)row * k_dim + d0 + col];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int iter = 0; iter < 16; ++iter) {
+            unsigned int idx = tid + (unsigned int)iter * 256u;
+            unsigned int t = idx >> 6;
+            unsigned int j = idx & 63u;
+            if (j < t) {
+                float s = dot_acc[iter];
+#pragma unroll 8
+                for (unsigned int d = 0; d < d_tile; ++d) s += tile[t][d] * tile[j][d];
+                dot_acc[iter] = s;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int iter = 0; iter < 16; ++iter) {
+        unsigned int idx = tid + (unsigned int)iter * 256u;
+        unsigned int t = idx >> 6;
+        unsigned int j = idx & 63u;
         if (j < t) {
-            float dot = 0.0f;
-            const float* kt = kn + (size_t)t * k_dim;
-            const float* kj = kn + (size_t)j * k_dim;
-            for (unsigned int d = 0; d < k_dim; ++d) dot += kt[d] * kj[d];
-            mat[t][j] = beta_sh[t] * expf(g_sh[t] - g_sh[j]) * dot;
+            mat[t][j] = beta_sh[t] * expf(g_sh[t] - g_sh[j]) * dot_acc[iter];
         } else {
             mat[t][j] = (t == j) ? 1.0f : 0.0f;
         }
@@ -119,69 +148,108 @@ extern "C" __global__ void gdn_chunk_prep(const float* mixed, const float* a, co
     }
 
     // 5. W = A * diag(beta * exp(G)) * K  and  U_raw = A * diag(beta) * V.
-    for (unsigned int idx = tid; idx < GDN_WY_C * k_dim; idx += blockDim.x) {
-        unsigned int t = idx / k_dim;
-        unsigned int d = idx % k_dim;
-        float acc = 0.0f;
-        for (unsigned int j = 0; j <= t; ++j)
-            acc += mat[t][j] * (beta_sh[j] * expf(g_sh[j])) * kn[(size_t)j * k_dim + d];
-        w_out[idx] = acc;
-    }
-    for (unsigned int idx = tid; idx < GDN_WY_C * v_dim; idx += blockDim.x) {
-        unsigned int t = idx / v_dim;
-        unsigned int d = idx % v_dim;
-        float acc = 0.0f;
-        for (unsigned int j = 0; j <= t; ++j) {
-            float vj = mixed[(chunk_pos + j) * conv_dim + 2 * key_width + h * v_dim + d];
-            acc += mat[t][j] * beta_sh[j] * vj;
+    for (unsigned int d0 = 0; d0 < k_dim; d0 += 64u) {
+        unsigned int d_tile = (k_dim - d0 < 64u) ? (k_dim - d0) : 64u;
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int j = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            tile[j][col] = beta_exp_g[j] * kn[(size_t)j * k_dim + d0 + col];
         }
-        u_out[idx] = acc;
+        __syncthreads();
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int t = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            float acc = 0.0f;
+            for (unsigned int j = 0; j <= t; ++j) acc += mat[t][j] * tile[j][col];
+            w_out[(size_t)t * k_dim + d0 + col] = acc;
+        }
+        __syncthreads();
+    }
+    for (unsigned int d0 = 0; d0 < v_dim; d0 += 64u) {
+        unsigned int d_tile = (v_dim - d0 < 64u) ? (v_dim - d0) : 64u;
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int j = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            float vj = mixed[(chunk_pos + j) * conv_dim + 2 * key_width + h * v_dim + d0 + col];
+            tile[j][col] = beta_sh[j] * vj;
+        }
+        __syncthreads();
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int t = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            float acc = 0.0f;
+            for (unsigned int j = 0; j <= t; ++j) acc += mat[t][j] * tile[j][col];
+            u_out[(size_t)t * v_dim + d0 + col] = acc;
+        }
+        __syncthreads();
     }
 
     // 6. Lower-triangular intra-chunk query-key matrix P[t][j] = exp(G[t] - G[j]) * (q[t] . k[j]).
-    for (unsigned int idx = tid; idx < GDN_WY_C * GDN_WY_C; idx += blockDim.x) {
-        unsigned int t = idx / GDN_WY_C;
-        unsigned int j = idx % GDN_WY_C;
-        if (j <= t) {
-            float dot = 0.0f;
-            const float* qt = qn + (size_t)t * k_dim;
-            const float* kj = kn + (size_t)j * k_dim;
-            for (unsigned int d = 0; d < k_dim; ++d) dot += qt[d] * kj[d];
-            p_out[idx] = expf(g_sh[t] - g_sh[j]) * dot;
-        } else {
-            p_out[idx] = 0.0f;
+    // `mat` is no longer needed and is reused as the shared tile for `qn`.
+#pragma unroll
+    for (int iter = 0; iter < 16; ++iter) dot_acc[iter] = 0.0f;
+    for (unsigned int d0 = 0; d0 < k_dim; d0 += 64u) {
+        unsigned int d_tile = (k_dim - d0 < 64u) ? (k_dim - d0) : 64u;
+        for (unsigned int idx = tid; idx < GDN_WY_C * d_tile; idx += 256u) {
+            unsigned int row = idx / d_tile;
+            unsigned int col = idx % d_tile;
+            mat[row][col] = qn[(size_t)row * k_dim + d0 + col];
+            tile[row][col] = kn[(size_t)row * k_dim + d0 + col];
         }
+        __syncthreads();
+#pragma unroll
+        for (int iter = 0; iter < 16; ++iter) {
+            unsigned int idx = tid + (unsigned int)iter * 256u;
+            unsigned int t = idx >> 6;
+            unsigned int j = idx & 63u;
+            if (j <= t) {
+                float s = dot_acc[iter];
+#pragma unroll 8
+                for (unsigned int d = 0; d < d_tile; ++d) s += mat[t][d] * tile[j][d];
+                dot_acc[iter] = s;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int iter = 0; iter < 16; ++iter) {
+        unsigned int idx = tid + (unsigned int)iter * 256u;
+        unsigned int t = idx >> 6;
+        unsigned int j = idx & 63u;
+        p_out[idx] = (j <= t) ? expf(g_sh[t] - g_sh[j]) * dot_acc[iter] : 0.0f;
     }
 }
 
-// Stage 2: propagates the f32 state S[k_dim][v_dim] in registers across all chunks of a sweep
-// and writes the chunk outputs. Static shared memory: 41.25 KB (< 48 KB).
-// Grid: (heads_v, 1, 1), block: (256, 1, 1).
+// Stage 2: propagates one 32-column tile of the f32 state S[k_dim][v_dim] in registers across
+// all chunks of a sweep and writes the chunk outputs. Splitting v_dim across 32-column tiles
+// keeps register pressure low (16 state floats/thread) and exposes 4x more blocks to the SMs.
+// Static shared memory: 22.5 KB (< 48 KB).
+// Grid: (heads_v, ceil(v_dim / 32), 1), block: (256, 1, 1).
 extern "C" __global__ void gdn_chunk_state_and_out(const float* qn_buf, const float* kn_buf, const float* g_buf,
                                                    const float* w_buf, const float* u_buf, const float* p_buf,
                                                    float* state, float* out, unsigned int heads_v, unsigned int k_dim,
                                                    unsigned int v_dim, unsigned int num_chunks) {
-    __shared__ float delta_sh[GDN_WY_C][GDN_WY_VMAX];
-    __shared__ float part[GDN_WY_WARPS][2][GDN_WY_VMAX];
-    __shared__ float row_k[2][GDN_WY_KMAX];
+    __shared__ float delta_sh[GDN_WY_C][GDN_WY_VTILE];
+    __shared__ float part[GDN_WY_WARPS][GDN_WY_STEP][GDN_WY_VTILE];
+    __shared__ float row_k[GDN_WY_STEP][GDN_WY_KMAX];
+    __shared__ float p_sh[GDN_WY_STEP][GDN_WY_C];
     __shared__ float g_sh[GDN_WY_C];
+    __shared__ float exp_g_sh[GDN_WY_C];
 
     unsigned int h = blockIdx.x;
+    unsigned int dv_base = blockIdx.y * GDN_WY_VTILE;
     unsigned int tid = threadIdx.x;
     unsigned int warp = tid / 32;
     unsigned int lane = tid % 32;
+    unsigned int dv = dv_base + lane;
     unsigned int value_dim = heads_v * v_dim;
     float* base = state + (size_t)h * k_dim * v_dim;
 
-    float s[GDN_WY_ROWS][GDN_WY_COLS];
+    float s[GDN_WY_ROWS];
 #pragma unroll
     for (int r = 0; r < GDN_WY_ROWS; ++r) {
         unsigned int kk = warp * GDN_WY_ROWS + r;
-#pragma unroll
-        for (int c = 0; c < GDN_WY_COLS; ++c) {
-            unsigned int dv = lane + 32 * c;
-            s[r][c] = (kk < k_dim && dv < v_dim) ? base[(size_t)kk * v_dim + dv] : 0.0f;
-        }
+        s[r] = (kk < k_dim && dv < v_dim) ? base[(size_t)kk * v_dim + dv] : 0.0f;
     }
 
     for (unsigned int c_idx = 0; c_idx < num_chunks; ++c_idx) {
@@ -193,104 +261,86 @@ extern "C" __global__ void gdn_chunk_state_and_out(const float* qn_buf, const fl
         const float* u_in = u_buf + slot * GDN_WY_C * v_dim;
         const float* p_in = p_buf + slot * GDN_WY_C * GDN_WY_C;
 
-        if (tid < GDN_WY_C) g_sh[tid] = g_in[tid];
+        if (tid < GDN_WY_C) {
+            float gv = g_in[tid];
+            g_sh[tid] = gv;
+            exp_g_sh[tid] = expf(gv);
+        }
         __syncthreads();
 
-        // 2a. Delta = U_raw - W * S_{-1} (2 tokens per iteration).
-        for (unsigned int t0 = 0; t0 < GDN_WY_C; t0 += 2) {
-            if (tid < k_dim) {
-                row_k[0][tid] = w_in[(size_t)t0 * k_dim + tid];
-                row_k[1][tid] = w_in[(size_t)(t0 + 1) * k_dim + tid];
+        // 2a. Delta = U_raw - W * S_{-1} (8 tokens per iteration).
+        for (unsigned int t0 = 0; t0 < GDN_WY_C; t0 += GDN_WY_STEP) {
+            for (unsigned int idx = tid; idx < GDN_WY_STEP * k_dim; idx += 256u) {
+                unsigned int u = idx / k_dim;
+                unsigned int k = idx % k_dim;
+                row_k[u][k] = w_in[(size_t)(t0 + u) * k_dim + k];
             }
             __syncthreads();
 
-            float acc0[GDN_WY_COLS];
-            float acc1[GDN_WY_COLS];
+            float acc[GDN_WY_STEP];
 #pragma unroll
-            for (int c = 0; c < GDN_WY_COLS; ++c) {
-                acc0[c] = 0.0f;
-                acc1[c] = 0.0f;
-            }
+            for (int u = 0; u < GDN_WY_STEP; ++u) acc[u] = 0.0f;
 #pragma unroll
             for (int r = 0; r < GDN_WY_ROWS; ++r) {
                 unsigned int kk = warp * GDN_WY_ROWS + r;
                 if (kk < k_dim) {
-                    float w0 = row_k[0][kk];
-                    float w1 = row_k[1][kk];
+                    float sr = s[r];
 #pragma unroll
-                    for (int c = 0; c < GDN_WY_COLS; ++c) {
-                        acc0[c] += w0 * s[r][c];
-                        acc1[c] += w1 * s[r][c];
-                    }
+                    for (int u = 0; u < GDN_WY_STEP; ++u) acc[u] += row_k[u][kk] * sr;
                 }
             }
 #pragma unroll
-            for (int c = 0; c < GDN_WY_COLS; ++c) {
-                unsigned int dv = lane + 32 * c;
-                if (dv < v_dim) {
-                    part[warp][0][dv] = acc0[c];
-                    part[warp][1][dv] = acc1[c];
-                }
-            }
+            for (int u = 0; u < GDN_WY_STEP; ++u) part[warp][u][lane] = acc[u];
             __syncthreads();
-            if (tid < 2 * v_dim) {
-                unsigned int u = tid / v_dim;
-                unsigned int dv = tid % v_dim;
+
+            if (dv < v_dim) {
                 float total = 0.0f;
-                for (unsigned int w = 0; w < GDN_WY_WARPS; ++w) total += part[w][u][dv];
-                delta_sh[t0 + u][dv] = u_in[(size_t)(t0 + u) * v_dim + dv] - total;
+#pragma unroll
+                for (unsigned int w = 0; w < GDN_WY_WARPS; ++w) total += part[w][warp][lane];
+                delta_sh[t0 + warp][lane] = u_in[(size_t)(t0 + warp) * v_dim + dv] - total;
             }
             __syncthreads();
         }
 
         // 2b. O[t] = exp(G[t]) * (Q[t] * S_{-1}) + sum_{j<=t} P[t][j] * Delta[j].
         size_t chunk_pos = (size_t)c_idx * GDN_WY_C;
-        for (unsigned int t0 = 0; t0 < GDN_WY_C; t0 += 2) {
-            if (tid < k_dim) {
-                row_k[0][tid] = qn[(size_t)t0 * k_dim + tid];
-                row_k[1][tid] = qn[(size_t)(t0 + 1) * k_dim + tid];
+        for (unsigned int t0 = 0; t0 < GDN_WY_C; t0 += GDN_WY_STEP) {
+            for (unsigned int idx = tid; idx < GDN_WY_STEP * k_dim; idx += 256u) {
+                unsigned int u = idx / k_dim;
+                unsigned int k = idx % k_dim;
+                row_k[u][k] = qn[(size_t)(t0 + u) * k_dim + k];
+            }
+            for (unsigned int idx = tid; idx < GDN_WY_STEP * GDN_WY_C; idx += 256u) {
+                unsigned int u = idx >> 6;
+                unsigned int j = idx & 63u;
+                p_sh[u][j] = p_in[(size_t)(t0 + u) * GDN_WY_C + j];
             }
             __syncthreads();
 
-            float acc0[GDN_WY_COLS];
-            float acc1[GDN_WY_COLS];
+            float acc[GDN_WY_STEP];
 #pragma unroll
-            for (int c = 0; c < GDN_WY_COLS; ++c) {
-                acc0[c] = 0.0f;
-                acc1[c] = 0.0f;
-            }
+            for (int u = 0; u < GDN_WY_STEP; ++u) acc[u] = 0.0f;
 #pragma unroll
             for (int r = 0; r < GDN_WY_ROWS; ++r) {
                 unsigned int kk = warp * GDN_WY_ROWS + r;
                 if (kk < k_dim) {
-                    float q0 = row_k[0][kk];
-                    float q1 = row_k[1][kk];
+                    float sr = s[r];
 #pragma unroll
-                    for (int c = 0; c < GDN_WY_COLS; ++c) {
-                        acc0[c] += q0 * s[r][c];
-                        acc1[c] += q1 * s[r][c];
-                    }
+                    for (int u = 0; u < GDN_WY_STEP; ++u) acc[u] += row_k[u][kk] * sr;
                 }
             }
 #pragma unroll
-            for (int c = 0; c < GDN_WY_COLS; ++c) {
-                unsigned int dv = lane + 32 * c;
-                if (dv < v_dim) {
-                    part[warp][0][dv] = acc0[c];
-                    part[warp][1][dv] = acc1[c];
-                }
-            }
+            for (int u = 0; u < GDN_WY_STEP; ++u) part[warp][u][lane] = acc[u];
             __syncthreads();
-            if (tid < 2 * v_dim) {
-                unsigned int u = tid / v_dim;
-                unsigned int dv = tid % v_dim;
-                unsigned int t = t0 + u;
+
+            if (dv < v_dim) {
+                unsigned int t = t0 + warp;
                 float inter = 0.0f;
-                for (unsigned int w = 0; w < GDN_WY_WARPS; ++w) inter += part[w][u][dv];
-                inter *= expf(g_sh[t]);
+#pragma unroll
+                for (unsigned int w = 0; w < GDN_WY_WARPS; ++w) inter += part[w][warp][lane];
+                inter *= exp_g_sh[t];
                 float intra = 0.0f;
-                const float* pt = p_in + (size_t)t * GDN_WY_C;
-                for (unsigned int j = 0; j <= t; ++j) intra += pt[j] * delta_sh[j][dv];
+                for (unsigned int j = 0; j <= t; ++j) intra += p_sh[warp][j] * delta_sh[j][lane];
                 out[(chunk_pos + t) * value_dim + h * v_dim + dv] = inter + intra;
             }
             __syncthreads();
@@ -299,30 +349,32 @@ extern "C" __global__ void gdn_chunk_state_and_out(const float* qn_buf, const fl
         // 2c. State update: S_{C-1} = exp(G[C-1]) * S_{-1} + K_scaled^T * Delta.
         float chunk_decay = expf(g_sh[GDN_WY_C - 1]);
 #pragma unroll
-        for (int r = 0; r < GDN_WY_ROWS; ++r) {
-#pragma unroll
-            for (int c = 0; c < GDN_WY_COLS; ++c) s[r][c] *= chunk_decay;
-        }
+        for (int r = 0; r < GDN_WY_ROWS; ++r) s[r] *= chunk_decay;
         float g_last = g_sh[GDN_WY_C - 1];
-        for (unsigned int j0 = 0; j0 < GDN_WY_C; j0 += 2) {
-            if (tid < k_dim) {
-                row_k[0][tid] = kn[(size_t)j0 * k_dim + tid] * expf(g_last - g_sh[j0]);
-                row_k[1][tid] = kn[(size_t)(j0 + 1) * k_dim + tid] * expf(g_last - g_sh[j0 + 1]);
+        if (tid < GDN_WY_C) exp_g_sh[tid] = expf(g_last - g_sh[tid]);
+        __syncthreads();
+
+        for (unsigned int j0 = 0; j0 < GDN_WY_C; j0 += GDN_WY_STEP) {
+            for (unsigned int idx = tid; idx < GDN_WY_STEP * k_dim; idx += 256u) {
+                unsigned int u = idx / k_dim;
+                unsigned int k = idx % k_dim;
+                row_k[u][k] = kn[(size_t)(j0 + u) * k_dim + k] * exp_g_sh[j0 + u];
             }
             __syncthreads();
+
+            float d_reg[GDN_WY_STEP];
+#pragma unroll
+            for (int u = 0; u < GDN_WY_STEP; ++u) {
+                d_reg[u] = (dv < v_dim) ? delta_sh[j0 + u][lane] : 0.0f;
+            }
 #pragma unroll
             for (int r = 0; r < GDN_WY_ROWS; ++r) {
                 unsigned int kk = warp * GDN_WY_ROWS + r;
                 if (kk < k_dim) {
-                    float k0 = row_k[0][kk];
-                    float k1 = row_k[1][kk];
+                    float sr = s[r];
 #pragma unroll
-                    for (int c = 0; c < GDN_WY_COLS; ++c) {
-                        unsigned int dv = lane + 32 * c;
-                        if (dv < v_dim) {
-                            s[r][c] += k0 * delta_sh[j0][dv] + k1 * delta_sh[j0 + 1][dv];
-                        }
-                    }
+                    for (int u = 0; u < GDN_WY_STEP; ++u) sr += row_k[u][kk] * d_reg[u];
+                    s[r] = sr;
                 }
             }
             __syncthreads();
@@ -332,10 +384,6 @@ extern "C" __global__ void gdn_chunk_state_and_out(const float* qn_buf, const fl
 #pragma unroll
     for (int r = 0; r < GDN_WY_ROWS; ++r) {
         unsigned int kk = warp * GDN_WY_ROWS + r;
-#pragma unroll
-        for (int c = 0; c < GDN_WY_COLS; ++c) {
-            unsigned int dv = lane + 32 * c;
-            if (kk < k_dim && dv < v_dim) base[(size_t)kk * v_dim + dv] = s[r][c];
-        }
+        if (kk < k_dim && dv < v_dim) base[(size_t)kk * v_dim + dv] = s[r];
     }
 }

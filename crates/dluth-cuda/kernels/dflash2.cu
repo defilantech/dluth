@@ -270,6 +270,38 @@ extern "C" __global__ void dflash2_silu_mul(const float* gate, const float* up, 
     out[i] = (g / (1.0f + expf(-g))) * up[i];
 }
 
+// SwiGLU over packed `[batch, 2 * inter]` gate+up projection -> `[batch, inter]`.
+extern "C" __global__ void dflash2_silu_mul_packed(const float* gate_up, float* out, unsigned int batch,
+                                                   unsigned int inter) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = batch * inter;
+    if (idx >= total) return;
+    unsigned int t = idx / inter;
+    unsigned int c = idx % inter;
+    const float* row = gate_up + (size_t)t * (2u * inter);
+    float g = row[c];
+    out[idx] = (g / (1.0f + expf(-g))) * row[inter + c];
+}
+
+// Splits packed `[batch, q_w + 2 * kv_w]` QKV projection into separate `q`, `k`, `v` buffers.
+extern "C" __global__ void dflash2_split_qkv(const float* qkv, float* q, float* k, float* v, unsigned int batch,
+                                             unsigned int q_w, unsigned int kv_w) {
+    unsigned int stride = q_w + 2u * kv_w;
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = batch * stride;
+    if (idx >= total) return;
+    unsigned int t = idx / stride;
+    unsigned int c = idx % stride;
+    float val = qkv[idx];
+    if (c < q_w) {
+        q[(size_t)t * q_w + c] = val;
+    } else if (c < q_w + kv_w) {
+        k[(size_t)t * kv_w + (c - q_w)] = val;
+    } else {
+        v[(size_t)t * kv_w + (c - q_w - kv_w)] = val;
+    }
+}
+
 // Deterministic per-row top-k stage 1: each block covers up to `DFLASH_TOPK_CHUNK = 2048`
 // vocabulary entries (8 registers per thread) and emits the top `k` `(id, val)` pairs
 // sorted descending with lower-index tie-breaking.

@@ -3,10 +3,10 @@
 # Bug: gdn_chunk_state_and_out drops the intra-chunk contribution to the output.
 --- a/crates/dluth-cuda/kernels/gdn_chunk.cu
 +++ b/crates/dluth-cuda/kernels/gdn_chunk.cu
-@@ -291,7 +291,7 @@ extern "C" __global__ void gdn_chunk_state_and_out(const float* k_norm, const fl
+@@ -341,7 +341,7 @@
+                 inter *= exp_g_sh[t];
                  float intra = 0.0f;
-                 const float* pt = p_in + (size_t)t * GDN_WY_C;
-                 for (unsigned int j = 0; j <= t; ++j) intra += pt[j] * delta_sh[j][dv];
+                 for (unsigned int j = 0; j <= t; ++j) intra += p_sh[warp][j] * delta_sh[j][lane];
 -                out[(chunk_pos + t) * value_dim + h * v_dim + dv] = inter + intra;
 +                out[(chunk_pos + t) * value_dim + h * v_dim + dv] = inter;
              }

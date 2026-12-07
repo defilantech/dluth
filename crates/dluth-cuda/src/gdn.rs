@@ -8,6 +8,7 @@ use crate::error::CudaError;
 use crate::floats::Floats;
 use crate::module::{Kernel, Module};
 use dluth_core::{Backend, Buffer};
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 pub use dluth_kernels::gdn::Dims;
@@ -41,16 +42,36 @@ pub struct State {
     pub recurrent: Buffer,
 }
 
+/// Reusable device workspace for `Gdn::recurrent_chunked` so prefill layers share one
+/// allocation across the default stream without per-layer alloc/free/synchronize stalls.
+struct ChunkScratch {
+    bufs: [Buffer; 6],
+    bytes: [usize; 6],
+}
+
 /// The Gated DeltaNet kernels of a loaded module.
 pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
     conv_strided: Kernel<'m>,
+    split_in: Kernel<'m>,
     recurrent: Kernel<'m>,
     recurrent_gated_norm: Kernel<'m>,
     chunk_prep: Kernel<'m>,
     chunk_state_out: Kernel<'m>,
     gated_norm: Kernel<'m>,
+    chunk_scratch: RefCell<Option<ChunkScratch>>,
+}
+
+impl Drop for Gdn<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.chunk_scratch.get_mut().take() {
+            let _ = self.dev.synchronize();
+            for buf in scratch.bufs {
+                let _ = self.dev.free(buf);
+            }
+        }
+    }
 }
 
 impl<'m> Gdn<'m> {
@@ -59,12 +80,41 @@ impl<'m> Gdn<'m> {
             dev,
             conv: module.kernel("gdn_conv_step")?,
             conv_strided: module.kernel("gdn_conv_strided")?,
+            split_in: module.kernel("gdn_split_in")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
             recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
             chunk_state_out: module.kernel("gdn_chunk_state_and_out")?,
             gated_norm: module.kernel("gdn_gated_norm")?,
+            chunk_scratch: RefCell::new(None),
         })
+    }
+
+    fn ensure_chunk_scratch(&self, sizes: [usize; 6]) -> Result<[Buffer; 6], CudaError> {
+        let mut slot = self.chunk_scratch.borrow_mut();
+        let fits = slot.as_ref().is_some_and(|s| s.bytes.iter().zip(sizes.iter()).all(|(&have, &need)| have >= need));
+        if !fits {
+            if let Some(old) = slot.take() {
+                let _ = self.dev.synchronize();
+                for buf in old.bufs {
+                    let _ = self.dev.free(buf);
+                }
+            }
+            let allocated: Vec<Result<Buffer, CudaError>> = sizes
+                .iter()
+                .map(|&bytes| self.dev.alloc(bytes).map_err(|e| CudaError::Device(e.to_string())))
+                .collect();
+            if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
+                let why = e.to_string();
+                for buf in allocated.into_iter().flatten() {
+                    let _ = self.dev.free(buf);
+                }
+                return Err(CudaError::Device(why));
+            }
+            let bufs: Vec<Buffer> = allocated.into_iter().map(|r| r.expect("checked")).collect();
+            *slot = Some(ChunkScratch { bufs: [bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]], bytes: sizes });
+        }
+        Ok(slot.as_ref().expect("populated").bufs)
     }
 
     /// The ring has `kernel - 1 + MAX_CHUNK` slots, the same count whatever the chunk size:
@@ -177,7 +227,8 @@ impl<'m> Gdn<'m> {
         self.dev.upload(&state.recurrent, rec).map_err(|e| CudaError::Device(e.to_string()))
     }
 
-    /// Runs causal convolution over an arbitrary `batch >= 1` by splitting into `MAX_CHUNK` launches.
+    /// Runs causal convolution over an arbitrary `batch >= 1` in a single launch via
+    /// `gdn_conv_strided` (writing only the trailing `min(batch, slots)` positions to the ring).
     #[allow(clippy::too_many_arguments)]
     pub fn conv_long(
         &self,
@@ -192,24 +243,52 @@ impl<'m> Gdn<'m> {
         if batch == 0 {
             return refuse("gdn::conv_long", "0 positions".into());
         }
-        let channels = d.conv_dim();
-        x.check(self.dev, "gdn::conv_long", batch * channels)?;
-        out.check(self.dev, "gdn::conv_long", batch * channels)?;
-        let mut done = 0usize;
-        while done < batch {
-            let step = (batch - done).min(MAX_CHUNK);
-            self.conv(
-                state,
-                Floats { buffer: x.buffer, at: x.at + done * channels, len: step * channels },
-                weight,
-                Floats { buffer: out.buffer, at: out.at + done * channels, len: step * channels },
-                d,
-                pos + done as u64,
-                step,
-            )?;
-            done += step;
+        self.conv_strided(state, x, d.conv_dim(), weight, out, d, pos, batch, None)
+    }
+
+    /// Splits a fused `[batch, conv_dim + value_dim + 2 * heads_v]` input projection into its
+    /// four contiguous buffers so prefill runs one `Bf16Tiles` launch instead of four.
+    #[allow(clippy::too_many_arguments)]
+    pub fn split_in(
+        &self,
+        fused: Floats,
+        qkv: Floats,
+        z: Floats,
+        b_out: Floats,
+        a_out: Floats,
+        d: Dims,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_split_in";
+        Self::checked_dims(what, d)?;
+        if batch == 0 {
+            return refuse(what, "0 positions".into());
         }
-        Ok(())
+        let (conv_dim, value_dim, hv) = (d.conv_dim(), d.value_dim(), d.heads_v);
+        let stride = conv_dim + value_dim + 2 * hv;
+        fused.check(self.dev, what, batch * stride)?;
+        qkv.check(self.dev, what, batch * conv_dim)?;
+        z.check(self.dev, what, batch * value_dim)?;
+        b_out.check(self.dev, what, batch * hv)?;
+        a_out.check(self.dev, what, batch * hv)?;
+        let (mut pf, mut pqkv, mut pz, mut pb, mut pa) =
+            (fused.address(), qkv.address(), z.address(), b_out.address(), a_out.address());
+        let (mut b_u, mut cd_u, mut vd_u, mut hv_u) = (batch as u32, conv_dim as u32, value_dim as u32, hv as u32);
+        let mut args = [
+            ptr(&mut pf),
+            ptr(&mut pqkv),
+            ptr(&mut pz),
+            ptr(&mut pb),
+            ptr(&mut pa),
+            num(&mut b_u),
+            num(&mut cd_u),
+            num(&mut vd_u),
+            num(&mut hv_u),
+        ];
+        let total = (batch * stride) as u64;
+        // SAFETY: arguments match gdn_split_in(const float*, float* x4, unsigned x4); all
+        // five buffer extents were checked above.
+        unsafe { self.split_in.launch((total.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut args) }
     }
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
@@ -270,7 +349,7 @@ impl<'m> Gdn<'m> {
         let what = "gdn_conv_strided";
         Self::checked_dims(what, d)?;
         let channels = d.conv_dim();
-        if batch == 0 || batch > MAX_CHUNK {
+        if batch == 0 {
             return refuse(what, format!("{} channels for {batch} positions", channels));
         }
         if x_stride < channels {
@@ -635,82 +714,61 @@ impl<'m> Gdn<'m> {
                 slots * WY_CHUNK * d.v_dim * 4,
                 slots * WY_CHUNK * WY_CHUNK * 4,
             ];
-            let allocated: Vec<Result<Buffer, CudaError>> = sizes
-                .iter()
-                .map(|&bytes| self.dev.alloc(bytes).map_err(|e| CudaError::Device(e.to_string())))
-                .collect();
-            if let Some(e) = allocated.iter().find_map(|r| r.as_ref().err()) {
-                let why = e.to_string();
-                for buf in allocated.into_iter().flatten() {
-                    let _ = self.dev.free(buf);
-                }
-                return Err(CudaError::Device(why));
-            }
-            let bufs: Vec<Buffer> = allocated.into_iter().map(|r| r.expect("checked")).collect();
-            let [qn_buf, kn_buf, g_buf, w_buf, u_buf, p_buf] = [bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5]];
+            let [qn_buf, kn_buf, g_buf, w_buf, u_buf, p_buf] = self.ensure_chunk_scratch(sizes)?;
 
-            let run = (|| -> Result<(), CudaError> {
-                let (mut pm, mut pa, mut pb, mut pl, mut pd) =
-                    (mixed.address(), a.address(), b.address(), a_log.address(), dt_bias.address());
-                let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
-                    (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
-                let (mut hk, mut hv, mut kd, mut vd, mut cd) =
-                    (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
-                let mut args = [
-                    ptr(&mut pm),
-                    ptr(&mut pa),
-                    ptr(&mut pb),
-                    ptr(&mut pl),
-                    ptr(&mut pd),
-                    ptr(&mut pqn),
-                    ptr(&mut pkn),
-                    ptr(&mut pg),
-                    ptr(&mut pw),
-                    ptr(&mut pu),
-                    ptr(&mut pp),
-                    num(&mut hk),
-                    num(&mut hv),
-                    num(&mut kd),
-                    num(&mut vd),
-                    num(&mut cd),
-                ];
-                // SAFETY: the arguments match gdn_chunk_prep(const float* x5, float* x6,
-                // unsigned x5). Every input and workspace buffer extent was checked or allocated
-                // for `num_chunks * WY_CHUNK` positions and `d.heads_v` heads above.
-                unsafe { self.chunk_prep.launch((d.heads_v as u32, num_chunks as u32, 1), (256, 1, 1), &mut args)? };
+            let (mut pm, mut pa, mut pb, mut pl, mut pd) =
+                (mixed.address(), a.address(), b.address(), a_log.address(), dt_bias.address());
+            let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
+                (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
+            let (mut hk, mut hv, mut kd, mut vd, mut cd) =
+                (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
+            let mut args = [
+                ptr(&mut pm),
+                ptr(&mut pa),
+                ptr(&mut pb),
+                ptr(&mut pl),
+                ptr(&mut pd),
+                ptr(&mut pqn),
+                ptr(&mut pkn),
+                ptr(&mut pg),
+                ptr(&mut pw),
+                ptr(&mut pu),
+                ptr(&mut pp),
+                num(&mut hk),
+                num(&mut hv),
+                num(&mut kd),
+                num(&mut vd),
+                num(&mut cd),
+            ];
+            // SAFETY: the arguments match gdn_chunk_prep(const float* x5, float* x6,
+            // unsigned x5). Every input and workspace buffer extent was checked or allocated
+            // for `num_chunks * WY_CHUNK` positions and `d.heads_v` heads above.
+            unsafe { self.chunk_prep.launch((d.heads_v as u32, num_chunks as u32, 1), (256, 1, 1), &mut args)? };
 
-                let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
-                    (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
-                let (mut ps, mut po) = (recurrent.address(), out.address());
-                let (mut hv, mut kd, mut vd, mut nc) =
-                    (d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, num_chunks as u32);
-                let mut args = [
-                    ptr(&mut pqn),
-                    ptr(&mut pkn),
-                    ptr(&mut pg),
-                    ptr(&mut pw),
-                    ptr(&mut pu),
-                    ptr(&mut pp),
-                    ptr(&mut ps),
-                    ptr(&mut po),
-                    num(&mut hv),
-                    num(&mut kd),
-                    num(&mut vd),
-                    num(&mut nc),
-                ];
-                // SAFETY: the arguments match gdn_chunk_state_and_out(const float* x6, float*,
-                // float*, unsigned x4). Workspace buffers, `state`, and `out` cover `num_chunks`
-                // chunks of `WY_CHUNK` positions and `k_dim, v_dim <= 128`.
-                unsafe { self.chunk_state_out.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
-            })();
-            // Wait before freeing workspace buffers only if a subsequent step might not sync;
-            // actually `cuMemFree` on the same default stream requires synchronizing first so
-            // queued kernels finish reading workspace buffers before their memory is reused.
-            let _ = self.dev.synchronize();
-            for buf in bufs {
-                let _ = self.dev.free(buf);
-            }
-            run?;
+            let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
+                (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
+            let (mut ps, mut po) = (recurrent.address(), out.address());
+            let (mut hv, mut kd, mut vd, mut nc) =
+                (d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, num_chunks as u32);
+            let mut args = [
+                ptr(&mut pqn),
+                ptr(&mut pkn),
+                ptr(&mut pg),
+                ptr(&mut pw),
+                ptr(&mut pu),
+                ptr(&mut pp),
+                ptr(&mut ps),
+                ptr(&mut po),
+                num(&mut hv),
+                num(&mut kd),
+                num(&mut vd),
+                num(&mut nc),
+            ];
+            let v_tiles = d.v_dim.div_ceil(32) as u32;
+            // SAFETY: the arguments match gdn_chunk_state_and_out(const float* x6, float*,
+            // float*, unsigned x4). Workspace buffers, `state`, and `out` cover `num_chunks`
+            // chunks of `WY_CHUNK` positions and `k_dim, v_dim <= 128`.
+            unsafe { self.chunk_state_out.launch((d.heads_v as u32, v_tiles, 1), (256, 1, 1), &mut args)? };
         }
 
         let mut done = num_chunks * WY_CHUNK;

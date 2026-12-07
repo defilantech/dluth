@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test gdn split_in_and_long_conv_match_cpu
+# needs: gpu
+# Bug: gdn_split_in zeros the gate z slice.
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -87,7 +87,7 @@
+     if (c < conv_dim) {
+         qkv[(size_t)t * conv_dim + c] = val;
+     } else if (c < conv_dim + value_dim) {
+-        z[(size_t)t * value_dim + (c - conv_dim)] = val;
++        z[(size_t)t * value_dim + (c - conv_dim)] = 0.0f;
+     } else if (c < conv_dim + value_dim + heads_v) {
+         b_out[(size_t)t * heads_v + (c - conv_dim - value_dim)] = val;
+     } else {

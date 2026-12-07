@@ -67,8 +67,32 @@ extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const f
         }
         out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
     }
-    for (unsigned int b = 0; b < batch; ++b)
+    unsigned int start = batch > slots ? (batch - slots) : 0u;
+    for (unsigned int b = start; b < batch; ++b)
         ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * x_stride + c];
+}
+
+// Splits a fused `[batch, conv_dim + value_dim + 2 * heads_v]` GDN input projection into its
+// four contiguous `[batch, width]` buffers so prefill runs one `Bf16Tiles` launch instead of four.
+extern "C" __global__ void gdn_split_in(const float* fused, float* qkv, float* z, float* b_out, float* a_out,
+                                        unsigned int batch, unsigned int conv_dim, unsigned int value_dim,
+                                        unsigned int heads_v) {
+    unsigned int stride = conv_dim + value_dim + 2u * heads_v;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)batch * stride;
+    if (idx >= total) return;
+    unsigned int t = (unsigned int)(idx / stride);
+    unsigned int c = (unsigned int)(idx % stride);
+    float val = fused[idx];
+    if (c < conv_dim) {
+        qkv[(size_t)t * conv_dim + c] = val;
+    } else if (c < conv_dim + value_dim) {
+        z[(size_t)t * value_dim + (c - conv_dim)] = val;
+    } else if (c < conv_dim + value_dim + heads_v) {
+        b_out[(size_t)t * heads_v + (c - conv_dim - value_dim)] = val;
+    } else {
+        a_out[(size_t)t * heads_v + (c - conv_dim - value_dim - heads_v)] = val;
+    }
 }
 
 // The gated root-mean-square normalization of one head's `v_dim` values, with the stored
