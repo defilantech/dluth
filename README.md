@@ -14,9 +14,9 @@ A lean, from-scratch LLM inference engine in Rust. Planned targets: Apple Silico
 GB10 and B200. The engine contains no Python and does no just-in-time compilation; kernels are compiled ahead
 of time.
 
-Status: early, and usable for one model on one machine. Inkling 2 Mini runs on an NVIDIA GB10 with every
-value of the forward pass on the GPU, and can be served in the chat-completions format. Two models run on the
-CPU, slowly, as the reference each faster path is checked against.
+Status: early, and usable for one model on one machine. Inkling 2 Mini and Qwen4-35B-A3B run on an NVIDIA GB10
+with every value of the forward pass on the GPU, and can be served in the chat-completions format. All three
+supported models run on the CPU, slowly, as the reference each faster path is checked against.
 
 - **Qwen3-8B** (dense), CPU only. Its output matches the reference implementation token for token.
 - **Inkling 2 Mini** (text input only, no images): a looped mixture-of-experts model with 4-bit and 8-bit
@@ -24,38 +24,44 @@ CPU, slowly, as the reference each faster path is checked against.
   in 32-bit floats, both pick the same token at every recorded step, and every recorded log-probability is
   within four times the reference's own difference from itself (about 0.00015; measured: 0.00005). A tiny
   model of the same architecture, small enough to exercise every rule, is checked the same way in CI.
+- **Qwen4-35B-A3B** (text input only, no images or tool calling): a hybrid Gated DeltaNet and sparse-attention
+  mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 on the
+  CPU and on the GB10 with a paged BF16 key and value store and bounded-RSS PLE reader.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
 ships in the checkpoint proposing tokens, which the
 model checks several per sweep of the weights, it generates 30 to 39 tokens per second depending on the
-text, and the text is the same as without. Deliberately planted bugs must make
-named tests fail, on the CPU and on the GPU.
+text, and the text is the same as without. Qwen4-35B-A3B in BF16 (sequential prefill baseline before chunked
+DeltaNet) serves at 14.8 generated and 18.9 prompt tokens per second at empty context, 7.1 generated and 8.5
+prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens per second at 32K context.
+Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
 
-The program reads the model type from the directory's `config.json`. For Inkling, `--effort` sets the
-reasoning effort (none, minimal, low, medium, high, xhigh; the default is high).
+The program reads the model type from the directory's `config.json`. `--effort` sets the reasoning effort:
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, and `off`, `low`, `high`, `xhigh` for Qwen4
+(the default is `high`).
 
 ## Serve
 
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
 
-serves an Inkling 2 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on the
-CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or whole,
-`GET /v1/models` and `GET /health`.
+serves an Inkling 2 or Qwen4 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
+the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
+whole, `GET /v1/models` and `GET /health`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 32768 (Qwen4) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with the draft head, else 4 |
-| `--head on\|off` | use the checkpoint's draft head as the guesser, where it has one (GPU only) | on |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none (Inkling) | 2 with the draft head, else 4 |
+| `--head on\|off` | use the checkpoint's draft head as the guesser, where it has one (GPU only, Inkling) | on |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU (Inkling) |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
-| `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` | high |
+| `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
@@ -68,10 +74,12 @@ What to know before relying on it:
 - From a request it reads `messages` (text; system, user and assistant), `max_completion_tokens` or
   `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` and
   `reasoning_effort`. Tools, images and `n` above 1 are refused with a 400, not ignored.
-- The model's thinking comes back as `reasoning_content`, apart from `content`.
+- The model's thinking comes back as `reasoning_content`, apart from `content`. For Qwen4, `<think>` and
+  `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
 - The server keeps the conversation it answered last. A request that continues it (the same messages, the
   reply as it was given, apart from spaces around it, then more) only reads the new messages; `usage.prompt_tokens_details.cached_tokens`
-  says how many tokens were not read again.
+  says how many tokens were not read again. For Qwen4, a request that diverges from live state, fails, or
+  loses the client resets the Gated DeltaNet and attention state cleanly before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

@@ -240,6 +240,33 @@ kernel timed on its own, the same token ids on both trees, one tree after the ot
   keeps attention's ordinary kernels, and its rows are read by the next sweep that goes to
   the fused kernel, so the ordinary path writes the copy as well as the float history.
 
+## Qwen4-35B-A3B baseline on a GB10, 2026-12-07 (UTC)
+
+Measured on the GB10 over loopback (`127.0.0.1:8091`) with `dluth-cuda serve --context 32768` at commit
+`6c274f78` (`69.7 GB` of BF16 weights uploaded in `115 s`, bounded-RSS PLE `pread`, sequential Gated DeltaNet
+prefill baseline before chunked WY prefill). Each request used temperature `0`, reasoning effort `high`,
+`--cold` (`0` reused tokens), and `--max-tokens 512` (every answer cut at the limit), after warm-up requests.
+Empty context asked the three questions above three times each (`64` to `66` prompt tokens). The 8K and 32K
+cases asked question 1 once each with the first `31,500` and `125,000` characters of `docs/learning/*.md`
+prepended (`7,878` and `31,995` prompt tokens).
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 9 | 65 | 512 | 3.49 | 18.9 | 14.8 |
+| 8K context | 1 | 7,878 | 512 | 922.25 | 8.5 | 7.1 |
+| 32K context | 1 | 31,995 | 512 | 5,105.27 | 6.3 | 4.6 |
+
+- **Client and server figures agree.** The server log recorded `3.49 s` and `14.8` to `15.1` tokens/s at
+  empty context, `922.24 s` and `7.1` tokens/s at 8K, and `5,105.26 s` and `4.6` tokens/s at 32K.
+- **Memory stays bounded through 32K.** Available host and device memory on the `121 GiB` unified pool stood
+  at `43 GiB` after both the 8K and 32K runs, with the paged BF16 key and value store growing on demand and
+  the PLE reader holding flat RSS.
+- **This is the pre-chunked BF16 baseline.** Prefill advances one token at a time through Gated DeltaNet and
+  scans BF16 indexer keys, which accounts for the long first-token waits and the decode slowdown from empty
+  context to 32K. Chunked WY Gated DeltaNet prefill and FP8 indexer compression are tracked in
+  [#92](https://github.com/defilantech/dluth/issues/92), and ModelOpt NVFP4 routed experts with resident FP8
+  PLE in [#93](https://github.com/defilantech/dluth/issues/93).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:
