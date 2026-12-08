@@ -130,12 +130,64 @@ unless `resources.memoryLimit` is given, the limit too.
 after that a request gets a 503 at once. Tell a router or gateway in front to retry on 503, or to send it
 one request at a time.
 
+## Metrics
+
+`GET /metrics` serves the server's numbers in the Prometheus text format 0.0.4, with
+`Content-Type: text/plain; version=0.0.4; charset=utf-8`. It is open like `/health`: no API key, and any
+method answers it. It reports counts and timings only, never prompt or reply text. The counters live for
+the process and reset on restart. `/health`, `/healthz` and `/metrics` are probes, so they are not counted and steady
+polling does not dilute the error rate.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `dluth_requests_total` | counter | Requests by outcome label: `success` (answered with 200), `refused` (4xx: the request was the client's to fix), `failed` (5xx: something went wrong on this side), `overloaded` (503: the queue or the connections were full, or the server is stopping). Every `/v1/models` and `/v1/chat/completions` request counts once; the `/health`, `/healthz` and `/metrics` probes are not counted. |
+| `dluth_requests_waiting` | gauge | Chat requests waiting in the queue; the request being answered is not waiting. |
+| `dluth_prompt_tokens_total` | counter | Prompt tokens read. |
+| `dluth_completion_tokens_total` | counter | Tokens generated. |
+| `dluth_cached_tokens_total` | counter | Prompt tokens reused from a cached conversation prefix. |
+| `dluth_guessed_total` | counter | Speculative tokens drafted. |
+| `dluth_guessed_accepted_total` | counter | Drafted tokens the model kept. |
+| `dluth_prompt_seconds_total` | counter | Seconds spent reading prompts. |
+| `dluth_generation_seconds_total` | counter | Seconds spent generating. |
+| `dluth_time_to_first_token_seconds` | histogram | From the server starting to answer a request to its first piece of reply, in seconds; queue wait is excluded and shows in `dluth_requests_waiting`. The buckets run to 300 s, so a long prefill is not clamped into `+Inf`. |
+
+Tokens per second is a rate over the counters, so Prometheus computes it. Over the scrape
+window that is plain throughput:
+
+    rate(dluth_completion_tokens_total[1m])
+
+Per second of actual generation, which is what the server's own log line reports, divide
+by the generation seconds:
+
+    rate(dluth_completion_tokens_total[1m]) / rate(dluth_generation_seconds_total[1m])
+
+Prompt tokens per second reads the prompt counters the same way:
+
+    rate(dluth_prompt_tokens_total[1m]) / rate(dluth_prompt_seconds_total[1m])
+
+A request's position in the time-to-first-token distribution is one `histogram_quantile`
+away:
+
+    histogram_quantile(0.95, sum by (le) (rate(dluth_time_to_first_token_seconds_bucket[5m])))
+
+To scrape it, point Prometheus at the Service the manifest created. The port is the InferenceService's
+`containerPort`, and the path is `/metrics`:
+
+    scrape_configs:
+      - job_name: dluth
+        metrics_path: /metrics
+        static_configs:
+          - targets: ["qwen4-35b-a3b-dluth.default.svc:8080"]
+
+The fields not shown (`scrape_interval` and the rest) land on Prometheus's defaults.
+
 ## What does not work yet
 
 - **Draining before a roll.** LLMKube's `rolloutPolicy.waitForIdle` needs a way to ask a `generic` server
   whether it is idle. Dlúth has no such endpoint yet, so leave `waitForIdle` unset; a roll then cuts a
   reply that is being written.
-- **Metrics and autoscaling.** The server has no `/metrics`.
+- **Autoscaling.** Nothing wires `dluth_requests_waiting` to an autoscaler yet; scale by hand or add a
+  HorizontalPodAutoscaler on the gauge `/metrics` serves.
 - **Other GPUs.** One image serves one GPU architecture. For another, the kernels have to be built for it
   (`BUILT_FOR` in `crates/dluth-cuda/build.rs`). Nobody has tried that build yet.
 - The limits of the server itself are in the README's Serve section: text only (a request with an image

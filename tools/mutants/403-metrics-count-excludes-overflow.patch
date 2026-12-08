@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib the_count_matches_the_inf_bucket
+# Bug: the histogram count and +Inf bucket leave out samples above the last bound.
+diff --git i/crates/dluth-serve/src/metrics.rs w/crates/dluth-serve/src/metrics.rs
+index 2bd9fb84..26bfd1e7 100644
+--- i/crates/dluth-serve/src/metrics.rs
++++ w/crates/dluth-serve/src/metrics.rs
+@@ -201,7 +201,6 @@ answer a request to its first piece of reply, in seconds.\n\
+             running += self.ttft_buckets[slot].load(Ordering::Relaxed);
+             let _ = writeln!(out, "dluth_time_to_first_token_seconds_bucket{{le=\"{bound}\"}} {running}");
+         }
+-        running += self.ttft_buckets[TTFT_BOUNDS.len()].load(Ordering::Relaxed);
+         let _ = writeln!(out, "dluth_time_to_first_token_seconds_bucket{{le=\"+Inf\"}} {running}");
+         let _ = writeln!(
+             out,

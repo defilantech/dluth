@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,7 @@ impl Engine for Scripted {
             "refuse" => return Err(EngineError::Refused("that is too long".into())),
             "fail" => return Err(EngineError::Failed("the device fell over".into())),
             "slow" => std::thread::sleep(Duration::from_millis(600)),
+            "brief" => std::thread::sleep(Duration::from_millis(100)),
             "call tool" => {
                 let mut heard = sink(Delta::Reasoning("checking".into()));
                 heard = heard
@@ -54,6 +55,26 @@ impl Engine for Scripted {
                     self.log.lock().unwrap().push("nobody listening".into());
                 }
                 return Ok((Finish::ToolCalls, Usage { prompt_tokens: 5, completion_tokens: 4, ..Usage::default() }));
+            }
+            "guessy" => {
+                let mut heard = sink(Delta::Reasoning("thinking ".into()));
+                for piece in ["Hello", " there"] {
+                    heard = heard && sink(Delta::Content(piece.into()));
+                }
+                if !heard {
+                    self.log.lock().unwrap().push("nobody listening".into());
+                }
+                let usage = Usage {
+                    prompt_tokens: 6,
+                    completion_tokens: 5,
+                    reused_tokens: 2,
+                    guessed: 4,
+                    guessed_right: 3,
+                    prompt_seconds: 0.5,
+                    generation_seconds: 1.0,
+                    ..Usage::default()
+                };
+                return Ok((Finish::Stop, usage));
             }
             _ => {}
         }
@@ -292,6 +313,11 @@ fn a_client_that_leaves_ends_its_reply_and_the_next_is_served() {
     std::thread::sleep(Duration::from_millis(100));
     drop(stream);
     assert_eq!(post(server.addr, &chat("hi", ""), "").0, 200);
+    // The slow reply was produced but not delivered and the hi reply was delivered; both
+    // count as successes, and this scrape is a probe and does not.
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 2"), "{body}");
     let lines = server.finish();
     assert_eq!(lines.len(), 2);
     assert!(lines[1].ends_with("stop"), "{}", lines[1]);
@@ -466,6 +492,161 @@ fn tool_calls_return_in_json_and_stream_with_finish_reason() {
     assert!(lines[1].ends_with("tool_calls"), "{}", lines[1]);
 }
 
+#[test]
+fn metrics_are_scrapable_and_count_what_happened() {
+    let server = start(Config { api_key: Some("s3cret-key".into()), ..Config::default() });
+    // Open like /health: no key, and the scrape answers any method.
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    assert!(raw.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"), "{raw}");
+    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    assert!(body.contains("# TYPE dluth_requests_total counter"), "{body}");
+    // /metrics is a probe, so the scrape is not counted: still zero before any chat.
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 0"), "{body}");
+    let (status, body) = send(server.addr, "POST /metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 0"), "{body}");
+
+    // /health is an open probe and is not counted; /v1/models takes the key and counts.
+    assert_eq!(get(server.addr, "/health").0, 200);
+    let (status, _) =
+        send(server.addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret-key\r\n\r\n");
+    assert_eq!(status, 200);
+
+    let (status, _) = post(server.addr, &chat("hi", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 200);
+    let (status, _) = post(server.addr, &chat("refuse", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 400);
+    let (status, _) = post(server.addr, &chat("fail", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 500);
+    assert_eq!(get(server.addr, "/nope").0, 404);
+
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    // success: /v1/models and the chat; the scrapes and /health are probes and do not
+    // count. refused: "refuse" and the 404. failed: "fail".
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 2"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"refused\"} 2"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"failed\"} 1"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"overloaded\"} 0"), "{body}");
+    // The scripted engine's default reply: 3 prompt tokens and 2 new.
+    assert!(body.contains("dluth_prompt_tokens_total 3"), "{body}");
+    assert!(body.contains("dluth_completion_tokens_total 2"), "{body}");
+    // One replied request, so one time-to-first-token sample.
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
+    assert!(body.contains("dluth_guessed_total 0"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn metrics_count_guesses_and_reuse() {
+    let server = start(Config::default());
+    let (status, _) = post(server.addr, &chat("guessy", ""), "");
+    assert_eq!(status, 200);
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_guessed_total 4"), "{body}");
+    assert!(body.contains("dluth_guessed_accepted_total 3"), "{body}");
+    assert!(body.contains("dluth_cached_tokens_total 2"), "{body}");
+    assert!(body.contains("dluth_prompt_tokens_total 6"), "{body}");
+    assert!(body.contains("dluth_completion_tokens_total 5"), "{body}");
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn a_failed_reply_still_records_its_time_to_first_token() {
+    let server = start(Config::default());
+    // A successful chat records one time-to-first-token sample.
+    let (status, _) = post(server.addr, &chat("hi", ""), "");
+    assert_eq!(status, 200);
+    // "fail late" gives one piece of reply and then fails; the error path still records
+    // the sample, so the count is two.
+    let (status, _) = post(server.addr, &chat("fail late", ""), "");
+    assert_eq!(status, 500);
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 2"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn a_full_connection_count_turns_a_request_away_and_counts_it() {
+    let server = start(Config { connections: 1, ..Config::default() });
+    let addr = server.addr;
+    // Hold the only slot with a socket that sends nothing; its reader thread blocks.
+    let held = TcpStream::connect(addr).unwrap();
+    // Let the acceptor take the held connection into its count before the next one
+    // arrives, so the turn-away is not a race with the accept loop.
+    std::thread::sleep(Duration::from_millis(100));
+    // A second connection finds the count at the limit and is turned away with a 503. The
+    // server turns a connection away on accept, before it reads a request, so the client
+    // only has to read the reply; sending nothing keeps the close a clean FIN.
+    let mut turned = TcpStream::connect(addr).unwrap();
+    let mut turned_reply = String::new();
+    turned.read_to_string(&mut turned_reply).unwrap();
+    assert!(turned_reply.starts_with("HTTP/1.1 503"), "{turned_reply}");
+    // Free the held slot, then scrape. A scrape turned away while the slot is still held
+    // would count overloaded too, so retry until one gets a slot and require at least the
+    // one that was turned away.
+    drop(held);
+    let mut scraped = None;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/metrics");
+        if status == 200 {
+            scraped = Some(body);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let body = scraped.expect("the scrape never got a connection slot");
+    let overloaded = body
+        .lines()
+        .find(|l| l.starts_with("dluth_requests_total{outcome=\"overloaded\"}"))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(overloaded >= 1, "the turned-away request was not counted: {body}");
+    server.finish();
+}
+
+#[test]
+fn the_waiting_gauge_tracks_queued_requests() {
+    let server = start(Config { queue: 1, ..Config::default() });
+    let addr = server.addr;
+    let ask = |name: &'static str| std::thread::spawn(move || post(addr, &chat(name, ""), ""));
+    // The first is being answered (it takes 0.6 s); the second waits in the queue of one.
+    let first = ask("slow");
+    std::thread::sleep(Duration::from_millis(150));
+    let second = ask("slow");
+    // Poll until the gauge shows the second waiting, rather than assuming a fixed delay
+    // landed, so a loaded machine does not fail this spuriously.
+    let mut waited = false;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/metrics");
+        if status == 200 && body.contains("dluth_requests_waiting 1") {
+            waited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(waited, "the waiting gauge never showed 1");
+    // The queue is full: the next request is told so at once, and counted overloaded.
+    let (status, body) = post(addr, &chat("slow", ""), "");
+    assert_eq!(status, 503);
+    assert!(json(&body)["error"]["message"].as_str().unwrap().contains("busy"));
+    assert_eq!(first.join().unwrap().0, 200);
+    assert_eq!(second.join().unwrap().0, 200);
+    let (status, body) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_waiting 0"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"overloaded\"} 1"), "{body}");
+    server.finish();
+}
+
 struct SlowPrefill {
     batches: usize,
     per_batch: Duration,
@@ -577,4 +758,110 @@ fn prefill_sends_sse_keepalives_and_cancels_when_client_leaves() {
     assert_eq!(lines.len(), 6, "{lines:?}");
     assert!(lines[2].ends_with("; the client had gone"), "{}", lines[2]);
     assert!(lines[4].ends_with("; the client had gone"), "{}", lines[4]);
+}
+
+#[test]
+fn the_waiting_gauge_never_goes_negative() {
+    let server = start(Config { queue: 8, ..Config::default() });
+    let addr = server.addr;
+    // Eight senders post while a scraper watches the gauge, so the increment-before-send
+    // ordering is exercised under real contention. A posting sender blocks until its
+    // request is answered, so once every sender has joined the gauge is back at zero.
+    let stop = Arc::new(AtomicBool::new(false));
+    let answered = Arc::new(AtomicUsize::new(0));
+    let lowest = Arc::new(AtomicI64::new(i64::MAX));
+    let highest = Arc::new(AtomicUsize::new(0));
+    let mut senders = Vec::new();
+    for _ in 0..8 {
+        let (addr, answered) = (addr, answered.clone());
+        senders.push(std::thread::spawn(move || {
+            for i in 0..8 {
+                let prompt = if i % 4 == 3 { "brief" } else { "hi" };
+                let (status, body) = post(addr, &chat(prompt, ""), "");
+                assert!(status == 200 || status == 503, "unexpected status {status}: {body}");
+                if status == 200 {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }));
+    }
+    let (stop_s, lowest_s, highest_s) = (stop.clone(), lowest.clone(), highest.clone());
+    let scraper = std::thread::spawn(move || {
+        while !stop_s.load(Ordering::SeqCst) {
+            let (status, body) = get(addr, "/metrics");
+            if status != 200 {
+                continue;
+            }
+            if let Some(value) = body
+                .lines()
+                .find(|l| l.starts_with("dluth_requests_waiting "))
+                .and_then(|l| l.rsplit(' ').next())
+                .and_then(|v| v.parse::<i64>().ok())
+            {
+                lowest_s.fetch_min(value, Ordering::SeqCst);
+                if value >= 0 {
+                    highest_s.fetch_max(value as usize, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    for sender in senders {
+        sender.join().unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    scraper.join().unwrap();
+    let (status, body) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_waiting 0"), "{body}");
+    // Only the chats counted; the scrapes are probes and the gauge is back at rest.
+    let expected = answered.load(Ordering::SeqCst);
+    assert!(
+        body.contains(&format!("dluth_requests_total{{outcome=\"success\"}} {expected}")),
+        "expected {expected} successes in:\n{body}"
+    );
+    assert!(lowest.load(Ordering::SeqCst) >= 0, "the waiting gauge went negative");
+    assert!(highest.load(Ordering::SeqCst) >= 1, "the waiting gauge never rose above zero");
+    server.finish();
+}
+
+#[test]
+fn a_cancelled_prefill_is_not_counted() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = flag.clone();
+    let thread = std::thread::spawn(move || {
+        serve(
+            listener,
+            &mut SlowPrefill {
+                batches: 20,
+                per_batch: Duration::from_millis(25),
+                ran: Arc::new(Mutex::new(Vec::new())),
+            },
+            Config { keepalive: Duration::from_millis(60), ..Config::default() },
+            stop_flag,
+            &mut |_| {},
+        )
+        .unwrap();
+    });
+    // One request runs to completion and counts as a success.
+    let (status, _) = post(addr, &chat("go", r#","stream":true"#), "");
+    assert_eq!(status, 200);
+    // One request is cancelled by a disconnect mid-prefill and counts as nothing.
+    let body = chat("drop", r#","stream":true"#);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    std::thread::sleep(Duration::from_millis(90));
+    drop(stream);
+    // A synchronous follow-up is only answered after the cancelled request is handled.
+    assert_eq!(post(addr, &chat("refuse", ""), "").0, 400);
+    let (status, body) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    // Only the completed "go" request counted; the cancelled one counts as nothing and the
+    // refused one as refused, so a single time-to-first-token sample was taken.
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 1"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"refused\"} 1"), "{body}");
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
+    stop(addr, &flag);
+    thread.join().unwrap();
 }

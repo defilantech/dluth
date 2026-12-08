@@ -144,15 +144,20 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Writes a whole response with a JSON body.
-pub fn write_json(w: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
+/// Writes a whole response with a body of the given content type.
+pub fn write_text(w: &mut impl Write, status: u16, content_type: &str, body: &str) -> io::Result<()> {
     write!(
         w,
-        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         reason(status),
         body.len()
     )?;
     w.flush()
+}
+
+/// Writes a whole response with a JSON body.
+pub fn write_json(w: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
+    write_text(w, status, "application/json", body)
 }
 
 /// Starts a response that is a stream of server-sent events. It ends when the connection
@@ -222,6 +227,16 @@ mod tests {
         let head = "GET /x HTTP/1.1\r\nA: ";
         let fits = format!("{head}{}\r\n\r\n", "a".repeat(MAX_HEAD - head.len() - 4));
         assert!(read(&fits).is_ok());
+    }
+
+    #[test]
+    fn a_text_response_carries_its_content_type() {
+        let mut out = Vec::new();
+        write_text(&mut out, 200, "text/plain; version=0.0.4; charset=utf-8", "a 1\n").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: 4\r\nConnection: close\r\n\r\na 1\n"
+        );
     }
 
     #[test]

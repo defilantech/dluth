@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
+# Bug: /v1/models requests are not counted as successes.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..3685c3b6 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -146,7 +146,6 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+     }
+     match (method.as_str(), path.as_str()) {
+         ("GET", "/v1/models") => {
+-            config.metrics.request(Outcome::Success);
+             let _ = http::write_json(&mut stream, 200, &api::models(name, now()));
+         }
+         ("POST", "/v1/chat/completions") => match api::parse_chat(&request.body) {

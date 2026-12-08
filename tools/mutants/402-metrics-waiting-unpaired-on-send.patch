@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve --test server the_waiting_gauge_tracks_queued_requests
+# Bug: a chat request is not marked as waiting when it is accepted, so the gauge never rises.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..84de228c 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -155,11 +155,6 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+                 refuse(&mut stream, 400, &why)
+             }
+             Ok(chat) => {
+-                // queued() runs before the send: the generation thread can take the job off
+-                // the queue, and off the gauge, the moment it is sent, so counting first is
+-                // what keeps the waiting gauge from ever going negative. A refusal at a full
+-                // or stopping queue takes the count straight back off.
+-                config.metrics.queued();
+                 match jobs.try_send(Job { request: chat, stream }) {
+                     Ok(()) => {}
+                     Err(TrySendError::Full(mut job)) => {

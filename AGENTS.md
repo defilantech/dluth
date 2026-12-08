@@ -230,6 +230,7 @@ default member. The GPU commands name it explicitly.
 - The server speaks plain HTTP. Terminate TLS in front of it if it leaves a
   trusted network.
 - `DLUTH_API_KEY` is the optional bearer key. `/health` stays open for probes.
+- `/metrics` stays open too, and reports counts and timings, never prompt or reply text.
 - The server makes no outgoing connections.
 - Every CUDA FFI call sits in an `unsafe` block with a `// SAFETY:` comment that
   names the argument contract.

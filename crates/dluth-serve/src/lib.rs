@@ -11,6 +11,7 @@
 //!   that the next turn of the same conversation is not read again from the start.
 //! - `server`: connections are read on their own threads; generation happens on the
 //!   thread that owns the model, one request at a time.
+//! - `metrics`: the numbers `/metrics` renders, counted as requests are answered.
 //! - `cli`: the arguments and the run that the serving programs share.
 //! - `measure`: a client that times any server speaking the same format, from the outside.
 //!
@@ -22,5 +23,6 @@ pub mod cli;
 pub mod engine;
 pub mod http;
 pub mod measure;
+pub mod metrics;
 pub mod reply;
 pub mod server;

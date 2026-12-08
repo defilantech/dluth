@@ -893,7 +893,7 @@ impl<'w, O: Ops> Inkling<'w, O> {
         let m = "model.llm";
 
         let mut layers = Vec::with_capacity(cfg.layers);
-        for i in 0..cfg.layers {
+        for (i, expert_format) in checked.formats.iter().copied().enumerate() {
             let local = cfg.is_local(i);
             let p = format!("{m}.layers.{i}");
             let conv = |part: &str| -> Result<KvConv<'w>, ModelError> {
@@ -957,8 +957,8 @@ impl<'w, O: Ops> Inkling<'w, O> {
                 expert_norm: bf16_values(w, &format!("{p}.mlp_norm.weight"))?,
                 router: w.bytes(&format!("{p}.mlp.gate.weight"))?,
                 router_bias: f32_values(w, &format!("{p}.mlp.gate.bias"))?,
-                first: ExpertMatrices::load(w, &format!("{experts}.w13_weight"), checked.formats[i], 2 * inner, h)?,
-                second: ExpertMatrices::load(w, &format!("{experts}.w2_weight"), checked.formats[i], h, inner)?,
+                first: ExpertMatrices::load(w, &format!("{experts}.w13_weight"), expert_format, 2 * inner, h)?,
+                second: ExpertMatrices::load(w, &format!("{experts}.w2_weight"), expert_format, h, inner)?,
                 gates,
             });
         }

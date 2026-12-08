@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
+# Bug: an engine failure is counted as refused instead of failed.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..755155d1 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -311,7 +311,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
+             }
+             metrics.request(match &e {
+                 EngineError::Refused(_) => Outcome::Refused,
+-                EngineError::Failed(_) => Outcome::Failed,
++                EngineError::Failed(_) => Outcome::Refused,
+             });
+             let (status, message) = match &e {
+                 EngineError::Refused(m) => (400, m.as_str()),

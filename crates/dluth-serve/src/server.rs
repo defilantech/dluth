@@ -9,6 +9,7 @@
 use crate::api::{self, ChatRequest, Envelope, Usage};
 use crate::engine::{Engine, EngineError};
 use crate::http::{self, Request};
+use crate::metrics::{Metrics, Outcome};
 use crate::reply::Delta;
 use serde_json::json;
 use std::cell::RefCell;
@@ -32,6 +33,9 @@ pub struct Config {
     pub connections: usize,
     /// Interval between SSE comment keepalives written during long prompt prefills (`0` disables).
     pub keepalive: Duration,
+    /// The numbers `/metrics` renders. Shared by every reader thread, the acceptor and
+    /// the generation thread; cloning the `Arc` is the sharing.
+    pub metrics: Arc<Metrics>,
 }
 
 impl Default for Config {
@@ -42,6 +46,7 @@ impl Default for Config {
             patience: Duration::from_secs(30),
             connections: 64,
             keepalive: Duration::from_secs(5),
+            metrics: Arc::new(Metrics::new()),
         }
     }
 }
@@ -102,16 +107,29 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
     let until = Until { stream: &stream, deadline: Instant::now() + config.patience };
     let request = match http::read_request(&mut BufReader::new(until)) {
         Ok(request) => request,
+        // A connection that never sent a request counts as nothing: it was never answered.
         Err(http::Refusal::Gone) => return,
-        Err(refusal) => return refuse(&mut stream, refusal.status(), refusal.message()),
+        Err(refusal) => {
+            config.metrics.request(Outcome::Refused);
+            return refuse(&mut stream, refusal.status(), refusal.message());
+        }
     };
     let Request { method, path, .. } = &request;
+    // /health, /healthz and /metrics are probe endpoints, not API traffic, so they are
+    // not counted in dluth_requests_total; steady polling must not dilute the error rate.
     if path == "/health" || path == "/healthz" {
         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
         return;
     }
+    if path == "/metrics" {
+        // Open like /health: no key, and any method answers it.
+        let _ =
+            http::write_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &config.metrics.render());
+        return;
+    }
     let known = path == "/v1/models" || path == "/v1/chat/completions";
     if !known {
+        config.metrics.request(Outcome::Refused);
         return refuse(&mut stream, 404, "there is nothing at this path");
     }
     if let Some(key) = &config.api_key {
@@ -122,24 +140,45 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map_or("", |(_, key)| key);
         if !same(given, key) {
+            config.metrics.request(Outcome::Refused);
             return refuse(&mut stream, 401, "a valid API key is needed");
         }
     }
     match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") => {
+            config.metrics.request(Outcome::Success);
             let _ = http::write_json(&mut stream, 200, &api::models(name, now()));
         }
         ("POST", "/v1/chat/completions") => match api::parse_chat(&request.body) {
-            Err(why) => refuse(&mut stream, 400, &why),
-            Ok(chat) => match jobs.try_send(Job { request: chat, stream }) {
-                Ok(()) => {}
-                Err(TrySendError::Full(mut job)) => {
-                    refuse(&mut job.stream, 503, "the model is busy and its queue is full; try again shortly")
+            Err(why) => {
+                config.metrics.request(Outcome::Refused);
+                refuse(&mut stream, 400, &why)
+            }
+            Ok(chat) => {
+                // queued() runs before the send: the generation thread can take the job off
+                // the queue, and off the gauge, the moment it is sent, so counting first is
+                // what keeps the waiting gauge from ever going negative. A refusal at a full
+                // or stopping queue takes the count straight back off.
+                config.metrics.queued();
+                match jobs.try_send(Job { request: chat, stream }) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(mut job)) => {
+                        config.metrics.dequeued();
+                        config.metrics.request(Outcome::Overloaded);
+                        refuse(&mut job.stream, 503, "the model is busy and its queue is full; try again shortly")
+                    }
+                    Err(TrySendError::Disconnected(mut job)) => {
+                        config.metrics.dequeued();
+                        config.metrics.request(Outcome::Overloaded);
+                        refuse(&mut job.stream, 503, "the server is stopping")
+                    }
                 }
-                Err(TrySendError::Disconnected(mut job)) => refuse(&mut job.stream, 503, "the server is stopping"),
-            },
+            }
         },
-        _ => refuse(&mut stream, 405, "this path does not take that method"),
+        _ => {
+            config.metrics.request(Outcome::Refused);
+            refuse(&mut stream, 405, "this path does not take that method")
+        }
     }
 }
 
@@ -163,13 +202,18 @@ fn peer_closed(stream: &TcpStream) -> bool {
 }
 
 /// Answers one chat request on its connection. Returns a line for the log.
-fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -> String {
+fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, metrics: &Metrics) -> String {
     let Job { request, stream } = job;
     let envelope = Envelope {
         id: format!("chatcmpl-{:x}-{number}", now()),
         model: request.model.clone().unwrap_or_else(|| engine.name().to_string()),
         created: now(),
     };
+    // Time to first token is measured from when the job is picked up, not when the
+    // request arrived, so queue wait shows in the waiting gauge instead. The first real
+    // delta sets it; a prefill keepalive is an SSE comment, not a token.
+    let picked_up = Instant::now();
+    let mut first_token: Option<Instant> = None;
     struct State<'a> {
         stream: TcpStream,
         envelope: &'a Envelope,
@@ -235,6 +279,11 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
             true
         },
         &mut |delta| {
+            // The first real delta is the first token; this runs for content, reasoning and
+            // tool-call deltas alike, and never for the on_progress keepalive comments.
+            if first_token.is_none() {
+                first_token = Some(Instant::now());
+            }
             let mut s = state.borrow_mut();
             if !request.stream {
                 match delta {
@@ -257,6 +306,13 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
     let mut s = state.into_inner();
     match result {
         Err(e) => {
+            if let Some(first) = first_token {
+                metrics.time_to_first_token(first.saturating_duration_since(picked_up));
+            }
+            metrics.request(match &e {
+                EngineError::Refused(_) => Outcome::Refused,
+                EngineError::Failed(_) => Outcome::Failed,
+            });
             let (status, message) = match &e {
                 EngineError::Refused(m) => (400, m.as_str()),
                 EngineError::Failed(m) => (500, m.as_str()),
@@ -270,6 +326,13 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
             format!("chat {number}: {status}: {message}")
         }
         Ok((finish, usage)) => {
+            // Success reflects the engine's answer, so a reply that was produced but never
+            // delivered still counts. A prefill cancelled before any piece of the reply
+            // arrived is not counted: the connection ended before the server answered it.
+            if !(s.client_gone && first_token.is_none()) {
+                metrics.request(Outcome::Success);
+                metrics.reply(&usage, first_token.map(|first| first.saturating_duration_since(picked_up)));
+            }
             if s.client_gone {
                 return log_line(number, &usage, finish.name(), false);
             }
@@ -334,6 +397,7 @@ pub fn serve(
                 }
                 let Ok(mut stream) = connection else { continue };
                 if reading.load(Ordering::SeqCst) >= config.connections {
+                    config.metrics.request(Outcome::Overloaded);
                     refuse(&mut stream, 503, "too many connections; try again shortly");
                     continue;
                 }
@@ -353,7 +417,10 @@ pub fn serve(
     let mut number = 0;
     while let Ok(job) = queue.recv() {
         number += 1;
-        log(&answer(engine, job, number, config.keepalive));
+        // Every queued() is paired with a dequeued(); the pairing is what keeps the
+        // waiting gauge honest.
+        config.metrics.dequeued();
+        log(&answer(engine, job, number, config.keepalive, &config.metrics));
     }
     let _ = acceptor.join();
     Ok(())
