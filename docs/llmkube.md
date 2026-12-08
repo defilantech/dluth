@@ -150,17 +150,24 @@ the process and reset on restart, and a scrape counts itself as one success.
 | `dluth_generation_seconds_total` | counter | Seconds spent generating. |
 | `dluth_time_to_first_token_seconds` | histogram | From the server starting to answer a request to its first piece of reply, in seconds; queue wait is excluded and shows in `dluth_requests_waiting`. |
 
-Tokens per second is a rate over the counters, so Prometheus computes it:
+Tokens per second is a rate over the counters, so Prometheus computes it. Over the scrape
+window that is plain throughput:
 
     rate(dluth_completion_tokens_total[1m])
 
-Prompt tokens per second likewise:
+Per second of actual generation, which is what the server's own log line reports, divide
+by the generation seconds:
+
+    rate(dluth_completion_tokens_total[1m]) / rate(dluth_generation_seconds_total[1m])
+
+Prompt tokens per second reads the prompt counters the same way:
 
     rate(dluth_prompt_tokens_total[1m]) / rate(dluth_prompt_seconds_total[1m])
 
-A request's position in the time-to-first-token distribution is one `histogram_quantile` away:
+A request's position in the time-to-first-token distribution is one `histogram_quantile`
+away:
 
-    histogram_quantile(0.95, rate(dluth_time_to_first_token_seconds_bucket[5m]))
+    histogram_quantile(0.95, sum by (le) (rate(dluth_time_to_first_token_seconds_bucket[5m])))
 
 To scrape it, point Prometheus at the Service the manifest created. The port is the InferenceService's
 `containerPort`, and the path is `/metrics`:

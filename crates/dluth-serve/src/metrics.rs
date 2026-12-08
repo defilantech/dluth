@@ -1,7 +1,8 @@
 //! The server's own numbers: what it answered, what waits, and what the model did.
 //!
-//! Everything lives for the process and resets on restart. One outcome is counted per
-//! answered request, except a connection that never sent one, which counts as nothing.
+//! Everything lives for the process and resets on restart. Each connection is counted by
+//! the answer it receives, including a 503 turned away at the accept gate; a connection
+//! that ends before any answer counts as nothing.
 //! The waiting gauge counts chat requests queued for the model; the request being
 //! answered is not waiting. Time to first token is measured from when the server starts
 //! answering a request, so queue wait shows in the gauge instead.

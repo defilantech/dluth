@@ -504,6 +504,12 @@ fn metrics_are_scrapable_and_count_what_happened() {
     assert_eq!(status, 200);
     assert!(body.contains("dluth_requests_total{outcome=\"success\"} 2"), "{body}");
 
+    // The small routes count too: /health is open, /v1/models takes the key.
+    assert_eq!(get(server.addr, "/health").0, 200);
+    let (status, _) =
+        send(server.addr, "GET /v1/models HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret-key\r\n\r\n");
+    assert_eq!(status, 200);
+
     let (status, _) = post(server.addr, &chat("hi", ""), "Authorization: Bearer s3cret-key\r\n");
     assert_eq!(status, 200);
     let (status, _) = post(server.addr, &chat("refuse", ""), "Authorization: Bearer s3cret-key\r\n");
@@ -514,9 +520,9 @@ fn metrics_are_scrapable_and_count_what_happened() {
 
     let (status, body) = get(server.addr, "/metrics");
     assert_eq!(status, 200);
-    // success: two scrapes so far plus the chat and this scrape. refused: "refuse" and
-    // the 404. failed: "fail".
-    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 4"), "{body}");
+    // success: two scrapes, /health, /v1/models, the chat and this scrape. refused:
+    // "refuse" and the 404. failed: "fail".
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 6"), "{body}");
     assert!(body.contains("dluth_requests_total{outcome=\"refused\"} 2"), "{body}");
     assert!(body.contains("dluth_requests_total{outcome=\"failed\"} 1"), "{body}");
     assert!(body.contains("dluth_requests_total{outcome=\"overloaded\"} 0"), "{body}");
@@ -546,6 +552,59 @@ fn metrics_count_guesses_and_reuse() {
 }
 
 #[test]
+fn a_failed_reply_still_records_its_time_to_first_token() {
+    let server = start(Config::default());
+    // A successful chat records one time-to-first-token sample.
+    let (status, _) = post(server.addr, &chat("hi", ""), "");
+    assert_eq!(status, 200);
+    // "fail late" gives one piece of reply and then fails; the error path still records
+    // the sample, so the count is two.
+    let (status, _) = post(server.addr, &chat("fail late", ""), "");
+    assert_eq!(status, 500);
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 2"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn a_full_connection_count_turns_a_request_away_and_counts_it() {
+    let server = start(Config { connections: 1, ..Config::default() });
+    let addr = server.addr;
+    // Hold the only slot with a socket that sends nothing; its reader thread blocks.
+    let held = TcpStream::connect(addr).unwrap();
+    // A second connection finds the count at the limit and is turned away with a 503. The
+    // server turns a connection away on accept, before it reads a request, so the client
+    // only has to read the reply; sending nothing keeps the close a clean FIN.
+    let mut turned = TcpStream::connect(addr).unwrap();
+    let mut turned_reply = String::new();
+    turned.read_to_string(&mut turned_reply).unwrap();
+    assert!(turned_reply.starts_with("HTTP/1.1 503"), "{turned_reply}");
+    // Free the held slot, then scrape. A scrape turned away while the slot is still held
+    // would count overloaded too, so retry until one gets a slot and require at least the
+    // one that was turned away.
+    drop(held);
+    let mut scraped = None;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/metrics");
+        if status == 200 {
+            scraped = Some(body);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let body = scraped.expect("the scrape never got a connection slot");
+    let overloaded = body
+        .lines()
+        .find(|l| l.starts_with("dluth_requests_total{outcome=\"overloaded\"}"))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(overloaded >= 1, "the turned-away request was not counted: {body}");
+    server.finish();
+}
+
+#[test]
 fn the_waiting_gauge_tracks_queued_requests() {
     let server = start(Config { queue: 1, ..Config::default() });
     let addr = server.addr;
@@ -554,10 +613,18 @@ fn the_waiting_gauge_tracks_queued_requests() {
     let first = ask("slow");
     std::thread::sleep(Duration::from_millis(150));
     let second = ask("slow");
-    std::thread::sleep(Duration::from_millis(100));
-    let (status, body) = get(addr, "/metrics");
-    assert_eq!(status, 200);
-    assert!(body.contains("dluth_requests_waiting 1"), "{body}");
+    // Poll until the gauge shows the second waiting, rather than assuming a fixed delay
+    // landed, so a loaded machine does not fail this spuriously.
+    let mut waited = false;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/metrics");
+        if status == 200 && body.contains("dluth_requests_waiting 1") {
+            waited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(waited, "the waiting gauge never showed 1");
     // The queue is full: the next request is told so at once, and counted overloaded.
     let (status, body) = post(addr, &chat("slow", ""), "");
     assert_eq!(status, 503);

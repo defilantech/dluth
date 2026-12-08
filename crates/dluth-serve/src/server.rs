@@ -240,6 +240,8 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, metrics: &Metrics) -> 
             format!("chat {number}: {status}: {message}")
         }
         Ok((finish, usage)) => {
+            // Success reflects the engine's answer, so a client that had gone before the
+            // reply landed still counts.
             metrics.request(Outcome::Success);
             metrics.reply(&usage, first_token.map(|first| first.saturating_duration_since(picked_up)));
             let written = if request.stream {
