@@ -55,6 +55,26 @@ impl Engine for Scripted {
                 }
                 return Ok((Finish::ToolCalls, Usage { prompt_tokens: 5, completion_tokens: 4, ..Usage::default() }));
             }
+            "guessy" => {
+                let mut heard = sink(Delta::Reasoning("thinking ".into()));
+                for piece in ["Hello", " there"] {
+                    heard = heard && sink(Delta::Content(piece.into()));
+                }
+                if !heard {
+                    self.log.lock().unwrap().push("nobody listening".into());
+                }
+                let usage = Usage {
+                    prompt_tokens: 6,
+                    completion_tokens: 5,
+                    reused_tokens: 2,
+                    guessed: 4,
+                    guessed_right: 3,
+                    prompt_seconds: 0.5,
+                    generation_seconds: 1.0,
+                    ..Usage::default()
+                };
+                return Ok((Finish::Stop, usage));
+            }
             _ => {}
         }
         let mut heard = sink(Delta::Reasoning("thinking ".into()));
@@ -464,4 +484,89 @@ fn tool_calls_return_in_json_and_stream_with_finish_reason() {
     assert_eq!(lines.len(), 3);
     assert!(lines[0].ends_with("tool_calls"), "{}", lines[0]);
     assert!(lines[1].ends_with("tool_calls"), "{}", lines[1]);
+}
+
+#[test]
+fn metrics_are_scrapable_and_count_what_happened() {
+    let server = start(Config { api_key: Some("s3cret-key".into()), ..Config::default() });
+    // Open like /health: no key, and the scrape answers any method.
+    let mut stream = TcpStream::connect(server.addr).unwrap();
+    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+    assert!(raw.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"), "{raw}");
+    let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    assert!(body.contains("# TYPE dluth_requests_total counter"), "{body}");
+    // The scrape counts itself: one success before any chat.
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 1"), "{body}");
+    let (status, body) = send(server.addr, "POST /metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 2"), "{body}");
+
+    let (status, _) = post(server.addr, &chat("hi", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 200);
+    let (status, _) = post(server.addr, &chat("refuse", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 400);
+    let (status, _) = post(server.addr, &chat("fail", ""), "Authorization: Bearer s3cret-key\r\n");
+    assert_eq!(status, 500);
+    assert_eq!(get(server.addr, "/nope").0, 404);
+
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    // success: two scrapes so far plus the chat and this scrape. refused: "refuse" and
+    // the 404. failed: "fail".
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 4"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"refused\"} 2"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"failed\"} 1"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"overloaded\"} 0"), "{body}");
+    // The scripted engine's default reply: 3 prompt tokens and 2 new.
+    assert!(body.contains("dluth_prompt_tokens_total 3"), "{body}");
+    assert!(body.contains("dluth_completion_tokens_total 2"), "{body}");
+    // One replied request, so one time-to-first-token sample.
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
+    assert!(body.contains("dluth_guessed_total 0"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn metrics_count_guesses_and_reuse() {
+    let server = start(Config::default());
+    let (status, _) = post(server.addr, &chat("guessy", ""), "");
+    assert_eq!(status, 200);
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_guessed_total 4"), "{body}");
+    assert!(body.contains("dluth_guessed_accepted_total 3"), "{body}");
+    assert!(body.contains("dluth_cached_tokens_total 2"), "{body}");
+    assert!(body.contains("dluth_prompt_tokens_total 6"), "{body}");
+    assert!(body.contains("dluth_completion_tokens_total 5"), "{body}");
+    assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn the_waiting_gauge_tracks_queued_requests() {
+    let server = start(Config { queue: 1, ..Config::default() });
+    let addr = server.addr;
+    let ask = |name: &'static str| std::thread::spawn(move || post(addr, &chat(name, ""), ""));
+    // The first is being answered (it takes 0.6 s); the second waits in the queue of one.
+    let first = ask("slow");
+    std::thread::sleep(Duration::from_millis(150));
+    let second = ask("slow");
+    std::thread::sleep(Duration::from_millis(100));
+    let (status, body) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_waiting 1"), "{body}");
+    // The queue is full: the next request is told so at once, and counted overloaded.
+    let (status, body) = post(addr, &chat("slow", ""), "");
+    assert_eq!(status, 503);
+    assert!(json(&body)["error"]["message"].as_str().unwrap().contains("busy"));
+    assert_eq!(first.join().unwrap().0, 200);
+    assert_eq!(second.join().unwrap().0, 200);
+    let (status, body) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_waiting 0"), "{body}");
+    assert!(body.contains("dluth_requests_total{outcome=\"overloaded\"} 1"), "{body}");
+    server.finish();
 }

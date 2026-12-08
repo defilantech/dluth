@@ -60,7 +60,7 @@ The program reads the model type from the directory's `config.json`. `--effort` 
 
 serves an Inkling 2 or Qwen4 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
 the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
-whole, `GET /v1/models` and `GET /health`.
+whole, `GET /v1/models`, `GET /health` and `GET /metrics`.
 
 | Argument | Meaning | Default |
 |---|---|---|

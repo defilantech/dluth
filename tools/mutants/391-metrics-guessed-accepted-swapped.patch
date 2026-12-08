@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test server metrics_count_guesses_and_reuse
+# Bug: the guessed and accepted counters are swapped.
+diff --git a/crates/dluth-serve/src/metrics.rs b/crates/dluth-serve/src/metrics.rs
+--- a/crates/dluth-serve/src/metrics.rs
++++ b/crates/dluth-serve/src/metrics.rs
+@@ -108,6 +108,6 @@
+         self.cached_tokens
+             .fetch_add(usage.reused_tokens as u64, Ordering::Relaxed);
+-        self.guessed.fetch_add(usage.guessed as u64, Ordering::Relaxed);
+-        self.guessed_accepted
+-            .fetch_add(usage.guessed_right as u64, Ordering::Relaxed);
++        self.guessed.fetch_add(usage.guessed_right as u64, Ordering::Relaxed);
++        self.guessed_accepted
++            .fetch_add(usage.guessed as u64, Ordering::Relaxed);
+         self.prompt_nanos.fetch_add(nanos(usage.prompt_seconds), Ordering::Relaxed);

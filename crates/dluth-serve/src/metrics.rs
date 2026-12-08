@@ -1,0 +1,321 @@
+//! The server's own numbers: what it answered, what waits, and what the model did.
+//!
+//! Everything lives for the process and resets on restart. One outcome is counted per
+//! answered request, except a connection that never sent one, which counts as nothing.
+//! The waiting gauge counts chat requests queued for the model; the request being
+//! answered is not waiting. Time to first token is measured from when the server starts
+//! answering a request, so queue wait shows in the gauge instead.
+
+use crate::api::Usage;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Why a request ended, as the label on `dluth_requests_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Answered with 200.
+    Success,
+    /// Refused with a 4xx: the request was the client's to fix.
+    Refused,
+    /// Failed with a 5xx: something went wrong on this side.
+    Failed,
+    /// Turned away with a 503: the queue or the connections were full, or the server
+    /// is stopping.
+    Overloaded,
+}
+
+impl Outcome {
+    /// The label this outcome carries.
+    pub fn label(self) -> &'static str {
+        match self {
+            Outcome::Success => "success",
+            Outcome::Refused => "refused",
+            Outcome::Failed => "failed",
+            Outcome::Overloaded => "overloaded",
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Outcome::Success => 0,
+            Outcome::Refused => 1,
+            Outcome::Failed => 2,
+            Outcome::Overloaded => 3,
+        }
+    }
+
+    const ALL: [Outcome; 4] = [Outcome::Success, Outcome::Refused, Outcome::Failed, Outcome::Overloaded];
+}
+
+/// The upper bounds of `dluth_time_to_first_token_seconds`, in seconds. A sample above
+/// the last bound lands in the `+Inf` bucket.
+pub const TTFT_BOUNDS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
+/// The server's numbers. Every field is an atomic, so the reader threads, the acceptor
+/// and the generation thread can all update them while a scrape reads them; a scrape is
+/// a best-effort point-in-time read, and `Relaxed` orderings are enough because no two
+/// counters constrain each other.
+#[derive(Debug, Default)]
+pub struct Metrics {
+    outcomes: [AtomicU64; 4],
+    waiting: AtomicI64,
+    prompt_tokens: AtomicU64,
+    completion_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+    guessed: AtomicU64,
+    guessed_accepted: AtomicU64,
+    prompt_nanos: AtomicU64,
+    generation_nanos: AtomicU64,
+    ttft_nanos: AtomicU64,
+    ttft_count: AtomicU64,
+    ttft_buckets: [AtomicU64; 9],
+}
+
+impl Metrics {
+    /// New, all zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// One request answered: its outcome, counted once.
+    pub fn request(&self, outcome: Outcome) {
+        self.outcomes[outcome.slot()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A chat request accepted into the queue.
+    pub fn queued(&self) {
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A queued request taken up for answering. Every `queued` is paired with a
+    /// `dequeued`; the pairing is what keeps the gauge honest.
+    pub fn dequeued(&self) {
+        self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// One finished chat request: its tokens and seconds, and its time to first token
+    /// when one was seen.
+    pub fn reply(&self, usage: &Usage, ttft: Option<Duration>) {
+        self.prompt_tokens.fetch_add(usage.prompt_tokens as u64, Ordering::Relaxed);
+        self.completion_tokens.fetch_add(usage.completion_tokens as u64, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(usage.reused_tokens as u64, Ordering::Relaxed);
+        self.guessed.fetch_add(usage.guessed as u64, Ordering::Relaxed);
+        self.guessed_accepted.fetch_add(usage.guessed_right as u64, Ordering::Relaxed);
+        self.prompt_nanos.fetch_add(nanos(usage.prompt_seconds), Ordering::Relaxed);
+        self.generation_nanos.fetch_add(nanos(usage.generation_seconds), Ordering::Relaxed);
+        if let Some(ttft) = ttft {
+            self.time_to_first_token(ttft);
+        }
+    }
+
+    /// One time-to-first-token sample, without a reply's counters.
+    pub fn time_to_first_token(&self, ttft: Duration) {
+        let bucket = TTFT_BOUNDS.iter().position(|bound| ttft.as_secs_f64() <= *bound).unwrap_or(TTFT_BOUNDS.len());
+        self.ttft_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        self.ttft_nanos.fetch_add(nanos(ttft.as_secs_f64()), Ordering::Relaxed);
+        self.ttft_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The whole body of `/metrics`, in the Prometheus text format 0.0.4. Buckets are
+    /// stored per bound and cumulated here, so every series is rendered even at zero.
+    pub fn render(&self) -> String {
+        fn counter(out: &mut String, name: &str, help: &str, value: u64) {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}");
+        }
+        fn counter_secs(out: &mut String, name: &str, help: &str, nanos: u64) {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter\n{name} {:.6}", nanos as f64 / 1e9);
+        }
+        fn gauge(out: &mut String, name: &str, help: &str, value: impl std::fmt::Display) {
+            let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}");
+        }
+
+        let mut out = String::new();
+        let _ = writeln!(out, "# HELP dluth_requests_total Requests by outcome.");
+        let _ = writeln!(out, "# TYPE dluth_requests_total counter");
+        for outcome in Outcome::ALL {
+            let _ = writeln!(
+                out,
+                "dluth_requests_total{{outcome=\"{}\"}} {}",
+                outcome.label(),
+                self.outcomes[outcome.slot()].load(Ordering::Relaxed)
+            );
+        }
+        gauge(
+            &mut out,
+            "dluth_requests_waiting",
+            "Chat requests waiting for the model.",
+            self.waiting.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "dluth_prompt_tokens_total",
+            "Prompt tokens read.",
+            self.prompt_tokens.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "dluth_completion_tokens_total",
+            "Tokens generated.",
+            self.completion_tokens.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "dluth_cached_tokens_total",
+            "Prompt tokens reused from a cached prefix.",
+            self.cached_tokens.load(Ordering::Relaxed),
+        );
+        counter(&mut out, "dluth_guessed_total", "Speculative tokens drafted.", self.guessed.load(Ordering::Relaxed));
+        counter(
+            &mut out,
+            "dluth_guessed_accepted_total",
+            "Drafted tokens the model kept.",
+            self.guessed_accepted.load(Ordering::Relaxed),
+        );
+        counter_secs(
+            &mut out,
+            "dluth_prompt_seconds_total",
+            "Seconds spent reading prompts.",
+            self.prompt_nanos.load(Ordering::Relaxed),
+        );
+        counter_secs(
+            &mut out,
+            "dluth_generation_seconds_total",
+            "Seconds spent generating.",
+            self.generation_nanos.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dluth_time_to_first_token_seconds Time from the server starting to \
+answer a request to its first piece of reply, in seconds.\n\
+# TYPE dluth_time_to_first_token_seconds histogram"
+        );
+        let mut running = 0;
+        for (slot, bound) in TTFT_BOUNDS.iter().enumerate() {
+            running += self.ttft_buckets[slot].load(Ordering::Relaxed);
+            let _ = writeln!(out, "dluth_time_to_first_token_seconds_bucket{{le=\"{bound}\"}} {running}");
+        }
+        running += self.ttft_buckets[TTFT_BOUNDS.len()].load(Ordering::Relaxed);
+        let _ = writeln!(out, "dluth_time_to_first_token_seconds_bucket{{le=\"+Inf\"}} {running}");
+        let _ = writeln!(
+            out,
+            "dluth_time_to_first_token_seconds_sum {:.6}\n\
+dluth_time_to_first_token_seconds_count {}",
+            self.ttft_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            self.ttft_count.load(Ordering::Relaxed)
+        );
+        out
+    }
+}
+
+/// Seconds to nanoseconds. The cast saturates, so a huge or negative reading becomes
+/// `u64::MAX` or 0 instead of panicking.
+fn nanos(seconds: f64) -> u64 {
+    (seconds * 1e9) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zeroed_registry_renders_the_whole_format() {
+        let metrics = Metrics::new();
+        assert_eq!(
+            metrics.render(),
+            "\
+# HELP dluth_requests_total Requests by outcome.
+# TYPE dluth_requests_total counter
+dluth_requests_total{outcome=\"success\"} 0
+dluth_requests_total{outcome=\"refused\"} 0
+dluth_requests_total{outcome=\"failed\"} 0
+dluth_requests_total{outcome=\"overloaded\"} 0
+# HELP dluth_requests_waiting Chat requests waiting for the model.
+# TYPE dluth_requests_waiting gauge
+dluth_requests_waiting 0
+# HELP dluth_prompt_tokens_total Prompt tokens read.
+# TYPE dluth_prompt_tokens_total counter
+dluth_prompt_tokens_total 0
+# HELP dluth_completion_tokens_total Tokens generated.
+# TYPE dluth_completion_tokens_total counter
+dluth_completion_tokens_total 0
+# HELP dluth_cached_tokens_total Prompt tokens reused from a cached prefix.
+# TYPE dluth_cached_tokens_total counter
+dluth_cached_tokens_total 0
+# HELP dluth_guessed_total Speculative tokens drafted.
+# TYPE dluth_guessed_total counter
+dluth_guessed_total 0
+# HELP dluth_guessed_accepted_total Drafted tokens the model kept.
+# TYPE dluth_guessed_accepted_total counter
+dluth_guessed_accepted_total 0
+# HELP dluth_prompt_seconds_total Seconds spent reading prompts.
+# TYPE dluth_prompt_seconds_total counter
+dluth_prompt_seconds_total 0.000000
+# HELP dluth_generation_seconds_total Seconds spent generating.
+# TYPE dluth_generation_seconds_total counter
+dluth_generation_seconds_total 0.000000
+# HELP dluth_time_to_first_token_seconds Time from the server starting to answer a request to its first piece of reply, in seconds.
+# TYPE dluth_time_to_first_token_seconds histogram
+dluth_time_to_first_token_seconds_bucket{le=\"0.05\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"0.1\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"0.25\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"0.5\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"1\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"2.5\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"5\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"10\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"+Inf\"} 0
+dluth_time_to_first_token_seconds_sum 0.000000
+dluth_time_to_first_token_seconds_count 0
+"
+        );
+    }
+
+    #[test]
+    fn recorded_values_appear_in_the_render() {
+        let metrics = Metrics::new();
+        metrics.request(Outcome::Success);
+        metrics.request(Outcome::Success);
+        metrics.request(Outcome::Refused);
+        metrics.queued();
+        metrics.queued();
+        metrics.queued();
+        metrics.dequeued();
+        metrics.dequeued();
+        let usage = Usage {
+            prompt_tokens: 10,
+            completion_tokens: 4,
+            reused_tokens: 2,
+            guessed: 5,
+            guessed_right: 4,
+            prompt_seconds: 1.5,
+            generation_seconds: 2.0,
+            ..Usage::default()
+        };
+        metrics.reply(&usage, Some(Duration::from_millis(300)));
+        let rendered = metrics.render();
+        for line in [
+            "dluth_requests_total{outcome=\"success\"} 2",
+            "dluth_requests_total{outcome=\"refused\"} 1",
+            "dluth_requests_total{outcome=\"failed\"} 0",
+            "dluth_requests_total{outcome=\"overloaded\"} 0",
+            "dluth_requests_waiting 1",
+            "dluth_prompt_tokens_total 10",
+            "dluth_completion_tokens_total 4",
+            "dluth_cached_tokens_total 2",
+            "dluth_guessed_total 5",
+            "dluth_guessed_accepted_total 4",
+            "dluth_prompt_seconds_total 1.500000",
+            "dluth_generation_seconds_total 2.000000",
+            "dluth_time_to_first_token_seconds_bucket{le=\"0.25\"} 0",
+            "dluth_time_to_first_token_seconds_bucket{le=\"0.5\"} 1",
+            "dluth_time_to_first_token_seconds_bucket{le=\"1\"} 1",
+            "dluth_time_to_first_token_seconds_bucket{le=\"+Inf\"} 1",
+            "dluth_time_to_first_token_seconds_sum 0.300000",
+            "dluth_time_to_first_token_seconds_count 1",
+        ] {
+            assert!(rendered.lines().any(|l| l == line), "missing {line:?} in:\n{rendered}");
+        }
+    }
+}
