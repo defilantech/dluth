@@ -135,12 +135,12 @@ one request at a time.
 `GET /metrics` serves the server's numbers in the Prometheus text format 0.0.4, with
 `Content-Type: text/plain; version=0.0.4; charset=utf-8`. It is open like `/health`: no API key, and any
 method answers it. It reports counts and timings only, never prompt or reply text. The counters live for
-the process and reset on restart. `/health` and `/metrics` are probes, so they are not counted and steady
+the process and reset on restart. `/health`, `/healthz` and `/metrics` are probes, so they are not counted and steady
 polling does not dilute the error rate.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `dluth_requests_total` | counter | Requests by outcome label: `success` (answered with 200), `refused` (4xx: the request was the client's to fix), `failed` (5xx: something went wrong on this side), `overloaded` (503: the queue or the connections were full, or the server is stopping). Every `/v1/models` and `/v1/chat/completions` request counts once; the `/health` and `/metrics` probes are not counted. |
+| `dluth_requests_total` | counter | Requests by outcome label: `success` (answered with 200), `refused` (4xx: the request was the client's to fix), `failed` (5xx: something went wrong on this side), `overloaded` (503: the queue or the connections were full, or the server is stopping). Every `/v1/models` and `/v1/chat/completions` request counts once; the `/health`, `/healthz` and `/metrics` probes are not counted. |
 | `dluth_requests_waiting` | gauge | Chat requests waiting in the queue; the request being answered is not waiting. |
 | `dluth_prompt_tokens_total` | counter | Prompt tokens read. |
 | `dluth_completion_tokens_total` | counter | Tokens generated. |
