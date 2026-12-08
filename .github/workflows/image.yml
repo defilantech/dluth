@@ -1,6 +1,7 @@
 name: image
 # Builds the GPU serving image for the GB10 and, on main, publishes it to the GitHub
 # container registry. Building needs no GPU: the kernels are compiled ahead of time.
+# Versioned releases (`v*` tags on main) are built and published by release.yml.
 on:
   push:
     branches: [main]
@@ -31,11 +32,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: |
+          sha12="${GITHUB_SHA::12}"
+          pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1)
           docker build -f deploy/Dockerfile.gb10 \
+            --build-arg "DLUTH_GIT_SHA=${sha12}" \
             --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
             --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.version="${pkg_version}" \
             --label org.opencontainers.image.licenses=Apache-2.0 \
-            -t "${IMAGE}:${GITHUB_SHA::12}" -t "${IMAGE}:main" .
+            -t "${IMAGE}:${sha12}" -t "${IMAGE}:main" .
       - name: The program needs only the driver's library
         run: |
           missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:main" -c 'ldd /usr/local/bin/dluth-cuda' | grep 'not found' || true)

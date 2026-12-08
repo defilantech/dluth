@@ -201,8 +201,17 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    if args.first().map(String::as_str) != Some("serve") {
-        return Err(format!("usage: dluth-cuda {}", cli::USAGE));
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            println!("usage: dluth-cuda {}", cli::USAGE);
+            return Ok(());
+        }
+        Some("--version" | "-V") => {
+            println!("{}", cli::version_line("dluth-cuda"));
+            return Ok(());
+        }
+        Some("serve") => {}
+        _ => return Err(format!("usage: dluth-cuda {}", cli::USAGE)),
     }
     let args = cli::parse(&args[1..])?;
     let text = |e: &dyn std::fmt::Display| e.to_string();

@@ -37,7 +37,9 @@ spec:
   modelRef: inkling-2-mini
   runtime: generic
   stageModel: true
-  # Built from deploy/Dockerfile.gb10 by the image workflow, at commit 7b67bdd. Pinned by digest.
+  # Built from deploy/Dockerfile.gb10 by the image/release workflow. Use a version tag
+  # (`:v0.1.0`) for named releases or pin by digest (`@sha256:...`) for immutable deploys.
+  # See docs/llmkube.md.
   image: ghcr.io/defilantech/dluth-cuda-gb10@sha256:b1b92a6553e894b9e4945cd0a7b5f69c0397c4abce866ed09c328b96abc45383
   args:
     - serve

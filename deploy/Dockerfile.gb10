@@ -18,12 +18,20 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain none
 # The toolkit image has no driver, so the link step takes libcuda from the toolkit's stub,
 # which has the driver library's name (libcuda.so.1).
+ARG DLUTH_GIT_SHA=unknown
 ENV PATH=/root/.cargo/bin:$PATH \
     CUDA_HOME=/usr/local/cuda \
-    LIBRARY_PATH=/usr/local/cuda/lib64/stubs
+    LIBRARY_PATH=/usr/local/cuda/lib64/stubs \
+    DLUTH_GIT_SHA=$DLUTH_GIT_SHA
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked -p dluth-cuda --bin dluth-cuda
+RUN cargo build --release --locked -p dluth-cuda --bin dluth-cuda \
+    && mkdir -p /tmp/cuda-stub \
+    && ln -s /usr/local/cuda/lib64/stubs/libcuda.so /tmp/cuda-stub/libcuda.so.1 \
+    && pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1) \
+    && got=$(LD_LIBRARY_PATH=/tmp/cuda-stub /src/target/release/dluth-cuda --version) \
+    && echo "${got}" \
+    && test "${got}" = "dluth-cuda ${pkg_version} (${DLUTH_GIT_SHA})"
 
 # The server makes no outgoing connections, so the image has no certificates. It sets no
 # user: which user can read the staged model is the cluster's choice (the pod's security

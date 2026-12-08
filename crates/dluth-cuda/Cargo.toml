@@ -13,14 +13,14 @@ workspace = true
 
 [dependencies]
 # The Backend trait this crate implements for a CUDA device, and its buffer and error types.
-dluth-core = { version = "0.0.0", path = "../dluth-core" }
+dluth-core = { version = "0.1.0", path = "../dluth-core" }
 # The Inkling forward pass, whose matrix products this crate computes on the device.
-dluth-model = { version = "0.0.0", path = "../dluth-model" }
+dluth-model = { version = "0.1.0", path = "../dluth-model" }
 # The CPU reference every GPU kernel is compared with in tests; the device model also uses
 # its expert choice and the few scalar formulas that stay on the host.
-dluth-kernels = { version = "0.0.0", path = "../dluth-kernels" }
+dluth-kernels = { version = "0.1.0", path = "../dluth-kernels" }
 # The chat-completions server, for the program that serves a model from the GPU.
-dluth-serve = { version = "0.0.0", path = "../dluth-serve" }
+dluth-serve = { version = "0.1.0", path = "../dluth-serve" }
 # Reads a checkpoint's index and shard headers, for the PLE table reader and the weight
 # manifest, and the recorded runs of the reference implementation that the golden tests
 # compare with.

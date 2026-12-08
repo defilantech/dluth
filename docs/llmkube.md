@@ -5,25 +5,26 @@ has no Dlúth runtime yet, so Dlúth runs under its `generic` runtime: you give 
 its arguments, and the operator does the rest (staging the model, the Deployment, the Service, the
 probes).
 
-This page covers Inkling 2 Mini on one GB10 machine, which is the only combination Dlúth serves today.
+This page covers Qwen4-35B-A3B and Inkling 2 Mini on one GB10 machine.
 
 ## State of this page
 
-Written on 2026-11-25 against LLMKube 0.10.19. The sample was run that day on a cluster running that
-version of the operator, on a GB10 node:
+Verified on a GB10 node with LLMKube:
 
-- The sample manifest was applied as it is in this repository, with only the node name filled in. The
-  image was the published one, pinned by digest.
-- The operator fetched the five files (18.6 GiB) without a token in about four and a half minutes, and
-  the pod was Ready 5 minutes 40 seconds after `kubectl apply`. The server reported 18.0 GB of weights on the device
-  56 seconds after it started.
-- Asked from another pod through the Service, it answered "Dublin" to "What is the capital of Ireland? Answer in one word." (78 tokens at
-  35 tokens per second, thinking included) and wrote 200 tokens of a longer answer at 31 tokens per second.
-- Both objects were then deleted, and the GPU was free again. Whether the operator also removed the
-  files from its cache was not checked.
+- **Qwen4-35B-A3B-BE-NVFP4 + DFlash2** (2026-12-07): applied [`deploy/llmkube/qwen4-35b-a3b.yaml`](../deploy/llmkube/qwen4-35b-a3b.yaml)
+  against pre-staged weights on a local PVC with `--cache-mb 4096`. The pod reached Ready 32 seconds after
+  `kubectl apply` (`25.2 GB` of weights on the device after `19 s`, `262,144` token context, `7` guesses per
+  sweep from DFlash2), served `/v1/chat/completions` over the ClusterIP Service, and connected to OpenWebUI
+  with reasoning and tool calling enabled.
+- **Inkling 2 Mini** (2026-11-25, LLMKube 0.10.19): applied [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml)
+  as it is in this repository, with only the node name filled in. The operator fetched the five files
+  (18.6 GiB) without a token in about four and a half minutes, and the pod was Ready 5 minutes 40 seconds
+  after `kubectl apply` (`18.0 GB` of weights on the device 56 seconds after start). Asked from another pod
+  through the Service, it answered "Dublin" at 35 tokens per second and wrote 200 tokens of a longer answer
+  at 31 tokens per second.
 
 Not run: the key, and a memory limit. That the program needs nothing from the image but the driver's
-library is checked by the `image` workflow on every build.
+library is checked by the `image` and `release` workflows on every build.
 
 ## What you need
 
@@ -42,18 +43,29 @@ Dockerfile or the toolchain, and publishes the result, which is public:
 
     ghcr.io/defilantech/dluth-cuda-gb10
 
-Each published build has two tags, the first 12 characters of its commit and `main`. The sample manifest pins one
-build by digest. To move to a newer one, take the digest from the workflow run's summary or from the
-[package page](https://github.com/defilantech/dluth/pkgs/container/dluth-cuda-gb10).
+Each `main` build publishes the first 12 characters of its commit and `main`. Pushing a `v*` tag on `main`
+triggers the `release` workflow, which publishes that version tag (for example `:v0.1.0`), the 12-character
+commit tag, `:latest`, and a GitHub release carrying the standalone `dluth-cuda` GB10 binary and its SHA-256
+checksum. Run `dluth-cuda --version` to print `<version> (<commit>)`.
+
+**Version tag vs digest:**
+
+- Use a **version tag** (such as `ghcr.io/defilantech/dluth-cuda-gb10:v0.1.0`) when you want a readable
+  release name to cite in bug reports and upgrade deliberately between releases.
+- Pin by **digest** (`ghcr.io/defilantech/dluth-cuda-gb10@sha256:...`) when you need immutable,
+  content-addressed deploys and rollbacks that cannot change if a tag is ever moved. Take the digest from
+  the workflow run summary, the GitHub release notes, or the
+  [package page](https://github.com/defilantech/dluth/pkgs/container/dluth-cuda-gb10).
+- Avoid `:main` or `:latest` in production manifests because they move on every merge or release.
 
 To build it yourself instead, on an arm64 machine, from the repository root, with Docker:
 
-    docker build -f deploy/Dockerfile.gb10 -t <registry>/dluth-cuda-gb10:<tag> .
+    docker build -f deploy/Dockerfile.gb10 --build-arg DLUTH_GIT_SHA=$(git rev-parse --short=12 HEAD) -t <registry>/dluth-cuda-gb10:<tag> .
     docker push <registry>/dluth-cuda-gb10:<tag>
 
 or with Apple's `container` tool on an Apple Silicon Mac, which needs neither Docker nor a Linux machine:
 
-    container build -f deploy/Dockerfile.gb10 -t <registry>/dluth-cuda-gb10:<tag> .
+    container build -f deploy/Dockerfile.gb10 --build-arg DLUTH_GIT_SHA=$(git rev-parse --short=12 HEAD) -t <registry>/dluth-cuda-gb10:<tag> .
     container image push <registry>/dluth-cuda-gb10:<tag>
 
 Build from a fresh checkout. A working copy with gigabytes of build output in `target/` made the
@@ -65,10 +77,16 @@ container runtime supplies the driver's library when the pod asks for a GPU.
 
 ## 2. Apply the Model and the InferenceService
 
-[`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) holds both. Replace the node name
-(and the image reference, if you built your own), then:
+Two sample manifests live under `deploy/llmkube/`:
 
-    kubectl apply -f deploy/llmkube/inkling-2-mini.yaml
+- [`deploy/llmkube/qwen4-35b-a3b.yaml`](../deploy/llmkube/qwen4-35b-a3b.yaml) serves Qwen4-35B-A3B NVFP4
+  with optional DFlash2 drafting from a pre-staged PVC and `--cache-mb 4096`.
+- [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) stages Inkling 2 Mini from
+  Hugging Face via `stageModel: true`.
+
+Replace the `REPLACE_` placeholders (and the image reference, if you built your own), then:
+
+    kubectl apply -f deploy/llmkube/qwen4-35b-a3b.yaml
 
 Applied as it is, the sample leaves the endpoint open to every pod in the cluster. See "A key" below.
 
