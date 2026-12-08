@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server prefill_sends_sse_keepalives_and_cancels_when_client_leaves
+# Bug: server never checks for peer disconnect between prompt batches.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -220,7 +220,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
+         &request,
+         &mut || {
+             let mut s = state.borrow_mut();
+-            if peer_closed(&s.stream) {
++            if false && peer_closed(&s.stream) {
+                 s.client_gone = true;
+                 return false;
+             }

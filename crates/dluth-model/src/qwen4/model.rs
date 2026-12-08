@@ -1352,9 +1352,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             (true, Some(pass)) => Some(ops.snapshot_pass_full(cfg, pass)?),
             _ => None,
         };
-        let last_streams = match (self.mtp_active, self.last_streams.as_ref()) {
-            (true, Some(s)) => Some(ops.snapshot_streams(s)?),
-            _ => None,
+        let last_streams = match self.last_streams.as_ref() {
+            Some(s) => Some(ops.snapshot_streams(s)?),
+            None => None,
         };
         let dflash = match self.dflash.as_deref_mut() {
             Some(df) => Some(df.snapshot()?),
@@ -1383,6 +1383,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             return Err(ModelError::Capacity("snapshot has no DFlash2 state while DFlash2 is attached".into()));
         }
         let mut restored_streams = None;
+        let mut restored_last = None;
         let result = (|| -> Result<(), ModelError> {
             let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
             for (pass, saved) in passes.iter_mut().zip(&snapshot.passes) {
@@ -1392,7 +1393,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 ops.restore_pass(cfg, pass, saved)?;
             }
             if let Some(data) = snapshot.last_streams.as_deref() {
-                restored_streams = Some(ops.restore_streams(data)?);
+                let streams = ops.restore_streams(data)?;
+                restored_last = Some(ops.final_mix(cfg, &self.final_mixer, &streams)?);
+                restored_streams = Some(streams);
             }
             if let (Some(df), Some(saved)) = (self.dflash.as_deref_mut(), snapshot.dflash.as_deref()) {
                 df.restore(saved)?;
@@ -1407,7 +1410,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         self.cached = snapshot.cached;
         self.mtp_cached = snapshot.mtp_cached;
         self.last_streams = restored_streams;
-        self.last = None;
+        self.last = restored_last;
         Ok(())
     }
 

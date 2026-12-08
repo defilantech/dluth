@@ -59,6 +59,27 @@ pub trait Engine {
         request: &ChatRequest,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError>;
+
+    /// Like `chat`, calling `on_progress` before and between prompt-reading batches.
+    /// Returning `false` cancels prompt reading early before generation starts.
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        if !on_progress() {
+            return Ok((Finish::Stop, Usage::default()));
+        }
+        self.chat(request, sink)
+    }
+}
+
+/// Outcome of reading a prompt into a model.
+struct FeedResult {
+    reused: usize,
+    fed: usize,
+    cancelled: bool,
 }
 
 /// Default host-memory budget for cached conversation prefixes (2 GiB).
@@ -172,9 +193,12 @@ impl<'w, 't, O: Ops> InklingEngine<'w, 't, O> {
         self.tokenizer.encode(&chat(&request.messages, effort)).map_err(refused)
     }
 
-    /// Feeds `tokens`, of which the model may already hold a beginning. Returns how many
-    /// it held.
-    fn feed(&mut self, tokens: &[u32]) -> Result<usize, ModelError> {
+    /// Feeds `tokens`, of which the model may already hold a beginning. Stops early if
+    /// `on_progress` returns `false`.
+    fn feed(&mut self, tokens: &[u32], on_progress: &mut dyn FnMut() -> bool) -> Result<FeedResult, ModelError> {
+        if !on_progress() {
+            return Ok(FeedResult { reused: 0, fed: 0, cancelled: true });
+        }
         let reuse = !self.held.is_empty()
             && tokens.len() > self.held.len()
             && tokens.starts_with(&self.held)
@@ -190,8 +214,11 @@ impl<'w, 't, O: Ops> InklingEngine<'w, 't, O> {
                 self.drafter.fed(pos, batch.len(), self.model.tapped())?;
             }
             pos += batch.len();
+            if !on_progress() {
+                return Ok(FeedResult { reused: start, fed: pos, cancelled: true });
+            }
         }
-        Ok(start)
+        Ok(FeedResult { reused: start, fed: pos, cancelled: false })
     }
 }
 
@@ -203,6 +230,15 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
     fn chat(
         &mut self,
         request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
         if !request.tools.is_empty()
@@ -230,8 +266,19 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         self.served = None;
 
         let started = Instant::now();
-        let reused = self.feed(&tokens).map_err(refused)?;
+        let feed = self.feed(&tokens, on_progress).map_err(refused)?;
         let prompt_seconds = started.elapsed().as_secs_f64();
+        if feed.cancelled {
+            let usage = Usage {
+                prompt_tokens: tokens.len(),
+                completion_tokens: 0,
+                reused_tokens: feed.reused,
+                prompt_seconds,
+                ..Usage::default()
+            };
+            return Ok((Finish::Stop, usage));
+        }
+        let reused = feed.reused;
 
         let eos = self.model.config().eos;
         let mut sampler = Sampler::new(Sampling {
@@ -341,10 +388,11 @@ struct Qwen4Served {
     tool_calls: Vec<ToolCall>,
 }
 
-/// One cached Qwen4 conversation state at a committed turn boundary.
+/// One cached Qwen4 prefix state: either a committed turn boundary (`served: Some(...)`)
+/// or a prefilled prompt prefix retained after a client disconnect (`served: None`).
 struct Qwen4Cached<O: Qwen4Ops> {
     snapshot: Qwen4Snapshot<O>,
-    served: Qwen4Served,
+    served: Option<Qwen4Served>,
 }
 
 /// A Qwen4 model answering chat requests.
@@ -409,11 +457,31 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 .is_none_or(|r| r.trim() == served.reasoning.trim())
     }
 
+    /// Saves the model's current state into the bounded LRU prefix cache when a cache budget
+    /// is configured. Returns `false` if snapshotting failed.
+    fn save_snapshot(&mut self, held: Vec<u32>, served: Option<Qwen4Served>) -> bool {
+        if self.cache.budget_bytes() == 0 {
+            return true;
+        }
+        match self.model.snapshot() {
+            Ok(snap) => {
+                let bytes = snap.byte_size() + held.len() * 4;
+                self.cache.insert(held, Qwen4Cached { snapshot: snap, served }, bytes);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// The prompt's tokens. If the request strictly continues any cached conversation, they
     /// begin with that conversation's exact tokens, the model's own reply included.
     fn prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<Vec<u32>, EngineError> {
-        if let Some(idx) = self.cache.find_best(|entry| Self::matches_served(&entry.state.served, request, effort)) {
-            let served = &self.cache.get(idx).expect("index from find_best").state.served;
+        if let Some(idx) = self
+            .cache
+            .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, effort)))
+        {
+            let served =
+                self.cache.get(idx).expect("index from find_best").state.served.as_ref().expect("matched served entry");
             let n = served.messages.len();
             let more = encode_more_turns_after(self.tokenizer, &request.messages[n + 1..], &served.tool_calls, effort)
                 .map_err(refused)?;
@@ -424,12 +492,16 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
     }
 
-    /// Feeds `tokens`, restoring the longest matching cached snapshot when `tokens` strictly
-    /// extends one; otherwise resets live GDN/QSA/PLE state and reads from 0.
-    fn feed(&mut self, tokens: &[u32]) -> Result<usize, ModelError> {
+    /// Feeds `tokens`, restoring the longest matching cached snapshot when `tokens` starts
+    /// with one (including an exact-length match); otherwise resets live GDN/QSA/PLE state
+    /// and reads from 0. Stops early if `on_progress` returns `false`.
+    fn feed(&mut self, tokens: &[u32], on_progress: &mut dyn FnMut() -> bool) -> Result<FeedResult, ModelError> {
+        if !on_progress() {
+            return Ok(FeedResult { reused: 0, fed: 0, cancelled: true });
+        }
         let hit = self.cache.find_best(|entry| {
             !entry.tokens.is_empty()
-                && tokens.len() > entry.tokens.len()
+                && tokens.len() >= entry.tokens.len()
                 && tokens.starts_with(&entry.tokens)
                 && entry.state.snapshot.position() == entry.tokens.len()
         });
@@ -454,8 +526,11 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 return Err(e);
             }
             pos += batch.len();
+            if !on_progress() {
+                return Ok(FeedResult { reused: start, fed: pos, cancelled: true });
+            }
         }
-        Ok(start)
+        Ok(FeedResult { reused: start, fed: pos, cancelled: false })
     }
 }
 
@@ -467,6 +542,15 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
     fn chat(
         &mut self,
         request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
         self.requests += 1;
@@ -486,8 +570,23 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         }
 
         let started = Instant::now();
-        let reused = self.feed(&tokens).map_err(refused)?;
+        let feed = self.feed(&tokens, on_progress).map_err(refused)?;
         let prompt_seconds = started.elapsed().as_secs_f64();
+        if feed.cancelled {
+            if feed.fed > feed.reused {
+                let _ = self.save_snapshot(tokens[..feed.fed].to_vec(), None);
+            }
+            self.reset_live();
+            let usage = Usage {
+                prompt_tokens: tokens.len(),
+                completion_tokens: 0,
+                reused_tokens: feed.reused,
+                prompt_seconds,
+                ..Usage::default()
+            };
+            return Ok((Finish::Stop, usage));
+        }
+        let reused = feed.reused;
 
         let mut sampler = Sampler::new(Sampling {
             temperature: request.temperature.unwrap_or(self.options.temperature),
@@ -624,26 +723,25 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         if ended_im_end && !stopped && !disconnected {
             // The model has been fed everything except the terminating `<|im_end|>` token.
             // Save a self-contained turn-boundary snapshot into the bounded LRU prefix cache.
-            if self.cache.budget_bytes() > 0 {
-                match self.model.snapshot() {
-                    Ok(snap) => {
-                        let held = text[..text.len() - 1].to_vec();
-                        let bytes = snap.byte_size() + held.len() * 4;
-                        let served = Qwen4Served {
-                            messages: request.messages.clone(),
-                            tools: request.tools.clone(),
-                            effort,
-                            text,
-                            content,
-                            reasoning,
-                            tool_calls,
-                        };
-                        self.cache.insert(held, Qwen4Cached { snapshot: snap, served }, bytes);
-                    }
-                    Err(_) => self.reset_live(),
-                }
+            let held = text[..text.len() - 1].to_vec();
+            let served = Qwen4Served {
+                messages: request.messages.clone(),
+                tools: request.tools.clone(),
+                effort,
+                text,
+                content,
+                reasoning,
+                tool_calls,
+            };
+            if !self.save_snapshot(held, Some(served)) {
+                self.reset_live();
             }
         } else {
+            // If the client disconnected before any generated token was fed back into the
+            // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.
+            if disconnected && self.model.next_position() == tokens.len() && tokens.len() > reused {
+                let _ = self.save_snapshot(tokens.clone(), None);
+            }
             self.reset_live();
         }
         let usage = Usage {

@@ -3,8 +3,8 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -197,11 +197,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
-         request: &ChatRequest,
+@@ -241,11 +241,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
+         on_progress: &mut dyn FnMut() -> bool,
          sink: &mut dyn FnMut(Delta) -> bool,
      ) -> Result<(Finish, Usage), EngineError> {
 -        if !request.tools.is_empty()
