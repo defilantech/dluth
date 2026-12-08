@@ -15,7 +15,8 @@ pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
-[--temperature <default>] [--top-p <default>] [--top-k <default>] [--effort <default>] [--queue <requests>] \
+[--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
+[--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] \
 [--head on|off] [--draft <directory>] [--cache-mb <MiB>]";
 
 /// The environment variable that, when set, is the key clients must send.
@@ -131,6 +132,14 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.options.top_k = count(0)?;
                 out.top_k_given = true;
             }
+            "--presence-penalty" => {
+                out.options.presence_penalty = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite() && (-2.0..=2.0).contains(p))
+                    .ok_or_else(|| format!("--presence-penalty {value}: a number in [-2, 2] is needed"))?;
+            }
+            "--thinking-budget" => out.options.thinking_budget = count(0)?,
             "--effort" => out.options.effort = parse_effort(value)?,
             "--cache-mb" => {
                 let mb = count(0)?;
@@ -224,10 +233,13 @@ mod tests {
         assert_eq!((a.options.guesses, a.options.match_run, a.options.prompt_batch), (4, 2, 16));
         assert!(!a.context_given && !a.guesses_given && !a.prompt_batch_given);
         assert!(!a.temperature_given && !a.top_p_given && !a.top_k_given);
-        assert_eq!((a.options.top_p, a.options.top_k), (1.0, 0));
+        assert_eq!(
+            (a.options.top_p, a.options.top_k, a.options.presence_penalty, a.options.thinking_budget),
+            (1.0, 0, 0.0, 0)
+        );
         let a = parse(&args(
             "--listen 0.0.0.0:9000 --model m --context 4096 --name mine --guesses 0 --match 3 --prompt-batch 8 \
-             --temperature 0 --top-p 0.9 --top-k 20 --effort low --queue 2",
+             --temperature 0 --top-p 0.9 --top-k 20 --presence-penalty 1.5 --thinking-budget 4096 --effort low --queue 2",
         ))
         .unwrap();
         assert_eq!((a.listen.as_str(), a.context, a.queue, a.options.name.as_str()), ("0.0.0.0:9000", 4096, 2, "mine"));
@@ -235,8 +247,15 @@ mod tests {
         assert!(a.context_given && a.guesses_given && a.prompt_batch_given);
         assert!(a.temperature_given && a.top_p_given && a.top_k_given);
         assert_eq!(
-            (a.options.temperature, a.options.top_p, a.options.top_k, a.options.effort),
-            (0.0, 0.9, 20, Effort::Low)
+            (
+                a.options.temperature,
+                a.options.top_p,
+                a.options.top_k,
+                a.options.presence_penalty,
+                a.options.thinking_budget,
+                a.options.effort,
+            ),
+            (0.0, 0.9, 20, 1.5, 4096, Effort::Low)
         );
         assert!(a.guesses_given && a.head);
         let a = parse(&args("--model m --head off --effort off --draft /models/dflash2 --cache-mb 512")).unwrap();
@@ -260,6 +279,9 @@ mod tests {
             ("--model m --top-p 0", "--top-p 0"),
             ("--model m --top-p 1.5", "--top-p 1.5"),
             ("--model m --top-k -1", "--top-k -1"),
+            ("--model m --presence-penalty 2.5", "--presence-penalty 2.5"),
+            ("--model m --presence-penalty -2.5", "--presence-penalty -2.5"),
+            ("--model m --thinking-budget -1", "--thinking-budget -1"),
             ("--model m --effort extreme", "extreme"),
             ("--model m --cache-mb -5", "--cache-mb -5"),
             ("--model m --port 80", "unknown argument --port"),

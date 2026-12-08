@@ -75,6 +75,8 @@ whole, `GET /v1/models`, `GET /health` and `GET /metrics`.
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
+| `--presence-penalty <p>` | subtract `p` in `[-2, 2]` from logits of tokens already emitted in the reply; 0 disables | 0 |
+| `--thinking-budget <n>` | cap Qwen4 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
@@ -88,28 +90,30 @@ What to know before relying on it:
   the model for up to 30 seconds before it is given up on.
 - From a request it reads `messages` (text; `system`, `developer`, `user`, `assistant` including `tool_calls`,
   and `tool`), `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
-  `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`, `stream_options.include_usage` and
-  `reasoning_effort`. For Qwen4, declared tools render in the model's published template, valid tool calls
-  return in `tool_calls` with `finish_reason: "tool_calls"` in both whole and streamed replies, and malformed
-  tool output returns as plain text. Inkling refuses tool requests with a 400. Non-function tools, forced
-  `tool_choice`, images and `n` above 1 are refused with a 400, not ignored.
+  `max_tokens`, `temperature`, `top_p`, `top_k`, `presence_penalty`, `thinking_budget`, `seed`, `stop`,
+  `stream`, `stream_options.include_usage` and `reasoning_effort`. For Qwen4, declared tools render in the
+  model's published template, valid tool calls return in `tool_calls` with `finish_reason: "tool_calls"` in
+  both whole and streamed replies, and malformed tool output returns as plain text. Inkling refuses tool
+  requests and non-zero `thinking_budget` with a 400. Non-function tools, forced `tool_choice`, images and `n`
+  above 1 are refused with a 400, not ignored.
 - The model's thinking comes back as `reasoning_content`, apart from `content`, and
   `usage.completion_tokens_details.reasoning_tokens` reports how many completion tokens were thinking. For
-  Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"`
-  emits only `content`.
+  Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, `reasoning_effort: "off"` emits
+  only `content`, and a positive `thinking_budget` (or `--thinking-budget`) forces `</think>` once the cap is
+  reached so the model continues with its answer.
 - For Inkling, the server keeps the conversation it answered last. For Qwen4, the active conversation stays
-  live on the device so consecutive turns reuse its state in place with zero host copies; switching to
-  another conversation flushes it as a self-contained turn-boundary snapshot (Gated DeltaNet, conv1d, PLE,
-  sparse-attention KV pages and indexer slabs, and MTP or DFlash2 state) into a host-memory LRU cache bounded
-  by `--cache-mb` (default 2048 MiB), dropping the oldest conversation first when the budget is reached. A
-  request that continues the live or any cached conversation (the same messages, declared tools, effort, and
-  reply apart from outer whitespace, then more) reuses that prefix and only reads the new tokens;
-  `usage.prompt_tokens_details.cached_tokens` reports how many tokens were reused. During long prompt reads,
-  the server checks for client disconnect between prompt batches, cancels prompt reading early when the peer
-  closes, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
-  disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when
-  within budget) so a retry resumes instead of starting from zero, and resets live model state before the next
-  request.
+  live on the device so consecutive turns reuse its state in place with zero host copies, including after a
+  length cutoff (`finish_reason: "length"`); switching to another conversation flushes it as a self-contained
+  turn-boundary snapshot (Gated DeltaNet, conv1d, PLE, sparse-attention KV pages and indexer slabs, and MTP or
+  DFlash2 state) into a host-memory LRU cache bounded by `--cache-mb` (default 2048 MiB), dropping the oldest
+  conversation first when the budget is reached. A request that continues the live or any cached conversation
+  (the same messages, declared tools, effort, and reply apart from outer whitespace, then more) reuses that
+  prefix and only reads the new tokens; `usage.prompt_tokens_details.cached_tokens` reports how many tokens
+  were reused. During long prompt reads, the server checks for client disconnect between prompt batches,
+  cancels prompt reading early when the peer closes, and emits periodic SSE comment keepalives (`: keepalive`)
+  on streamed requests. When a client disconnects during or right after prefill, Qwen4 retains the prefilled
+  prefix snapshot in the LRU cache (when within budget) so a retry resumes instead of starting from zero, and
+  resets live model state before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

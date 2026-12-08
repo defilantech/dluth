@@ -102,6 +102,10 @@ pub struct Options {
     pub top_p: f32,
     /// Used when a request does not say (`0` disables top-k filtering).
     pub top_k: usize,
+    /// Used when a request does not say (`0.0` disables presence penalty).
+    pub presence_penalty: f32,
+    /// Maximum reasoning tokens before forcing `</think>` on Qwen4 (`0` disables the cap).
+    pub thinking_budget: usize,
     /// Used when a request does not say.
     pub effort: Effort,
     /// Host-memory budget, in bytes, for keeping recent conversation prefix snapshots (`0` disables caching).
@@ -118,6 +122,8 @@ impl Default for Options {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            presence_penalty: 0.0,
+            thinking_budget: 0,
             effort: Effort::High,
             cache_bytes: DEFAULT_CACHE_BYTES,
         }
@@ -252,6 +258,9 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         {
             return Err(EngineError::Refused("this model does not support tool calls".into()));
         }
+        if request.thinking_budget.unwrap_or(self.options.thinking_budget) > 0 {
+            return Err(EngineError::Refused("this model does not support thinking_budget".into()));
+        }
         self.requests += 1;
         let effort = request.effort.unwrap_or(self.options.effort);
         let tokens = self.prompt(request, effort)?;
@@ -291,6 +300,7 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
             temperature: request.temperature.unwrap_or(self.options.temperature),
             top_p: request.top_p.unwrap_or(self.options.top_p),
             top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
             // Without a seed from the client, each request draws differently.
             seed: request.seed.unwrap_or_else(|| {
                 let nanos = std::time::SystemTime::now()
@@ -401,11 +411,11 @@ struct Qwen4Served {
 /// restore copies; switching to another conversation flushes it into the host LRU cache first.
 struct Qwen4Live {
     tokens: Vec<u32>,
-    served: Qwen4Served,
+    served: Option<Qwen4Served>,
 }
 
 /// One cached Qwen4 prefix state: either a committed turn boundary (`served: Some(...)`)
-/// or a prefilled prompt prefix retained after a client disconnect (`served: None`).
+/// or a prefix retained after a stop-string cut or cancelled prefill (`served: None`).
 struct Qwen4Cached<O: Qwen4Ops> {
     snapshot: Qwen4Snapshot<O>,
     served: Option<Qwen4Served>,
@@ -417,8 +427,8 @@ struct Qwen4Cached<O: Qwen4Ops> {
 /// QSA KV pages/slabs, and MTP/DFlash2 state in place without host copies. When another
 /// conversation arrives, the live state is flushed into a bounded-memory host LRU prefix cache
 /// so multiple alternating conversations still reuse their prefixes without re-prefilling.
-/// After any error, client disconnect, stop-string cut or length cutoff, the live model state
-/// is reset cleanly so corrupted recurrent state never leaks into the next request.
+/// After any error or client disconnect, the live model state is reset cleanly so partial
+/// recurrent state never leaks into the next request.
 pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     model: Qwen4<'w, O>,
     tokenizer: &'t Tokenizer,
@@ -471,7 +481,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     fn flush_live(&mut self) {
         if let Some(live) = self.live.take() {
             if self.model.next_position() == live.tokens.len() {
-                let _ = self.save_snapshot(live.tokens, Some(live.served));
+                let _ = self.save_snapshot(live.tokens, live.served);
             }
         }
     }
@@ -512,7 +522,8 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     /// conversation, they begin with that conversation's exact tokens, the model's own reply
     /// included.
     fn prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<Vec<u32>, EngineError> {
-        let live_served = self.live.as_ref().map(|l| &l.served).filter(|s| Self::matches_served(s, request, effort));
+        let live_served =
+            self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, effort));
         let cache_served = self
             .cache
             .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, effort)))
@@ -658,6 +669,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             temperature: request.temperature.unwrap_or(self.options.temperature),
             top_p: request.top_p.unwrap_or(self.options.top_p),
             top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
             seed: request.seed.unwrap_or_else(|| {
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -727,11 +739,13 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let mut text = tokens.clone();
         let mut ended_im_end = false;
         let mut ended_eos = false;
+        let mut hit_thinking_budget = false;
+        let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
         let eos_id = self.model.config().eos_token_id;
         let guesses = if self.model.has_dflash() || self.model.mtp_active() { self.options.guesses } else { 0 };
         let markers = self.markers;
         let started = Instant::now();
-        let stats =
+        let mut stats =
             match self.model.continue_drafted_sampled(&mut text, max_new, eos_id, guesses, &mut sampler, &mut |next| {
                 if Some(next) == markers.im_end {
                     ended_im_end = true;
@@ -746,6 +760,10 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                         return false;
                     }
                 }
+                if thinking_budget > 0 && reader.in_thinking() && reader.reasoning_tokens() >= thinking_budget {
+                    hit_thinking_budget = true;
+                    return false;
+                }
                 true
             }) {
                 Ok(stats) => stats,
@@ -754,6 +772,65 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     return Err(refused(e));
                 }
             };
+        if hit_thinking_budget && !stopped && !disconnected && !ended_im_end && !ended_eos {
+            let remaining = max_new.saturating_sub(text.len() - tokens.len());
+            if let (Some(close_id), true) = (markers.think_close, remaining >= 1) {
+                if let Some(delta) = reader.push(close_id) {
+                    pass_on(delta, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut disconnected);
+                }
+                if !stopped && !disconnected {
+                    let last_tok = *text.last().expect("thinking budget fired after at least one token");
+                    let fed_pos = self.model.next_position();
+                    if let Err(e) = self.model.feed(&[last_tok, close_id], fed_pos) {
+                        self.reset_live();
+                        return Err(refused(e));
+                    }
+                    text.push(close_id);
+                    if remaining > 1 {
+                        match self.model.continue_drafted_sampled(
+                            &mut text,
+                            remaining - 1,
+                            eos_id,
+                            guesses,
+                            &mut sampler,
+                            &mut |next| {
+                                if Some(next) == markers.im_end {
+                                    ended_im_end = true;
+                                    return false;
+                                }
+                                if next == eos_id || Some(next) == markers.end_of_text {
+                                    ended_eos = true;
+                                    return false;
+                                }
+                                if let Some(delta) = reader.push(next) {
+                                    if !pass_on(
+                                        delta,
+                                        &mut content,
+                                        &mut reasoning,
+                                        &mut tool_calls,
+                                        &mut stopped,
+                                        &mut disconnected,
+                                    ) {
+                                        return false;
+                                    }
+                                }
+                                true
+                            },
+                        ) {
+                            Ok(more) => {
+                                stats.sweeps += more.sweeps;
+                                stats.drafted += more.drafted;
+                                stats.accepted += more.accepted;
+                            }
+                            Err(e) => {
+                                self.reset_live();
+                                return Err(refused(e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let generation_seconds = started.elapsed().as_secs_f64();
         let generated = text.len() - tokens.len();
 
@@ -781,12 +858,13 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         } else {
             Finish::Stop
         };
+        let fed_len = self.model.next_position();
         if ended_im_end && !stopped && !disconnected {
             if self.cache.budget_bytes() > 0 {
                 // The model has been fed everything except the terminating `<|im_end|>` token.
                 // Keep it live on the device for zero-copy continuation; flush to host RAM only
                 // if a different conversation arrives.
-                let held = text[..text.len() - 1].to_vec();
+                let held = text[..fed_len].to_vec();
                 let served = Qwen4Served {
                     messages: request.messages.clone(),
                     tools: request.tools.clone(),
@@ -796,14 +874,41 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     reasoning,
                     tool_calls,
                 };
-                self.live = Some(Qwen4Live { tokens: held, served });
+                self.live = Some(Qwen4Live { tokens: held, served: Some(served) });
             } else {
                 self.reset_live();
             }
+        } else if !disconnected && !ended_eos && self.cache.budget_bytes() > 0 && fed_len > 0 && fed_len <= text.len() {
+            // Length cutoff or stop-string cut: keep the fed prefix live on the device so the
+            // next turn continues in place instead of cold-prefilling the entire conversation.
+            let held = text[..fed_len].to_vec();
+            let served = if finish == Finish::Length && !stopped {
+                let mut closed = text;
+                if reader.in_thinking() {
+                    if let Some(close) = markers.think_close {
+                        closed.push(close);
+                    }
+                }
+                if let Some(im_end) = markers.im_end {
+                    closed.push(im_end);
+                }
+                Some(Qwen4Served {
+                    messages: request.messages.clone(),
+                    tools: request.tools.clone(),
+                    effort,
+                    text: closed,
+                    content,
+                    reasoning,
+                    tool_calls,
+                })
+            } else {
+                None
+            };
+            self.live = Some(Qwen4Live { tokens: held, served });
         } else {
             // If the client disconnected before any generated token was fed back into the
             // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.
-            if disconnected && self.model.next_position() == tokens.len() && tokens.len() > reused {
+            if disconnected && fed_len == tokens.len() && tokens.len() > reused {
                 let _ = self.save_snapshot(tokens.clone(), None);
             }
             self.reset_live();

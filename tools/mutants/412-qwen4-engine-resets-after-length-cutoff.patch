@@ -1,0 +1,40 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_reuses_live_prefix_after_length_cutoff
+# Bug: Qwen4Engine discards the live prefix after a length cutoff instead of retaining it for the next turn.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -878,34 +878,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+             } else {
+                 self.reset_live();
+             }
+-        } else if !disconnected && !ended_eos && self.cache.budget_bytes() > 0 && fed_len > 0 && fed_len <= text.len() {
+-            // Length cutoff or stop-string cut: keep the fed prefix live on the device so the
+-            // next turn continues in place instead of cold-prefilling the entire conversation.
+-            let held = text[..fed_len].to_vec();
+-            let served = if finish == Finish::Length && !stopped {
+-                let mut closed = text;
+-                if reader.in_thinking() {
+-                    if let Some(close) = markers.think_close {
+-                        closed.push(close);
+-                    }
+-                }
+-                if let Some(im_end) = markers.im_end {
+-                    closed.push(im_end);
+-                }
+-                Some(Qwen4Served {
+-                    messages: request.messages.clone(),
+-                    tools: request.tools.clone(),
+-                    effort,
+-                    text: closed,
+-                    content,
+-                    reasoning,
+-                    tool_calls,
+-                })
+-            } else {
+-                None
+-            };
+-            self.live = Some(Qwen4Live { tokens: held, served });
+         } else {
+             // If the client disconnected before any generated token was fed back into the
+             // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.
+             if disconnected && fed_len == tokens.len() && tokens.len() > reused {
