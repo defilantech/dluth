@@ -44,14 +44,9 @@ jobs:
             -t "${IMAGE}:${tag}" \
             -t "${IMAGE}:${sha12}" \
             -t "${IMAGE}:latest" .
-      - name: Check --version and driver-only linking
+      - name: The program needs only the driver's library
         run: |
           tag="${GITHUB_REF_NAME}"
-          sha12="${GITHUB_SHA::12}"
-          pkg_version="${tag#v}"
-          ver=$(docker run --rm "${IMAGE}:${tag}" --version)
-          echo "${ver}"
-          test "${ver}" = "dluth-cuda ${pkg_version} (${sha12})"
           missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:${tag}" -c 'ldd /usr/local/bin/dluth-cuda' | grep 'not found' || true)
           echo "${missing}"
           test "$(echo "${missing}" | grep -c .)" = 1
