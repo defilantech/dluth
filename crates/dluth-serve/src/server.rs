@@ -142,7 +142,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64) -> String {
         model: request.model.clone().unwrap_or_else(|| engine.name().to_string()),
         created: now(),
     };
-    let (mut content, mut reasoning) = (String::new(), String::new());
+    let (mut content, mut reasoning, mut tool_calls) = (String::new(), String::new(), Vec::new());
     // A streamed reply's first bytes are written with its first piece, so that a request
     // refused before anything was produced can still get an error status.
     let mut started = false;
@@ -155,12 +155,14 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64) -> String {
             match delta {
                 Delta::Content(text) => content.push_str(&text),
                 Delta::Reasoning(text) => reasoning.push_str(&text),
+                Delta::ToolCall { call, .. } => tool_calls.push(call),
             }
             return true;
         }
         let piece = match delta {
             Delta::Content(text) => json!({"content": text}),
             Delta::Reasoning(text) => json!({"reasoning_content": text}),
+            Delta::ToolCall { index, call } => api::tool_call_delta(index, &call),
         };
         let written = (|| {
             if !started {
@@ -202,7 +204,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64) -> String {
                 http::write_json(
                     &mut stream,
                     200,
-                    &api::completion(&envelope, &content, &reasoning, finish.name(), &usage),
+                    &api::completion(&envelope, &content, &reasoning, &tool_calls, finish.name(), &usage),
                 )
             };
             log_line(number, &usage, finish.name(), written.is_ok())

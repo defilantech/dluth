@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server tool_calls_return_in_json_and_stream_with_finish_reason
+# Bug: Finish::ToolCalls reports finish_reason "stop" instead of "tool_calls".
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -31,7 +31,7 @@ impl Finish {
+         match self {
+             Finish::Stop => "stop",
+             Finish::Length => "length",
+-            Finish::ToolCalls => "tool_calls",
++            Finish::ToolCalls => "stop",
+         }
+     }
+ }

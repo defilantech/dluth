@@ -121,4 +121,4 @@ one request at a time.
 - **Other GPUs.** One image serves one GPU architecture. For another, the kernels have to be built for it
   (`BUILT_FOR` in `crates/dluth-cuda/build.rs`). Nobody has tried that build yet.
 - The limits of the server itself are in the README's Serve section: text only (a request with an image
-  or with tools gets a 400), plain HTTP.
+  gets a 400; tool calls are supported on Qwen4 and refused on Inkling), plain HTTP.

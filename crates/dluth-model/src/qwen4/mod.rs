@@ -12,6 +12,7 @@ pub use model::{
     RoutedExperts, VerifyBatch, MAX_DRAFT,
 };
 pub use prompt::{
-    chat_segments, encode_chat, encode_more_turns, encode_segments, encode_tokens, more_turns_segments, segments,
+    chat_segments, chat_segments_with_tools, encode_chat, encode_chat_with_tools, encode_more_turns,
+    encode_more_turns_after, encode_segments, encode_tokens, more_turns_segments, more_turns_segments_after, segments,
     Qwen4Effort, Segment,
 };

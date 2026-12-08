@@ -1,12 +1,13 @@
 //! The chat-completions request and its responses, as JSON.
 //!
-//! What is read from a request: `messages` (text only), `max_completion_tokens` or
-//! `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`,
+//! What is read from a request: `messages` (text, assistant `tool_calls`, and `tool` results),
+//! `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens`
+//! or `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`,
 //! `stream_options.include_usage`, `reasoning_effort`. What is refused, because answering
-//! without it would not be what was asked for: tools, more than one choice, content that
-//! is not text. Everything else is ignored.
+//! without it would not be what was asked for: non-function tools, forced `tool_choice`,
+//! more than one choice, content that is not text. Everything else is ignored.
 
-use dluth_model::inkling::prompt::{Effort, Message, Role};
+use dluth_model::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +15,7 @@ pub struct ChatRequest {
     /// The name the client used for the model, echoed in the response.
     pub model: Option<String>,
     pub messages: Vec<Message>,
+    pub tools: Vec<Tool>,
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -60,6 +62,67 @@ pub fn parse_effort(name: &str) -> Result<Effort, String> {
         .map_err(|_| format!("reasoning effort {name:?}; use off, none, minimal, low, medium, high, xhigh or max"))
 }
 
+fn parse_tool_calls(value: &Value) -> Result<Vec<ToolCall>, String> {
+    let Some(items) = value.as_array() else {
+        return Err("`tool_calls` must be a list".into());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err("an entry in `tool_calls` is not a JSON object".into());
+        };
+        if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+            if kind != "function" {
+                return Err(format!("tool call of type {kind:?}; only \"function\" is supported"));
+            }
+        }
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err("`tool_calls[].id` must be a string".into()),
+        };
+        let Some(func) = obj.get("function").and_then(Value::as_object) else {
+            return Err("an entry in `tool_calls` is missing its `function` object".into());
+        };
+        let Some(name) = func.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err("a tool call's `function.name` is missing or empty".into());
+        };
+        let arguments = match func.get("arguments") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+        };
+        out.push(ToolCall { id, name: name.to_string(), arguments });
+    }
+    Ok(out)
+}
+
+fn parse_tools(root: &Value) -> Result<Vec<Tool>, String> {
+    let items = match root.get("tools") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("`tools` must be a list".into()),
+    };
+    let mut tools = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            return Err("an entry in `tools` is not a JSON object".into());
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind != "function" {
+            return Err(format!("tool of type {kind:?}; only \"function\" tools are supported"));
+        }
+        let Some(func) = obj.get("function").and_then(Value::as_object) else {
+            return Err("a tool is missing its `function` object".into());
+        };
+        let Some(name) = func.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            return Err("a tool's `function.name` is missing or empty".into());
+        };
+        tools.push(Tool { name: name.to_string(), definition: item.clone() });
+    }
+    Ok(tools)
+}
+
 /// Reads a chat-completions request. The error is a sentence for the client.
 pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
     let root: Value = serde_json::from_slice(body).map_err(|e| format!("the body is not JSON: {e}"))?;
@@ -79,17 +142,40 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
             "system" | "developer" => Role::System,
             "user" => Role::User,
             "assistant" => Role::Assistant,
-            other => return Err(format!("a message has the role {other:?}; system, user and assistant are supported")),
+            "tool" => Role::Tool,
+            other => {
+                return Err(format!("a message has the role {other:?}; system, user, assistant and tool are supported"))
+            }
         };
-        if entry.get("tool_calls").is_some_and(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
-            return Err("a message has tool calls; tools are not supported".into());
-        }
+        let tool_calls = match entry.get("tool_calls") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => {
+                let parsed = parse_tool_calls(v)?;
+                if !parsed.is_empty() && role != Role::Assistant {
+                    return Err(format!("a {name} message cannot carry `tool_calls`"));
+                }
+                parsed
+            }
+        };
+        let tool_call_id = match entry.get("tool_call_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => return Err("`tool_call_id` must be a string".into()),
+        };
         let content = text_of(entry.get("content").unwrap_or(&Value::Null), name)?;
-        let reasoning = entry.get("reasoning_content").and_then(Value::as_str).map(str::to_string);
-        messages.push(Message { role, content, reasoning });
+        let reasoning = entry
+            .get("reasoning_content")
+            .or_else(|| entry.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        messages.push(Message { role, content, reasoning, tool_calls, tool_call_id });
     }
-    if root.get("tools").is_some_and(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
-        return Err("the request declares tools; tools are not supported".into());
+    let mut tools = parse_tools(&root)?;
+    match root.get("tool_choice") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(choice)) if choice == "auto" => {}
+        Some(Value::String(choice)) if choice == "none" => tools.clear(),
+        Some(_) => return Err("`tool_choice` only supports \"auto\" and \"none\"".into()),
     }
     if root.get("n").and_then(Value::as_u64).is_some_and(|n| n != 1) {
         return Err("`n` other than 1 is not supported".into());
@@ -117,6 +203,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
     Ok(ChatRequest {
         model: root.get("model").and_then(Value::as_str).map(str::to_string),
         messages,
+        tools,
         max_tokens,
         temperature: number(&root, "temperature", real)?,
         top_p: number(&root, "top_p", real)?,
@@ -173,8 +260,30 @@ pub struct Envelope {
 }
 
 /// The whole answer in one response.
-pub fn completion(e: &Envelope, content: &str, reasoning: &str, finish: &str, usage: &Usage) -> String {
-    let mut message = json!({"role": "assistant", "content": content});
+pub fn completion(
+    e: &Envelope,
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[ToolCall],
+    finish: &str,
+    usage: &Usage,
+) -> String {
+    let mut message = if tool_calls.is_empty() {
+        json!({"role": "assistant", "content": content})
+    } else {
+        let calls: Vec<Value> = tool_calls
+            .iter()
+            .map(|tc| {
+                json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.name, "arguments": tc.arguments},
+                })
+            })
+            .collect();
+        let body = if content.is_empty() { Value::Null } else { json!(content) };
+        json!({"role": "assistant", "content": body, "tool_calls": calls})
+    };
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
@@ -187,6 +296,18 @@ pub fn completion(e: &Envelope, content: &str, reasoning: &str, finish: &str, us
         "usage": usage.json(),
     })
     .to_string()
+}
+
+/// A streamed delta carrying one validated tool call.
+pub fn tool_call_delta(index: usize, call: &ToolCall) -> Value {
+    json!({
+        "tool_calls": [{
+            "index": index,
+            "id": call.id,
+            "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments},
+        }]
+    })
 }
 
 /// One event of a streamed answer: a piece of the message, or (with `finish`) its end.
@@ -265,18 +386,55 @@ mod tests {
     }
 
     #[test]
+    fn tools_and_tool_messages_are_read() {
+        let r = parse(
+            r#"{"messages":[
+                {"role":"user","content":"weather?"},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Boston\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"call_1","content":"12C"}],
+               "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}],
+               "tool_choice":"auto"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.tools.len(), 1);
+        assert_eq!(r.tools[0].name, "get_weather");
+        assert_eq!(r.messages[1].tool_calls.len(), 1);
+        assert_eq!(r.messages[1].tool_calls[0].id, "call_1");
+        assert_eq!(r.messages[1].tool_calls[0].name, "get_weather");
+        assert_eq!(r.messages[2].role, Role::Tool);
+        assert_eq!(r.messages[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(r.messages[2].content, "12C");
+
+        let none = parse(
+            r#"{"messages":[{"role":"user","content":"hi"}],
+               "tools":[{"type":"function","function":{"name":"f"}}],
+               "tool_choice":"none"}"#,
+        )
+        .unwrap();
+        assert!(none.tools.is_empty());
+    }
+
+    #[test]
     fn what_cannot_be_answered_as_asked_is_refused_in_words() {
         for (body, word) in [
             ("not json", "not JSON"),
             ("[1]", "not a JSON object"),
             ("{}", "`messages`"),
             (r#"{"messages":[]}"#, "empty"),
-            (r#"{"messages":[{"role":"tool","content":"x"}]}"#, "\"tool\""),
+            (r#"{"messages":[{"role":"moderator","content":"x"}]}"#, "\"moderator\""),
             (r#"{"messages":[{"content":"x"}]}"#, "role"),
             (r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]}"#, "image_url"),
             (r#"{"messages":[{"role":"user","content":7}]}"#, "neither text"),
-            (r#"{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]}]}"#, "tool calls"),
-            (r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function"}]}"#, "tools"),
+            (r#"{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"1"}]}]}"#, "`function`"),
+            (
+                r#"{"messages":[{"role":"user","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"f"}}]}]}"#,
+                "`tool_calls`",
+            ),
+            (r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"function"}]}"#, "`function`"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"tools":[{"type":"code_interpreter"}]}"#, "function"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"tool_choice":"required"}"#, "`tool_choice`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"n":2}"#, "`n`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"temperature":-1}"#, "`temperature`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":"many"}"#, "`max_tokens`"),
@@ -292,7 +450,7 @@ mod tests {
     fn responses_are_the_shapes_clients_expect() {
         let e = Envelope { id: "chatcmpl-1".into(), model: "m".into(), created: 5 };
         let usage = Usage { prompt_tokens: 3, completion_tokens: 4, reused_tokens: 2, ..Usage::default() };
-        let v: Value = serde_json::from_str(&completion(&e, "hi \"you\"\n", "thought", "stop", &usage)).unwrap();
+        let v: Value = serde_json::from_str(&completion(&e, "hi \"you\"\n", "thought", &[], "stop", &usage)).unwrap();
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["choices"][0]["message"]["content"], "hi \"you\"\n");
         assert_eq!(v["choices"][0]["message"]["reasoning_content"], "thought");
@@ -301,8 +459,20 @@ mod tests {
             (v["usage"]["total_tokens"].as_u64(), v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()),
             (Some(7), Some(2))
         );
-        let v: Value = serde_json::from_str(&completion(&e, "x", "", "length", &usage)).unwrap();
+        let v: Value = serde_json::from_str(&completion(&e, "x", "", &[], "length", &usage)).unwrap();
         assert!(v["choices"][0]["message"].get("reasoning_content").is_none());
+        let call =
+            ToolCall { id: "call_1_0".into(), name: "get_weather".into(), arguments: r#"{"city":"Boston"}"#.into() };
+        let v: Value =
+            serde_json::from_str(&completion(&e, "", "checking", std::slice::from_ref(&call), "tool_calls", &usage))
+                .unwrap();
+        assert!(v["choices"][0]["message"]["content"].is_null());
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["id"], "call_1_0");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        let td = tool_call_delta(0, &call);
+        assert_eq!(td["tool_calls"][0]["index"], 0);
+        assert_eq!(td["tool_calls"][0]["function"]["arguments"], r#"{"city":"Boston"}"#);
 
         let text = chunk(&e, json!({"content": "a\nb"}), None);
         assert!(!text.contains('\n'), "an event is one line");

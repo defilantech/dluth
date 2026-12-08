@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-model --lib tools_block_and_tool_history_match_encoding_qwen4
+# Bug: Qwen4 prompt omits the `# Tools` block when tools are declared.
+diff --git a/crates/dluth-model/src/qwen4/prompt.rs b/crates/dluth-model/src/qwen4/prompt.rs
+--- a/crates/dluth-model/src/qwen4/prompt.rs
++++ b/crates/dluth-model/src/qwen4/prompt.rs
+@@ -295,10 +295,6 @@ pub fn chat_segments(messages: &[Message], effort: Qwen4Effort) -> Vec<Segment>
+ pub fn chat_segments_with_tools(messages: &[Message], tools: &[Tool], effort: Qwen4Effort) -> Vec<Segment> {
+     let mut out = vec![Segment::special("<|im_start|>system\n"), Segment::data(&effort.line())];
+-    if !tools.is_empty() {
+-        out.push(Segment::special("\n\n"));
+-        render_tools_block(&mut out, tools);
+-    }
+     out.push(Segment::special("<|im_end|>\n"));
+     for message in reorder_tool_results(messages, &[]) {
+         push_turn(&mut out, message);
+     }
