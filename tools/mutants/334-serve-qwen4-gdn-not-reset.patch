@@ -3,8 +3,8 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -742,7 +742,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
-             if disconnected && self.model.next_position() == tokens.len() && tokens.len() > reused {
+@@ -915,7 +915,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+             if disconnected && fed_len == tokens.len() && tokens.len() > reused {
                  let _ = self.save_snapshot(tokens.clone(), None);
              }
 -            self.reset_live();

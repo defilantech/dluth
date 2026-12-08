@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
 --- a/crates/dluth-model/src/inkling/sample.rs
 +++ b/crates/dluth-model/src/inkling/sample.rs
-@@ -129,7 +129,7 @@ impl Sampler {
+@@ -188,7 +188,7 @@ impl Sampler {
          let near: Vec<(u32, f64)> = scores
              .iter()
              .enumerate()
@@ -11,5 +11,5 @@ diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/i
 -            .map(|(i, s)| (i as u32, (((s - scores[best]) / self.temperature) as f64).exp()))
 +            .map(|(i, s)| (i as u32, ((s - scores[best]) as f64).exp()))
              .collect();
-         self.pick_near(near)
-     }
+         let chosen = self.pick_near(near);
+         self.record(chosen);

@@ -387,6 +387,11 @@ impl<'t> Qwen4ReplyReader<'t> {
         self.reasoning_tokens
     }
 
+    /// Whether the reader is currently inside the `<think>...</think>` channel.
+    pub fn in_thinking(&self) -> bool {
+        self.channel == Qwen4Channel::Thinking
+    }
+
     pub fn with_tools(
         tokenizer: &'t Tokenizer,
         markers: Qwen4Markers,

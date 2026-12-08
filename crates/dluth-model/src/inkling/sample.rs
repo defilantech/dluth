@@ -3,20 +3,25 @@
 /// How a token is chosen. With a temperature of 0 the highest score wins; otherwise a
 /// token is drawn with probability proportional to `exp(score / temperature)`, keeping at
 /// most `top_k` highest-scoring tokens when `top_k > 0`, and then the smallest set of most
-/// likely remaining tokens whose probabilities add up to `top_p`.
+/// likely remaining tokens whose probabilities add up to `top_p`. When `presence_penalty`
+/// is non-zero, every token already emitted in this generation has its score reduced by
+/// `presence_penalty` before selection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
     pub temperature: f32,
     pub top_p: f32,
     /// Maximum number of highest-scoring tokens kept before `top_p` filtering (`0` disables).
     pub top_k: usize,
+    /// Subtracts this penalty from the score of any token already emitted in this generation
+    /// (`0.0` disables). Positive values discourage repetition.
+    pub presence_penalty: f32,
     pub seed: u64,
 }
 
 impl Sampling {
     /// Always the highest score.
     pub fn greedy() -> Self {
-        Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0 }
+        Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 0 }
     }
 }
 
@@ -25,6 +30,8 @@ pub struct Sampler {
     temperature: f32,
     top_p: f32,
     top_k: usize,
+    presence_penalty: f32,
+    seen_bits: Vec<u64>,
     state: u64,
 }
 
@@ -34,17 +41,26 @@ const REACH: f32 = 21.0;
 
 impl Sampler {
     /// Values outside their ranges are taken as the nearest allowed one: a temperature
-    /// below 0 or not a number as 0, a `top_p` outside (0, 1] or not a number as 1.
+    /// below 0 or not a number as 0, a `top_p` outside (0, 1] or not a number as 1, and a
+    /// non-finite `presence_penalty` as 0.
     pub fn new(sampling: Sampling) -> Self {
         let temperature =
             if sampling.temperature > 0.0 && sampling.temperature.is_finite() { sampling.temperature } else { 0.0 };
         let top_p = if sampling.top_p > 0.0 && sampling.top_p <= 1.0 { sampling.top_p } else { 1.0 };
-        Sampler { temperature, top_p, top_k: sampling.top_k, state: sampling.seed }
+        let presence_penalty = if sampling.presence_penalty.is_finite() { sampling.presence_penalty } else { 0.0 };
+        Sampler {
+            temperature,
+            top_p,
+            top_k: sampling.top_k,
+            presence_penalty,
+            seen_bits: Vec::new(),
+            state: sampling.seed,
+        }
     }
 
-    /// Whether every choice is the highest score.
+    /// Whether every choice is simply the highest unpenalized score.
     pub fn is_greedy(&self) -> bool {
-        self.temperature == 0.0
+        self.temperature == 0.0 && self.presence_penalty == 0.0
     }
 
     /// The configured `top_k` cap (`0` when disabled).
@@ -54,8 +70,11 @@ impl Sampler {
 
     /// The smallest number of top-scoring `(token_id, logit)` pairs needed to reproduce
     /// `pick` exactly: `Some(1)` when greedy, `Some(top_k)` when `top_k > 0`, or `None`
-    /// when full-vocabulary logits are required.
+    /// when full-vocabulary logits are required (including whenever `presence_penalty != 0`).
     pub fn effective_top_k(&self) -> Option<usize> {
+        if self.presence_penalty != 0.0 {
+            return None;
+        }
         if self.is_greedy() {
             Some(1)
         } else if self.top_k > 0 {
@@ -63,6 +82,25 @@ impl Sampler {
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn is_seen(&self, id: usize) -> bool {
+        let word = id >> 6;
+        self.seen_bits.get(word).is_some_and(|w| (w & (1u64 << (id & 63))) != 0)
+    }
+
+    #[inline]
+    fn record(&mut self, id: u32) {
+        if self.presence_penalty == 0.0 {
+            return;
+        }
+        let idx = id as usize;
+        let word = idx >> 6;
+        if word >= self.seen_bits.len() {
+            self.seen_bits.resize(word + 1, 0);
+        }
+        self.seen_bits[word] |= 1u64 << (idx & 63);
     }
 
     /// A number in [0, 1), the next of a fixed sequence for the seed (the splitmix64
@@ -112,6 +150,35 @@ impl Sampler {
     /// The token chosen from `scores` (one per token, not empty). Ties for the highest
     /// score go to the lowest token id, as in greedy generation everywhere else.
     pub fn pick(&mut self, scores: &[f32]) -> u32 {
+        if self.presence_penalty != 0.0 && !self.seen_bits.is_empty() {
+            let penalty = self.presence_penalty;
+            let mut best = 0;
+            let mut best_score = if self.is_seen(0) { scores[0] - penalty } else { scores[0] };
+            for (i, &v) in scores.iter().enumerate().skip(1) {
+                let s = if self.is_seen(i) { v - penalty } else { v };
+                if s > best_score {
+                    best = i;
+                    best_score = s;
+                }
+            }
+            if self.temperature == 0.0 || !best_score.is_finite() {
+                let chosen = best as u32;
+                self.record(chosen);
+                return chosen;
+            }
+            let floor = best_score - REACH * self.temperature;
+            let near: Vec<(u32, f64)> = scores
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| {
+                    let s = if self.is_seen(i) { v - penalty } else { v };
+                    (s >= floor).then(|| (i as u32, (((s - best_score) / self.temperature) as f64).exp()))
+                })
+                .collect();
+            let chosen = self.pick_near(near);
+            self.record(chosen);
+            return chosen;
+        }
         let mut best = 0;
         for (i, v) in scores.iter().enumerate() {
             if *v > scores[best] {
@@ -121,7 +188,9 @@ impl Sampler {
         // A best score that is not a finite number leaves nothing to weigh the others
         // against: the choice is then the one greedy makes.
         if self.temperature == 0.0 || !scores[best].is_finite() {
-            return best as u32;
+            let chosen = best as u32;
+            self.record(chosen);
+            return chosen;
         }
         // Only tokens within reach of the best can be drawn: a few hundred of a vocabulary
         // of hundreds of thousands, so sorting them is cheap.
@@ -132,7 +201,9 @@ impl Sampler {
             .filter(|(_, s)| **s >= floor)
             .map(|(i, s)| (i as u32, (((s - scores[best]) / self.temperature) as f64).exp()))
             .collect();
-        self.pick_near(near)
+        let chosen = self.pick_near(near);
+        self.record(chosen);
+        chosen
     }
 
     /// Draws from pre-extracted top-`k` `(token_id, logit)` pairs (ordered descending by
@@ -142,24 +213,40 @@ impl Sampler {
         if candidates.is_empty() {
             return 0;
         }
+        let penalty = self.presence_penalty;
+        let adj = |id: u32, s: f32| -> f32 {
+            if penalty != 0.0 && self.is_seen(id as usize) {
+                s - penalty
+            } else {
+                s
+            }
+        };
         let mut best = 0;
-        for (i, &(id, v)) in candidates.iter().enumerate() {
-            let (bid, bv) = candidates[best];
-            if v > bv || (v == bv && id < bid) {
+        let mut best_score = adj(candidates[0].0, candidates[0].1);
+        for (i, &(id, v)) in candidates.iter().enumerate().skip(1) {
+            let s = adj(id, v);
+            let bid = candidates[best].0;
+            if s > best_score || (s == best_score && id < bid) {
                 best = i;
+                best_score = s;
             }
         }
-        let (best_id, best_score) = candidates[best];
+        let best_id = candidates[best].0;
         if self.temperature == 0.0 || !best_score.is_finite() {
+            self.record(best_id);
             return best_id;
         }
         let floor = best_score - REACH * self.temperature;
         let near: Vec<(u32, f64)> = candidates
             .iter()
-            .filter(|(_, s)| *s >= floor)
-            .map(|&(id, s)| (id, (((s - best_score) / self.temperature) as f64).exp()))
+            .filter_map(|&(id, v)| {
+                let s = adj(id, v);
+                (s >= floor).then(|| (id, (((s - best_score) / self.temperature) as f64).exp()))
+            })
             .collect();
-        self.pick_near(near)
+        let chosen = self.pick_near(near);
+        self.record(chosen);
+        chosen
     }
 }
 
@@ -191,20 +278,23 @@ mod tests {
         assert_eq!(greedy.pick(&[1.0, 5.0, 5.0, 2.0]), 1);
         // Out-of-range settings fall back to greedy and to no cut.
         for t in [-1.0, f32::NAN] {
-            assert!(Sampler::new(Sampling { temperature: t, top_p: 7.0, top_k: 0, seed: 1 }).is_greedy());
+            assert!(Sampler::new(Sampling { temperature: t, top_p: 7.0, top_k: 0, presence_penalty: 0.0, seed: 1 })
+                .is_greedy());
         }
     }
 
     #[test]
     fn draws_follow_the_probabilities() {
-        let counts = draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 42 }, 40_000);
+        let counts =
+            draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 42 }, 40_000);
         // Expected 10000, 5000, 5000, 20000; three standard deviations are under 300.
         for (got, want) in counts.iter().zip([10_000.0f64, 5_000.0, 5_000.0, 20_000.0]) {
             assert!((*got as f64 - want).abs() < 300.0, "{counts:?}");
         }
         // A lower temperature sharpens: at 0.5 the probabilities are squared and renormalized
         // (16, 4, 1, 1 parts of 22 for tokens 3, 0, 1, 2).
-        let counts = draws(Sampling { temperature: 0.5, top_p: 1.0, top_k: 0, seed: 42 }, 22_000);
+        let counts =
+            draws(Sampling { temperature: 0.5, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 42 }, 22_000);
         assert!(
             (counts[3] as f64 - 16_000.0).abs() < 250.0 && (counts[1] as f64 - 1_000.0).abs() < 120.0,
             "{counts:?}"
@@ -215,26 +305,66 @@ mod tests {
     fn top_p_keeps_the_smallest_set_of_most_likely_tokens() {
         // 0.5 is reached by token 3 alone; 0.6 needs token 0 too; 0.8 a third (the lower id
         // of the two equal ones).
-        assert_eq!(draws(Sampling { temperature: 1.0, top_p: 0.5, top_k: 0, seed: 7 }, 500), [0, 0, 0, 500]);
-        let counts = draws(Sampling { temperature: 1.0, top_p: 0.6, top_k: 0, seed: 7 }, 3_000);
+        assert_eq!(
+            draws(Sampling { temperature: 1.0, top_p: 0.5, top_k: 0, presence_penalty: 0.0, seed: 7 }, 500),
+            [0, 0, 0, 500]
+        );
+        let counts = draws(Sampling { temperature: 1.0, top_p: 0.6, top_k: 0, presence_penalty: 0.0, seed: 7 }, 3_000);
         assert!(counts[1] == 0 && counts[2] == 0 && (counts[0] as f64 - 1_000.0).abs() < 100.0, "{counts:?}");
-        let counts = draws(Sampling { temperature: 1.0, top_p: 0.8, top_k: 0, seed: 7 }, 3_000);
+        let counts = draws(Sampling { temperature: 1.0, top_p: 0.8, top_k: 0, presence_penalty: 0.0, seed: 7 }, 3_000);
         assert!(counts[1] > 200 && counts[2] == 0, "{counts:?}");
     }
 
     #[test]
     fn top_k_truncates_before_top_p_and_breaks_ties_by_lowest_id() {
         // top_k = 1 always picks token 3.
-        assert_eq!(draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 7 }, 500), [0, 0, 0, 500]);
+        assert_eq!(
+            draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 7 }, 500),
+            [0, 0, 0, 500]
+        );
         // top_k = 2 keeps only tokens 3 (0.5) and 0 (0.25) -> 2:1 ratio.
-        let counts = draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 2, seed: 7 }, 3_000);
+        let counts = draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 2, presence_penalty: 0.0, seed: 7 }, 3_000);
         assert!(counts[1] == 0 && counts[2] == 0 && (counts[0] as f64 - 1_000.0).abs() < 100.0, "{counts:?}");
         // top_k = 3 breaks the tie between tokens 1 and 2 in favor of token 1.
-        let counts = draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 3, seed: 7 }, 3_000);
+        let counts = draws(Sampling { temperature: 1.0, top_p: 1.0, top_k: 3, presence_penalty: 0.0, seed: 7 }, 3_000);
         assert!(counts[1] > 200 && counts[2] == 0, "{counts:?}");
         // top_k truncates before top_p: with top_k = 2 (masses 0.5, 0.25; total 0.75),
         // top_p = 0.65 sees 0.5 / 0.75 = 0.667 >= 0.65 so only token 3 is kept.
-        assert_eq!(draws(Sampling { temperature: 1.0, top_p: 0.65, top_k: 2, seed: 7 }, 500), [0, 0, 0, 500]);
+        assert_eq!(
+            draws(Sampling { temperature: 1.0, top_p: 0.65, top_k: 2, presence_penalty: 0.0, seed: 7 }, 500),
+            [0, 0, 0, 500]
+        );
+    }
+
+    #[test]
+    fn presence_penalty_penalizes_emitted_tokens_once_and_disables_device_topk() {
+        // Greedy with presence_penalty = 2.0 on [1.0, 2.5, 2.0, 0.0]:
+        // step 1: 1 (2.5); step 2: 2 (2.0 > 0.5); step 3: 0 (1.0 > 0.5);
+        // step 4: 1 again (0.5 > 0.0 for both 2 and 3, and -1.0 for 0); presence, not frequency.
+        let logits = [1.0f32, 2.5, 2.0, 0.0];
+        let mut greedy =
+            Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 2, presence_penalty: 2.0, seed: 0 });
+        assert_eq!(greedy.effective_top_k(), None, "non-zero presence_penalty needs full-vocab logits");
+        let seq: Vec<u32> = (0..5).map(|_| greedy.pick(&logits)).collect();
+        assert_eq!(seq, vec![1, 2, 0, 1, 1]);
+
+        // Stochastic with top_k = 1 and high presence_penalty: token 1 wins first, then drops
+        // below token 2 so token 2 must be chosen next.
+        let mut stoch =
+            Sampler::new(Sampling { temperature: 1.0, top_p: 0.95, top_k: 1, presence_penalty: 5.0, seed: 7 });
+        assert_eq!(stoch.effective_top_k(), None);
+        assert_eq!(stoch.pick(&logits), 1);
+        assert_eq!(stoch.pick(&logits), 2);
+        assert_eq!(stoch.pick(&logits), 0);
+        assert_eq!(stoch.pick(&logits), 3);
+
+        // Large token ids beyond the first 64-bit word work too.
+        let mut big = vec![0.0f32; 200];
+        big[150] = 3.0;
+        big[151] = 2.0;
+        let mut s = Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 2.0, seed: 0 });
+        assert_eq!(s.pick(&big), 150);
+        assert_eq!(s.pick(&big), 151);
     }
 
     #[test]
@@ -254,10 +384,10 @@ mod tests {
         };
         for sampling in [
             Sampling::greedy(),
-            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 11 },
-            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 17 },
-            Sampling { temperature: 0.7, top_p: 0.8, top_k: 8, seed: 23 },
-            Sampling { temperature: 1.3, top_p: 1.0, top_k: 32, seed: 31 },
+            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 11 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0, seed: 17 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 8, presence_penalty: 0.0, seed: 23 },
+            Sampling { temperature: 1.3, top_p: 1.0, top_k: 32, presence_penalty: 0.0, seed: 31 },
         ] {
             let k = sampling.top_k.max(1);
             let pairs = top_pairs(k);
@@ -268,13 +398,17 @@ mod tests {
                 assert_eq!(top.pick_from_top(&pairs), full.pick(&logits), "mismatch at step {step} for {sampling:?}");
             }
         }
-        assert_eq!(Sampler::new(Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, seed: 1 }).effective_top_k(), None);
+        assert_eq!(
+            Sampler::new(Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 1 })
+                .effective_top_k(),
+            None
+        );
     }
 
     #[test]
     fn the_same_seed_gives_the_same_draws_and_another_seed_others() {
         let run = |seed| {
-            let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
+            let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed });
             (0..64).map(|_| s.pick(&scores())).collect::<Vec<_>>()
         };
         assert_eq!(run(5), run(5));
@@ -283,7 +417,7 @@ mod tests {
 
     #[test]
     fn scores_that_are_not_numbers_do_not_stop_a_draw() {
-        let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 0.9, top_k: 0, seed: 3 });
+        let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 0.9, top_k: 0, presence_penalty: 0.0, seed: 3 });
         // The first score is what "best" starts from; nothing compares with it.
         assert_eq!(s.pick(&[f32::NAN, 1.0, 2.0]), 0);
         assert_eq!(s.pick(&[f32::NAN; 4]), 0);
@@ -297,7 +431,7 @@ mod tests {
 
     #[test]
     fn a_far_less_likely_token_is_never_drawn_and_one_token_is_always_it() {
-        let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 3 });
+        let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 3 });
         for _ in 0..2_000 {
             assert_eq!(s.pick(&[0.0, 40.0, -5.0]), 1);
         }

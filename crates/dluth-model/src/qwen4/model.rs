@@ -2427,10 +2427,11 @@ mod tests {
 
         for sampling in [
             Sampling::greedy(),
-            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 7 },
-            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 19 },
-            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, seed: 42 },
-            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 7 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0, seed: 19 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: 0.0, seed: 42 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, seed: 19 },
         ] {
             let mut full_model = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
             let mut topk_model = Qwen4::with_ops(cfg.clone(), &weights, 64, TopKCpuOps::new()).unwrap();
@@ -2467,7 +2468,11 @@ mod tests {
 
             assert_eq!(got_text, want_text, "tokens diverged for {sampling:?}");
             assert_eq!(got_stats, want_stats, "stats diverged for {sampling:?}");
-            if sampling.temperature == 0.0 {
+            if sampling.presence_penalty != 0.0 {
+                assert_eq!(topk_model.ops().argmax_calls, 0);
+                assert_eq!(topk_model.ops().topk_single_calls, 0);
+                assert_eq!(topk_model.ops().topk_verify_calls, 0);
+            } else if sampling.temperature == 0.0 {
                 assert!(topk_model.ops().argmax_calls > 0 && topk_model.ops().topk_verify_calls > 0);
             } else if sampling.top_k > 0 {
                 assert!(topk_model.ops().topk_single_calls > 0 && topk_model.ops().topk_verify_calls > 0);

@@ -2,10 +2,11 @@
 //!
 //! What is read from a request: `messages` (text, assistant `tool_calls`, and `tool` results),
 //! `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens`
-//! or `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`,
-//! `stream_options.include_usage`, `reasoning_effort`. What is refused, because answering
-//! without it would not be what was asked for: non-function tools, forced `tool_choice`,
-//! more than one choice, content that is not text. Everything else is ignored.
+//! or `max_tokens`, `temperature`, `top_p`, `top_k`, `presence_penalty`, `thinking_budget`,
+//! `seed`, `stop`, `stream`, `stream_options.include_usage`, `reasoning_effort`. What is
+//! refused, because answering without it would not be what was asked for: non-function tools,
+//! forced `tool_choice`, more than one choice, content that is not text. Everything else is
+//! ignored.
 
 use dluth_model::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
 use serde_json::{json, Value};
@@ -20,6 +21,8 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<usize>,
+    pub presence_penalty: Option<f32>,
+    pub thinking_budget: Option<usize>,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub stream: bool,
@@ -187,6 +190,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
         None => number(&root, "max_tokens", count)?,
     };
     let real = |v: &Value| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite() && *f >= 0.0);
+    let penalty = |v: &Value| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite() && (-2.0..=2.0).contains(f));
     let stop = match root.get("stop") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(one)) => vec![one.clone()],
@@ -209,6 +213,8 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
         temperature: number(&root, "temperature", real)?,
         top_p: number(&root, "top_p", real)?,
         top_k: number(&root, "top_k", count)?,
+        presence_penalty: number(&root, "presence_penalty", penalty)?,
+        thinking_budget: number(&root, "thinking_budget", count)?,
         seed: number(&root, "seed", Value::as_u64)?,
         stop,
         stream: root.get("stream").and_then(Value::as_bool).unwrap_or(false),
@@ -365,7 +371,8 @@ mod tests {
                 {"role":"user","content":[{"type":"text","text":"a"},{"text":"b"}]},
                 {"role":"assistant","content":null,"reasoning_content":"hm"},
                 {"role":"user","content":"c"}],
-               "max_tokens":5,"max_completion_tokens":7,"temperature":0,"top_p":0.5,"top_k":20,"seed":9,
+               "max_tokens":5,"max_completion_tokens":7,"temperature":0,"top_p":0.5,"top_k":20,
+               "presence_penalty":1.5,"thinking_budget":512,"seed":9,
                "stop":["x","y"],"stream":true,"stream_options":{"include_usage":true},
                "reasoning_effort":"low","unknown":{"ignored":true},"tools":[],"n":1}"#,
         )
@@ -376,8 +383,8 @@ mod tests {
         assert_eq!(r.messages[1].content, "ab");
         assert_eq!((r.messages[2].content.as_str(), r.messages[2].reasoning.as_deref()), ("", Some("hm")));
         assert_eq!(
-            (r.max_tokens, r.temperature, r.top_p, r.top_k, r.seed),
-            (Some(7), Some(0.0), Some(0.5), Some(20), Some(9))
+            (r.max_tokens, r.temperature, r.top_p, r.top_k, r.presence_penalty, r.thinking_budget, r.seed),
+            (Some(7), Some(0.0), Some(0.5), Some(20), Some(1.5), Some(512), Some(9))
         );
         assert_eq!(r.stop, ["x", "y"]);
         assert!(r.stream && r.include_usage);
@@ -446,6 +453,9 @@ mod tests {
             (r#"{"messages":[{"role":"user","content":"x"}],"n":2}"#, "`n`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"temperature":-1}"#, "`temperature`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"top_k":-1}"#, "`top_k`"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"presence_penalty":2.5}"#, "`presence_penalty`"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"presence_penalty":-2.5}"#, "`presence_penalty`"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"thinking_budget":-1}"#, "`thinking_budget`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":"many"}"#, "`max_tokens`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"stop":[1]}"#, "`stop`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"extreme"}"#, "extreme"),

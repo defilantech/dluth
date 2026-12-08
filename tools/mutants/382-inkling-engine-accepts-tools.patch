@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -241,11 +241,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
+@@ -250,11 +250,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
          on_progress: &mut dyn FnMut() -> bool,
          sink: &mut dyn FnMut(Delta) -> bool,
      ) -> Result<(Finish, Usage), EngineError> {
@@ -12,6 +12,6 @@ diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 -        {
 -            return Err(EngineError::Refused("this model does not support tool calls".into()));
 -        }
-         self.requests += 1;
-         let effort = request.effort.unwrap_or(self.options.effort);
-         let tokens = self.prompt(request, effort)?;
+         if request.thinking_budget.unwrap_or(self.options.thinking_budget) > 0 {
+             return Err(EngineError::Refused("this model does not support thinking_budget".into()));
+         }

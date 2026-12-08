@@ -2282,10 +2282,11 @@ fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
 
         for sampling in [
             Sampling::greedy(),
-            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 7 },
-            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 19 },
-            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, seed: 42 },
-            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 7 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0, seed: 19 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: 0.0, seed: 42 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, seed: 19 },
         ] {
             gpu_full.reset().unwrap();
             gpu_topk.reset().unwrap();

@@ -32,6 +32,8 @@ fn request(messages: Vec<Message>, max_tokens: usize, temperature: f32, seed: u6
         temperature: Some(temperature),
         top_p: None,
         top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
         seed: Some(seed),
         stop: Vec::new(),
         stream: false,
@@ -97,7 +99,7 @@ fn the_engine_hands_out_what_the_model_produces() {
     let prompt = tokenizer.encode(&chat(&messages, Effort::None)).unwrap();
 
     for (temperature, seed) in [(0.0, 0), (1.0, 11), (0.7, 12)] {
-        let sampling = Sampling { temperature, top_p: 1.0, top_k: 0, seed };
+        let sampling = Sampling { temperature, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed };
         let (new, want) = direct(&mut plain, &tokenizer, &prompt, 40, sampling);
         // With guesses and without, in prompt batches of 16 and of 3: the same reply.
         for (guesses, prompt_batch) in [(0, 16), (4, 16), (15, 3)] {
@@ -118,10 +120,20 @@ fn the_engine_hands_out_what_the_model_produces() {
         }
     }
     // Different seeds draw different replies.
-    let (a, _) =
-        direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 1 });
-    let (b, _) =
-        direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 2 });
+    let (a, _) = direct(
+        &mut plain,
+        &tokenizer,
+        &prompt,
+        40,
+        Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 1 },
+    );
+    let (b, _) = direct(
+        &mut plain,
+        &tokenizer,
+        &prompt,
+        40,
+        Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 2 },
+    );
     assert_ne!(a, b);
 }
 
@@ -139,7 +151,7 @@ fn a_conversation_that_goes_on_is_not_read_again() {
     // seed whose reply ends within 60 tokens.
     let (seed, reply_tokens, reply) = (0..400u64)
         .find_map(|seed| {
-            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed };
+            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed };
             let (new, text) = direct(&mut plain, &tokenizer, &prompt, 60, sampling);
             (new.last() == Some(&eos) && new.len() > 3).then_some((seed, new, text))
         })
@@ -299,7 +311,7 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let prompt = tokenizer.encode(&chat(&first, Effort::None)).unwrap();
     let (seed, reply_tokens, reply) = (0..400u64)
         .find_map(|seed| {
-            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed };
+            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed };
             let (new, text) = direct(&mut plain, &tokenizer, &prompt, 60, sampling);
             (new.last() == Some(&eos) && new.len() > 3).then_some((seed, new, text))
         })
@@ -323,7 +335,14 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let (got, _, _) = ask(&mut engine, &request(messages, 25, 1.0, 5));
     assert_eq!(
         got,
-        direct(&mut plain, &tokenizer, &tokens, 25, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 5 }).1
+        direct(
+            &mut plain,
+            &tokenizer,
+            &tokens,
+            25,
+            Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 5 },
+        )
+        .1
     );
 }
 
@@ -516,7 +535,7 @@ fn qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence() {
                 &tokenizer,
                 &prompt,
                 32,
-                Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed },
+                Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed },
                 true,
             );
             (toks.last() == Some(&im_end)).then_some((seed, toks))
@@ -946,7 +965,8 @@ fn qwen4_engine_renders_tools_and_invalidates_snapshot_when_tools_change() {
         .find(|&seed| {
             plain.restore(&p1_snap).unwrap();
             plain.feed(&p1[last_pos..], last_pos).unwrap();
-            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
+            let mut sampler =
+                Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed });
             for step in 0..32 {
                 let next = sampler.pick(&plain.next_scores().unwrap());
                 if next == im_end {
@@ -1017,7 +1037,8 @@ fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
             .find_map(|seed| {
                 plain.restore(&base_snap).unwrap();
                 plain.feed(&prompt[last..], last).unwrap();
-                let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
+                let mut sampler =
+                    Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed });
                 let mut out = Vec::new();
                 for step in 0..32 {
                     let next = sampler.pick(&plain.next_scores().unwrap());
@@ -1132,7 +1153,8 @@ fn qwen4_engine_reuses_live_sequence_without_host_snapshot_and_respects_zero_bud
         .find_map(|seed| {
             plain.restore(&base_snap).unwrap();
             plain.feed(&p1[last..], last).unwrap();
-            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
+            let mut sampler =
+                Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed });
             let mut out = Vec::new();
             for step in 0..32 {
                 let next = sampler.pick(&plain.next_scores().unwrap());
@@ -1262,4 +1284,139 @@ fn qwen4_engine_preserves_prefill_on_disconnect_and_reuses_on_retry() {
     let (got_r, got_c, got_f, first_retry_u) = ask_split(&mut engine_first, &req);
     assert_eq!(first_retry_u.reused_tokens, prompt_len, "retry after token-1 disconnect must reuse full prompt");
     assert_eq!((got_r, got_c, got_f), (want_r, want_c, want_f));
+}
+
+#[test]
+fn qwen4_engine_reuses_live_prefix_after_length_cutoff() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    cfg.max_position_embeddings = 256;
+    let think_close = tokenizer.token_id("</think>").expect("</think>");
+    let im_end = tokenizer.token_id("<|im_end|>").expect("<|im_end|>");
+
+    // Greedy with effort=High and max_tokens=6 hits Finish::Length inside `<think>`.
+    let msgs1 = vec![user("think about a length cutoff")];
+    let p1 = qwen4::encode_chat(&tokenizer, &msgs1, qwen4_effort(Effort::High)).unwrap();
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+    let (toks1, want_r1, want_c1) = direct_qwen4(&mut plain, &tokenizer, &p1, 6, Sampling::greedy(), true);
+    assert_eq!(toks1.len(), 6);
+    assert!(!toks1.contains(&im_end) && !toks1.contains(&think_close), "expected cutoff mid-think: {toks1:?}");
+
+    // Even with a tiny 1-byte host budget, Turn 1 keeps the fed prefix live on the device.
+    let opts = Options { cache_bytes: 1, ..Options::default() };
+    let mut engine = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, opts);
+    let mut req1 = request(msgs1.clone(), 6, 0.0, 0);
+    req1.effort = Some(Effort::High);
+    let (r1, c1, f1, u1) = ask_split(&mut engine, &req1);
+    assert_eq!((f1, r1.as_str(), c1.as_str()), (Finish::Length, want_r1.as_str(), want_c1.as_str()));
+    assert!(engine.has_live_prefix(), "length cutoff must retain live prefix");
+    assert_eq!((engine.cached_prefixes(), engine.cached_bytes()), (0, 0));
+
+    // Turn 2 continues after the truncated assistant message, reusing all fed tokens in place.
+    let msgs2 = vec![
+        user("think about a length cutoff"),
+        Message { role: Role::Assistant, content: c1, reasoning: Some(r1), tool_calls: Vec::new(), tool_call_id: None },
+        user("continue now"),
+    ];
+    let mut req2 = request(msgs2.clone(), 8, 0.0, 0);
+    req2.effort = Some(Effort::High);
+    let (got_r2, got_c2, _, u2) = ask_split(&mut engine, &req2);
+    assert_eq!(
+        u2.reused_tokens,
+        p1.len() + toks1.len() - 1,
+        "turn 2 after Finish::Length must reuse all fed tokens in place (u1={u1:?}, u2={u2:?})"
+    );
+    assert_eq!((engine.cached_prefixes(), engine.cached_bytes()), (0, 0));
+
+    // Continuation matches a cold model fed the closed prefix plus turn 2 bit-for-bit.
+    let mut whole = p1;
+    whole.extend(&toks1);
+    whole.push(think_close);
+    whole.push(im_end);
+    whole.extend(qwen4::encode_more_turns(&tokenizer, &msgs2[2..], qwen4_effort(Effort::High)).unwrap());
+    let (_, want_r2, want_c2) = direct_qwen4(&mut plain, &tokenizer, &whole, 8, Sampling::greedy(), true);
+    assert_eq!((got_r2, got_c2), (want_r2, want_c2));
+}
+
+#[test]
+fn qwen4_engine_forces_think_close_at_thinking_budget_and_continues() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    cfg.max_position_embeddings = 256;
+    let think_close = tokenizer.token_id("</think>").expect("</think>");
+    let im_end = tokenizer.token_id("<|im_end|>").expect("<|im_end|>");
+
+    // Confirm unconstrained greedy stays in `<think>` for at least 12 tokens.
+    let msgs = vec![user("plan carefully")];
+    let prompt = qwen4::encode_chat(&tokenizer, &msgs, qwen4_effort(Effort::High)).unwrap();
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+    let (unbounded, _, _) = direct_qwen4(&mut plain, &tokenizer, &prompt, 12, Sampling::greedy(), true);
+    assert!(
+        unbounded.len() == 12 && !unbounded.contains(&think_close) && !unbounded.contains(&im_end),
+        "expected unconstrained model to stay inside <think>: {unbounded:?}"
+    );
+
+    // With thinking_budget = 4 and max_tokens = 12, the engine must emit 4 reasoning tokens,
+    // force `</think>` (1 token), and generate 7 content tokens matching direct decoding.
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, Options::default());
+    let mut req = request(msgs, 12, 0.0, 0);
+    req.effort = Some(Effort::High);
+    req.thinking_budget = Some(4);
+    let (got_r, got_c, got_f, got_u) = ask_split(&mut engine, &req);
+    assert_eq!(got_u.reasoning_tokens, 4, "thinking must stop at thinking_budget");
+    assert_eq!(got_u.completion_tokens, 12);
+    assert_eq!(got_f, Finish::Length);
+    assert!(!got_r.is_empty() && !got_c.is_empty(), "forced </think> must produce content: r={got_r:?} c={got_c:?}");
+
+    // Match manual 2-phase direct decode: 4 reasoning tokens + forced `</think>` + 7 content tokens.
+    let mut forced_prompt = prompt.clone();
+    forced_prompt.extend_from_slice(&unbounded[..4]);
+    forced_prompt.push(think_close);
+    let (phase2_toks, _, want_c) = direct_qwen4(&mut plain, &tokenizer, &forced_prompt, 7, Sampling::greedy(), false);
+    assert_eq!(phase2_toks.len(), 7);
+    assert_eq!(got_c, want_c, "content after forced </think> must match direct decoding bit-for-bit");
+
+    // Inkling refuses a non-zero thinking_budget cleanly rather than ignoring it.
+    let idir = tiny();
+    let iweights = Weights::open_dir(&idir).unwrap();
+    let itok = Tokenizer::from_file(&idir.join("tokenizer.json")).unwrap();
+    let icfg = load_config(&idir).unwrap();
+    let mut inkling = InklingEngine::new(InklingCpu::new(icfg, &iweights, 128).unwrap(), &itok, Options::default());
+    let mut bad = request(vec![user("hi")], 8, 0.0, 0);
+    bad.thinking_budget = Some(4);
+    let err = inkling.chat(&bad, &mut |_| true).unwrap_err();
+    match err {
+        EngineError::Refused(msg) => assert!(msg.contains("thinking_budget"), "{msg}"),
+        other => panic!("expected Refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn qwen4_engine_applies_presence_penalty_and_matches_direct_sampler() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    cfg.max_position_embeddings = 256;
+
+    let msgs = vec![user("avoid loops")];
+    let prompt = qwen4::encode_chat(&tokenizer, &msgs, qwen4_effort(Effort::None)).unwrap();
+
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+    let (_, _, plain_no_pen) = direct_qwen4(&mut plain, &tokenizer, &prompt, 16, Sampling::greedy(), false);
+    let pen_sampling = Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 2.0, seed: 0 };
+    let (_, _, want_pen) = direct_qwen4(&mut plain, &tokenizer, &prompt, 16, pen_sampling, false);
+    assert_ne!(want_pen, plain_no_pen, "presence_penalty=2.0 must change greedy tokens on tiny-qwen4");
+
+    let mut engine = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 256).unwrap(), &tokenizer, Options::default());
+    let mut req = request(msgs, 16, 0.0, 0);
+    req.effort = Some(Effort::None);
+    req.presence_penalty = Some(2.0);
+    let (_, got_pen, _, _) = ask_split(&mut engine, &req);
+    assert_eq!(got_pen, want_pen, "Qwen4Engine must apply presence_penalty identically to direct Sampler");
 }

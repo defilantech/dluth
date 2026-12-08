@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_forces_think_close_at_thinking_budget_and_continues
+# Bug: Qwen4Engine never stops thinking when thinking_budget is reached.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -760,10 +760,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+                         return false;
+                     }
+                 }
+-                if thinking_budget > 0 && reader.in_thinking() && reader.reasoning_tokens() >= thinking_budget {
+-                    hit_thinking_budget = true;
+-                    return false;
+-                }
+                 true
+             }) {
+                 Ok(stats) => stats,
