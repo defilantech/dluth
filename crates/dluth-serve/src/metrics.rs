@@ -91,39 +91,41 @@ impl Metrics {
 
     /// A chat request accepted into the queue.
     pub fn queued(&self) {
-        self.waiting.fetch_add(1, Ordering::Relaxed);
+        self.waiting.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A queued request taken up for answering. Every `queued` is paired with a
     /// `dequeued`; the pairing is what keeps the gauge honest.
     pub fn dequeued(&self) {
-        self.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// A reply started being written on the generation thread.
     pub fn answering(&self) {
-        self.answering.fetch_add(1, Ordering::Relaxed);
+        self.answering.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The reply being written is finished. Every `answering` is paired with an
     /// `answered`; the pairing is what keeps the `/idle` answer honest.
     pub fn answered(&self) {
-        self.answering.fetch_sub(1, Ordering::Relaxed);
+        self.answering.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// How many replies are being written now.
     pub fn answering_count(&self) -> usize {
-        self.answering.load(Ordering::Relaxed)
+        self.answering.load(Ordering::SeqCst)
     }
 
     /// How many chat requests wait for the model.
     pub fn waiting_count(&self) -> i64 {
-        self.waiting.load(Ordering::Relaxed)
+        self.waiting.load(Ordering::SeqCst)
     }
 
     /// Whether a reply is in progress or a request waits: the question `/idle` asks.
+    /// Reads `waiting` before `answering` (the reverse of the `answering` -> `dequeued`
+    /// handoff) so a probe never sees both as zero during handoff.
     pub fn busy(&self) -> bool {
-        self.answering_count() > 0 || self.waiting_count() > 0
+        self.waiting_count() > 0 || self.answering_count() > 0
     }
 
     /// One finished chat request: its tokens and seconds, and its time to first token

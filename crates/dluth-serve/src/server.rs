@@ -181,9 +181,11 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
     if path == "/idle" {
         // Open like /health: no key, and any method answers it. 200 when no reply is
         // being written and nothing waits, 503 when the model is busy; the split is
-        // what a router or LLMKube's drain-before-a-roll reads.
-        let answering = config.metrics.answering_count();
+        // what a router or LLMKube's drain-before-a-roll reads. Read waiting before
+        // answering (reverse of the answering -> dequeued handoff) so both are never
+        // observed as zero mid-handoff.
         let waiting = config.metrics.waiting_count();
+        let answering = config.metrics.answering_count();
         let idle = answering == 0 && waiting == 0;
         let body = json!({ "idle": idle, "answering": answering, "waiting": waiting });
         let _ = http::write_json(&mut stream, if idle { 200 } else { 503 }, &body.to_string());

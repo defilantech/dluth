@@ -959,6 +959,8 @@ fn a_signal_stops_accepting_and_drains_the_requests_it_has() {
     assert!(waiting, "the second request never queued");
     // SIGTERM ends the run: no new requests are accepted, the ones in hand are
     // finished, and `serve` returns.
+    // SAFETY: `stop_on_signals` installed an async-signal-safe SIGTERM handler above,
+    // so raising SIGTERM in this process sets `flag` without terminating the test runner.
     unsafe { assert_eq!(libc::raise(libc::SIGTERM), 0) };
     assert_eq!(first.join().unwrap().0, 200);
     assert_eq!(second.join().unwrap().0, 200);

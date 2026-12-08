@@ -1,13 +1,12 @@
 # test: cargo test -p dluth-serve --test server the_idle_endpoint_reports_idle_and_busy
 # Bug: /idle reports idle (200) whatever is in flight, so a roll never waits for a reply.
-diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
-index dc8aa2d4..63cdf5ac 100644
---- i/crates/dluth-serve/src/server.rs
-+++ w/crates/dluth-serve/src/server.rs
-@@ -184,7 +184,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
-         // what a router or LLMKube's drain-before-a-roll reads.
-         let answering = config.metrics.answering_count();
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -186,7 +186,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+         // observed as zero mid-handoff.
          let waiting = config.metrics.waiting_count();
+         let answering = config.metrics.answering_count();
 -        let idle = answering == 0 && waiting == 0;
 +        let idle = true;
          let body = json!({ "idle": idle, "answering": answering, "waiting": waiting });

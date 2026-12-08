@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib busy_reads_the_reply_in_progress_and_the_queue
+# Bug: busy() reads idle while a reply is being written, as long as nothing waits in the queue.
+diff --git a/crates/dluth-serve/src/metrics.rs b/crates/dluth-serve/src/metrics.rs
+--- a/crates/dluth-serve/src/metrics.rs
++++ b/crates/dluth-serve/src/metrics.rs
+@@ -125,7 +125,7 @@ impl Metrics {
+     /// Reads `waiting` before `answering` (the reverse of the `answering` -> `dequeued`
+     /// handoff) so a probe never sees both as zero during handoff.
+     pub fn busy(&self) -> bool {
+-        self.waiting_count() > 0 || self.answering_count() > 0
++        self.waiting_count() > 0
+     }
+ 
+     /// One finished chat request: its tokens and seconds, and its time to first token
