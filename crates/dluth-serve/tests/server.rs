@@ -386,7 +386,9 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
     assert!(!reasoning_json.is_empty(), "expected reasoning_content in {v}");
     assert!(!content_json.is_empty(), "expected content in {v}");
     assert_eq!(v["usage"]["prompt_tokens"].as_u64(), Some(prompt.len() as u64));
-    assert!(v["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
+    let comp = v["usage"]["completion_tokens"].as_u64().unwrap_or(0);
+    let reas = v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0);
+    assert!(reas > 0 && reas < comp, "expected 0 < reasoning_tokens ({reas}) < completion_tokens ({comp}) in {v}");
 
     // Streamed SSE chunks populate reasoning_content, content, and usage identically.
     let stream_extra = format!(
@@ -414,6 +416,10 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
             saw_usage = true;
             assert_eq!(ev["usage"]["prompt_tokens"].as_u64(), Some(prompt.len() as u64));
             assert_eq!(ev["usage"]["completion_tokens"], v["usage"]["completion_tokens"]);
+            assert_eq!(
+                ev["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                v["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            );
         }
     }
     assert_eq!(streamed_reasoning, reasoning_json);
@@ -426,6 +432,7 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
     let off = json(&body);
     assert!(off["choices"][0]["message"].get("reasoning_content").is_none(), "{off}");
     assert!(!off["choices"][0]["message"]["content"].as_str().unwrap_or("").is_empty(), "{off}");
+    assert_eq!(off["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64(), Some(0));
 
     // Prompt exceeding context returns HTTP 400.
     let long_prompt = "word ".repeat(30);

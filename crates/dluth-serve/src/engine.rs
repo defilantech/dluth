@@ -359,6 +359,7 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         let usage = Usage {
             prompt_tokens: tokens.len(),
             completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
             sweeps: stats.sweeps,
             guessed: stats.drafted,
@@ -810,6 +811,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let usage = Usage {
             prompt_tokens: tokens.len(),
             completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
             sweeps: stats.sweeps,
             guessed: stats.drafted,
