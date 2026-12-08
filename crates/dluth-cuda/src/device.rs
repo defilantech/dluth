@@ -213,6 +213,24 @@ impl CudaDevice {
         Ok((free, total))
     }
 
+    /// Enqueues an asynchronous host-to-device copy on `self.stream` without synchronizing.
+    /// The caller must keep `src` alive and unmodified until `self.synchronize()` completes.
+    pub fn upload_async(&self, buf: &Buffer, src: &[u8]) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        if src.len() > capacity {
+            return Err(CoreError::OutOfBounds { bytes: src.len(), capacity });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.make_current().map_err(backend)?;
+        // SAFETY: destination is a live allocation of at least `src.len()` bytes and `src` is
+        // valid for `src.len()` bytes; caller upholds lifetime until `self.synchronize()`.
+        let code =
+            unsafe { sys::cuMemcpyHtoDAsync_v2(buf.handle, src.as_ptr() as *const c_void, src.len(), self.stream) };
+        check("cuMemcpyHtoDAsync", code, "").map_err(backend)
+    }
+
     /// Refuses to go on if kernels built for `built_for` would run on a different architecture.
     /// A cubin holds machine code for exactly one, so this is checked before any kernel loads.
     pub fn preflight(&self, built_for: (u32, u32)) -> Result<(), CudaError> {

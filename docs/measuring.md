@@ -504,6 +504,45 @@ same `31,500`-character 8K prefix (`7,882` prompt tokens) after a warm-up reques
   stay BF16, and the real-model NVFP4 batched prefill, MTP, and DFlash2 tests match `--guesses 0` with zero
   leaked device buffers.
 
+## Qwen4-35B-A3B 128-vector BF16 MMA, GQA-tiled sparse attention, 512-token sweeps, and overlapped boot on a GB10, 2026-12-07 (UTC)
+
+Measured on the same GB10 over loopback (`127.0.0.1:18098`) with `dluth-cuda serve --draft` on
+`BlackwellBoy/Qwen4-35B-A3B-BE-NVFP4` paired with `RadixArk/Qwen4-35B-A3B-Dflash2` at the new defaults
+(`--context 262144`, `--prompt-batch 512`, `--guesses 7`). Changes for
+[#45](https://github.com/defilantech/dluth/issues/45) and
+[#51](https://github.com/defilantech/dluth/issues/51): 128-vector two-piece BF16 tensor-core matmul
+(`bf16_tiles_g128`, 72 registers, halving weight DRAM reads for `n > 64`), 8-warp GQA-tiled sparse attention
+(`qsa_attend_gqa8` with shared-memory 16-token KV tiles and a single-`expf` non-maximum fast path), expanded
+8,192-slot device-side NVFP4 MMA prefill job builder with `PREFILL_SWEEP = 1024` and `--prompt-batch 512`
+default for Qwen4, warp-shuffle reductions and hoisted head constants in `gdn_recurrent_gated_norm`, parallel
+per-shard resident PLE reads with `POSIX_FADV_SEQUENTIAL`, overlapped PLE loading and asynchronous
+double-buffered GPU weight uploads in `CudaQwen4Ops::new`. Requests used the same three questions, temperature
+`0`, reasoning effort `high`, `--cold`, `--max-tokens 512`, and the same `31,500`-character 8K prefix (`7,882`
+prompt tokens) after a warm-up request.
+
+| case | runs | prompt tokens | generated tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--draft`, effort high) | 9 | 65 | 512 | 0.18 | 362.4 | 63.0 |
+| 8K context (`--draft`, effort high) | 1 | 7,882 | 512 | 7.71 | 1,022.8 | 64.6 |
+
+- **Server boot dropped by more than half again.** Loading `25.2 GB` of device weights and `20.48 GB` of
+  resident FP8 PLE fell from `43 s` to `19 s` with `--draft` (`17 s` without `--draft`, down from `39 s` and
+  from `71 s` before parallel loading). Resident PLE reads dropped from `22.20 s` to `2.72 s` (`7.53 GB/s`)
+  and now overlap with GPU weight uploads. `MemAvailable` stood at `66.3 GiB` after boot and `64.6 GiB` after
+  the 8K run.
+- **8K prompt reading crossed 1,000 tokens/s end to end.** First-token latency at `7,882` prompt tokens fell
+  from `10.16 s` (`775.6` prompt tokens/s) to `7.71 s` (`1,022.8` prompt tokens/s, down from `15.08 s` in the
+  initial DFlash2 release). On a standalone `7,168`-token prefill (`--guesses 0`), prompt evaluation reached
+  `1,138.9` tokens/s at `--prompt-batch 512` and `1,194.6` tokens/s at `--prompt-batch 1024`.
+- **8K DFlash2 decode reached 64.6 tokens/s.** With `qsa_attend_gqa8` and warp-reduced
+  `gdn_recurrent_gated_norm`, 8K generation rose from `60.4` to `64.6` tokens/s (`121` sweeps, `390` of `846`
+  guesses accepted, `4.23` tokens per sweep), while empty-context sweeps ran at `53.7` to `55.3` ms/sweep
+  (`49.0` to `74.4` tokens/s across the nine runs, where per-run spread reflects `--cold` timestamp variation in
+  DFlash2 acceptance).
+- **Exactness is unchanged.** Persistent Gated DeltaNet state stays `f32`, core projections and `lm_head` stay
+  BF16, `bf16_tiles_g128` keeps exact two-piece BF16 arithmetic, and the real-model NVFP4 batched prefill, MTP,
+  and DFlash2 tests match `--guesses 0` with zero leaked device buffers.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

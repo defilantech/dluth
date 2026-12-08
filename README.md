@@ -41,10 +41,11 @@ prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens 
 With ModelOpt NVFP4 routed experts, resident FP8 PLE, `sm_121a` native NVFP4 block-scaled MMA prefill,
 FlashDecoding split-K sparse attention, fused decode kernels with CUDA Graph replay, chunked WY Gated DeltaNet
 prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it boots in
-39 s (43 s with `--draft`) and serves at 38.5 generated tokens per second without drafting (35.7 at 8K context),
+17 s (19 s with `--draft`) and serves at 38.5 generated tokens per second without drafting (35.7 at 8K context),
 50.5 generated tokens per second with its built-in MTP draft head (49.4 at 8K, 24.5 GB device weights), and
-68.7 median generated tokens per second with an optional DFlash2 drafter via `--draft` (60.4 at 8K with 10.16 s
-first token and 775.6 prompt tokens per second, 25.2 GB device weights), matching `--guesses 0` token for token.
+63.0 to 68.7 median generated tokens per second with an optional DFlash2 drafter via `--draft` (64.6 at 8K
+with 7.71 s first token and 1,022.8 prompt tokens per second, 25.2 GB device weights), matching `--guesses 0`
+token for token.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -70,7 +71,7 @@ whole, `GET /v1/models` and `GET /health`.
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 (Inkling) or 512 (Qwen4) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |

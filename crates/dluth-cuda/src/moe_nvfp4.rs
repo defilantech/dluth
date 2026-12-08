@@ -875,7 +875,7 @@ impl<'m> MoeNvfp4<'m> {
     /// reduces into `out` using reusable scratch buffers (zero per-layer allocs, frees, or syncs).
     ///
     /// Requires `hidden % 64 == 0`, `intermediate % 64 == 0`, `experts <= 256`, `top_k <= 16`,
-    /// and `batch * top_k <= 2048`.
+    /// and `batch * top_k <= 8192`.
     #[allow(clippy::too_many_arguments)]
     pub fn prefill_routed_device(
         &self,
@@ -892,8 +892,8 @@ impl<'m> MoeNvfp4<'m> {
             return refuse(what, format!("batch {batch}, top_k {top_k}, experts {}", d.experts));
         }
         let total_slots = batch * top_k;
-        if total_slots > 2048 {
-            return refuse(what, format!("batch * top_k {total_slots} exceeds 2048"));
+        if total_slots > 8192 {
+            return refuse(what, format!("batch * top_k {total_slots} exceeds 8192"));
         }
         if d.hidden == 0 || d.intermediate == 0 || !d.hidden.is_multiple_of(64) || !d.intermediate.is_multiple_of(64) {
             return refuse(
@@ -975,7 +975,7 @@ impl<'m> MoeNvfp4<'m> {
         let (mut b_u, mut k_u, mut e_u) = (batch as u32, top_k as u32, d.experts as u32);
         let mut build_args =
             [ptr(&mut pids), ptr(&mut pjobs), ptr(&mut pnj), num(&mut b_u), num(&mut k_u), num(&mut e_u)];
-        // SAFETY: arguments match moe_nvfp4_build_mma_jobs(...); `batch * top_k <= 2048` and
+        // SAFETY: arguments match moe_nvfp4_build_mma_jobs(...); `batch * top_k <= 8192` and
         // `d.experts <= 256`, and `jobs_buf` holds `max_jobs * MMA_JOB_WORDS` u32s.
         unsafe { self.build_mma_jobs.launch((1, 1, 1), (256, 1, 1), &mut build_args)? };
 
