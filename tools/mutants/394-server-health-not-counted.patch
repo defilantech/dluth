@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
+# Bug: /health requests are not counted as successes.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+index 4c98b207..051df9bc 100644
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -112,7 +112,6 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+     };
+     let Request { method, path, .. } = &request;
+     if path == "/health" || path == "/healthz" {
+-        config.metrics.request(Outcome::Success);
+         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+         return;
+     }

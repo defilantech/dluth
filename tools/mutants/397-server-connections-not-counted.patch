@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server a_full_connection_count_turns_a_request_away_and_counts_it
+# Bug: a connection turned away at the accept gate is not counted as overloaded.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+index 4c98b207..2d235581 100644
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -307,7 +307,6 @@ pub fn serve(
+                 }
+                 let Ok(mut stream) = connection else { continue };
+                 if reading.load(Ordering::SeqCst) >= config.connections {
+-                    config.metrics.request(Outcome::Overloaded);
+                     refuse(&mut stream, 503, "too many connections; try again shortly");
+                     continue;
+                 }
