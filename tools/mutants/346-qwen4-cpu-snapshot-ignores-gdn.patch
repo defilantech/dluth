@@ -2,11 +2,11 @@
 # Bug: CpuQwen4Ops::restore_pass fails to restore the GDN recurrent state from the snapshot.
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -382,7 +382,6 @@ impl Qwen4Ops for CpuQwen4Ops {
+@@ -727,7 +727,6 @@ impl Qwen4Ops for CpuQwen4Ops {
                  return Err(ModelError::Device("GDN snapshot shape mismatch".into()));
              }
              g.conv.copy_from_slice(conv);
 -            g.recurrent.copy_from_slice(rec);
          }
-         if let (Some(q), Some(len)) = (pass.qsa.as_mut(), snapshot.qsa_len) {
-             q.len = len;
+         if let (Some(q), Some(saved)) = (pass.qsa.as_mut(), &snapshot.qsa) {
+             if let Some((k, v, idx_k)) = &saved.kv {

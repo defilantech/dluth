@@ -17,6 +17,7 @@
 //! There is one model and one sequence in it at a time. A second request waits its turn.
 
 pub mod api;
+pub mod cache;
 pub mod cli;
 pub mod engine;
 pub mod http;

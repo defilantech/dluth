@@ -7,6 +7,7 @@
 //! else starts the sequence from its first token.
 
 use crate::api::{ChatRequest, Usage};
+use crate::cache::PrefixCache;
 use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall};
 use dluth_model::inkling::sample::{Sampler, Sampling};
@@ -60,6 +61,9 @@ pub trait Engine {
     ) -> Result<(Finish, Usage), EngineError>;
 }
 
+/// Default host-memory budget for cached conversation prefixes (2 GiB).
+pub const DEFAULT_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 /// How the engine generates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -75,6 +79,8 @@ pub struct Options {
     pub temperature: f32,
     /// Used when a request does not say.
     pub effort: Effort,
+    /// Host-memory budget, in bytes, for keeping recent conversation prefix snapshots (`0` disables caching).
+    pub cache_bytes: usize,
 }
 
 impl Default for Options {
@@ -86,6 +92,7 @@ impl Default for Options {
             match_run: 2,
             temperature: 1.0,
             effort: Effort::High,
+            cache_bytes: DEFAULT_CACHE_BYTES,
         }
     }
 }
@@ -334,22 +341,25 @@ struct Qwen4Served {
     tool_calls: Vec<ToolCall>,
 }
 
+/// One cached Qwen4 conversation state at a committed turn boundary.
+struct Qwen4Cached<O: Qwen4Ops> {
+    snapshot: Qwen4Snapshot<O>,
+    served: Qwen4Served,
+}
+
 /// A Qwen4 model answering chat requests.
 ///
-/// Strict-append continuation reuses live GDN, PLE and QSA state when a follow-up request
-/// matches the last cleanly completed turn. Whenever a request cannot strictly append, or
-/// after any error, client disconnect, stop-string cut or length cutoff, the engine calls
-/// `model.reset()` so corrupted recurrent state never leaks into the next request.
+/// Committed turn-boundary snapshots (full GDN, PLE, QSA KV pages/slabs, and MTP/DFlash2 state)
+/// are kept in a bounded-memory LRU prefix cache so multiple alternating conversations reuse
+/// their prefixes without re-prefilling. When a request diverges from every cached prefix, or
+/// after any error, client disconnect, stop-string cut or length cutoff, the live model state
+/// is reset cleanly so corrupted recurrent state never leaks into the next request.
 pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     model: Qwen4<'w, O>,
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     options: Options,
-    /// The tokens covered by `snapshot`. Empty when reset.
-    held: Vec<u32>,
-    /// Single committed turn-boundary snapshot (GDN + conv1d + PLE + QSA watermark).
-    snapshot: Option<Qwen4Snapshot<O>>,
-    served: Option<Qwen4Served>,
+    cache: PrefixCache<Qwen4Cached<O>>,
     requests: u64,
 }
 
@@ -359,7 +369,8 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         if options.guesses > 0 && model.has_mtp() && !model.has_dflash() {
             let _ = model.set_mtp_active(true);
         }
-        Qwen4Engine { model, tokenizer, markers, options, held: Vec::new(), snapshot: None, served: None, requests: 0 }
+        let cache = PrefixCache::new(options.cache_bytes);
+        Qwen4Engine { model, tokenizer, markers, options, cache, requests: 0 }
     }
 
     /// The next sequence position the underlying model expects (0 when reset).
@@ -367,64 +378,72 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         self.model.next_position()
     }
 
-    /// Resets live GDN, PLE and QSA state and forgets any cached conversation and snapshot.
-    fn clear_state(&mut self) {
-        self.held.clear();
-        self.snapshot = None;
-        self.served = None;
+    /// Number of conversation prefixes currently held in the LRU cache.
+    pub fn cached_prefixes(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// Host memory, in bytes, currently occupied by cached conversation snapshots.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.used_bytes()
+    }
+
+    /// Resets live GDN, PLE and QSA state without discarding committed snapshots in the cache.
+    fn reset_live(&mut self) {
         let _ = self.model.reset();
     }
 
-    /// The prompt's tokens. If the request strictly continues the conversation answered last,
-    /// they begin with that conversation's exact tokens, the model's own reply included.
+    fn matches_served(served: &Qwen4Served, request: &ChatRequest, effort: Qwen4Effort) -> bool {
+        let n = served.messages.len();
+        served.effort == effort
+            && served.tools == request.tools
+            && request.messages.len() > n
+            && request.messages[..n] == served.messages[..]
+            && request.messages[n].role == Role::Assistant
+            && request.messages[n].content.trim() == served.content.trim()
+            && request.messages[n].tool_calls == served.tool_calls
+            && request.messages[n]
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .is_none_or(|r| r.trim() == served.reasoning.trim())
+    }
+
+    /// The prompt's tokens. If the request strictly continues any cached conversation, they
+    /// begin with that conversation's exact tokens, the model's own reply included.
     fn prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<Vec<u32>, EngineError> {
-        if let Some(served) = &self.served {
+        if let Some(idx) = self.cache.find_best(|entry| Self::matches_served(&entry.state.served, request, effort)) {
+            let served = &self.cache.get(idx).expect("index from find_best").state.served;
             let n = served.messages.len();
-            let continues = served.effort == effort
-                && served.tools == request.tools
-                && request.messages.len() > n
-                && request.messages[..n] == served.messages[..]
-                && request.messages[n].role == Role::Assistant
-                && request.messages[n].content.trim() == served.content.trim()
-                && request.messages[n].tool_calls == served.tool_calls
-                && request.messages[n]
-                    .reasoning
-                    .as_deref()
-                    .filter(|r| !r.is_empty())
-                    .is_none_or(|r| r.trim() == served.reasoning.trim());
-            if continues {
-                let more =
-                    encode_more_turns_after(self.tokenizer, &request.messages[n + 1..], &served.tool_calls, effort)
-                        .map_err(refused)?;
-                let mut tokens = served.text.clone();
-                tokens.extend(more);
-                return Ok(tokens);
-            }
+            let more = encode_more_turns_after(self.tokenizer, &request.messages[n + 1..], &served.tool_calls, effort)
+                .map_err(refused)?;
+            let mut tokens = served.text.clone();
+            tokens.extend(more);
+            return Ok(tokens);
         }
         encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
     }
 
-    /// Feeds `tokens`, restoring the committed turn-boundary snapshot when `tokens` strictly
-    /// extends `held`; otherwise drops the snapshot, resets GDN/QSA/PLE state, and reads from 0.
+    /// Feeds `tokens`, restoring the longest matching cached snapshot when `tokens` strictly
+    /// extends one; otherwise resets live GDN/QSA/PLE state and reads from 0.
     fn feed(&mut self, tokens: &[u32]) -> Result<usize, ModelError> {
-        let can_reuse = self.snapshot.as_ref().is_some_and(|snap| {
-            !self.held.is_empty()
-                && tokens.len() > self.held.len()
-                && tokens.starts_with(&self.held)
-                && snap.position() == self.held.len()
+        let hit = self.cache.find_best(|entry| {
+            !entry.tokens.is_empty()
+                && tokens.len() > entry.tokens.len()
+                && tokens.starts_with(&entry.tokens)
+                && entry.state.snapshot.position() == entry.tokens.len()
         });
-        let start = if can_reuse {
-            let snap = self.snapshot.take().expect("checked above");
-            let reused = self.held.len();
-            self.held.clear();
-            if let Err(e) = self.model.restore(&snap) {
+        let start = if let Some(idx) = hit {
+            let entry = self.cache.touch(idx);
+            let reused = entry.tokens.len();
+            if let Err(e) = self.model.restore(&entry.state.snapshot) {
+                let last = self.cache.len() - 1;
+                self.cache.remove(last);
                 let _ = self.model.reset();
                 return Err(e);
             }
             reused
         } else {
-            self.held.clear();
-            self.snapshot = None;
             self.model.reset()?;
             0
         };
@@ -465,7 +484,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         if max_new == 0 {
             return Err(EngineError::Refused("no new tokens were asked for".into()));
         }
-        self.served = None;
 
         let started = Instant::now();
         let reused = self.feed(&tokens).map_err(refused)?;
@@ -572,7 +590,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         ) {
             Ok(stats) => stats,
             Err(e) => {
-                self.clear_state();
+                self.reset_live();
                 return Err(refused(e));
             }
         };
@@ -605,25 +623,28 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         };
         if ended_im_end && !stopped && !disconnected {
             // The model has been fed everything except the terminating `<|im_end|>` token.
-            // Save one committed turn-boundary snapshot so a continuing turn can restore cleanly.
-            match self.model.snapshot() {
-                Ok(snap) => {
-                    self.held = text[..text.len() - 1].to_vec();
-                    self.snapshot = Some(snap);
-                    self.served = Some(Qwen4Served {
-                        messages: request.messages.clone(),
-                        tools: request.tools.clone(),
-                        effort,
-                        text,
-                        content,
-                        reasoning,
-                        tool_calls,
-                    });
+            // Save a self-contained turn-boundary snapshot into the bounded LRU prefix cache.
+            if self.cache.budget_bytes() > 0 {
+                match self.model.snapshot() {
+                    Ok(snap) => {
+                        let held = text[..text.len() - 1].to_vec();
+                        let bytes = snap.byte_size() + held.len() * 4;
+                        let served = Qwen4Served {
+                            messages: request.messages.clone(),
+                            tools: request.tools.clone(),
+                            effort,
+                            text,
+                            content,
+                            reasoning,
+                            tool_calls,
+                        };
+                        self.cache.insert(held, Qwen4Cached { snapshot: snap, served }, bytes);
+                    }
+                    Err(_) => self.reset_live(),
                 }
-                Err(_) => self.clear_state(),
             }
         } else {
-            self.clear_state();
+            self.reset_live();
         }
         let usage = Usage {
             prompt_tokens: tokens.len(),

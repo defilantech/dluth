@@ -3,15 +3,14 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -624,10 +624,10 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
-                         tool_calls,
-                     });
+@@ -641,10 +641,9 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+                         self.cache.insert(held, Qwen4Cached { snapshot: snap, served }, bytes);
+                     }
+                     Err(_) => self.reset_live(),
                  }
-                 Err(_) => self.clear_state(),
              }
          } else {
--            self.clear_state();
-+            self.served = None;
+-            self.reset_live();
          }
          let usage = Usage {
              prompt_tokens: tokens.len(),

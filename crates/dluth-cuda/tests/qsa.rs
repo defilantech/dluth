@@ -1363,6 +1363,52 @@ fn qsa_snapshot_and_restore_reproduces_continuation() {
 }
 
 #[test]
+fn qsa_full_snapshot_survives_kv_and_slab_overwrite() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+    let c = TINY;
+    let f = Fixture::new(&dev, c, 409);
+    let seq_a = inputs(411, 45, c.hidden);
+    let seq_b = inputs(419, 30, c.hidden);
+    let mut cache = layer.cache(c, 64).unwrap();
+
+    // Feed sequence A (19 tokens -> populates KV page + compressed slabs + partial staging).
+    let xa1 = upload(&dev, &seq_a[..19 * c.hidden]);
+    let oa1 = upload(&dev, &vec![0.0f32; 19 * c.hidden]);
+    layer.step(&mut cache, slice(&xa1, 0, 19 * c.hidden), &f.gpu(), c, 0, 19, slice(&oa1, 0, 19 * c.hidden)).unwrap();
+    let snap_a = layer.snapshot_full(&cache, c).unwrap();
+    assert_eq!(snap_a.written, 19);
+    assert!(!snap_a.pages.is_empty() && !snap_a.slabs.is_empty() && snap_a.byte_size() > 0);
+
+    // Clean continuation of sequence A.
+    let xa2 = upload(&dev, &seq_a[19 * c.hidden..45 * c.hidden]);
+    let oa2 = upload(&dev, &vec![0.0f32; 26 * c.hidden]);
+    layer.step(&mut cache, slice(&xa2, 0, 26 * c.hidden), &f.gpu(), c, 19, 26, slice(&oa2, 0, 26 * c.hidden)).unwrap();
+    let want = download(&dev, &oa2, 26 * c.hidden);
+
+    // Reset and completely overwrite KV pages, slabs, and staging with sequence B.
+    layer.reset(&mut cache, c).unwrap();
+    let xb = upload(&dev, &seq_b);
+    let ob = upload(&dev, &vec![0.0f32; 30 * c.hidden]);
+    layer.step(&mut cache, slice(&xb, 0, 30 * c.hidden), &f.gpu(), c, 0, 30, slice(&ob, 0, 30 * c.hidden)).unwrap();
+
+    // Restore full snapshot of A and continue: must match clean A bit-for-bit.
+    layer.restore_snapshot(&mut cache, c, &snap_a).unwrap();
+    assert_eq!(cache.written(), 19);
+    let oa3 = upload(&dev, &vec![0.0f32; 26 * c.hidden]);
+    layer.step(&mut cache, slice(&xa2, 0, 26 * c.hidden), &f.gpu(), c, 19, 26, slice(&oa3, 0, 26 * c.hidden)).unwrap();
+    let got = download(&dev, &oa3, 26 * c.hidden);
+    assert_eq!(got, want, "full QSA snapshot must restore pages and slabs overwritten by another sequence");
+
+    for b in [xa1, oa1, xa2, oa2, xb, ob, oa3] {
+        dev.free(b).unwrap();
+    }
+    layer.free(cache).unwrap();
+    f.drop_device(&dev);
+}
+
+#[test]
 fn gqa8_attend_matches_cpu() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();

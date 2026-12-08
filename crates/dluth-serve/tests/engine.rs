@@ -963,3 +963,137 @@ fn qwen4_engine_renders_tools_and_invalidates_snapshot_when_tools_change() {
     let (_, _, _, u2) = ask_split(&mut engine, &req2);
     assert_eq!(u2.reused_tokens, 0, "changing tools must invalidate cached prefix");
 }
+
+#[test]
+fn qwen4_snapshot_survives_full_kv_overwrite_by_another_conversation() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let mut model = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+
+    let conv_a1: Vec<u32> = (0..19).map(|i| ((i * 7 + 3) % cfg.vocab_size) as u32).collect();
+    let conv_a2: Vec<u32> = (0..11).map(|i| ((i * 11 + 5) % cfg.vocab_size) as u32).collect();
+    let conv_b: Vec<u32> = (0..25).map(|i| ((i * 17 + 19) % cfg.vocab_size) as u32).collect();
+
+    model.feed(&conv_a1, 0).unwrap();
+    let snap_a = model.snapshot().unwrap();
+    assert!(snap_a.byte_size() > 0);
+    model.feed(&conv_a2, conv_a1.len()).unwrap();
+    let want = model.next_scores().unwrap();
+
+    // Completely overwrite QSA KV, GDN, and PLE from position 0 with conversation B.
+    model.reset().unwrap();
+    model.feed(&conv_b, 0).unwrap();
+
+    // Restoring A's full snapshot must reproduce A's continuation bit-for-bit.
+    model.restore(&snap_a).unwrap();
+    model.feed(&conv_a2, conv_a1.len()).unwrap();
+    let got = model.next_scores().unwrap();
+    assert_eq!(got, want, "full snapshot must restore QSA KV pages overwritten by another conversation");
+}
+
+#[test]
+fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    cfg.max_position_embeddings = 256;
+    let im_end = tokenizer.token_id("<|im_end|>").unwrap();
+    let eos = cfg.eos_token_id;
+
+    let find_ending_seed = |prompt: &[u32]| -> (u64, Vec<u32>) {
+        let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+        let last = prompt.len() - 1;
+        plain.feed(&prompt[..last], 0).unwrap();
+        let base_snap = plain.snapshot().unwrap();
+        (0u64..2000)
+            .find_map(|seed| {
+                plain.restore(&base_snap).unwrap();
+                plain.feed(&prompt[last..], last).unwrap();
+                let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+                let mut out = Vec::new();
+                for step in 0..32 {
+                    let next = sampler.pick(&plain.next_scores().unwrap());
+                    out.push(next);
+                    if next == im_end {
+                        return Some((seed, out));
+                    }
+                    if next == eos {
+                        return None;
+                    }
+                    plain.feed(&[next], prompt.len() + step).unwrap();
+                }
+                None
+            })
+            .expect("a seed ending with <|im_end|>")
+    };
+
+    let msgs_a = vec![user("alpha")];
+    let msgs_b = vec![user("bravo")];
+    let msgs_c = vec![user("charlie")];
+    let p_a = qwen4::encode_chat(&tokenizer, &msgs_a, qwen4_effort(Effort::None)).unwrap();
+    let p_b = qwen4::encode_chat(&tokenizer, &msgs_b, qwen4_effort(Effort::None)).unwrap();
+    let p_c = qwen4::encode_chat(&tokenizer, &msgs_c, qwen4_effort(Effort::None)).unwrap();
+    let (seed_a, toks_a) = find_ending_seed(&p_a);
+    let (seed_b, toks_b) = find_ending_seed(&p_b);
+    let (seed_c, _) = find_ending_seed(&p_c);
+
+    // 1. Two alternating conversations both reuse their prefixes and match cold prefills.
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, Options::default());
+    let (_, a1, f_a1, u_a1) = ask_split(&mut engine, &request(msgs_a.clone(), 32, 1.0, seed_a));
+    assert_eq!((f_a1, u_a1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 1));
+    let bytes_a = engine.cached_bytes();
+
+    let (_, b1, f_b1, u_b1) = ask_split(&mut engine, &request(msgs_b.clone(), 32, 1.0, seed_b));
+    assert_eq!((f_b1, u_b1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 2));
+    let bytes_ab = engine.cached_bytes();
+    assert!(bytes_ab > bytes_a);
+
+    // Continue A after B ran: A's full prefix must be reused and match cold prefill bit-for-bit.
+    let mut a_turn2 = msgs_a.clone();
+    a_turn2.push(Message::text(Role::Assistant, a1.clone()));
+    a_turn2.push(user("more alpha"));
+    let req_a2 = request(a_turn2.clone(), 8, 0.0, 0);
+    let (got_ra2, got_ca2, _, u_a2) = ask_split(&mut engine, &req_a2);
+    assert_eq!(u_a2.reused_tokens, p_a.len() + toks_a.len() - 1, "A must reuse its prefix after B ran");
+
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+    let mut whole_a = p_a.clone();
+    whole_a.extend(&toks_a);
+    whole_a.extend(qwen4::encode_more_turns(&tokenizer, &a_turn2[2..], qwen4_effort(Effort::None)).unwrap());
+    let (_, want_ra2, want_ca2) = direct_qwen4(&mut plain, &tokenizer, &whole_a, 8, Sampling::greedy(), false);
+    assert_eq!((got_ra2, got_ca2), (want_ra2, want_ca2));
+
+    // Continue B after A's turn 2 ran: B's full prefix must STILL be reused and match cold prefill.
+    let mut b_turn2 = msgs_b.clone();
+    b_turn2.push(Message::text(Role::Assistant, b1.clone()));
+    b_turn2.push(user("more bravo"));
+    let req_b2 = request(b_turn2.clone(), 8, 0.0, 0);
+    let (got_rb2, got_cb2, _, u_b2) = ask_split(&mut engine, &req_b2);
+    assert_eq!(u_b2.reused_tokens, p_b.len() + toks_b.len() - 1, "B must reuse its prefix after A ran");
+
+    let mut whole_b = p_b.clone();
+    whole_b.extend(&toks_b);
+    whole_b.extend(qwen4::encode_more_turns(&tokenizer, &b_turn2[2..], qwen4_effort(Effort::None)).unwrap());
+    let (_, want_rb2, want_cb2) = direct_qwen4(&mut plain, &tokenizer, &whole_b, 8, Sampling::greedy(), false);
+    assert_eq!((got_rb2, got_cb2), (want_rb2, want_cb2));
+
+    // 2. Budget sized for two snapshots: a third conversation evicts the oldest (A) first.
+    let budget = bytes_ab + 16;
+    let opts = Options { cache_bytes: budget, ..Options::default() };
+    let mut budgeted = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, opts);
+    ask_split(&mut budgeted, &request(msgs_a.clone(), 32, 1.0, seed_a));
+    ask_split(&mut budgeted, &request(msgs_b.clone(), 32, 1.0, seed_b));
+    assert_eq!(budgeted.cached_prefixes(), 2);
+    ask_split(&mut budgeted, &request(msgs_c.clone(), 32, 1.0, seed_c));
+    assert!(budgeted.cached_bytes() <= budget, "cache must stay within byte budget");
+    assert_eq!(budgeted.cached_prefixes(), 2, "oldest prefix must be evicted to stay within budget");
+
+    // B (newer) must still hit the cache; A (oldest) must have been evicted.
+    let (_, _, _, u_b_hit) = ask_split(&mut budgeted, &req_b2);
+    assert_eq!(u_b_hit.reused_tokens, p_b.len() + toks_b.len() - 1, "newer conversation B must stay cached");
+    let (_, _, _, u_a_miss) = ask_split(&mut budgeted, &req_a2);
+    assert_eq!(u_a_miss.reused_tokens, 0, "oldest conversation A must be evicted first");
+}
