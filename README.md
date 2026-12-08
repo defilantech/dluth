@@ -93,8 +93,10 @@ What to know before relying on it:
   return in `tool_calls` with `finish_reason: "tool_calls"` in both whole and streamed replies, and malformed
   tool output returns as plain text. Inkling refuses tool requests with a 400. Non-function tools, forced
   `tool_choice`, images and `n` above 1 are refused with a 400, not ignored.
-- The model's thinking comes back as `reasoning_content`, apart from `content`. For Qwen4, `<think>` and
-  `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
+- The model's thinking comes back as `reasoning_content`, apart from `content`, and
+  `usage.completion_tokens_details.reasoning_tokens` reports how many completion tokens were thinking. For
+  Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"`
+  emits only `content`.
 - For Inkling, the server keeps the conversation it answered last. For Qwen4, the active conversation stays
   live on the device so consecutive turns reuse its state in place with zero host copies; switching to
   another conversation flushes it as a self-contained turn-boundary snapshot (Gated DeltaNet, conv1d, PLE,

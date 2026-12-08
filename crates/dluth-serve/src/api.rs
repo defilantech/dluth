@@ -226,6 +226,8 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
 pub struct Usage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// Generated tokens produced inside the reasoning/thinking channel.
+    pub reasoning_tokens: usize,
     /// Tokens of the prompt that were not read again, because the model still held them.
     pub reused_tokens: usize,
     pub sweeps: usize,
@@ -242,6 +244,7 @@ impl Usage {
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.prompt_tokens + self.completion_tokens,
             "prompt_tokens_details": {"cached_tokens": self.reused_tokens},
+            "completion_tokens_details": {"reasoning_tokens": self.reasoning_tokens},
             "dluth": {
                 "sweeps": self.sweeps,
                 "guessed": self.guessed,
@@ -455,15 +458,20 @@ mod tests {
     #[test]
     fn responses_are_the_shapes_clients_expect() {
         let e = Envelope { id: "chatcmpl-1".into(), model: "m".into(), created: 5 };
-        let usage = Usage { prompt_tokens: 3, completion_tokens: 4, reused_tokens: 2, ..Usage::default() };
+        let usage =
+            Usage { prompt_tokens: 3, completion_tokens: 4, reasoning_tokens: 2, reused_tokens: 2, ..Usage::default() };
         let v: Value = serde_json::from_str(&completion(&e, "hi \"you\"\n", "thought", &[], "stop", &usage)).unwrap();
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["choices"][0]["message"]["content"], "hi \"you\"\n");
         assert_eq!(v["choices"][0]["message"]["reasoning_content"], "thought");
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
         assert_eq!(
-            (v["usage"]["total_tokens"].as_u64(), v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64()),
-            (Some(7), Some(2))
+            (
+                v["usage"]["total_tokens"].as_u64(),
+                v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                v["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64(),
+            ),
+            (Some(7), Some(2), Some(2))
         );
         let v: Value = serde_json::from_str(&completion(&e, "x", "", &[], "length", &usage)).unwrap();
         assert!(v["choices"][0]["message"].get("reasoning_content").is_none());

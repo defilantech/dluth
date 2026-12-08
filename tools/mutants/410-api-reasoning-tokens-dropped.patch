@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test server qwen4_engine_answers_chat_and_streams_reasoning_and_content
+# Bug: Qwen4ReplyReader stops counting reasoning tokens, so completion_tokens_details.reasoning_tokens is always 0.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -468,9 +468,6 @@ impl<'t> Qwen4ReplyReader<'t> {
+             self.tool_tokens.clear();
+             return out;
+         }
+-        if self.channel == Qwen4Channel::Thinking {
+-            self.reasoning_tokens += 1;
+-        }
+         self.pending.push(token);
+         let text = self.tokenizer.decode(&self.pending);
+         if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {

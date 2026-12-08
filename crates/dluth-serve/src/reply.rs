@@ -59,11 +59,17 @@ pub struct ReplyReader<'t> {
     markers: Markers,
     channel: Channel,
     pending: Vec<u32>,
+    reasoning_tokens: usize,
 }
 
 impl<'t> ReplyReader<'t> {
     pub fn new(tokenizer: &'t Tokenizer, markers: Markers) -> Self {
-        ReplyReader { tokenizer, markers, channel: Channel::Outside, pending: Vec::new() }
+        ReplyReader { tokenizer, markers, channel: Channel::Outside, pending: Vec::new(), reasoning_tokens: 0 }
+    }
+
+    /// Number of generated tokens read inside the thinking channel.
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
     }
 
     fn flush(&mut self) -> Option<Delta> {
@@ -105,6 +111,9 @@ impl<'t> ReplyReader<'t> {
         if is(m.content_text) || is(m.content_thinking) {
             // A kind-of-content token outside a header is not text to show.
             return None;
+        }
+        if self.channel == Channel::Thinking {
+            self.reasoning_tokens += 1;
         }
         self.pending.push(token);
         // A character can be split across tokens. Hold the tokens back while their bytes
@@ -354,6 +363,7 @@ pub struct Qwen4ReplyReader<'t> {
     call_id_prefix: String,
     tool_tokens: Vec<u32>,
     next_tool_index: usize,
+    reasoning_tokens: usize,
 }
 
 impl<'t> Qwen4ReplyReader<'t> {
@@ -368,7 +378,13 @@ impl<'t> Qwen4ReplyReader<'t> {
             call_id_prefix: "call".into(),
             tool_tokens: Vec::new(),
             next_tool_index: 0,
+            reasoning_tokens: 0,
         }
+    }
+
+    /// Number of generated tokens read inside `<think>...</think>`.
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
     }
 
     pub fn with_tools(
@@ -457,6 +473,9 @@ impl<'t> Qwen4ReplyReader<'t> {
             self.channel = Qwen4Channel::ToolCall;
             self.tool_tokens.clear();
             return out;
+        }
+        if self.channel == Qwen4Channel::Thinking {
+            self.reasoning_tokens += 1;
         }
         self.pending.push(token);
         let text = self.tokenizer.decode(&self.pending);
