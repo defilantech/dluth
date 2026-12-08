@@ -39,7 +39,8 @@ use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
 use dluth_model::qwen4::dflash2::Qwen4DFlash;
 use dluth_model::qwen4::model::{
     Attention, FeedBatchResult, GdnWeights, Layer, Mixer, Moe as MoeWeights, MtpFeed, MtpWeights, Nvfp4Expert,
-    PleWeights, QsaWeights, Qwen4Ops, RoutedExperts, StepOneResult, VerifyBatch, VerifyBatchResult, MAX_DRAFT,
+    PleWeights, QsaWeights, Qwen4Ops, RoutedExperts, StepOneResult, VerifyBatch, VerifyBatchResult, VerifyLogits,
+    MAX_DRAFT,
 };
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -63,6 +64,10 @@ fn matmat_segs(cols: usize) -> u32 {
 
 /// Maximum tokens processed in one batched GPU prompt sweep.
 const PREFILL_SWEEP: usize = 1024;
+/// Maximum `k` supported by `dflash2_topk_stage1` / `dflash2_topk_stage2` (`DFLASH_TOPK_MAX`).
+const VERIFY_TOPK_MAX: usize = 32;
+/// Elements scanned per CTA in `dflash2_topk_stage1` (`DFLASH_TOPK_CHUNK`).
+const VERIFY_TOPK_CHUNK: usize = 2048;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -109,6 +114,7 @@ struct GraphKey {
     score_blocks_cap: usize,
     splits: usize,
     tap_hash: u64,
+    top_k: usize,
     qsa_gen: u64,
     weights_gen: u64,
 }
@@ -135,6 +141,8 @@ struct GraphSlot<'m> {
     streams_out: Buffer,
     last_out: Option<Buffer>,
     logits_out: Option<Buffer>,
+    topk_ids_out: Option<Buffer>,
+    topk_vals_out: Option<Buffer>,
     tapped_out: Option<Buffer>,
     tap_count: usize,
     exec: Option<CudaGraphExec>,
@@ -157,6 +165,12 @@ impl GraphSlot<'_> {
             let _ = dev.free(b);
         }
         if let Some(b) = self.logits_out.take() {
+            let _ = dev.free(b);
+        }
+        if let Some(b) = self.topk_ids_out.take() {
+            let _ = dev.free(b);
+        }
+        if let Some(b) = self.topk_vals_out.take() {
             let _ = dev.free(b);
         }
         if let Some(b) = self.tapped_out.take() {
@@ -293,6 +307,8 @@ pub struct CudaQwen4Ops<'m> {
     ple_conv_batch: Kernel<'m>,
     group_norm: Kernel<'m>,
     dflash2_scatter_tap: Kernel<'m>,
+    dflash2_topk_stage1: Kernel<'m>,
+    dflash2_topk_stage2: Kernel<'m>,
     /// BF16 matrices on the device, by where their bytes start in the model's memory.
     weights: HashMap<usize, Buffer>,
     /// Packed ModelOpt NVFP4 routed-expert layers on the device, keyed by the layer's router
@@ -512,6 +528,8 @@ impl<'m> CudaQwen4Ops<'m> {
             // is fetched by name.
             group_norm: module.kernel("hc_group_norm").map_err(failed)?,
             dflash2_scatter_tap: module.kernel("dflash2_scatter_tap").map_err(failed)?,
+            dflash2_topk_stage1: module.kernel("dflash2_topk_stage1").map_err(failed)?,
+            dflash2_topk_stage2: module.kernel("dflash2_topk_stage2").map_err(failed)?,
             weights: HashMap::new(),
             nvfp4_layers: HashMap::new(),
             params: HashMap::new(),
@@ -894,6 +912,59 @@ impl<'m> CudaQwen4Ops<'m> {
         self.dev.download(buffer, &mut self.staging).map_err(failed)?;
         self.stats.borrow_mut().copies_out += 1;
         Ok(self.staging.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    }
+
+    /// Runs deterministic two-stage top-`k` extraction over `[rows, vocab]` device `logits`,
+    /// writing `[rows, k]` sorted `(token_id, logit)` outputs into `out_ids` and `out_vals`.
+    fn launch_topk_rows(
+        &self,
+        logits: &Buffer,
+        rows: usize,
+        vocab: usize,
+        k: usize,
+        out_ids: &Buffer,
+        out_vals: &Buffer,
+    ) -> Result<(), ModelError> {
+        debug_assert!((1..=VERIFY_TOPK_MAX).contains(&k) && k <= vocab);
+        let bpr = vocab.div_ceil(VERIFY_TOPK_CHUNK);
+        let part_ids = self.vec(rows * bpr * k)?;
+        let part_vals = self.vec(rows * bpr * k)?;
+        let (mut plog, mut ppid, mut ppval) = (logits.handle, part_ids.buffer().handle, part_vals.buffer().handle);
+        let (mut vocab_u, mut k_u, mut bpr_u) = (vocab as u32, k as u32, bpr as u32);
+        let mut s1_args =
+            [ptr(&mut plog), ptr(&mut ppid), ptr(&mut ppval), num(&mut vocab_u), num(&mut k_u), num(&mut bpr_u)];
+        // SAFETY: arguments match dflash2_topk_stage1(const float*, unsigned*, float*, unsigned x3).
+        // `logits` holds `rows * vocab` floats, and `part_ids`/`part_vals` hold `rows * bpr * k` elements.
+        unsafe { self.dflash2_topk_stage1.launch((bpr_u, rows as u32, 1), (256, 1, 1), &mut s1_args) }
+            .map_err(failed)?;
+        let (mut poid, mut poval) = (out_ids.handle, out_vals.handle);
+        let mut total_parts = bpr_u * k_u;
+        let mut s2_args =
+            [ptr(&mut ppid), ptr(&mut ppval), ptr(&mut poid), ptr(&mut poval), num(&mut total_parts), num(&mut k_u)];
+        // SAFETY: arguments match dflash2_topk_stage2(const unsigned*, const float*, unsigned*, float*, unsigned x2).
+        // `1 <= k <= VERIFY_TOPK_MAX` and `out_ids`/`out_vals` hold at least `rows * k` elements.
+        unsafe { self.dflash2_topk_stage2.launch((rows as u32, 1, 1), (256, 1, 1), &mut s2_args) }.map_err(failed)
+    }
+
+    /// Waits for the device and copies `count` `(token_id, logit)` pairs back from two device
+    /// buffers, counted as copies out.
+    fn fetch_topk(&mut self, ids_buf: &Buffer, vals_buf: &Buffer, count: usize) -> Result<Vec<(u32, f32)>, ModelError> {
+        self.dev.synchronize().map_err(failed)?;
+        self.stats.borrow_mut().waits += 1;
+        let bytes = count * 4;
+        self.staging.clear();
+        self.staging.resize(bytes * 2, 0);
+        let (ids_raw, vals_raw) = self.staging.split_at_mut(bytes);
+        self.dev.download(ids_buf, ids_raw).map_err(failed)?;
+        self.dev.download(vals_buf, vals_raw).map_err(failed)?;
+        self.stats.borrow_mut().copies_out += 2;
+        Ok(ids_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(vals_raw.as_chunks::<4>().0.iter())
+            .map(|(ic, vc)| (u32::from_le_bytes(*ic), f32::from_le_bytes(*vc)))
+            .collect())
     }
 
     /// The device copy of `bytes`, made on first use. A pointer is the key, so the same
@@ -2748,6 +2819,8 @@ impl<'m> CudaQwen4Ops<'m> {
             let streams_out = alloc_one(batch * hc_hidden * 4)?;
             let last_out = if with_logits { None } else { Some(alloc_one(batch * cfg.hidden_size * 4)?) };
             let logits_out = if with_logits { Some(alloc_one(batch * cfg.vocab_size * 4)?) } else { None };
+            let topk_ids_out = if with_logits { Some(alloc_one(batch * VERIFY_TOPK_MAX * 4)?) } else { None };
+            let topk_vals_out = if with_logits { Some(alloc_one(batch * VERIFY_TOPK_MAX * 4)?) } else { None };
             let tapped_out =
                 if tap_count > 0 { Some(alloc_one(batch * tap_count * cfg.hidden_size * 4)?) } else { None };
             Ok(GraphSlot {
@@ -2760,6 +2833,8 @@ impl<'m> CudaQwen4Ops<'m> {
                 streams_out,
                 last_out,
                 logits_out,
+                topk_ids_out,
+                topk_vals_out,
                 tapped_out,
                 tap_count,
                 exec: None,
@@ -2910,6 +2985,9 @@ impl<'m> CudaQwen4Ops<'m> {
         d_pos: &Buffer,
         streams_out: &Buffer,
         logits_out: &Buffer,
+        top_k: usize,
+        topk_ids_out: &Buffer,
+        topk_vals_out: &Buffer,
         tap_layers: &[usize],
         tapped_out: Option<&Buffer>,
     ) -> Result<Vec<(usize, qsa::Config, Buffer)>, ModelError> {
@@ -2971,6 +3049,9 @@ impl<'m> CudaQwen4Ops<'m> {
             )
             .map_err(failed)?;
         self.stats.borrow_mut().matmat += 1;
+        if top_k > 0 {
+            self.launch_topk_rows(logits_out, batch, cfg.vocab_size, top_k, topk_ids_out, topk_vals_out)?;
+        }
         self.last_hc_logits = None;
         Ok(qsa_norms)
     }
@@ -3417,6 +3498,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                 score_blocks_cap,
                 splits,
                 tap_hash: hash_taps(tap_layers),
+                top_k: 0,
                 qsa_gen,
                 weights_gen: self.weights_gen,
             };
@@ -3561,11 +3643,13 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         tokens: &[u32],
         pos: usize,
         tap_layers: &[usize],
+        top_k: usize,
     ) -> VerifyBatchResult<DevVec<'m>, DevVec<'m>> {
         let batch = tokens.len();
         if !(2..=MAX_DRAFT + 1).contains(&batch) {
             return None;
         }
+        let effective_k = if (1..=VERIFY_TOPK_MAX).contains(&top_k) && top_k <= cfg.vocab_size { top_k } else { 0 };
         Some((|| -> Result<VerifyBatch<DevVec<'m>, DevVec<'m>>, ModelError> {
             self.ensure_verify_checkpoints(passes, batch - 1)?;
             let mut window = Vec::with_capacity(history.len() + batch);
@@ -3586,13 +3670,22 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                     score_blocks_cap,
                     splits,
                     tap_hash: hash_taps(tap_layers),
+                    top_k: effective_k,
                     qsa_gen,
                     weights_gen: self.weights_gen,
                 };
                 let hc_hidden = cfg.hc_count * cfg.hidden_size;
                 let ple_count = layers.iter().filter(|l| l.ple.is_some()).count();
                 let mut slot = match self.graphs.remove(&batch) {
-                    Some(s) if s.ple_ins.len() == ple_count && s.logits_out.is_some() && s.tap_count == tap_count => s,
+                    Some(s)
+                        if s.ple_ins.len() == ple_count
+                            && s.logits_out.is_some()
+                            && s.topk_ids_out.is_some()
+                            && s.topk_vals_out.is_some()
+                            && s.tap_count == tap_count =>
+                    {
+                        s
+                    }
                     Some(old) => {
                         old.free(self.dev);
                         self.alloc_graph_slot(cfg, layers, batch, true, tap_count, key)?
@@ -3614,6 +3707,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                         &slot.d_pos,
                     )?;
                     let logits_out = slot.logits_out.expect("verify slot has logits_out");
+                    let topk_ids_out = slot.topk_ids_out.expect("verify slot has topk_ids_out");
+                    let topk_vals_out = slot.topk_vals_out.expect("verify slot has topk_vals_out");
                     let tapped_out = slot.tapped_out;
                     if slot.warm && slot.key == key {
                         if let Some(exec) = slot.exec.as_ref() {
@@ -3647,6 +3742,9 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                                     &slot.d_pos,
                                     &slot.streams_out,
                                     &logits_out,
+                                    effective_k,
+                                    &topk_ids_out,
+                                    &topk_vals_out,
                                     tap_layers,
                                     tapped_out.as_ref(),
                                 ) {
@@ -3687,6 +3785,9 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                             &slot.d_pos,
                             &slot.streams_out,
                             &logits_out,
+                            effective_k,
+                            &topk_ids_out,
+                            &topk_vals_out,
                             tap_layers,
                             tapped_out.as_ref(),
                         );
@@ -3715,7 +3816,12 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                         }
                         None => None,
                     };
-                    let logits = self.fetch(&logits_out, batch * cfg.vocab_size)?;
+                    let logits = if effective_k > 0 {
+                        let pairs = self.fetch_topk(&topk_ids_out, &topk_vals_out, batch * effective_k)?;
+                        VerifyLogits::TopK { k: effective_k, pairs }
+                    } else {
+                        VerifyLogits::Full(self.fetch(&logits_out, batch * cfg.vocab_size)?)
+                    };
                     self.pending_verify = Some(PendingVerify { pos, batch, qsa_norms: slot.qsa_norms.clone() });
                     Ok(VerifyBatch { logits, streams: per_token_streams, tapped })
                 })();
@@ -3785,7 +3891,22 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             let final_h = self.hc_mix_batch(cfg, final_mixer, &streams, batch)?;
             let unembed_buf = self.on_device(unembed)?;
             let logits_dev = self.product_batch(unembed_buf, cfg.vocab_size, cfg.hidden_size, &final_h, batch)?;
-            let logits = self.fetch(logits_dev.buffer(), batch * cfg.vocab_size)?;
+            let logits = if effective_k > 0 {
+                let ids = self.vec(batch * effective_k)?;
+                let vals = self.vec(batch * effective_k)?;
+                self.launch_topk_rows(
+                    logits_dev.buffer(),
+                    batch,
+                    cfg.vocab_size,
+                    effective_k,
+                    ids.buffer(),
+                    vals.buffer(),
+                )?;
+                let pairs = self.fetch_topk(ids.buffer(), vals.buffer(), batch * effective_k)?;
+                VerifyLogits::TopK { k: effective_k, pairs }
+            } else {
+                VerifyLogits::Full(self.fetch(logits_dev.buffer(), batch * cfg.vocab_size)?)
+            };
             self.pending_verify = Some(PendingVerify { pos, batch, qsa_norms });
             Ok(VerifyBatch { logits, streams: per_token_streams, tapped })
         })())
@@ -4185,6 +4306,24 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         self.dev.download(out_idx.buffer(), &mut raw).map_err(failed)?;
         self.stats.borrow_mut().copies_out += 1;
         Ok(u32::from_le_bytes(raw))
+    }
+
+    fn lm_head_topk(
+        &mut self,
+        cfg: &Qwen4Config,
+        unembed: &[u8],
+        x: &DevVec<'m>,
+        k: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
+        if !(1..=VERIFY_TOPK_MAX).contains(&k) || k > cfg.vocab_size {
+            return Ok(None);
+        }
+        let unembed = self.on_device(unembed)?;
+        let out = self.product(unembed, cfg.vocab_size, cfg.hidden_size, x)?;
+        let ids = self.vec(k)?;
+        let vals = self.vec(k)?;
+        self.launch_topk_rows(out.buffer(), 1, cfg.vocab_size, k, ids.buffer(), vals.buffer())?;
+        Ok(Some(self.fetch_topk(ids.buffer(), vals.buffer(), k)?))
     }
 }
 

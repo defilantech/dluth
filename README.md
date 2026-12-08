@@ -72,7 +72,9 @@ whole, `GET /v1/models`, `GET /health` and `GET /metrics`.
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 (Inkling) or 512 (Qwen4) on the GPU |
-| `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
+| `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
+| `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
+| `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
@@ -86,19 +88,20 @@ What to know before relying on it:
   the model for up to 30 seconds before it is given up on.
 - From a request it reads `messages` (text; `system`, `developer`, `user`, `assistant` including `tool_calls`,
   and `tool`), `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
-  `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` and
+  `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`, `stream_options.include_usage` and
   `reasoning_effort`. For Qwen4, declared tools render in the model's published template, valid tool calls
   return in `tool_calls` with `finish_reason: "tool_calls"` in both whole and streamed replies, and malformed
   tool output returns as plain text. Inkling refuses tool requests with a 400. Non-function tools, forced
   `tool_choice`, images and `n` above 1 are refused with a 400, not ignored.
 - The model's thinking comes back as `reasoning_content`, apart from `content`. For Qwen4, `<think>` and
   `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
-- For Inkling, the server keeps the conversation it answered last. For Qwen4, the server keeps self-contained
-  turn-boundary snapshots (Gated DeltaNet, conv1d, PLE, sparse-attention KV pages and indexer slabs, and MTP
-  or DFlash2 state) for multiple recent conversations in a host-memory LRU cache bounded by `--cache-mb`
-  (default 2048 MiB), dropping the oldest conversation first when the budget is reached. A request that
-  continues any cached conversation (the same messages, declared tools, effort, and reply apart from outer
-  whitespace, then more) restores that snapshot and only reads the new tokens;
+- For Inkling, the server keeps the conversation it answered last. For Qwen4, the active conversation stays
+  live on the device so consecutive turns reuse its state in place with zero host copies; switching to
+  another conversation flushes it as a self-contained turn-boundary snapshot (Gated DeltaNet, conv1d, PLE,
+  sparse-attention KV pages and indexer slabs, and MTP or DFlash2 state) into a host-memory LRU cache bounded
+  by `--cache-mb` (default 2048 MiB), dropping the oldest conversation first when the budget is reached. A
+  request that continues the live or any cached conversation (the same messages, declared tools, effort, and
+  reply apart from outer whitespace, then more) reuses that prefix and only reads the new tokens;
   `usage.prompt_tokens_details.cached_tokens` reports how many tokens were reused. During long prompt reads,
   the server checks for client disconnect between prompt batches, cancels prompt reading early when the peer
   closes, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client

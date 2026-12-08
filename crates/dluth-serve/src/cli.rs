@@ -15,8 +15,8 @@ pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
-[--temperature <default>] [--effort <default>] [--queue <requests>] [--head on|off] [--draft <directory>] \
-[--cache-mb <MiB>]";
+[--temperature <default>] [--top-p <default>] [--top-k <default>] [--effort <default>] [--queue <requests>] \
+[--head on|off] [--draft <directory>] [--cache-mb <MiB>]";
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -47,6 +47,10 @@ pub struct ServeArgs {
     /// Whether `--prompt-batch` was given, for a program that reads prompts in wider sweeps
     /// than the default where it can.
     pub prompt_batch_given: bool,
+    /// Whether `--temperature`, `--top-p`, or `--top-k` were explicitly passed on the CLI.
+    pub temperature_given: bool,
+    pub top_p_given: bool,
+    pub top_k_given: bool,
     /// Whether the model's own draft head is to be used where there is one.
     pub head: bool,
     /// Optional external draft model directory (e.g. a Qwen4 DFlash2 checkpoint).
@@ -64,6 +68,9 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         options: Options::default(),
         guesses_given: false,
         prompt_batch_given: false,
+        temperature_given: false,
+        top_p_given: false,
+        top_k_given: false,
         head: true,
         draft: None,
     };
@@ -109,7 +116,20 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     .parse::<f32>()
                     .ok()
                     .filter(|t| t.is_finite() && *t >= 0.0)
-                    .ok_or_else(|| format!("--temperature {value}: a number of at least 0 is needed"))?
+                    .ok_or_else(|| format!("--temperature {value}: a number of at least 0 is needed"))?;
+                out.temperature_given = true;
+            }
+            "--top-p" => {
+                out.options.top_p = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
+                    .ok_or_else(|| format!("--top-p {value}: a number in (0, 1] is needed"))?;
+                out.top_p_given = true;
+            }
+            "--top-k" => {
+                out.options.top_k = count(0)?;
+                out.top_k_given = true;
             }
             "--effort" => out.options.effort = parse_effort(value)?,
             "--cache-mb" => {
@@ -129,6 +149,26 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         .or_else(|| out.model.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "dluth".into());
     Ok(out)
+}
+
+/// Applies sampling defaults from a Qwen4 checkpoint's `generation_config.json` for any
+/// setting not explicitly passed on the command line.
+pub fn apply_qwen4_generation_defaults(args: &mut ServeArgs, defaults: dluth_model::qwen4::GenerationDefaults) {
+    if !args.temperature_given {
+        if let Some(t) = defaults.temperature {
+            args.options.temperature = t;
+        }
+    }
+    if !args.top_p_given {
+        if let Some(p) = defaults.top_p {
+            args.options.top_p = p;
+        }
+    }
+    if !args.top_k_given {
+        if let Some(k) = defaults.top_k {
+            args.options.top_k = k;
+        }
+    }
 }
 
 /// Serves any `Engine` until the process ends. Prints where it listens and one line per
@@ -183,15 +223,21 @@ mod tests {
         assert_eq!((a.listen.as_str(), a.context, a.options.name.as_str()), ("127.0.0.1:8080", 8192, "Inkling-2-Mini"));
         assert_eq!((a.options.guesses, a.options.match_run, a.options.prompt_batch), (4, 2, 16));
         assert!(!a.context_given && !a.guesses_given && !a.prompt_batch_given);
+        assert!(!a.temperature_given && !a.top_p_given && !a.top_k_given);
+        assert_eq!((a.options.top_p, a.options.top_k), (1.0, 0));
         let a = parse(&args(
             "--listen 0.0.0.0:9000 --model m --context 4096 --name mine --guesses 0 --match 3 --prompt-batch 8 \
-             --temperature 0 --effort low --queue 2",
+             --temperature 0 --top-p 0.9 --top-k 20 --effort low --queue 2",
         ))
         .unwrap();
         assert_eq!((a.listen.as_str(), a.context, a.queue, a.options.name.as_str()), ("0.0.0.0:9000", 4096, 2, "mine"));
         assert_eq!((a.options.guesses, a.options.match_run, a.options.prompt_batch), (0, 3, 8));
         assert!(a.context_given && a.guesses_given && a.prompt_batch_given);
-        assert_eq!((a.options.temperature, a.options.effort), (0.0, Effort::Low));
+        assert!(a.temperature_given && a.top_p_given && a.top_k_given);
+        assert_eq!(
+            (a.options.temperature, a.options.top_p, a.options.top_k, a.options.effort),
+            (0.0, 0.9, 20, Effort::Low)
+        );
         assert!(a.guesses_given && a.head);
         let a = parse(&args("--model m --head off --effort off --draft /models/dflash2 --cache-mb 512")).unwrap();
         assert!(!a.context_given && !a.guesses_given && !a.head);
@@ -211,6 +257,9 @@ mod tests {
             ("--model m --context many", "--context many"),
             ("--model m --match 0", "at least 1"),
             ("--model m --temperature -1", "--temperature -1"),
+            ("--model m --top-p 0", "--top-p 0"),
+            ("--model m --top-p 1.5", "--top-p 1.5"),
+            ("--model m --top-k -1", "--top-k -1"),
             ("--model m --effort extreme", "extreme"),
             ("--model m --cache-mb -5", "--cache-mb -5"),
             ("--model m --port 80", "unknown argument --port"),
@@ -219,6 +268,19 @@ mod tests {
             let e = parse(&args(text)).unwrap_err();
             assert!(e.contains(word), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn qwen4_generation_defaults_fill_only_unset_cli_flags() {
+        let defaults =
+            dluth_model::qwen4::GenerationDefaults { temperature: Some(0.8), top_p: Some(0.95), top_k: Some(20) };
+        let mut a = parse(&args("--model m")).unwrap();
+        apply_qwen4_generation_defaults(&mut a, defaults);
+        assert_eq!((a.options.temperature, a.options.top_p, a.options.top_k), (0.8, 0.95, 20));
+
+        let mut b = parse(&args("--model m --temperature 0 --top-p 1.0 --top-k 0")).unwrap();
+        apply_qwen4_generation_defaults(&mut b, defaults);
+        assert_eq!((b.options.temperature, b.options.top_p, b.options.top_k), (0.0, 1.0, 0));
     }
 
     #[test]

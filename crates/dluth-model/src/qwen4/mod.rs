@@ -5,11 +5,14 @@ pub mod dflash2;
 pub mod model;
 pub mod prompt;
 
-pub use config::{load_config, validate_weights, LayerKind, Qwen4Config, Qwen4WeightFormat};
+pub use config::{
+    load_config, load_generation_defaults, validate_weights, GenerationDefaults, LayerKind, Qwen4Config,
+    Qwen4WeightFormat,
+};
 pub use dflash2::{load_dflash2_config, validate_dflash2_weights, CpuDFlash2Drafter, DFlash2Config, Qwen4DFlash};
 pub use model::{
     Attention, Layer, MtpWeights, Nvfp4Expert, Qwen4, Qwen4Cpu, Qwen4DraftStats, Qwen4Ops, Qwen4Snapshot,
-    RoutedExperts, VerifyBatch, MAX_DRAFT,
+    RoutedExperts, VerifyBatch, VerifyLogits, MAX_DRAFT,
 };
 pub use prompt::{
     chat_segments, chat_segments_with_tools, encode_chat, encode_chat_with_tools, encode_more_turns,

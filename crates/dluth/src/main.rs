@@ -217,6 +217,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
         ModelKind::Qwen4Moe => {
             let mut args = args;
             let cfg = qwen4::load_config(&args.model).map_err(refused)?;
+            if let Some(defaults) = qwen4::load_generation_defaults(&args.model).map_err(refused)? {
+                dluth_serve::cli::apply_qwen4_generation_defaults(&mut args, defaults);
+            }
             let context = if args.context_given {
                 if args.context > cfg.max_position_embeddings {
                     return Err(Failure::Refused(format!(

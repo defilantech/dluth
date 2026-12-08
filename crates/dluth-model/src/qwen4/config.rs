@@ -25,6 +25,56 @@ pub enum Qwen4WeightFormat {
     ModelOptNvfp4,
 }
 
+/// Sampling defaults from a checkpoint's optional `generation_config.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GenerationDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawGenerationConfig {
+    #[serde(default)]
+    do_sample: Option<bool>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
+/// Reads optional sampling defaults from `<dir>/generation_config.json`.
+/// Returns `Ok(None)` when the file is absent.
+pub fn load_generation_defaults(dir: &Path) -> Result<Option<GenerationDefaults>, ModelError> {
+    let path = dir.join("generation_config.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read(&path).map_err(|e| ModelError::io(&path, e))?;
+    let raw: RawGenerationConfig =
+        serde_json::from_slice(&text).map_err(|e| ModelError::Format(format!("generation_config.json: {e}")))?;
+    let temperature = if raw.do_sample == Some(false) {
+        Some(0.0)
+    } else {
+        if let Some(t) = raw.temperature {
+            if !t.is_finite() || t < 0.0 {
+                return Err(ModelError::Format(format!(
+                    "generation_config.json: temperature must be finite and >= 0, got {t}"
+                )));
+            }
+        }
+        raw.temperature
+    };
+    if let Some(p) = raw.top_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(ModelError::Format(format!("generation_config.json: top_p must be in (0, 1], got {p}")));
+        }
+    }
+    Ok(Some(GenerationDefaults { temperature, top_p: raw.top_p, top_k: raw.top_k }))
+}
+
 /// Which attention a layer uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
@@ -1292,6 +1342,36 @@ mod tests {
             validate_weights(&cfg, &w),
             Err(ModelError::Unsupported(m)) if m.contains("layer_multipliers") && m.contains("I64")
         ));
+    }
+
+    #[test]
+    fn loads_and_validates_generation_defaults() {
+        let dir = TempDir::new();
+        assert_eq!(load_generation_defaults(dir.path()).unwrap(), None);
+
+        std::fs::write(
+            dir.path().join("generation_config.json"),
+            r#"{"bos_token_id": 248044, "do_sample": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_generation_defaults(dir.path()).unwrap(),
+            Some(GenerationDefaults { temperature: Some(1.0), top_p: Some(0.95), top_k: Some(20) })
+        );
+
+        std::fs::write(dir.path().join("generation_config.json"), r#"{"do_sample": false, "temperature": 0.8}"#)
+            .unwrap();
+        assert_eq!(
+            load_generation_defaults(dir.path()).unwrap(),
+            Some(GenerationDefaults { temperature: Some(0.0), top_p: None, top_k: None })
+        );
+
+        for bad in
+            [r#"{"temperature": -0.5}"#, r#"{"top_p": 0.0}"#, r#"{"top_p": 1.5}"#, r#"{"top_k": -1}"#, r#"{not json"#]
+        {
+            std::fs::write(dir.path().join("generation_config.json"), bad).unwrap();
+            assert!(matches!(load_generation_defaults(dir.path()), Err(ModelError::Format(_))), "{bad}");
+        }
     }
 
     #[test]

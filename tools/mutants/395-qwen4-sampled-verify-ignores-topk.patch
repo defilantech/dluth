@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib verify_topk_and_lm_head_topk_match_full_logits_bit_for_bit
+# Bug: TokenPicker never requests top_k from verify_batch, always downloading full vocabulary logits.
+diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -178,7 +178,7 @@ impl TokenPicker<'_> {
+     fn top_k(&self) -> usize {
+         match self {
+             TokenPicker::Closure(_) => 0,
+-            TokenPicker::Sampler(s) => s.effective_top_k().unwrap_or(0),
++            TokenPicker::Sampler(_) => 0,
+         }
+     }
+ 

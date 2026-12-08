@@ -2,7 +2,7 @@
 //!
 //! What is read from a request: `messages` (text, assistant `tool_calls`, and `tool` results),
 //! `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens`
-//! or `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`,
+//! or `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`,
 //! `stream_options.include_usage`, `reasoning_effort`. What is refused, because answering
 //! without it would not be what was asked for: non-function tools, forced `tool_choice`,
 //! more than one choice, content that is not text. Everything else is ignored.
@@ -19,6 +19,7 @@ pub struct ChatRequest {
     pub max_tokens: Option<usize>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    pub top_k: Option<usize>,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub stream: bool,
@@ -207,6 +208,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
         max_tokens,
         temperature: number(&root, "temperature", real)?,
         top_p: number(&root, "top_p", real)?,
+        top_k: number(&root, "top_k", count)?,
         seed: number(&root, "seed", Value::as_u64)?,
         stop,
         stream: root.get("stream").and_then(Value::as_bool).unwrap_or(false),
@@ -360,7 +362,7 @@ mod tests {
                 {"role":"user","content":[{"type":"text","text":"a"},{"text":"b"}]},
                 {"role":"assistant","content":null,"reasoning_content":"hm"},
                 {"role":"user","content":"c"}],
-               "max_tokens":5,"max_completion_tokens":7,"temperature":0,"top_p":0.5,"seed":9,
+               "max_tokens":5,"max_completion_tokens":7,"temperature":0,"top_p":0.5,"top_k":20,"seed":9,
                "stop":["x","y"],"stream":true,"stream_options":{"include_usage":true},
                "reasoning_effort":"low","unknown":{"ignored":true},"tools":[],"n":1}"#,
         )
@@ -370,7 +372,10 @@ mod tests {
         assert_eq!(roles, [Role::System, Role::User, Role::Assistant, Role::User]);
         assert_eq!(r.messages[1].content, "ab");
         assert_eq!((r.messages[2].content.as_str(), r.messages[2].reasoning.as_deref()), ("", Some("hm")));
-        assert_eq!((r.max_tokens, r.temperature, r.top_p, r.seed), (Some(7), Some(0.0), Some(0.5), Some(9)));
+        assert_eq!(
+            (r.max_tokens, r.temperature, r.top_p, r.top_k, r.seed),
+            (Some(7), Some(0.0), Some(0.5), Some(20), Some(9))
+        );
         assert_eq!(r.stop, ["x", "y"]);
         assert!(r.stream && r.include_usage);
         assert_eq!(r.effort, Some(Effort::Low));
@@ -437,6 +442,7 @@ mod tests {
             (r#"{"messages":[{"role":"user","content":"x"}],"tool_choice":"required"}"#, "`tool_choice`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"n":2}"#, "`n`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"temperature":-1}"#, "`temperature`"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"top_k":-1}"#, "`top_k`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":"many"}"#, "`max_tokens`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"stop":[1]}"#, "`stop`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"extreme"}"#, "extreme"),
