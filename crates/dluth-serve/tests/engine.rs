@@ -1097,3 +1097,88 @@ fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
     let (_, _, _, u_a_miss) = ask_split(&mut budgeted, &req_a2);
     assert_eq!(u_a_miss.reused_tokens, 0, "oldest conversation A must be evicted first");
 }
+
+#[test]
+fn qwen4_engine_preserves_prefill_on_disconnect_and_reuses_on_retry() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let opts = Options { prompt_batch: 4, ..Options::default() };
+    let make = || Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, opts.clone());
+
+    let mut req = request(vec![user("hello world from a long prompt")], 12, 0.0, 0);
+    req.effort = Some(Effort::None);
+    let prompt_len = qwen4::encode_chat(&tokenizer, &req.messages, qwen4_effort(Effort::None)).unwrap().len();
+    assert!(prompt_len > 12, "need several 4-token batches: prompt_len={prompt_len}");
+
+    let mut cold = make();
+    let (want_r, want_c, want_f, want_u) = ask_split(&mut cold, &req);
+    assert_eq!(want_u.prompt_tokens, prompt_len);
+
+    // 1. Cancel before batch 0: does no work and adds no cache entry.
+    let mut engine = make();
+    let (f, u) = engine.chat_with_progress(&req, &mut || false, &mut |_| true).unwrap();
+    assert_eq!(
+        (f, u.completion_tokens, u.reused_tokens, engine.cached_prefixes(), engine.next_position()),
+        (Finish::Stop, 0, 0, 0, 0)
+    );
+
+    // 2. Cancel partway through prefill after 2 batches (8 tokens): retains the partial prefix.
+    let mut progress_calls = 0usize;
+    let (_, partial_u) = engine
+        .chat_with_progress(
+            &req,
+            &mut || {
+                progress_calls += 1;
+                // Call 1 is pre-feed; calls 2 and 3 are after batch 1 (4) and batch 2 (8).
+                progress_calls < 3
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(partial_u.completion_tokens, 0);
+    assert_eq!(partial_u.reused_tokens, 0);
+    assert_eq!(engine.next_position(), 0, "live state must reset after cancelled prefill");
+    assert_eq!(engine.cached_prefixes(), 1, "partial prefill snapshot must be cached");
+
+    // Retrying the same request reuses the 8 cached tokens and matches cold generation exactly.
+    let (got_r, got_c, got_f, retry_u) = ask_split(&mut engine, &req);
+    assert_eq!(retry_u.reused_tokens, 8, "retry must reuse the 8 prefilled tokens");
+    assert_eq!((got_r, got_c, got_f), (want_r.clone(), want_c.clone(), want_f));
+
+    // 3. Cancel right after the final prefill batch: exact-length prompt snapshot is cached.
+    let mut engine_exact = make();
+    let total_batches = prompt_len.div_ceil(4);
+    let mut calls = 0usize;
+    let (_, full_cancel_u) = engine_exact
+        .chat_with_progress(
+            &req,
+            &mut || {
+                calls += 1;
+                // Pre-feed + first (total_batches - 1) batches continue; final batch cancels.
+                calls <= total_batches
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(full_cancel_u.completion_tokens, 0);
+    assert_eq!(engine_exact.next_position(), 0);
+    assert_eq!(engine_exact.cached_prefixes(), 1);
+
+    // Retry gets an exact-length cache hit (all prompt tokens reused, 0 batches fed) and matches cold.
+    let (got_r, got_c, got_f, exact_u) = ask_split(&mut engine_exact, &req);
+    assert_eq!(exact_u.reused_tokens, prompt_len, "retry must reuse the entire prefilled prompt");
+    assert_eq!((got_r, got_c, got_f), (want_r.clone(), want_c.clone(), want_f));
+
+    // 4. Client disconnects on the very first output delta (before any generated token is fed back).
+    let mut engine_first = make();
+    let (_, first_u) = engine_first.chat(&req, &mut |_| false).unwrap();
+    assert_eq!(first_u.completion_tokens, 1);
+    assert_eq!(engine_first.next_position(), 0);
+    assert_eq!(engine_first.cached_prefixes(), 1);
+
+    let (got_r, got_c, got_f, first_retry_u) = ask_split(&mut engine_first, &req);
+    assert_eq!(first_retry_u.reused_tokens, prompt_len, "retry after token-1 disconnect must reuse full prompt");
+    assert_eq!((got_r, got_c, got_f), (want_r, want_c, want_f));
+}

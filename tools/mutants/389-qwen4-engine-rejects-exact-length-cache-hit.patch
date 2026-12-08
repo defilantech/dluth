@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_preserves_prefill_on_disconnect_and_reuses_on_retry
+# Bug: Qwen4Engine refuses exact-length cached prompt matches on retry after disconnect.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -501,7 +501,7 @@ impl<O: Qwen4Ops> Qwen4Engine<'_, '_, O> {
+         }
+         let hit = self.cache.find_best(|entry| {
+             !entry.tokens.is_empty()
+-                && tokens.len() >= entry.tokens.len()
++                && tokens.len() > entry.tokens.len()
+                 && tokens.starts_with(&entry.tokens)
+                 && entry.state.snapshot.position() == entry.tokens.len()
+         });

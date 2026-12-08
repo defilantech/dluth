@@ -99,8 +99,12 @@ What to know before relying on it:
   (default 2048 MiB), dropping the oldest conversation first when the budget is reached. A request that
   continues any cached conversation (the same messages, declared tools, effort, and reply apart from outer
   whitespace, then more) restores that snapshot and only reads the new tokens;
-  `usage.prompt_tokens_details.cached_tokens` reports how many tokens were reused. Any failure or client
-  disconnect resets live model state cleanly before the next request.
+  `usage.prompt_tokens_details.cached_tokens` reports how many tokens were reused. During long prompt reads,
+  the server checks for client disconnect between prompt batches, cancels prompt reading early when the peer
+  closes, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
+  disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when
+  within budget) so a retry resumes instead of starting from zero, and resets live model state before the next
+  request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

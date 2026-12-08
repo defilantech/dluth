@@ -1,8 +1,11 @@
 //! The server's own numbers: what it answered, what waits, and what the model did.
 //!
-//! Everything lives for the process and resets on restart. Each connection is counted by
-//! the answer it receives, including a 503 turned away at the accept gate; a connection
-//! that ends before any answer counts as nothing.
+//! Everything lives for the process and resets on restart. A connection is counted by the
+//! answer it receives, including a 503 turned away at the accept gate; a connection that
+//! ends before any answer counts as nothing. The `/health` and `/metrics` probes are not
+//! counted, so steady polling does not dilute the request counters. A chat request whose
+//! prefill was cancelled before any piece of its reply arrived counts as nothing; a reply
+//! that was produced but not delivered still counts.
 //! The waiting gauge counts chat requests queued for the model; the request being
 //! answered is not waiting. Time to first token is measured from when the server starts
 //! answering a request, so queue wait shows in the gauge instead.
@@ -50,8 +53,9 @@ impl Outcome {
 }
 
 /// The upper bounds of `dluth_time_to_first_token_seconds`, in seconds. A sample above
-/// the last bound lands in the `+Inf` bucket.
-pub const TTFT_BOUNDS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+/// the last bound lands in the `+Inf` bucket. The range runs to 300 s so a cold, long
+/// prefill is not clamped into `+Inf`.
+pub const TTFT_BOUNDS: [f64; 12] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
 
 /// The server's numbers. Every field is an atomic, so the reader threads, the acceptor
 /// and the generation thread can all update them while a scrape reads them; a scrape is
@@ -69,8 +73,7 @@ pub struct Metrics {
     prompt_nanos: AtomicU64,
     generation_nanos: AtomicU64,
     ttft_nanos: AtomicU64,
-    ttft_count: AtomicU64,
-    ttft_buckets: [AtomicU64; 9],
+    ttft_buckets: [AtomicU64; 13],
 }
 
 impl Metrics {
@@ -115,7 +118,6 @@ impl Metrics {
         let bucket = TTFT_BOUNDS.iter().position(|bound| ttft.as_secs_f64() <= *bound).unwrap_or(TTFT_BOUNDS.len());
         self.ttft_buckets[bucket].fetch_add(1, Ordering::Relaxed);
         self.ttft_nanos.fetch_add(nanos(ttft.as_secs_f64()), Ordering::Relaxed);
-        self.ttft_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The whole body of `/metrics`, in the Prometheus text format 0.0.4. Buckets are
@@ -192,6 +194,8 @@ impl Metrics {
 answer a request to its first piece of reply, in seconds.\n\
 # TYPE dluth_time_to_first_token_seconds histogram"
         );
+        // The +Inf bucket and the count are the same running total, read once, so a scrape
+        // racing an observation can never show them disagreeing.
         let mut running = 0;
         for (slot, bound) in TTFT_BOUNDS.iter().enumerate() {
             running += self.ttft_buckets[slot].load(Ordering::Relaxed);
@@ -202,9 +206,8 @@ answer a request to its first piece of reply, in seconds.\n\
         let _ = writeln!(
             out,
             "dluth_time_to_first_token_seconds_sum {:.6}\n\
-dluth_time_to_first_token_seconds_count {}",
-            self.ttft_nanos.load(Ordering::Relaxed) as f64 / 1e9,
-            self.ttft_count.load(Ordering::Relaxed)
+dluth_time_to_first_token_seconds_count {running}",
+            self.ttft_nanos.load(Ordering::Relaxed) as f64 / 1e9
         );
         out
     }
@@ -219,6 +222,8 @@ fn nanos(seconds: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[test]
     fn a_zeroed_registry_renders_the_whole_format() {
@@ -266,6 +271,10 @@ dluth_time_to_first_token_seconds_bucket{le=\"1\"} 0
 dluth_time_to_first_token_seconds_bucket{le=\"2.5\"} 0
 dluth_time_to_first_token_seconds_bucket{le=\"5\"} 0
 dluth_time_to_first_token_seconds_bucket{le=\"10\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"30\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"60\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"120\"} 0
+dluth_time_to_first_token_seconds_bucket{le=\"300\"} 0
 dluth_time_to_first_token_seconds_bucket{le=\"+Inf\"} 0
 dluth_time_to_first_token_seconds_sum 0.000000
 dluth_time_to_first_token_seconds_count 0
@@ -318,5 +327,57 @@ dluth_time_to_first_token_seconds_count 0
         ] {
             assert!(rendered.lines().any(|l| l == line), "missing {line:?} in:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn the_count_matches_the_inf_bucket() {
+        let metrics = Metrics::new();
+        // One sample inside the bounds and one above the last bound, so the +Inf bucket
+        // and the count must both come out two.
+        metrics.time_to_first_token(Duration::from_millis(400));
+        metrics.time_to_first_token(Duration::from_secs(400));
+        let rendered = metrics.render();
+        assert!(rendered.contains("dluth_time_to_first_token_seconds_bucket{le=\"+Inf\"} 2"), "{rendered}");
+        assert!(rendered.contains("dluth_time_to_first_token_seconds_count 2"), "{rendered}");
+    }
+
+    #[test]
+    fn the_inf_bucket_and_count_agree_under_concurrent_observation() {
+        let metrics = Arc::new(Metrics::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let (metrics, stop) = (metrics.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut i = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        metrics.time_to_first_token(Duration::from_millis(1 + i % 400_000));
+                        i += 1;
+                    }
+                })
+            })
+            .collect();
+        let mut renders = 0;
+        while renders < 10_000 {
+            let rendered = metrics.render();
+            let inf = value_after(&rendered, "dluth_time_to_first_token_seconds_bucket{le=\"+Inf\"} ");
+            let count = value_after(&rendered, "dluth_time_to_first_token_seconds_count ");
+            assert_eq!(inf, count, "render {renders} disagrees:\n{rendered}");
+            renders += 1;
+        }
+        stop.store(true, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+    }
+
+    /// The numeric value on the first rendered line that starts with `prefix`.
+    fn value_after(rendered: &str, prefix: &str) -> u64 {
+        rendered
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("no rendered line starts with {prefix:?}"))
     }
 }
