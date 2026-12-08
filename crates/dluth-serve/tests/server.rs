@@ -595,10 +595,16 @@ fn a_full_connection_count_turns_a_request_away_and_counts_it() {
     drop(held);
     let mut scraped = None;
     for _ in 0..50 {
-        let (status, body) = get(addr, "/metrics");
-        if status == 200 {
-            scraped = Some(body);
-            break;
+        if let Ok(mut stream) = TcpStream::connect(addr) {
+            if stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").is_ok() {
+                let mut text = String::new();
+                // Turning away a connection before reading its request bytes can deliver a TCP
+                // RST on Linux, so treat a reset the same as a 503 and retry until the slot frees.
+                if stream.read_to_string(&mut text).is_ok() && text.starts_with("HTTP/1.1 200") {
+                    scraped = Some(text.split_once("\r\n\r\n").map_or(String::new(), |(_, b)| b.to_string()));
+                    break;
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(40));
     }
