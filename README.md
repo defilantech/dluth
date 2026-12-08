@@ -60,7 +60,7 @@ The program reads the model type from the directory's `config.json`. `--effort` 
 
 serves an Inkling 2 or Qwen4 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
 the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
-whole, `GET /v1/models`, `GET /health` and `GET /metrics`.
+whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
@@ -86,6 +86,9 @@ What to know before relying on it:
 - One model, one conversation at a time. Requests are answered in turn; when the queue is full a request
   gets a 503 at once. A client that stops reading its streamed reply without closing the connection holds
   the model for up to 30 seconds before it is given up on.
+- `GET /idle` answers 200 when no reply is being written and nothing waits, and 503 when the model is busy,
+  so a router or an operator can drain before a roll. On SIGTERM or SIGINT the server stops accepting new
+  requests, finishes the ones it has, and exits.
 - From a request it reads `messages` (text; `system`, `developer`, `user`, `assistant` including `tool_calls`,
   and `tool`), `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
   `max_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream`, `stream_options.include_usage` and

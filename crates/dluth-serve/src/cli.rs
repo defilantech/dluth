@@ -2,7 +2,7 @@
 
 use crate::api::parse_effort;
 use crate::engine::{Engine, InklingEngine, Options};
-use crate::server::{serve, Config};
+use crate::server::{serve, stop_on_signals, Config};
 use dluth_model::inkling::{Drafter, Inkling, Ops};
 use dluth_model::tokenizer::Tokenizer;
 use std::net::TcpListener;
@@ -171,8 +171,9 @@ pub fn apply_qwen4_generation_defaults(args: &mut ServeArgs, defaults: dluth_mod
     }
 }
 
-/// Serves any `Engine` until the process ends. Prints where it listens and one line per
-/// request to standard error; never a key, a prompt or a reply.
+/// Serves any `Engine` until a SIGTERM or SIGINT ends the run: it stops accepting new
+/// requests, finishes the ones it has, and returns. Prints where it listens and one line
+/// per request to standard error; never a key, a prompt or a reply.
 pub fn serve_engine(engine: &mut dyn Engine, args: &ServeArgs, summary: &str) -> Result<(), String> {
     let listener = TcpListener::bind(&args.listen).map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
     let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -183,8 +184,11 @@ pub fn serve_engine(engine: &mut dyn Engine, args: &ServeArgs, summary: &str) ->
         if api_key.is_some() { "a key is required" } else { "no key is required" }
     );
     let config = Config { api_key, queue: args.queue, ..Config::default() };
-    serve(listener, engine, config, Arc::new(AtomicBool::new(false)), &mut |line| eprintln!("{line}"))
-        .map_err(|e| e.to_string())
+    let flag = Arc::new(AtomicBool::new(false));
+    // SIGTERM and SIGINT drain the server: stop accepting, finish the requests in
+    // hand, then return.
+    stop_on_signals(flag.clone());
+    serve(listener, engine, config, flag, &mut |line| eprintln!("{line}")).map_err(|e| e.to_string())
 }
 
 /// Serves an Inkling `model` until the process ends.

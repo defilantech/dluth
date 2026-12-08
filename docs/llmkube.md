@@ -130,17 +130,42 @@ unless `resources.memoryLimit` is given, the limit too.
 after that a request gets a 503 at once. Tell a router or gateway in front to retry on 503, or to send it
 one request at a time.
 
+## Draining before a roll
+
+`GET /idle` reports whether the server is busy: 200 with `{"idle": true}` when no reply is being written
+and no request waits, 503 with `{"idle": false}` when a reply is in progress or requests wait in the
+queue. The body also carries `answering` (replies being written) and `waiting` (requests queued). It is
+open like `/health`: no API key, any method, and it is not counted in the request metrics.
+
+The sample manifests set the annotation LLMKube's `generic` runtime reads for this, and turn the wait on:
+
+    metadata:
+      annotations:
+        inference.llmkube.dev/idle-endpoint: /idle
+    spec:
+      rolloutPolicy:
+        waitForIdle: true
+
+With `waitForIdle`, a pod-template change defers the rollout until every replica answers idle, re-checking
+every five seconds; after `idleTimeoutSeconds` (300 by default) the roll proceeds anyway. Set `force: true`
+to bypass the check, or raise `idleTimeoutSeconds` for replies longer than five minutes.
+
+On SIGTERM, which is what Kubernetes sends to stop a pod, the server stops accepting new requests, finishes
+the ones it has (the reply being written and the queue), and exits cleanly. A pod's
+`terminationGracePeriodSeconds` (30 by default) bounds that drain, so a reply longer than the grace period
+is cut when the grace period ends.
+
 ## Metrics
 
 `GET /metrics` serves the server's numbers in the Prometheus text format 0.0.4, with
 `Content-Type: text/plain; version=0.0.4; charset=utf-8`. It is open like `/health`: no API key, and any
 method answers it. It reports counts and timings only, never prompt or reply text. The counters live for
-the process and reset on restart. `/health`, `/healthz` and `/metrics` are probes, so they are not counted and steady
+the process and reset on restart. `/health`, `/healthz`, `/metrics` and `/idle` are probes, so they are not counted and steady
 polling does not dilute the error rate.
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `dluth_requests_total` | counter | Requests by outcome label: `success` (answered with 200), `refused` (4xx: the request was the client's to fix), `failed` (5xx: something went wrong on this side), `overloaded` (503: the queue or the connections were full, or the server is stopping). Every `/v1/models` and `/v1/chat/completions` request counts once; the `/health`, `/healthz` and `/metrics` probes are not counted. |
+| `dluth_requests_total` | counter | Requests by outcome label: `success` (answered with 200), `refused` (4xx: the request was the client's to fix), `failed` (5xx: something went wrong on this side), `overloaded` (503: the queue or the connections were full, or the server is stopping). Every `/v1/models` and `/v1/chat/completions` request counts once; the `/health`, `/healthz`, `/metrics` and `/idle` probes are not counted. |
 | `dluth_requests_waiting` | gauge | Chat requests waiting in the queue; the request being answered is not waiting. |
 | `dluth_prompt_tokens_total` | counter | Prompt tokens read. |
 | `dluth_completion_tokens_total` | counter | Tokens generated. |
@@ -183,9 +208,6 @@ The fields not shown (`scrape_interval` and the rest) land on Prometheus's defau
 
 ## What does not work yet
 
-- **Draining before a roll.** LLMKube's `rolloutPolicy.waitForIdle` needs a way to ask a `generic` server
-  whether it is idle. Dlúth has no such endpoint yet, so leave `waitForIdle` unset; a roll then cuts a
-  reply that is being written.
 - **Autoscaling.** Nothing wires `dluth_requests_waiting` to an autoscaler yet; scale by hand or add a
   HorizontalPodAutoscaler on the gauge `/metrics` serves.
 - **Other GPUs.** One image serves one GPU architecture. For another, the kernels have to be built for it

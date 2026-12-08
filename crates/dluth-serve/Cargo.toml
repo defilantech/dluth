@@ -16,3 +16,6 @@ workspace = true
 dluth-model = { version = "0.1.0", path = "../dluth-model" }
 # Requests and responses are JSON. Already a dependency of dluth-model.
 serde_json = "1.0.154"
+# Signals for a graceful stop: `sigaction`, which `std` does not expose. Already in the
+# tree through memmap2, so this adds an edge, not a package.
+libc = "0.2"

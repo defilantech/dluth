@@ -7,12 +7,13 @@
 //! prefill was cancelled before any piece of its reply arrived counts as nothing; a reply
 //! that was produced but not delivered still counts.
 //! The waiting gauge counts chat requests queued for the model; the request being
-//! answered is not waiting. Time to first token is measured from when the server starts
-//! answering a request, so queue wait shows in the gauge instead.
+//! answered is not waiting but is counted by the answering counter, and `/idle` reads
+//! both to say whether the server is busy. Time to first token is measured from when
+//! the server starts answering a request, so queue wait shows in the gauge instead.
 
 use crate::api::Usage;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Why a request ended, as the label on `dluth_requests_total`.
@@ -65,6 +66,7 @@ pub const TTFT_BOUNDS: [f64; 12] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 3
 pub struct Metrics {
     outcomes: [AtomicU64; 4],
     waiting: AtomicI64,
+    answering: AtomicUsize,
     prompt_tokens: AtomicU64,
     completion_tokens: AtomicU64,
     cached_tokens: AtomicU64,
@@ -96,6 +98,32 @@ impl Metrics {
     /// `dequeued`; the pairing is what keeps the gauge honest.
     pub fn dequeued(&self) {
         self.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// A reply started being written on the generation thread.
+    pub fn answering(&self) {
+        self.answering.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The reply being written is finished. Every `answering` is paired with an
+    /// `answered`; the pairing is what keeps the `/idle` answer honest.
+    pub fn answered(&self) {
+        self.answering.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// How many replies are being written now.
+    pub fn answering_count(&self) -> usize {
+        self.answering.load(Ordering::Relaxed)
+    }
+
+    /// How many chat requests wait for the model.
+    pub fn waiting_count(&self) -> i64 {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Whether a reply is in progress or a request waits: the question `/idle` asks.
+    pub fn busy(&self) -> bool {
+        self.answering_count() > 0 || self.waiting_count() > 0
     }
 
     /// One finished chat request: its tokens and seconds, and its time to first token
@@ -327,6 +355,37 @@ dluth_time_to_first_token_seconds_count 0
         ] {
             assert!(rendered.lines().any(|l| l == line), "missing {line:?} in:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn busy_reads_the_reply_in_progress_and_the_queue() {
+        let metrics = Metrics::new();
+        assert!(!metrics.busy());
+        // A reply being written is busy on its own.
+        metrics.answering();
+        assert!(metrics.busy());
+        assert_eq!(metrics.answering_count(), 1);
+        metrics.answered();
+        assert!(!metrics.busy());
+        assert_eq!(metrics.answering_count(), 0);
+        // A request waiting for the model is busy too.
+        metrics.queued();
+        metrics.queued();
+        assert!(metrics.busy());
+        assert_eq!(metrics.waiting_count(), 2);
+        metrics.dequeued();
+        metrics.dequeued();
+        assert!(!metrics.busy());
+        assert_eq!(metrics.waiting_count(), 0);
+        // Both at once is busy, and the counts say which is which.
+        metrics.queued();
+        metrics.answering();
+        assert!(metrics.busy());
+        assert_eq!(metrics.answering_count(), 1);
+        assert_eq!(metrics.waiting_count(), 1);
+        metrics.answered();
+        metrics.dequeued();
+        assert!(!metrics.busy());
     }
 
     #[test]

@@ -155,6 +155,7 @@ name = "dluth-serve"
 version = "0.1.0"
 dependencies = [
  "dluth-model",
+ "libc",
  "serde_json",
 ]
 
