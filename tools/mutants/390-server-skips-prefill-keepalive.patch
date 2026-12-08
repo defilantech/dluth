@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server prefill_sends_sse_keepalives_and_cancels_when_client_leaves
+# Bug: server skips writing SSE keepalive comments during long prompt prefills.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -224,7 +224,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
+                 s.client_gone = true;
+                 return false;
+             }
+-            if request.stream && !s.keepalive.is_zero() && s.last_ping.elapsed() >= s.keepalive {
++            if false && request.stream && !s.keepalive.is_zero() && s.last_ping.elapsed() >= s.keepalive {
+                 s.last_ping = Instant::now();
+                 let written = s.start_stream().and_then(|()| http::write_comment(&mut s.stream, "keepalive"));
+                 if written.is_err() {

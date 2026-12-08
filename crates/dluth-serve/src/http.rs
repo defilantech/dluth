@@ -171,6 +171,13 @@ pub fn write_event(w: &mut impl Write, data: &str) -> io::Result<()> {
     w.flush()
 }
 
+/// Writes one SSE comment (ignored by SSE clients; keeps connections alive during prefill).
+pub fn write_comment(w: &mut impl Write, text: &str) -> io::Result<()> {
+    debug_assert!(!text.contains('\n'));
+    write!(w, ": {text}\n\n")?;
+    w.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,9 +234,10 @@ mod tests {
         );
         let mut out = Vec::new();
         start_events(&mut out).unwrap();
+        write_comment(&mut out, "keepalive").unwrap();
         write_event(&mut out, "{\"a\":2}").unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"));
-        assert!(text.ends_with("\r\n\r\ndata: {\"a\":2}\n\n"));
+        assert!(text.ends_with("\r\n\r\n: keepalive\n\ndata: {\"a\":2}\n\n"));
     }
 }

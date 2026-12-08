@@ -465,3 +465,116 @@ fn tool_calls_return_in_json_and_stream_with_finish_reason() {
     assert!(lines[0].ends_with("tool_calls"), "{}", lines[0]);
     assert!(lines[1].ends_with("tool_calls"), "{}", lines[1]);
 }
+
+struct SlowPrefill {
+    batches: usize,
+    per_batch: Duration,
+    ran: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Engine for SlowPrefill {
+    fn name(&self) -> &str {
+        "slow-prefill"
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        let asked = request.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+        if asked == "refuse" {
+            return Err(EngineError::Refused("prompt too long".into()));
+        }
+        if !on_progress() {
+            self.ran.lock().unwrap().push(0);
+            return Ok((Finish::Stop, Usage { prompt_tokens: self.batches, ..Usage::default() }));
+        }
+        let mut done = 0usize;
+        for _ in 0..self.batches {
+            std::thread::sleep(self.per_batch);
+            done += 1;
+            if !on_progress() {
+                self.ran.lock().unwrap().push(done);
+                return Ok((Finish::Stop, Usage { prompt_tokens: self.batches, ..Usage::default() }));
+            }
+        }
+        self.ran.lock().unwrap().push(done);
+        let _ = sink(Delta::Content("ready".into()));
+        Ok((Finish::Stop, Usage { prompt_tokens: self.batches, completion_tokens: 1, ..Usage::default() }))
+    }
+}
+
+#[test]
+fn prefill_sends_sse_keepalives_and_cancels_when_client_leaves() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let (stop_flag, ran_bg) = (flag.clone(), ran.clone());
+    let thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut engine = SlowPrefill { batches: 20, per_batch: Duration::from_millis(25), ran: ran_bg };
+        let cfg = Config { keepalive: Duration::from_millis(60), ..Config::default() };
+        serve(listener, &mut engine, cfg, stop_flag, &mut |line| lines.push(line.to_string())).unwrap();
+        lines
+    });
+
+    // 1. Prompt-validation refusal still returns HTTP 400 JSON with no SSE headers or keepalives.
+    let (status, body) = post(addr, &chat("refuse", r#","stream":true"#), "");
+    assert_eq!(status, 400, "{body}");
+    assert!(!body.contains(": keepalive"), "{body}");
+
+    // 2. Long streamed prefill emits periodic `: keepalive` comments before the first data chunk.
+    let (status, body) = post(addr, &chat("go", r#","stream":true"#), "");
+    assert_eq!(status, 200, "{body}");
+    let keepalives = body.matches(": keepalive\n\n").count();
+    assert!(keepalives >= 2, "expected periodic SSE keepalives during 500ms prefill: {body:?}");
+    let first_keepalive = body.find(": keepalive\n\n").unwrap();
+    let first_data = body.find("data: ").unwrap();
+    assert!(first_keepalive < first_data, "keepalive must arrive before first data chunk: {body:?}");
+    let data_events: Vec<&str> = body.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).collect();
+    assert_eq!(*data_events.last().unwrap(), "[DONE]");
+    let parsed: Vec<Value> = data_events[..data_events.len() - 1].iter().map(|e| json(e)).collect();
+    assert_eq!(parsed[0]["choices"][0]["delta"]["role"], "assistant");
+    assert_eq!(parsed[1]["choices"][0]["delta"]["content"], "ready");
+
+    // 3. Dropping a streamed client mid-prefill cancels remaining batches early.
+    let body_req = chat("drop-stream", r#","stream":true"#);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body_req}", body_req.len())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(90));
+    drop(stream);
+    // A synchronous follow-up only finishes after the cancelled prefill exits.
+    assert_eq!(post(addr, &chat("refuse", ""), "").0, 400);
+
+    // 4. Dropping a non-streamed client mid-prefill also cancels remaining batches early.
+    let body_req = chat("drop-json", "");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body_req}", body_req.len())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(90));
+    drop(stream);
+    assert_eq!(post(addr, &chat("refuse", ""), "").0, 400);
+
+    stop(addr, &flag);
+    let lines = thread.join().unwrap();
+    let batches = ran.lock().unwrap().clone();
+    assert_eq!(batches.len(), 3, "{batches:?}");
+    assert_eq!(batches[0], 20, "completed prefill must run all batches");
+    assert!(batches[1] < 15, "streamed prefill should cancel early after disconnect, ran {}/20", batches[1]);
+    assert!(batches[2] < 15, "non-streamed prefill should cancel early after disconnect, ran {}/20", batches[2]);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert!(lines[2].ends_with("; the client had gone"), "{}", lines[2]);
+    assert!(lines[4].ends_with("; the client had gone"), "{}", lines[4]);
+}
