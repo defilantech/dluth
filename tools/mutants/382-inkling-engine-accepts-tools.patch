@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-serve --test engine inkling_engine_refuses_tools_and_tool_messages
+# Bug: InklingEngine silently accepts requests declaring tools instead of refusing them.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -197,11 +197,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
+         request: &ChatRequest,
+         sink: &mut dyn FnMut(Delta) -> bool,
+     ) -> Result<(Finish, Usage), EngineError> {
+-        if !request.tools.is_empty()
+-            || request.messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+-        {
+-            return Err(EngineError::Refused("this model does not support tool calls".into()));
+-        }
+         self.requests += 1;
+         let effort = request.effort.unwrap_or(self.options.effort);
+         let tokens = self.prompt(request, effort)?;

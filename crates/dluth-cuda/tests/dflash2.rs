@@ -422,12 +422,10 @@ fn real_qwen4_dflash2_matches_greedy_and_measures_acceptance_on_gb10() {
     let tokenizer = dluth_model::tokenizer::Tokenizer::from_dir(&model_dir).unwrap();
     let prompt = dluth_model::qwen4::encode_chat(
         &tokenizer,
-        &[dluth_model::inkling::prompt::Message {
-            role: dluth_model::inkling::prompt::Role::User,
-            content: "Write a Python function that merges overlapping intervals. Explain it briefly and include tests."
-                .into(),
-            reasoning: None,
-        }],
+        &[dluth_model::inkling::prompt::Message::text(
+            dluth_model::inkling::prompt::Role::User,
+            "Write a Python function that merges overlapping intervals. Explain it briefly and include tests.",
+        )],
         dluth_model::qwen4::Qwen4Effort::High,
     )
     .unwrap();

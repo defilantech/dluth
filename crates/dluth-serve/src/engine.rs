@@ -8,10 +8,10 @@
 
 use crate::api::{ChatRequest, Usage};
 use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
-use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role};
+use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
-use dluth_model::qwen4::prompt::{encode_chat, encode_more_turns, Qwen4Effort};
+use dluth_model::qwen4::prompt::{encode_chat_with_tools, encode_more_turns_after, Qwen4Effort};
 use dluth_model::qwen4::{Qwen4, Qwen4Ops, Qwen4Snapshot};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::ModelError;
@@ -24,6 +24,8 @@ pub enum Finish {
     Stop,
     /// The limit on new tokens, or the end of the context, was reached.
     Length,
+    /// The model finished its turn after emitting one or more tool calls.
+    ToolCalls,
 }
 
 impl Finish {
@@ -31,6 +33,7 @@ impl Finish {
         match self {
             Finish::Stop => "stop",
             Finish::Length => "length",
+            Finish::ToolCalls => "tool_calls",
         }
     }
 }
@@ -195,6 +198,11 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         request: &ChatRequest,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
+        if !request.tools.is_empty()
+            || request.messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
+        {
+            return Err(EngineError::Refused("this model does not support tool calls".into()));
+        }
         self.requests += 1;
         let effort = request.effort.unwrap_or(self.options.effort);
         let tokens = self.prompt(request, effort)?;
@@ -314,6 +322,7 @@ pub fn qwen4_effort(effort: Effort) -> Qwen4Effort {
 /// The Qwen4 conversation answered last.
 struct Qwen4Served {
     messages: Vec<Message>,
+    tools: Vec<Tool>,
     effort: Qwen4Effort,
     /// The prompt's tokens and the reply's, ending with `<|im_end|>`.
     text: Vec<u32>,
@@ -321,6 +330,8 @@ struct Qwen4Served {
     content: String,
     /// The reply's reasoning as the client was given it.
     reasoning: String,
+    /// The reply's validated tool calls as the client was given them.
+    tool_calls: Vec<ToolCall>,
 }
 
 /// A Qwen4 model answering chat requests.
@@ -370,23 +381,27 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         if let Some(served) = &self.served {
             let n = served.messages.len();
             let continues = served.effort == effort
+                && served.tools == request.tools
                 && request.messages.len() > n
                 && request.messages[..n] == served.messages[..]
                 && request.messages[n].role == Role::Assistant
                 && request.messages[n].content.trim() == served.content.trim()
+                && request.messages[n].tool_calls == served.tool_calls
                 && request.messages[n]
                     .reasoning
                     .as_deref()
                     .filter(|r| !r.is_empty())
                     .is_none_or(|r| r.trim() == served.reasoning.trim());
             if continues {
-                let more = encode_more_turns(self.tokenizer, &request.messages[n + 1..], effort).map_err(refused)?;
+                let more =
+                    encode_more_turns_after(self.tokenizer, &request.messages[n + 1..], &served.tool_calls, effort)
+                        .map_err(refused)?;
                 let mut tokens = served.text.clone();
                 tokens.extend(more);
                 return Ok(tokens);
             }
         }
-        encode_chat(self.tokenizer, &request.messages, effort).map_err(refused)
+        encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
     }
 
     /// Feeds `tokens`, restoring the committed turn-boundary snapshot when `tokens` strictly
@@ -467,15 +482,24 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             }),
         });
 
-        let mut reader = Qwen4ReplyReader::new(self.tokenizer, self.markers, effort != Qwen4Effort::Off);
+        let call_prefix = format!("call_{}", self.requests);
+        let mut reader = Qwen4ReplyReader::with_tools(
+            self.tokenizer,
+            self.markers,
+            effort != Qwen4Effort::Off,
+            &request.tools,
+            call_prefix,
+        );
         let mut stops = StopFilter::new(&request.stop);
         let mut content = String::new();
         let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
         let mut stopped = false;
         let mut disconnected = false;
         let mut pass_on = |delta: Delta,
                            content: &mut String,
                            reasoning: &mut String,
+                           tool_calls: &mut Vec<ToolCall>,
                            stopped: &mut bool,
                            disconnected: &mut bool| {
             match delta {
@@ -492,6 +516,22 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                 Delta::Reasoning(text) => {
                     reasoning.push_str(&text);
                     if !sink(Delta::Reasoning(text)) {
+                        *disconnected = true;
+                        return false;
+                    }
+                    true
+                }
+                Delta::ToolCall { index, call } => {
+                    let rest = stops.finish();
+                    if !rest.is_empty() {
+                        content.push_str(&rest);
+                        if !sink(Delta::Content(rest)) {
+                            *disconnected = true;
+                            return false;
+                        }
+                    }
+                    tool_calls.push(call.clone());
+                    if !sink(Delta::ToolCall { index, call }) {
                         *disconnected = true;
                         return false;
                     }
@@ -523,7 +563,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     return false;
                 }
                 if let Some(delta) = reader.push(next) {
-                    if !pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected) {
+                    if !pass_on(delta, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut disconnected) {
                         return false;
                     }
                 }
@@ -541,7 +581,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
 
         if !stopped && !disconnected {
             if let Some(delta) = reader.finish() {
-                pass_on(delta, &mut content, &mut reasoning, &mut stopped, &mut disconnected);
+                pass_on(delta, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut disconnected);
             }
             if !stopped && !disconnected {
                 let rest = stops.finish();
@@ -555,8 +595,14 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         }
 
         let ended = ended_im_end || ended_eos;
-        let finish =
-            if ended || stopped || disconnected || generated < max_new { Finish::Stop } else { Finish::Length };
+        let done = ended || stopped || disconnected || generated < max_new;
+        let finish = if !done {
+            Finish::Length
+        } else if !tool_calls.is_empty() {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        };
         if ended_im_end && !stopped && !disconnected {
             // The model has been fed everything except the terminating `<|im_end|>` token.
             // Save one committed turn-boundary snapshot so a continuing turn can restore cleanly.
@@ -564,8 +610,15 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                 Ok(snap) => {
                     self.held = text[..text.len() - 1].to_vec();
                     self.snapshot = Some(snap);
-                    self.served =
-                        Some(Qwen4Served { messages: request.messages.clone(), effort, text, content, reasoning });
+                    self.served = Some(Qwen4Served {
+                        messages: request.messages.clone(),
+                        tools: request.tools.clone(),
+                        effort,
+                        text,
+                        content,
+                        reasoning,
+                        tool_calls,
+                    });
                 }
                 Err(_) => self.clear_state(),
             }

@@ -1,6 +1,6 @@
 //! The server over real sockets, with an engine that says what it is told to.
 
-use dluth_model::inkling::prompt::{Message, Role};
+use dluth_model::inkling::prompt::{Message, Role, ToolCall};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::qwen4::{self, Qwen4Cpu, Qwen4Effort};
 use dluth_model::tokenizer::Tokenizer;
@@ -39,6 +39,22 @@ impl Engine for Scripted {
             "refuse" => return Err(EngineError::Refused("that is too long".into())),
             "fail" => return Err(EngineError::Failed("the device fell over".into())),
             "slow" => std::thread::sleep(Duration::from_millis(600)),
+            "call tool" => {
+                let mut heard = sink(Delta::Reasoning("checking".into()));
+                heard = heard
+                    && sink(Delta::ToolCall {
+                        index: 0,
+                        call: ToolCall {
+                            id: "call_1_0".into(),
+                            name: "get_weather".into(),
+                            arguments: r#"{"city":"Boston"}"#.into(),
+                        },
+                    });
+                if !heard {
+                    self.log.lock().unwrap().push("nobody listening".into());
+                }
+                return Ok((Finish::ToolCalls, Usage { prompt_tokens: 5, completion_tokens: 4, ..Usage::default() }));
+            }
             _ => {}
         }
         let mut heard = sink(Delta::Reasoning("thinking ".into()));
@@ -291,12 +307,7 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
     let im_end = tokenizer.token_id("<|im_end|>").expect("<|im_end|>");
 
     // Find a seed on the random tiny model that emits reasoning, then `</think>`, then content.
-    let prompt = qwen4::encode_chat(
-        &tokenizer,
-        &[Message { role: Role::User, content: "hi".into(), reasoning: None }],
-        Qwen4Effort::High,
-    )
-    .unwrap();
+    let prompt = qwen4::encode_chat(&tokenizer, &[Message::text(Role::User, "hi")], Qwen4Effort::High).unwrap();
     let mut probe = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
     let seed = (0..2000u64)
         .find(|&seed| {
@@ -398,4 +409,59 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
 
     stop(addr, &flag);
     thread.join().unwrap();
+}
+
+#[test]
+fn tool_calls_return_in_json_and_stream_with_finish_reason() {
+    let server = start(Config::default());
+    let tools = r#","tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]"#;
+
+    // Non-streaming tool call reply.
+    let (status, body) = post(server.addr, &chat("call tool", tools), "");
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+    assert!(v["choices"][0]["message"]["content"].is_null());
+    assert_eq!(v["choices"][0]["message"]["reasoning_content"], "checking");
+    let tc = &v["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!((tc["id"].as_str(), tc["type"].as_str()), (Some("call_1_0"), Some("function")));
+    assert_eq!(
+        (tc["function"]["name"].as_str(), tc["function"]["arguments"].as_str()),
+        (Some("get_weather"), Some(r#"{"city":"Boston"}"#))
+    );
+
+    // Streaming tool call reply.
+    let (status, body) = post(server.addr, &chat("call tool", &format!("{tools},\"stream\":true")), "");
+    assert_eq!(status, 200, "{body}");
+    let events: Vec<Value> = body
+        .split("\n\n")
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| e.strip_prefix("data: "))
+        .filter(|&e| e != "[DONE]")
+        .map(json)
+        .collect();
+    let tc_delta = events
+        .iter()
+        .find_map(|ev| ev["choices"][0]["delta"]["tool_calls"].as_array())
+        .expect("expected streamed tool_calls delta");
+    assert_eq!(tc_delta[0]["index"], 0);
+    assert_eq!(tc_delta[0]["id"], "call_1_0");
+    assert_eq!(tc_delta[0]["function"]["name"], "get_weather");
+    assert_eq!(tc_delta[0]["function"]["arguments"], r#"{"city":"Boston"}"#);
+    assert_eq!(events.last().unwrap()["choices"][0]["finish_reason"], "tool_calls");
+
+    // Follow-up conversation containing assistant tool_calls and role=tool message.
+    let followup = r#"{"model":"mine","messages":[
+        {"role":"user","content":"call tool"},
+        {"role":"assistant","content":null,"tool_calls":[{"id":"call_1_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Boston\"}"}}]},
+        {"role":"tool","tool_call_id":"call_1_0","content":"12C"}
+    ],"tools":[{"type":"function","function":{"name":"get_weather"}}]}"#;
+    let (status, body) = post(server.addr, followup, "");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["choices"][0]["finish_reason"], "stop");
+
+    let lines = server.finish();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].ends_with("tool_calls"), "{}", lines[0]);
+    assert!(lines[1].ends_with("tool_calls"), "{}", lines[1]);
 }

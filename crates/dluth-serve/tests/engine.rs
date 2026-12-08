@@ -4,7 +4,7 @@
 #[path = "../../dluth-model/tests/tiny_head/mod.rs"]
 mod tiny_head;
 
-use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role};
+use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{load_config, InklingCpu, NoDraft};
 use dluth_model::qwen4::{self, Qwen4Cpu};
@@ -20,13 +20,14 @@ fn tiny() -> PathBuf {
 }
 
 fn user(text: &str) -> Message {
-    Message { role: Role::User, content: text.into(), reasoning: None }
+    Message::text(Role::User, text)
 }
 
 fn request(messages: Vec<Message>, max_tokens: usize, temperature: f32, seed: u64) -> ChatRequest {
     ChatRequest {
         model: None,
         messages,
+        tools: Vec::new(),
         max_tokens: Some(max_tokens),
         temperature: Some(temperature),
         top_p: None,
@@ -64,6 +65,7 @@ fn direct(
     for delta in deltas {
         match delta {
             Delta::Content(t) | Delta::Reasoning(t) => out.push_str(&t),
+            Delta::ToolCall { .. } => {}
         }
     }
     (new, out)
@@ -75,6 +77,7 @@ fn ask(engine: &mut dyn Engine, request: &ChatRequest) -> (String, Finish, dluth
         .chat(request, &mut |delta| {
             match delta {
                 Delta::Content(t) | Delta::Reasoning(t) => out.push_str(&t),
+                Delta::ToolCall { .. } => {}
             }
             true
         })
@@ -89,8 +92,7 @@ fn the_engine_hands_out_what_the_model_produces() {
     let tokenizer = Tokenizer::from_file(&dir.join("tokenizer.json")).unwrap();
     let model = || InklingCpu::new(load_config(&dir).unwrap(), &weights, 256).unwrap();
     let mut plain = model();
-    let messages =
-        vec![Message { role: Role::System, content: "be brief".into(), reasoning: None }, user("hello there")];
+    let messages = vec![Message::text(Role::System, "be brief"), user("hello there")];
     let prompt = tokenizer.encode(&chat(&messages, Effort::None)).unwrap();
 
     for (temperature, seed) in [(0.0, 0), (1.0, 11), (0.7, 12)] {
@@ -146,7 +148,7 @@ fn a_conversation_that_goes_on_is_not_read_again() {
 
     // The client sends the conversation back with the reply it was given and a new message.
     let mut longer = first.clone();
-    longer.push(Message { role: Role::Assistant, content: reply.clone(), reasoning: None });
+    longer.push(Message::text(Role::Assistant, reply.clone()));
     longer.push(user("and then?"));
     let (got, _, usage) = ask(&mut engine, &request(longer.clone(), 20, 0.0, 0));
     // The model held everything but the reply's last token; only that and the new turn were fed.
@@ -302,7 +304,7 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let (got, _, _) = ask(&mut engine, &request(first.clone(), 60, 1.0, seed));
     assert_eq!(got, reply);
     let mut longer = first.clone();
-    longer.push(Message { role: Role::Assistant, content: reply, reasoning: None });
+    longer.push(Message::text(Role::Assistant, reply));
     longer.push(user("and then?"));
     let (got, _, usage) = ask(&mut engine, &request(longer.clone(), 20, 0.0, 0));
     assert_eq!(usage.reused_tokens, prompt.len() + reply_tokens.len() - 1);
@@ -349,6 +351,7 @@ fn direct_qwen4(
             match delta {
                 Delta::Reasoning(t) => reasoning.push_str(&t),
                 Delta::Content(t) => content.push_str(&t),
+                Delta::ToolCall { .. } => {}
             }
         }
         if new.len() == max_new {
@@ -360,6 +363,7 @@ fn direct_qwen4(
         match delta {
             Delta::Reasoning(t) => reasoning.push_str(&t),
             Delta::Content(t) => content.push_str(&t),
+            Delta::ToolCall { .. } => {}
         }
     }
     (new, reasoning, content)
@@ -372,6 +376,7 @@ fn ask_split(engine: &mut dyn Engine, request: &ChatRequest) -> (String, String,
             match delta {
                 Delta::Reasoning(t) => reasoning.push_str(&t),
                 Delta::Content(t) => content.push_str(&t),
+                Delta::ToolCall { .. } => {}
             }
             true
         })
@@ -522,7 +527,8 @@ fn qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence() {
     // Turn 2 strictly continues turn 1: must restore snapshot, report non-zero reused_tokens,
     // and match a cold model fed the exact concatenated tokens.
     let mut turn2_msgs = first.clone();
-    turn2_msgs.push(Message { role: Role::Assistant, content: c1.clone(), reasoning: (!r1.is_empty()).then_some(r1) });
+    turn2_msgs
+        .push(Message { reasoning: (!r1.is_empty()).then_some(r1), ..Message::text(Role::Assistant, c1.clone()) });
     turn2_msgs.push(user("follow up"));
     let mut req2 = request(turn2_msgs.clone(), 12, 0.0, 0);
     req2.effort = Some(effort);
@@ -849,4 +855,111 @@ fn qwen4_engine_dflash2_matches_plain_and_reports_guesses() {
     assert!(got_u.guessed > 0, "Qwen4Engine with DFlash2 must propose draft tokens");
 
     let _ = std::fs::remove_dir_all(&draft_dir);
+}
+
+#[test]
+fn inkling_engine_refuses_tools_and_tool_messages() {
+    let dir = tiny();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_file(&dir.join("tokenizer.json")).unwrap();
+    let model = InklingCpu::new(load_config(&dir).unwrap(), &weights, 128).unwrap();
+    let mut engine = InklingEngine::new(model, &tokenizer, Options::default());
+
+    let mut with_tools = request(vec![user("hi")], 4, 0.0, 0);
+    with_tools.tools.push(Tool {
+        name: "f".into(),
+        definition: serde_json::json!({"type": "function", "function": {"name": "f"}}),
+    });
+    assert!(matches!(engine.chat(&with_tools, &mut |_| true), Err(EngineError::Refused(m)) if m.contains("tool")));
+
+    let with_tool_role = request(vec![Message::text(Role::Tool, "12C")], 4, 0.0, 0);
+    assert!(matches!(engine.chat(&with_tool_role, &mut |_| true), Err(EngineError::Refused(m)) if m.contains("tool")));
+
+    let with_calls = request(
+        vec![Message {
+            tool_calls: vec![ToolCall { id: "c1".into(), name: "f".into(), arguments: "{}".into() }],
+            ..Message::text(Role::Assistant, "")
+        }],
+        4,
+        0.0,
+        0,
+    );
+    assert!(matches!(engine.chat(&with_calls, &mut |_| true), Err(EngineError::Refused(m)) if m.contains("tool")));
+}
+
+#[test]
+fn qwen4_engine_renders_tools_and_invalidates_snapshot_when_tools_change() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    // Byte-level tiny tokenizer renders the `# Tools` prose block in ~450 bytes.
+    cfg.max_position_embeddings = 1024;
+    let tool_a = Tool {
+        name: "get_weather".into(),
+        definition: serde_json::json!({"type": "function", "function": {"name": "get_weather"}}),
+    };
+    let tool_b = Tool {
+        name: "get_time".into(),
+        definition: serde_json::json!({"type": "function", "function": {"name": "get_time"}}),
+    };
+
+    let msgs = vec![
+        user("hi"),
+        Message {
+            tool_calls: vec![ToolCall { id: "c1".into(), name: "get_weather".into(), arguments: "{}".into() }],
+            ..Message::text(Role::Assistant, "")
+        },
+        Message { tool_call_id: Some("c1".into()), ..Message::text(Role::Tool, "sunny") },
+    ];
+    let expected_prompt =
+        qwen4::encode_chat_with_tools(&tokenizer, &msgs, std::slice::from_ref(&tool_a), qwen4_effort(Effort::None))
+            .unwrap();
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 1024).unwrap(), &tokenizer, Options::default());
+    let mut req = request(msgs.clone(), 4, 0.0, 0);
+    req.tools = vec![tool_a.clone()];
+    let (_, _, _, usage) = ask_split(&mut engine, &req);
+    assert_eq!(usage.prompt_tokens, expected_prompt.len());
+
+    // Changing declared tools between turns must not reuse the previous conversation's snapshot.
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 1024).unwrap();
+    let im_end = tokenizer.token_id("<|im_end|>").unwrap();
+    let p1 = qwen4::encode_chat_with_tools(
+        &tokenizer,
+        &[user("hi")],
+        std::slice::from_ref(&tool_a),
+        qwen4_effort(Effort::None),
+    )
+    .unwrap();
+    let last_pos = p1.len() - 1;
+    plain.feed(&p1[..last_pos], 0).unwrap();
+    let p1_snap = plain.snapshot().unwrap();
+    let eos = plain.config().eos_token_id;
+    let seed = (0u64..2000)
+        .find(|&seed| {
+            plain.restore(&p1_snap).unwrap();
+            plain.feed(&p1[last_pos..], last_pos).unwrap();
+            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+            for step in 0..32 {
+                let next = sampler.pick(&plain.next_scores().unwrap());
+                if next == im_end {
+                    return true;
+                }
+                if next == eos {
+                    return false;
+                }
+                plain.feed(&[next], p1.len() + step).unwrap();
+            }
+            false
+        })
+        .expect("a seed ending with <|im_end|>");
+    let mut req1 = request(vec![user("hi")], 32, 1.0, seed);
+    req1.tools = vec![tool_a];
+    let (_, c1, _, _) = ask_split(&mut engine, &req1);
+
+    let mut req2 = request(vec![user("hi"), Message::text(Role::Assistant, c1), user("next")], 4, 0.0, 0);
+    req2.tools = vec![tool_b];
+    let (_, _, _, u2) = ask_split(&mut engine, &req2);
+    assert_eq!(u2.reused_tokens, 0, "changing tools must invalidate cached prefix");
 }

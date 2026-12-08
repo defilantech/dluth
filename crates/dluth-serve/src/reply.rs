@@ -5,13 +5,16 @@
 //! one comes the token that ends the turn. Thinking and text are the kinds passed on; any
 //! other kind is dropped.
 
+use dluth_model::inkling::prompt::{Tool, ToolCall};
 use dluth_model::tokenizer::Tokenizer;
+use serde_json::{Map, Value};
 
 /// A piece of a reply, in the order the model produced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Delta {
     Reasoning(String),
     Content(String),
+    ToolCall { index: usize, call: ToolCall },
 }
 
 /// The ids of the tokens that structure a reply. One a tokenizer does not have is None and
@@ -170,6 +173,8 @@ impl StopFilter {
 pub struct Qwen4Markers {
     pub think_open: Option<u32>,
     pub think_close: Option<u32>,
+    pub tool_call_open: Option<u32>,
+    pub tool_call_close: Option<u32>,
     pub im_end: Option<u32>,
     pub end_of_text: Option<u32>,
 }
@@ -179,6 +184,8 @@ impl Qwen4Markers {
         Qwen4Markers {
             think_open: tokenizer.token_id("<think>"),
             think_close: tokenizer.token_id("</think>"),
+            tool_call_open: tokenizer.token_id("<tool_call>"),
+            tool_call_close: tokenizer.token_id("</tool_call>"),
             im_end: tokenizer.token_id("<|im_end|>"),
             end_of_text: tokenizer.token_id("<|endoftext|>"),
         }
@@ -189,27 +196,192 @@ impl Qwen4Markers {
 enum Qwen4Channel {
     Thinking,
     Text,
+    ToolCall,
     Done,
 }
 
-/// Turns a Qwen4 reply's tokens into reasoning and text pieces.
+fn collect_schema_types(schema: &Value, out: &mut Vec<&'static str>) {
+    if let Some(t) = schema.get("type") {
+        match t {
+            Value::String(s) => {
+                if let Some(norm) = normalize_schema_type(s) {
+                    if !out.contains(&norm) {
+                        out.push(norm);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(norm) = item.as_str().and_then(normalize_schema_type) {
+                        if !out.contains(&norm) {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for branch_key in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = schema.get(branch_key) {
+            for branch in branches {
+                collect_schema_types(branch, out);
+            }
+        }
+    }
+    if let Some(Value::Array(vals)) = schema.get("enum") {
+        for v in vals {
+            let norm = value_schema_type(v);
+            if !out.contains(&norm) {
+                out.push(norm);
+            }
+        }
+    }
+}
+
+fn normalize_schema_type(name: &str) -> Option<&'static str> {
+    match name {
+        "string" => Some("string"),
+        "integer" => Some("integer"),
+        "number" => Some("number"),
+        "boolean" => Some("boolean"),
+        "object" => Some("object"),
+        "array" => Some("array"),
+        "null" => Some("null"),
+        _ => None,
+    }
+}
+
+fn value_schema_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn matches_schema_type(v: &Value, ty: &str) -> bool {
+    match ty {
+        "null" => v.is_null(),
+        "boolean" => v.is_boolean(),
+        "integer" => v.as_i64().is_some() || v.as_u64().is_some(),
+        "number" => v.is_number(),
+        "string" => v.is_string(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => false,
+    }
+}
+
+fn param_schema<'a>(tools: &'a [Tool], fn_name: &str, key: &str) -> Option<&'a Value> {
+    let tool = tools.iter().find(|t| t.name == fn_name)?;
+    tool.definition.get("function")?.get("parameters")?.get("properties")?.get(key)
+}
+
+fn decode_param_value(raw: &str, schema: Option<&Value>) -> Value {
+    let mut allowed = Vec::new();
+    if let Some(s) = schema {
+        collect_schema_types(s, &mut allowed);
+    }
+    if allowed.as_slice() == ["string"] {
+        return Value::String(raw.to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw.trim()) {
+        if allowed.is_empty() || allowed.iter().any(|ty| matches_schema_type(&parsed, ty)) {
+            return parsed;
+        }
+    }
+    Value::String(raw.to_string())
+}
+
+fn strip_protocol_newlines(raw: &str) -> &str {
+    let s = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n')).unwrap_or(raw);
+    s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s)
+}
+
+/// Parses the XML body inside Qwen4's `<tool_call>...</tool_call>` delimiters:
+/// `<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>`.
+/// Returns `None` for any malformed markup so the caller falls back to plain text.
+pub fn parse_qwen4_tool_call(body: &str, tools: &[Tool]) -> Option<(String, String)> {
+    let trimmed = body.trim();
+    let rest = trimmed.strip_prefix("<function=")?;
+    let rest = rest.strip_suffix("</function>")?;
+    let gt = rest.find('>')?;
+    let name = rest[..gt].trim();
+    if name.is_empty() || name.contains('<') || name.contains('\n') || name.contains('\r') {
+        return None;
+    }
+    let mut inner = &rest[gt + 1..];
+    let mut args = Map::new();
+    loop {
+        inner = inner.trim_start_matches([' ', '\t', '\r', '\n']);
+        if inner.is_empty() {
+            break;
+        }
+        let p_rest = inner.strip_prefix("<parameter=")?;
+        let k_end = p_rest.find('>')?;
+        let key = p_rest[..k_end].trim();
+        if key.is_empty() || key.contains('<') || key.contains('\n') || key.contains('\r') {
+            return None;
+        }
+        let after_gt = &p_rest[k_end + 1..];
+        let close = after_gt.find("</parameter>")?;
+        let raw_val = strip_protocol_newlines(&after_gt[..close]);
+        let decoded = decode_param_value(raw_val, param_schema(tools, name, key));
+        args.insert(key.to_string(), decoded);
+        inner = &after_gt[close + "</parameter>".len()..];
+    }
+    Some((name.to_string(), Value::Object(args).to_string()))
+}
+
+/// Turns a Qwen4 reply's tokens into reasoning, text, and validated tool-call pieces.
 ///
 /// When `thinking` is true (the prompt ended with `<think>`), tokens emit `Delta::Reasoning`
-/// until `</think>`, then `Delta::Content` until `<|im_end|>` or `<|endoftext|>`. When
-/// `thinking` is false (`reasoning_effort == off`), tokens emit `Delta::Content` from the start.
-/// Matches `encoding_qwen4.py`'s `parse_assistant_response_ids`: whitespace after `</think>`
-/// is preserved as emitted.
+/// until `</think>`, then `Delta::Content` (and `Delta::ToolCall` when `tools` is non-empty)
+/// until `<|im_end|>` or `<|endoftext|>`. When `thinking` is false (`reasoning_effort == off`),
+/// tokens emit `Delta::Content` from the start. Any malformed or unclosed `<tool_call>` block
+/// is flushed back as plain `Delta::Content` text rather than an invalid call.
 pub struct Qwen4ReplyReader<'t> {
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     channel: Qwen4Channel,
     pending: Vec<u32>,
+    tools: &'t [Tool],
+    call_id_prefix: String,
+    tool_tokens: Vec<u32>,
+    next_tool_index: usize,
 }
 
 impl<'t> Qwen4ReplyReader<'t> {
     pub fn new(tokenizer: &'t Tokenizer, markers: Qwen4Markers, thinking: bool) -> Self {
         let channel = if thinking { Qwen4Channel::Thinking } else { Qwen4Channel::Text };
-        Qwen4ReplyReader { tokenizer, markers, channel, pending: Vec::new() }
+        Qwen4ReplyReader {
+            tokenizer,
+            markers,
+            channel,
+            pending: Vec::new(),
+            tools: &[],
+            call_id_prefix: "call".into(),
+            tool_tokens: Vec::new(),
+            next_tool_index: 0,
+        }
+    }
+
+    pub fn with_tools(
+        tokenizer: &'t Tokenizer,
+        markers: Qwen4Markers,
+        thinking: bool,
+        tools: &'t [Tool],
+        call_id_prefix: impl Into<String>,
+    ) -> Self {
+        let mut reader = Self::new(tokenizer, markers, thinking);
+        reader.tools = tools;
+        reader.call_id_prefix = call_id_prefix.into();
+        reader
     }
 
     fn flush(&mut self) -> Option<Delta> {
@@ -221,17 +393,50 @@ impl<'t> Qwen4ReplyReader<'t> {
         match self.channel {
             Qwen4Channel::Thinking => Some(Delta::Reasoning(text)),
             Qwen4Channel::Text => Some(Delta::Content(text)),
-            Qwen4Channel::Done => None,
+            Qwen4Channel::ToolCall | Qwen4Channel::Done => None,
         }
     }
 
-    /// The next token of the reply. Returns the text that is now complete, if any.
+    fn flush_unclosed_tool(&mut self) -> Delta {
+        let body = self.tokenizer.decode(&self.tool_tokens);
+        self.tool_tokens.clear();
+        Delta::Content(format!("<tool_call>{body}"))
+    }
+
+    /// The next token of the reply. Returns the piece that is now complete, if any.
     pub fn push(&mut self, token: u32) -> Option<Delta> {
         if self.channel == Qwen4Channel::Done {
             return None;
         }
         let is = |marker: Option<u32>| marker == Some(token);
         let m = self.markers;
+        if self.channel == Qwen4Channel::ToolCall {
+            if is(m.im_end) || is(m.end_of_text) {
+                let out = self.flush_unclosed_tool();
+                self.channel = Qwen4Channel::Done;
+                return Some(out);
+            }
+            if is(m.tool_call_open) {
+                // Previous `<tool_call>` was never closed; return it as text and start anew.
+                return Some(self.flush_unclosed_tool());
+            }
+            if is(m.tool_call_close) {
+                let body = self.tokenizer.decode(&self.tool_tokens);
+                self.tool_tokens.clear();
+                self.channel = Qwen4Channel::Text;
+                return Some(match parse_qwen4_tool_call(&body, self.tools) {
+                    Some((name, arguments)) => {
+                        let index = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        let id = format!("{}_{index}", self.call_id_prefix);
+                        Delta::ToolCall { index, call: ToolCall { id, name, arguments } }
+                    }
+                    None => Delta::Content(format!("<tool_call>{body}</tool_call>")),
+                });
+            }
+            self.tool_tokens.push(token);
+            return None;
+        }
         if is(m.im_end) || is(m.end_of_text) {
             let out = self.flush();
             self.channel = Qwen4Channel::Done;
@@ -247,6 +452,12 @@ impl<'t> Qwen4ReplyReader<'t> {
         if is(m.think_open) {
             return None;
         }
+        if !self.tools.is_empty() && self.channel == Qwen4Channel::Text && is(m.tool_call_open) {
+            let out = self.flush();
+            self.channel = Qwen4Channel::ToolCall;
+            self.tool_tokens.clear();
+            return out;
+        }
         self.pending.push(token);
         let text = self.tokenizer.decode(&self.pending);
         if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
@@ -257,6 +468,11 @@ impl<'t> Qwen4ReplyReader<'t> {
 
     /// The end of the reply: whatever was still held back.
     pub fn finish(&mut self) -> Option<Delta> {
+        if self.channel == Qwen4Channel::ToolCall {
+            let out = self.flush_unclosed_tool();
+            self.channel = Qwen4Channel::Done;
+            return Some(out);
+        }
         self.flush()
     }
 }
@@ -477,5 +693,106 @@ mod tests {
             out.len() >= 2 && out.iter().all(|d| matches!(d, Delta::Content(t) if t.contains('\u{FFFD}'))),
             "{out:?}"
         );
+    }
+
+    const QWEN4_TC_OPEN: u32 = 271;
+    const QWEN4_TC_CLOSE: u32 = 272;
+
+    fn sample_tools() -> Vec<Tool> {
+        vec![Tool {
+            name: "lookup".into(),
+            definition: serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "zip": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "strict": {"type": "boolean"},
+                            "tags": {"type": "array"}
+                        }
+                    }
+                }
+            }),
+        }]
+    }
+
+    fn read_qwen4_with_tools(tokens: &[u32], thinking: bool, tools: &[Tool]) -> Vec<Delta> {
+        let (tokenizer, mut markers) = tiny_qwen4();
+        markers.tool_call_open = Some(QWEN4_TC_OPEN);
+        markers.tool_call_close = Some(QWEN4_TC_CLOSE);
+        let mut reader = Qwen4ReplyReader::with_tools(&tokenizer, markers, thinking, tools, "call_1");
+        let mut out: Vec<Delta> = tokens.iter().filter_map(|t| reader.push(*t)).collect();
+        out.extend(reader.finish());
+        out
+    }
+
+    #[test]
+    fn qwen4_reply_extracts_tool_calls_with_schema_types() {
+        let tools = sample_tools();
+        let mut tokens = bytes("plan");
+        tokens.push(259); // </think>
+        tokens.push(QWEN4_TC_OPEN);
+        tokens.extend(bytes(
+            "\n<function=lookup>\n\
+             <parameter=zip>\n02138\n</parameter>\n\
+             <parameter=limit>\n5\n</parameter>\n\
+             <parameter=strict>\ntrue\n</parameter>\n\
+             <parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n\
+             </function>\n",
+        ));
+        tokens.push(QWEN4_TC_CLOSE);
+        tokens.push(257); // <|im_end|>
+        let deltas = read_qwen4_with_tools(&tokens, true, &tools);
+        let call = deltas.iter().find_map(|d| match d {
+            Delta::ToolCall { index, call } => Some((*index, call.clone())),
+            _ => None,
+        });
+        let (index, call) = call.expect("expected a parsed tool call");
+        assert_eq!((index, call.id.as_str(), call.name.as_str()), (0, "call_1_0", "lookup"));
+        let args: Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["zip"], Value::String("02138".into()));
+        assert_eq!(args["limit"], Value::from(5));
+        assert_eq!(args["strict"], Value::Bool(true));
+        assert_eq!(args["tags"], serde_json::json!(["a", "b"]));
+    }
+
+    #[test]
+    fn qwen4_malformed_or_unclosed_tool_calls_return_as_text() {
+        let tools = sample_tools();
+        // 1. Malformed body inside <tool_call>...</tool_call>: missing </function>.
+        let mut bad = vec![QWEN4_TC_OPEN];
+        bad.extend(bytes("\n<function=lookup>\n<parameter=zip>\n02138\n</parameter>\n"));
+        bad.push(QWEN4_TC_CLOSE);
+        bad.push(257);
+        let deltas = read_qwen4_with_tools(&bad, false, &tools);
+        assert!(deltas.iter().all(|d| matches!(d, Delta::Content(_))), "{deltas:?}");
+        let text: String = deltas
+            .into_iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(text.starts_with("<tool_call>") && text.ends_with("</tool_call>"), "{text:?}");
+
+        // 2. Unclosed <tool_call> cut off by <|im_end|> or length cutoff (finish).
+        let mut unclosed = vec![QWEN4_TC_OPEN];
+        unclosed.extend(bytes("\n<function=lookup>\n"));
+        let deltas = read_qwen4_with_tools(&unclosed, false, &tools);
+        assert_eq!(deltas, [content("<tool_call>\n<function=lookup>\n")]);
+
+        // 3. Empty function name, stray text, or JSON instead of XML: never a valid call.
+        for bad_body in [
+            "",
+            "{\"name\":\"lookup\"}",
+            "\n<function=>\n</function>\n",
+            "\n<function=lookup>\nstray\n</function>\n",
+            "\n<function=lookup>\n<parameter=zip>\n1\n</function>\n",
+        ] {
+            assert!(parse_qwen4_tool_call(bad_body, &tools).is_none(), "should reject {bad_body:?}");
+        }
     }
 }

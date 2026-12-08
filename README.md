@@ -24,7 +24,7 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   in 32-bit floats, both pick the same token at every recorded step, and every recorded log-probability is
   within four times the reference's own difference from itself (about 0.00015; measured: 0.00005). A tiny
   model of the same architecture, small enough to exercise every rule, is checked the same way in CI.
-- **Qwen4-35B-A3B** (text input only, no images or tool calling): a hybrid Gated DeltaNet and sparse-attention
+- **Qwen4-35B-A3B** (text input only, no images): a hybrid Gated DeltaNet and sparse-attention
   mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 or in
   NVIDIA ModelOpt mixed precision (NVFP4 routed experts with FP8 PLE and BF16 core weights) on the CPU and
   on the GB10 with a paged BF16 key and value store, FP8-E4M3 indexer keys, chunked WY Gated DeltaNet
@@ -83,9 +83,13 @@ What to know before relying on it:
 - One model, one conversation at a time. Requests are answered in turn; when the queue is full a request
   gets a 503 at once. A client that stops reading its streamed reply without closing the connection holds
   the model for up to 30 seconds before it is given up on.
-- From a request it reads `messages` (text; system, user and assistant), `max_completion_tokens` or
+- From a request it reads `messages` (text; `system`, `developer`, `user`, `assistant` including `tool_calls`,
+  and `tool`), `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
   `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `stream`, `stream_options.include_usage` and
-  `reasoning_effort`. Tools, images and `n` above 1 are refused with a 400, not ignored.
+  `reasoning_effort`. For Qwen4, declared tools render in the model's published template, valid tool calls
+  return in `tool_calls` with `finish_reason: "tool_calls"` in both whole and streamed replies, and malformed
+  tool output returns as plain text. Inkling refuses tool requests with a 400. Non-function tools, forced
+  `tool_choice`, images and `n` above 1 are refused with a 400, not ignored.
 - The model's thinking comes back as `reasoning_content`, apart from `content`. For Qwen4, `<think>` and
   `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
 - The server keeps the conversation it answered last. A request that continues it (the same messages, the

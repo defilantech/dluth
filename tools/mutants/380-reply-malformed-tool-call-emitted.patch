@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-serve --lib qwen4_malformed_or_unclosed_tool_calls_return_as_text
+# Bug: malformed `<tool_call>` blocks emit an invalid ToolCall instead of falling back to plain text.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -432,7 +432,10 @@ impl<'t> Qwen4ReplyReader<'t> {
+                         let id = format!("{}_{index}", self.call_id_prefix);
+                         Delta::ToolCall { index, call: ToolCall { id, name, arguments } }
+                     }
+-                    None => Delta::Content(format!("<tool_call>{body}</tool_call>")),
++                    None => Delta::ToolCall {
++                        index: 0,
++                        call: ToolCall { id: "bad".into(), name: String::new(), arguments: body },
++                    },
+                 });
+             }
+             self.tool_tokens.push(token);

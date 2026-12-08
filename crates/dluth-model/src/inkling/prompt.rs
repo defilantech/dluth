@@ -69,6 +69,24 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
+}
+
+/// One function call produced by an assistant turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// JSON-encoded argument object as carried by the chat-completions API.
+    pub arguments: String,
+}
+
+/// One function tool declared in a chat request, stored as its normalized OpenAI
+/// `{"type": "function", "function": {...}}` JSON object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tool {
+    pub name: String,
+    pub definition: serde_json::Value,
 }
 
 /// One message of a conversation. `reasoning` is what an assistant thought before its
@@ -78,6 +96,15 @@ pub struct Message {
     pub role: Role,
     pub content: String,
     pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    /// A plain text message with no reasoning or tool metadata.
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        Message { role, content: content.into(), reasoning: None, tool_calls: Vec::new(), tool_call_id: None }
+    }
 }
 
 /// A conversation of text messages, ready for the model to answer, as the model's
@@ -118,7 +145,7 @@ pub fn more_turns(messages: &[Message]) -> String {
 fn write_turn(out: &mut String, message: &Message) {
     let role = match message.role {
         Role::System => "<|message_system|>",
-        Role::User => "<|message_user|>",
+        Role::User | Role::Tool => "<|message_user|>",
         Role::Assistant => "<|message_model|>",
     };
     let reasoning = message.reasoning.as_deref().filter(|r| !r.is_empty() && message.role == Role::Assistant);
@@ -139,7 +166,7 @@ mod tests {
     use super::*;
 
     fn message(role: Role, content: &str) -> Message {
-        Message { role, content: content.into(), reasoning: None }
+        Message::text(role, content)
     }
 
     #[test]
@@ -149,8 +176,8 @@ mod tests {
 
     #[test]
     fn a_chat_puts_the_effort_after_the_system_messages_and_closes_assistant_turns() {
-        let thought = Message { role: Role::Assistant, content: "4".into(), reasoning: Some("2 + 2".into()) };
-        let only_thought = Message { role: Role::Assistant, content: String::new(), reasoning: Some("hm".into()) };
+        let thought = Message { reasoning: Some("2 + 2".into()), ..Message::text(Role::Assistant, "4") };
+        let only_thought = Message { reasoning: Some("hm".into()), ..Message::text(Role::Assistant, "") };
         let got = chat(
             &[
                 message(Role::System, "Be brief."),
@@ -189,7 +216,7 @@ mod tests {
         let all = [message(Role::User, "a"), message(Role::Assistant, "b"), message(Role::User, "c")];
         assert_eq!(format!("{}{}", chat(&all[..1], Effort::Low), more_turns(&all[1..])), chat(&all, Effort::Low));
         // Reasoning on a message that is not the assistant's is not written.
-        let odd = Message { role: Role::User, content: "x".into(), reasoning: Some("y".into()) };
+        let odd = Message { reasoning: Some("y".into()), ..Message::text(Role::User, "x") };
         assert!(!chat(&[odd], Effort::None).contains("thinking|>y"));
     }
 
