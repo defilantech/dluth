@@ -1,12 +1,13 @@
 # test: cargo test -p dluth-serve --test engine qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence
-# Bug: Qwen4Engine reuses a committed snapshot even when the new prompt diverges from the held prefix.
+# Bug: Qwen4Engine reuses a live prefix even when the new prompt diverges from the held tokens.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -502,7 +502,6 @@ impl<O: Qwen4Ops> Qwen4Engine<'_, '_, O> {
-         let hit = self.cache.find_best(|entry| {
-             !entry.tokens.is_empty()
-                 && tokens.len() >= entry.tokens.len()
--                && tokens.starts_with(&entry.tokens)
-                 && entry.state.snapshot.position() == entry.tokens.len()
-         });
-         let start = if let Some(idx) = hit {
+@@ -549,7 +549,6 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
+             .filter(|l| {
+                 !l.tokens.is_empty()
+                     && tokens.len() >= l.tokens.len()
+-                    && tokens.starts_with(&l.tokens)
+                     && self.model.next_position() == l.tokens.len()
+             })
+             .map_or(0, |l| l.tokens.len());

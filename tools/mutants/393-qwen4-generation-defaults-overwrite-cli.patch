@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve --lib qwen4_generation_defaults_fill_only_unset_cli_flags
+# Bug: Qwen4 generation_config.json top_k overwrites an explicit --top-k CLI flag.
+diff --git a/crates/dluth-serve/src/cli.rs b/crates/dluth-serve/src/cli.rs
+--- a/crates/dluth-serve/src/cli.rs
++++ b/crates/dluth-serve/src/cli.rs
+@@ -164,10 +164,8 @@ pub fn apply_qwen4_generation_defaults(args: &mut ServeArgs, defaults: dluth_mod
+             args.options.top_p = p;
+         }
+     }
+-    if !args.top_k_given {
+-        if let Some(k) = defaults.top_k {
+-            args.options.top_k = k;
+-        }
++    if let Some(k) = defaults.top_k {
++        args.options.top_k = k;
+     }
+ }
+ 

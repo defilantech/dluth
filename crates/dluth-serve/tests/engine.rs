@@ -31,6 +31,7 @@ fn request(messages: Vec<Message>, max_tokens: usize, temperature: f32, seed: u6
         max_tokens: Some(max_tokens),
         temperature: Some(temperature),
         top_p: None,
+        top_k: None,
         seed: Some(seed),
         stop: Vec::new(),
         stream: false,
@@ -96,7 +97,7 @@ fn the_engine_hands_out_what_the_model_produces() {
     let prompt = tokenizer.encode(&chat(&messages, Effort::None)).unwrap();
 
     for (temperature, seed) in [(0.0, 0), (1.0, 11), (0.7, 12)] {
-        let sampling = Sampling { temperature, top_p: 1.0, seed };
+        let sampling = Sampling { temperature, top_p: 1.0, top_k: 0, seed };
         let (new, want) = direct(&mut plain, &tokenizer, &prompt, 40, sampling);
         // With guesses and without, in prompt batches of 16 and of 3: the same reply.
         for (guesses, prompt_batch) in [(0, 16), (4, 16), (15, 3)] {
@@ -117,8 +118,10 @@ fn the_engine_hands_out_what_the_model_produces() {
         }
     }
     // Different seeds draw different replies.
-    let (a, _) = direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, seed: 1 });
-    let (b, _) = direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, seed: 2 });
+    let (a, _) =
+        direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 1 });
+    let (b, _) =
+        direct(&mut plain, &tokenizer, &prompt, 40, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 2 });
     assert_ne!(a, b);
 }
 
@@ -136,7 +139,7 @@ fn a_conversation_that_goes_on_is_not_read_again() {
     // seed whose reply ends within 60 tokens.
     let (seed, reply_tokens, reply) = (0..400u64)
         .find_map(|seed| {
-            let sampling = Sampling { temperature: 1.0, top_p: 1.0, seed };
+            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed };
             let (new, text) = direct(&mut plain, &tokenizer, &prompt, 60, sampling);
             (new.last() == Some(&eos) && new.len() > 3).then_some((seed, new, text))
         })
@@ -296,7 +299,7 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let prompt = tokenizer.encode(&chat(&first, Effort::None)).unwrap();
     let (seed, reply_tokens, reply) = (0..400u64)
         .find_map(|seed| {
-            let sampling = Sampling { temperature: 1.0, top_p: 1.0, seed };
+            let sampling = Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed };
             let (new, text) = direct(&mut plain, &tokenizer, &prompt, 60, sampling);
             (new.last() == Some(&eos) && new.len() > 3).then_some((seed, new, text))
         })
@@ -318,7 +321,10 @@ fn the_engine_with_a_draft_head_hands_out_the_same_replies() {
     let messages = vec![user("draw something")];
     let tokens = tokenizer.encode(&chat(&messages, Effort::None)).unwrap();
     let (got, _, _) = ask(&mut engine, &request(messages, 25, 1.0, 5));
-    assert_eq!(got, direct(&mut plain, &tokenizer, &tokens, 25, Sampling { temperature: 1.0, top_p: 1.0, seed: 5 }).1);
+    assert_eq!(
+        got,
+        direct(&mut plain, &tokenizer, &tokens, 25, Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed: 5 }).1
+    );
 }
 
 fn tiny_qwen4() -> PathBuf {
@@ -510,7 +516,7 @@ fn qwen4_engine_multi_turn_reuses_snapshot_and_invalidates_on_divergence() {
                 &tokenizer,
                 &prompt,
                 32,
-                Sampling { temperature: 1.0, top_p: 1.0, seed },
+                Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed },
                 true,
             );
             (toks.last() == Some(&im_end)).then_some((seed, toks))
@@ -940,7 +946,7 @@ fn qwen4_engine_renders_tools_and_invalidates_snapshot_when_tools_change() {
         .find(|&seed| {
             plain.restore(&p1_snap).unwrap();
             plain.feed(&p1[last_pos..], last_pos).unwrap();
-            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
             for step in 0..32 {
                 let next = sampler.pick(&plain.next_scores().unwrap());
                 if next == im_end {
@@ -1011,7 +1017,7 @@ fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
             .find_map(|seed| {
                 plain.restore(&base_snap).unwrap();
                 plain.feed(&prompt[last..], last).unwrap();
-                let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+                let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
                 let mut out = Vec::new();
                 for step in 0..32 {
                     let next = sampler.pick(&plain.next_scores().unwrap());
@@ -1040,24 +1046,30 @@ fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
     let (seed_c, _) = find_ending_seed(&p_c);
 
     // 1. Two alternating conversations both reuse their prefixes and match cold prefills.
+    // A stays live on the model after turn 1 (zero host snapshots); switching to B flushes A
+    // into the host LRU cache while B stays live.
     let mut engine =
         Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, Options::default());
     let (_, a1, f_a1, u_a1) = ask_split(&mut engine, &request(msgs_a.clone(), 32, 1.0, seed_a));
-    assert_eq!((f_a1, u_a1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 1));
-    let bytes_a = engine.cached_bytes();
+    assert_eq!((f_a1, u_a1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 0));
+    assert!(engine.has_live_prefix());
 
     let (_, b1, f_b1, u_b1) = ask_split(&mut engine, &request(msgs_b.clone(), 32, 1.0, seed_b));
-    assert_eq!((f_b1, u_b1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 2));
-    let bytes_ab = engine.cached_bytes();
-    assert!(bytes_ab > bytes_a);
+    assert_eq!((f_b1, u_b1.reused_tokens, engine.cached_prefixes()), (Finish::Stop, 0, 1));
+    assert!(engine.has_live_prefix());
+    let bytes_a = engine.cached_bytes();
+    assert!(bytes_a > 0);
 
-    // Continue A after B ran: A's full prefix must be reused and match cold prefill bit-for-bit.
+    // Continue A after B ran: B is flushed to host cache, A is restored from host cache, and
+    // A's continuation matches cold prefill bit-for-bit.
     let mut a_turn2 = msgs_a.clone();
     a_turn2.push(Message::text(Role::Assistant, a1.clone()));
     a_turn2.push(user("more alpha"));
     let req_a2 = request(a_turn2.clone(), 8, 0.0, 0);
     let (got_ra2, got_ca2, _, u_a2) = ask_split(&mut engine, &req_a2);
     assert_eq!(u_a2.reused_tokens, p_a.len() + toks_a.len() - 1, "A must reuse its prefix after B ran");
+    assert_eq!(engine.cached_prefixes(), 2);
+    assert!(engine.cached_bytes() > bytes_a);
 
     let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
     let mut whole_a = p_a.clone();
@@ -1080,22 +1092,91 @@ fn qwen4_engine_keeps_multiple_conversations_and_evicts_oldest_at_budget() {
     let (_, want_rb2, want_cb2) = direct_qwen4(&mut plain, &tokenizer, &whole_b, 8, Sampling::greedy(), false);
     assert_eq!((got_rb2, got_cb2), (want_rb2, want_cb2));
 
-    // 2. Budget sized for two snapshots: a third conversation evicts the oldest (A) first.
-    let budget = bytes_ab + 16;
+    // 2. Host budget sized for one snapshot (plus the live slot = two conversations):
+    // running A, B, then C flushes A then B, evicting A (oldest) so B stays cached and C stays live.
+    let budget = bytes_a + 16;
     let opts = Options { cache_bytes: budget, ..Options::default() };
     let mut budgeted = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, opts);
     ask_split(&mut budgeted, &request(msgs_a.clone(), 32, 1.0, seed_a));
+    assert_eq!((budgeted.cached_prefixes(), budgeted.has_live_prefix()), (0, true));
     ask_split(&mut budgeted, &request(msgs_b.clone(), 32, 1.0, seed_b));
-    assert_eq!(budgeted.cached_prefixes(), 2);
+    assert_eq!((budgeted.cached_prefixes(), budgeted.has_live_prefix()), (1, true));
     ask_split(&mut budgeted, &request(msgs_c.clone(), 32, 1.0, seed_c));
     assert!(budgeted.cached_bytes() <= budget, "cache must stay within byte budget");
-    assert_eq!(budgeted.cached_prefixes(), 2, "oldest prefix must be evicted to stay within budget");
+    assert_eq!(budgeted.cached_prefixes(), 1, "oldest host snapshot must be evicted to stay within budget");
 
-    // B (newer) must still hit the cache; A (oldest) must have been evicted.
+    // B (newer) must still hit the host cache; A (oldest) must have been evicted.
     let (_, _, _, u_b_hit) = ask_split(&mut budgeted, &req_b2);
     assert_eq!(u_b_hit.reused_tokens, p_b.len() + toks_b.len() - 1, "newer conversation B must stay cached");
     let (_, _, _, u_a_miss) = ask_split(&mut budgeted, &req_a2);
     assert_eq!(u_a_miss.reused_tokens, 0, "oldest conversation A must be evicted first");
+}
+
+#[test]
+fn qwen4_engine_reuses_live_sequence_without_host_snapshot_and_respects_zero_budget() {
+    let dir = tiny_qwen4();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let mut cfg = qwen4::load_config(&dir).unwrap();
+    cfg.max_position_embeddings = 256;
+    let im_end = tokenizer.token_id("<|im_end|>").unwrap();
+    let eos = cfg.eos_token_id;
+
+    let msgs1 = vec![user("live turn one")];
+    let p1 = qwen4::encode_chat(&tokenizer, &msgs1, qwen4_effort(Effort::None)).unwrap();
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap();
+    let last = p1.len() - 1;
+    plain.feed(&p1[..last], 0).unwrap();
+    let base_snap = plain.snapshot().unwrap();
+    let (seed1, toks1) = (0u64..2000)
+        .find_map(|seed| {
+            plain.restore(&base_snap).unwrap();
+            plain.feed(&p1[last..], last).unwrap();
+            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
+            let mut out = Vec::new();
+            for step in 0..32 {
+                let next = sampler.pick(&plain.next_scores().unwrap());
+                out.push(next);
+                if next == im_end {
+                    return Some((seed, out));
+                }
+                if next == eos {
+                    return None;
+                }
+                plain.feed(&[next], p1.len() + step).unwrap();
+            }
+            None
+        })
+        .expect("a seed ending with <|im_end|>");
+
+    // Even with a 1-byte host cache budget (too small for any host snapshot), a single
+    // conversation reuses its live state in place with zero host copies.
+    let opts = Options { cache_bytes: 1, ..Options::default() };
+    let mut engine = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, opts);
+    let (_, reply1, f1, u1) = ask_split(&mut engine, &request(msgs1.clone(), 32, 1.0, seed1));
+    assert_eq!((f1, u1.reused_tokens, engine.cached_prefixes(), engine.cached_bytes()), (Finish::Stop, 0, 0, 0));
+    assert!(engine.has_live_prefix());
+
+    let msgs2 = vec![user("live turn one"), Message::text(Role::Assistant, reply1.clone()), user("live turn two")];
+    let (got_r2, got_c2, _, u2) = ask_split(&mut engine, &request(msgs2.clone(), 8, 0.0, 0));
+    assert_eq!(u2.reused_tokens, p1.len() + toks1.len() - 1, "turn 2 must reuse live sequence in place");
+    assert_eq!((engine.cached_prefixes(), engine.cached_bytes()), (0, 0), "same conversation must not copy to host");
+
+    let mut whole = p1.clone();
+    whole.extend(&toks1);
+    whole.extend(qwen4::encode_more_turns(&tokenizer, &msgs2[2..], qwen4_effort(Effort::None)).unwrap());
+    let (_, want_r2, want_c2) = direct_qwen4(&mut plain, &tokenizer, &whole, 8, Sampling::greedy(), false);
+    assert_eq!((got_r2, got_c2), (want_r2, want_c2));
+
+    // `--cache-mb 0` disables prefix caching completely, including the live slot.
+    let no_cache = Options { cache_bytes: 0, ..Options::default() };
+    let mut disabled = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 256).unwrap(), &tokenizer, no_cache);
+    let (_, r1_nc, f1_nc, _) = ask_split(&mut disabled, &request(msgs1, 32, 1.0, seed1));
+    assert_eq!(f1_nc, Finish::Stop);
+    assert!(!disabled.has_live_prefix() && disabled.cached_prefixes() == 0);
+    let msgs2_nc = vec![user("live turn one"), Message::text(Role::Assistant, r1_nc), user("live turn two")];
+    let (_, _, _, u2_nc) = ask_split(&mut disabled, &request(msgs2_nc, 4, 0.0, 0));
+    assert_eq!(u2_nc.reused_tokens, 0, "cache_bytes == 0 must disable all prefix reuse");
 }
 
 #[test]

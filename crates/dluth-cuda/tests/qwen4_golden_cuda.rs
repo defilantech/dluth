@@ -2262,3 +2262,67 @@ fn cuda_graph_decode_and_verify_match_cpu_across_sparse_boundary() {
     }
     assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping graph-cached model");
 }
+
+#[test]
+fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
+    use dluth_model::inkling::sample::{Sampler, Sampling};
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let dir = fixture();
+    let (weights, cfg) = open();
+    let max_seq = 64;
+    let prompt = [1u32, 2, 3, 4];
+
+    {
+        let ops_full = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu_full = Qwen4::with_ops(cfg.clone(), &weights, max_seq, ops_full).unwrap();
+        let ops_topk = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu_topk = Qwen4::with_ops(cfg.clone(), &weights, max_seq, ops_topk).unwrap();
+
+        for sampling in [
+            Sampling::greedy(),
+            Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, seed: 7 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, seed: 19 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, seed: 42 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, seed: 99 },
+        ] {
+            gpu_full.reset().unwrap();
+            gpu_topk.reset().unwrap();
+            gpu_full.feed(&prompt, 0).unwrap();
+            gpu_topk.feed(&prompt, 0).unwrap();
+
+            let mut want = prompt.to_vec();
+            let mut got = prompt.to_vec();
+            let mut s_full = Sampler::new(sampling);
+            let mut s_topk = Sampler::new(sampling);
+
+            let want_stats = gpu_full
+                .continue_with_proposer(
+                    &mut want,
+                    16,
+                    u32::MAX,
+                    3,
+                    &mut |cur, room| (0..room).map(|j| (cur[cur.len() - 1] + j as u32) % 17).collect(),
+                    &mut |scores| s_full.pick(scores),
+                    &mut |_| true,
+                )
+                .unwrap();
+            let got_stats = gpu_topk
+                .continue_with_proposer_sampled(
+                    &mut got,
+                    16,
+                    u32::MAX,
+                    3,
+                    &mut |cur, room| (0..room).map(|j| (cur[cur.len() - 1] + j as u32) % 17).collect(),
+                    &mut s_topk,
+                    &mut |_| true,
+                )
+                .unwrap();
+
+            assert_eq!(got, want, "GPU top-k sampling diverged from full-vocab sampling for {sampling:?}");
+            assert_eq!(got_stats, want_stats, "GPU top-k verify stats diverged for {sampling:?}");
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping top-k verify models");
+}

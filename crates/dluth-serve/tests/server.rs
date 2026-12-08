@@ -312,7 +312,7 @@ fn qwen4_engine_answers_chat_and_streams_reasoning_and_content() {
     let seed = (0..2000u64)
         .find(|&seed| {
             probe.feed(&prompt, 0).unwrap();
-            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, seed });
+            let mut sampler = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, seed });
             let mut saw_reason = false;
             let mut saw_close = false;
             let mut saw_content = false;
