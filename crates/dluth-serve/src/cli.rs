@@ -15,7 +15,8 @@ pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
-[--temperature <default>] [--effort <default>] [--queue <requests>] [--head on|off] [--draft <directory>]";
+[--temperature <default>] [--effort <default>] [--queue <requests>] [--head on|off] [--draft <directory>] \
+[--cache-mb <MiB>]";
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -101,6 +102,12 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     .ok_or_else(|| format!("--temperature {value}: a number of at least 0 is needed"))?
             }
             "--effort" => out.options.effort = parse_effort(value)?,
+            "--cache-mb" => {
+                let mb = count(0)?;
+                out.options.cache_bytes = mb
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| format!("--cache-mb {value}: budget in bytes overflows"))?;
+            }
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
@@ -176,10 +183,13 @@ mod tests {
         assert!(a.context_given && a.guesses_given && a.prompt_batch_given);
         assert_eq!((a.options.temperature, a.options.effort), (0.0, Effort::Low));
         assert!(a.guesses_given && a.head);
-        let a = parse(&args("--model m --head off --effort off --draft /models/dflash2")).unwrap();
+        let a = parse(&args("--model m --head off --effort off --draft /models/dflash2 --cache-mb 512")).unwrap();
         assert!(!a.context_given && !a.guesses_given && !a.head);
         assert_eq!(a.options.effort, Effort::None);
         assert_eq!(a.draft, Some(PathBuf::from("/models/dflash2")));
+        assert_eq!(a.options.cache_bytes, 512 * 1024 * 1024);
+        let disabled = parse(&args("--model m --cache-mb 0")).unwrap();
+        assert_eq!(disabled.options.cache_bytes, 0);
     }
 
     #[test]
@@ -192,6 +202,7 @@ mod tests {
             ("--model m --match 0", "at least 1"),
             ("--model m --temperature -1", "--temperature -1"),
             ("--model m --effort extreme", "extreme"),
+            ("--model m --cache-mb -5", "--cache-mb -5"),
             ("--model m --port 80", "unknown argument --port"),
             ("--model m --head maybe", "on or off"),
         ] {

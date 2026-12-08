@@ -1547,6 +1547,21 @@ fn tiny_qwen4_gpu_snapshot_restore_matches_clean_continuation() {
     gpu.feed(&turn2, turn1.len()).unwrap();
     let got = gpu.next_scores().unwrap();
     assert_eq!(got, want, "restored GPU snapshot must match clean continuation bit-for-bit");
+
+    // Resetting and feeding a completely different conversation from position 0 overwrites
+    // every device QSA KV page, slab, GDN state, and PLE conv buffer; restoring `snap` must
+    // still reproduce turn 2 bit-for-bit.
+    let other: Vec<u32> = (0..25).map(|i| ((i * 19 + 11) % cfg.vocab_size) as u32).collect();
+    gpu.reset().unwrap();
+    gpu.feed(&other, 0).unwrap();
+    gpu.restore(&snap).unwrap();
+    assert_eq!(gpu.next_position(), turn1.len());
+    gpu.feed(&turn2, turn1.len()).unwrap();
+    let after_other = gpu.next_scores().unwrap();
+    assert_eq!(
+        after_other, want,
+        "restored GPU snapshot must reproduce turn 2 bit-for-bit after another conversation overwrote KV pages"
+    );
 }
 
 #[test]

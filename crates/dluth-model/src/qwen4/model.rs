@@ -176,12 +176,26 @@ pub struct Pass {
     ple: Option<ple::ConvState>,
 }
 
+/// Saved CPU QSA cache state: cursor length plus optional full KV/indexer copy.
+struct CpuQsaSnapshot {
+    len: usize,
+    kv: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+}
+
 /// Saved CPU layer state at a turn boundary.
 pub struct CpuPassSnapshot {
     gdn_conv: Option<Vec<f32>>,
     gdn_recurrent: Option<Vec<f32>>,
-    qsa_len: Option<usize>,
+    qsa: Option<CpuQsaSnapshot>,
     ple_conv: Option<Vec<f32>>,
+}
+
+fn try_clone_f32(slice: &[f32], what: &str) -> Result<Vec<f32>, ModelError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(slice.len())
+        .map_err(|_| ModelError::Capacity(format!("not enough memory for {what} ({} bytes)", slice.len() * 4)))?;
+    out.extend_from_slice(slice);
+    Ok(out)
 }
 
 /// The operations a Qwen4 forward pass is made of, on values that live wherever the
@@ -209,9 +223,16 @@ pub trait Qwen4Ops {
     fn new_full_pass(&mut self, cfg: &Qwen4Config, max_seq: usize) -> Result<Self::Pass, ModelError>;
     /// Forgets every token.
     fn reset_pass(&mut self, pass: &mut Self::Pass) -> Result<(), ModelError>;
-    /// Captures one layer's mutable state (GDN/conv1d/PLE/QSA cursor) at a turn boundary.
+    /// Captures one layer's lightweight mutable state (GDN/conv1d/PLE/QSA cursor) for
+    /// intra-step rollback within a single conversation.
     fn snapshot_pass(&mut self, cfg: &Qwen4Config, pass: &Self::Pass) -> Result<Self::Snapshot, ModelError>;
-    /// Restores one layer's mutable state from a saved turn-boundary snapshot.
+    /// Captures one layer's full self-contained state (including active QSA KV pages and
+    /// indexer keys) so a saved conversation can be restored after another sequence overwrites
+    /// live KV caches.
+    fn snapshot_pass_full(&mut self, cfg: &Qwen4Config, pass: &Self::Pass) -> Result<Self::Snapshot, ModelError>;
+    /// Host memory, in bytes, held by one saved layer snapshot.
+    fn snapshot_bytes(snapshot: &Self::Snapshot) -> usize;
+    /// Restores one layer's mutable state from a saved snapshot.
     fn restore_pass(
         &mut self,
         cfg: &Qwen4Config,
@@ -641,11 +662,59 @@ impl Qwen4Ops for CpuQwen4Ops {
 
     fn snapshot_pass(&mut self, _cfg: &Qwen4Config, pass: &Pass) -> Result<CpuPassSnapshot, ModelError> {
         Ok(CpuPassSnapshot {
-            gdn_conv: pass.gdn.as_ref().map(|g| g.conv.clone()),
-            gdn_recurrent: pass.gdn.as_ref().map(|g| g.recurrent.clone()),
-            qsa_len: pass.qsa.as_ref().map(|q| q.len),
-            ple_conv: pass.ple.as_ref().map(|p| p.state.clone()),
+            gdn_conv: pass.gdn.as_ref().map(|g| try_clone_f32(&g.conv, "GDN conv snapshot")).transpose()?,
+            gdn_recurrent: pass
+                .gdn
+                .as_ref()
+                .map(|g| try_clone_f32(&g.recurrent, "GDN recurrent snapshot"))
+                .transpose()?,
+            qsa: pass.qsa.as_ref().map(|q| CpuQsaSnapshot { len: q.len, kv: None }),
+            ple_conv: pass.ple.as_ref().map(|p| try_clone_f32(&p.state, "PLE conv snapshot")).transpose()?,
         })
+    }
+
+    fn snapshot_pass_full(&mut self, cfg: &Qwen4Config, pass: &Pass) -> Result<CpuPassSnapshot, ModelError> {
+        let qsa = match pass.qsa.as_ref() {
+            Some(q) => {
+                let c = qsa_config(cfg);
+                let kv_elems = q.len * c.kv_heads * c.head_dim;
+                let idx_elems = q.len * c.indexer_head_dim;
+                let k = try_clone_f32(&q.k[..kv_elems], "QSA K snapshot")?;
+                let v = try_clone_f32(&q.v[..kv_elems], "QSA V snapshot")?;
+                let idx_k = try_clone_f32(&q.idx_k[..idx_elems], "QSA indexer snapshot")?;
+                Some(CpuQsaSnapshot { len: q.len, kv: Some((k, v, idx_k)) })
+            }
+            None => None,
+        };
+        Ok(CpuPassSnapshot {
+            gdn_conv: pass.gdn.as_ref().map(|g| try_clone_f32(&g.conv, "GDN conv snapshot")).transpose()?,
+            gdn_recurrent: pass
+                .gdn
+                .as_ref()
+                .map(|g| try_clone_f32(&g.recurrent, "GDN recurrent snapshot"))
+                .transpose()?,
+            qsa,
+            ple_conv: pass.ple.as_ref().map(|p| try_clone_f32(&p.state, "PLE conv snapshot")).transpose()?,
+        })
+    }
+
+    fn snapshot_bytes(snapshot: &CpuPassSnapshot) -> usize {
+        let mut bytes = 0usize;
+        if let Some(v) = &snapshot.gdn_conv {
+            bytes += v.len() * 4;
+        }
+        if let Some(v) = &snapshot.gdn_recurrent {
+            bytes += v.len() * 4;
+        }
+        if let Some(q) = &snapshot.qsa {
+            if let Some((k, v, idx)) = &q.kv {
+                bytes += (k.len() + v.len() + idx.len()) * 4;
+            }
+        }
+        if let Some(v) = &snapshot.ple_conv {
+            bytes += v.len() * 4;
+        }
+        bytes
     }
 
     fn restore_pass(
@@ -661,8 +730,16 @@ impl Qwen4Ops for CpuQwen4Ops {
             g.conv.copy_from_slice(conv);
             g.recurrent.copy_from_slice(rec);
         }
-        if let (Some(q), Some(len)) = (pass.qsa.as_mut(), snapshot.qsa_len) {
-            q.len = len;
+        if let (Some(q), Some(saved)) = (pass.qsa.as_mut(), &snapshot.qsa) {
+            if let Some((k, v, idx_k)) = &saved.kv {
+                if k.len() > q.k.len() || v.len() > q.v.len() || idx_k.len() > q.idx_k.len() {
+                    return Err(ModelError::Device("QSA snapshot exceeds KV cache capacity".into()));
+                }
+                q.k[..k.len()].copy_from_slice(k);
+                q.v[..v.len()].copy_from_slice(v);
+                q.idx_k[..idx_k.len()].copy_from_slice(idx_k);
+            }
+            q.len = saved.len;
         }
         if let (Some(p), Some(state)) = (pass.ple.as_mut(), &snapshot.ple_conv) {
             if p.state.len() != state.len() {
@@ -920,6 +997,22 @@ impl<O: Qwen4Ops> Qwen4Snapshot<O> {
     /// The sequence position captured by this snapshot.
     pub fn position(&self) -> usize {
         self.cached
+    }
+
+    /// Host memory, in bytes, occupied by this snapshot's buffers.
+    pub fn byte_size(&self) -> usize {
+        let mut bytes: usize = self.passes.iter().map(O::snapshot_bytes).sum();
+        if let Some(mtp) = &self.mtp_pass {
+            bytes += O::snapshot_bytes(mtp);
+        }
+        if let Some(streams) = &self.last_streams {
+            bytes += streams.len() * 4;
+        }
+        if let Some(df) = &self.dflash {
+            bytes += df.len();
+        }
+        bytes += self.history.len() * 4;
+        bytes
     }
 }
 
@@ -1247,16 +1340,16 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(())
     }
 
-    /// Captures the model's current recurrent, conv1d, PLE, and KV cursor state so a later
-    /// turn can restore to this exact position.
+    /// Captures the model's full self-contained recurrent, conv1d, PLE, and KV state so a
+    /// saved conversation can be restored even after another sequence overwrites live caches.
     pub fn snapshot(&mut self) -> Result<Qwen4Snapshot<O>, ModelError> {
         let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
         let mut saved = Vec::with_capacity(passes.len());
         for pass in passes {
-            saved.push(ops.snapshot_pass(cfg, pass)?);
+            saved.push(ops.snapshot_pass_full(cfg, pass)?);
         }
         let mtp_pass = match (self.mtp_active, self.mtp_pass.as_ref()) {
-            (true, Some(pass)) => Some(ops.snapshot_pass(cfg, pass)?),
+            (true, Some(pass)) => Some(ops.snapshot_pass_full(cfg, pass)?),
             _ => None,
         };
         let last_streams = match (self.mtp_active, self.last_streams.as_ref()) {

@@ -262,7 +262,7 @@ struct PleState {
 
 /// Saved device layer state at a turn boundary.
 pub struct CudaPassSnapshot {
-    cache: Option<(usize, Vec<u8>)>,
+    cache: Option<qsa::Snapshot>,
     state: Option<(Vec<u8>, Vec<u8>)>,
     ple: Option<Vec<u8>>,
     positions: usize,
@@ -3136,7 +3136,10 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
 
     fn snapshot_pass(&mut self, _cfg: &Qwen4Config, pass: &CudaPass) -> Result<CudaPassSnapshot, ModelError> {
         let cache = match pass.cache {
-            Some((i, config)) => Some(self.qsa.snapshot(&self.caches[i], config).map_err(failed)?),
+            Some((i, config)) => {
+                let (written, staging) = self.qsa.snapshot(&self.caches[i], config).map_err(failed)?;
+                Some(qsa::Snapshot { written, staging, pages: Vec::new(), slabs: Vec::new() })
+            }
             None => None,
         };
         let state = match pass.state {
@@ -3155,14 +3158,51 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         Ok(CudaPassSnapshot { cache, state, ple, positions: pass.positions })
     }
 
+    fn snapshot_pass_full(&mut self, _cfg: &Qwen4Config, pass: &CudaPass) -> Result<CudaPassSnapshot, ModelError> {
+        let cache = match pass.cache {
+            Some((i, config)) => Some(self.qsa.snapshot_full(&self.caches[i], config).map_err(failed)?),
+            None => None,
+        };
+        let state = match pass.state {
+            Some((i, dims)) => Some(self.gdn.snapshot(&self.states[i], dims).map_err(failed)?),
+            None => None,
+        };
+        let ple = match pass.ple.as_ref() {
+            Some(ple) => {
+                self.dev.synchronize().map_err(failed)?;
+                let mut buf = vec![0u8; ple.taps.max(1) * 4];
+                self.dev.download(&self.ple_convs[ple.conv], &mut buf).map_err(failed)?;
+                Some(buf)
+            }
+            None => None,
+        };
+        Ok(CudaPassSnapshot { cache, state, ple, positions: pass.positions })
+    }
+
+    fn snapshot_bytes(snapshot: &CudaPassSnapshot) -> usize {
+        let mut bytes = 0usize;
+        if let Some(c) = &snapshot.cache {
+            bytes += c.byte_size();
+        }
+        if let Some((conv, rec)) = &snapshot.state {
+            bytes += conv.len() + rec.len();
+        }
+        if let Some(ple) = &snapshot.ple {
+            bytes += ple.len();
+        }
+        bytes
+    }
+
     fn restore_pass(
         &mut self,
         _cfg: &Qwen4Config,
         pass: &mut CudaPass,
         snapshot: &CudaPassSnapshot,
     ) -> Result<(), ModelError> {
-        if let (Some((i, config)), Some((written, staging))) = (pass.cache, &snapshot.cache) {
-            self.qsa.restore(&mut self.caches[i], config, *written, staging).map_err(failed)?;
+        self.pending_verify = None;
+        self.last_hc_logits = None;
+        if let (Some((i, config)), Some(saved)) = (pass.cache, &snapshot.cache) {
+            self.qsa.restore_snapshot(&mut self.caches[i], config, saved).map_err(failed)?;
         }
         if let (Some((i, dims)), Some((conv, rec))) = (pass.state, &snapshot.state) {
             self.gdn.restore(&self.states[i], dims, conv, rec).map_err(failed)?;

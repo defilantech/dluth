@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa qsa_full_snapshot_survives_kv_and_slab_overwrite
+# needs: gpu
+# Bug: Qsa::restore_snapshot skips uploading saved KV pages back to the device.
+diff --git a/crates/dluth-cuda/src/qsa.rs b/crates/dluth-cuda/src/qsa.rs
+--- a/crates/dluth-cuda/src/qsa.rs
++++ b/crates/dluth-cuda/src/qsa.rs
+@@ -710,7 +710,6 @@ impl<'m> Qsa<'m> {
+                 if src.len() != page_bytes {
+                     return refuse(what, format!("snapshot page has {} bytes, expected {page_bytes}", src.len()));
+                 }
+-                self.dev.upload(dst, src).map_err(|e| CudaError::Device(e.to_string()))?;
+             }
+             for (dst, src) in cache.slabs[..need_slabs].iter().zip(&snap.slabs) {
+                 if src.len() != slab_bytes {

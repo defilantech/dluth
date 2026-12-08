@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine qwen4_snapshot_survives_full_kv_overwrite_by_another_conversation
+# Bug: Qwen4::snapshot uses lightweight rollback pass snapshots that omit QSA KV pages.
+diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -1346,7 +1346,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+         let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
+         let mut saved = Vec::with_capacity(passes.len());
+         for pass in passes {
+-            saved.push(ops.snapshot_pass_full(cfg, pass)?);
++            saved.push(ops.snapshot_pass(cfg, pass)?);
+         }
+         let mtp_pass = match (self.mtp_active, self.mtp_pass.as_ref()) {
+             (true, Some(pass)) => Some(ops.snapshot_pass_full(cfg, pass)?),

@@ -568,16 +568,92 @@ impl<'m> Qsa<'m> {
     pub fn advance_written(&self, cache: &mut Cache, written: usize) {
         cache.written = written;
     }
+}
 
+/// Host-side snapshot of one QSA cache.
+///
+/// Lightweight rollback snapshots store only `written` and `staging` (`pages` and `slabs` are
+/// empty). Full conversation snapshots also store every active KV page and compressed-key slab
+/// so restoring after another sequence overwrote the device cache reproduces the prefix exactly.
+pub struct Snapshot {
+    pub written: usize,
+    pub staging: Vec<u8>,
+    pub pages: Vec<Vec<u8>>,
+    pub slabs: Vec<Vec<u8>>,
+}
+
+impl Snapshot {
+    /// Host memory, in bytes, held by this snapshot's buffers.
+    pub fn byte_size(&self) -> usize {
+        self.staging.len()
+            + self.pages.iter().map(Vec::len).sum::<usize>()
+            + self.slabs.iter().map(Vec::len).sum::<usize>()
+    }
+}
+
+fn try_zeroed_bytes(len: usize, what: &str) -> Result<Vec<u8>, CudaError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| CudaError::Refused(format!("{what}: not enough host memory for {len} bytes")))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+impl<'m> Qsa<'m> {
     /// Saves the indexer's partial-block staging buffer and written watermark for a turn snapshot.
     pub fn snapshot(&self, cache: &Cache, c: Config) -> Result<(usize, Vec<u8>), CudaError> {
         let what = "qsa::snapshot";
         checked(what, c)?;
         cache_for(what, cache, c)?;
         self.dev.synchronize().map_err(|e| CudaError::Device(e.to_string()))?;
-        let mut staging = vec![0u8; c.compress_ratio * c.indexer_head_dim * 4];
+        let mut staging = try_zeroed_bytes(c.compress_ratio * c.indexer_head_dim * 4, what)?;
         self.dev.download(&cache.staging, &mut staging).map_err(|e| CudaError::Device(e.to_string()))?;
         Ok((cache.written, staging))
+    }
+
+    /// Saves the full self-contained QSA cache state (watermark, indexer staging, active KV
+    /// pages, and active compressed-key slabs) into host memory.
+    pub fn snapshot_full(&self, cache: &Cache, c: Config) -> Result<Snapshot, CudaError> {
+        let what = "qsa::snapshot_full";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        self.dev.synchronize().map_err(|e| CudaError::Device(e.to_string()))?;
+        let mut staging = try_zeroed_bytes(c.compress_ratio * c.indexer_head_dim * 4, what)?;
+        self.dev.download(&cache.staging, &mut staging).map_err(|e| CudaError::Device(e.to_string()))?;
+        let num_pages = cache.written.div_ceil(PAGE_TOKENS);
+        if num_pages > cache.pages.len() {
+            return refuse(
+                what,
+                format!(
+                    "cache written {} needs {num_pages} pages, only {} allocated",
+                    cache.written,
+                    cache.pages.len()
+                ),
+            );
+        }
+        let page_bytes = 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
+        let mut pages = Vec::with_capacity(num_pages);
+        for page in &cache.pages[..num_pages] {
+            let mut host = try_zeroed_bytes(page_bytes, what)?;
+            self.dev.download(page, &mut host).map_err(|e| CudaError::Device(e.to_string()))?;
+            pages.push(host);
+        }
+        let blocks = cache.written / c.compress_ratio;
+        let num_slabs = blocks.div_ceil(SLAB_BLOCKS);
+        if num_slabs > cache.slabs.len() {
+            return refuse(
+                what,
+                format!("cache blocks {blocks} need {num_slabs} slabs, only {} allocated", cache.slabs.len()),
+            );
+        }
+        let slab_bytes = SLAB_BLOCKS * (c.indexer_head_dim + 4);
+        let mut slabs = Vec::with_capacity(num_slabs);
+        for slab in &cache.slabs[..num_slabs] {
+            let mut host = try_zeroed_bytes(slab_bytes, what)?;
+            self.dev.download(slab, &mut host).map_err(|e| CudaError::Device(e.to_string()))?;
+            slabs.push(host);
+        }
+        Ok(Snapshot { written: cache.written, staging, pages, slabs })
     }
 
     /// Restores the indexer's partial-block staging buffer and truncates `written` to a saved watermark.
@@ -594,6 +670,58 @@ impl<'m> Qsa<'m> {
         }
         self.dev.upload(&cache.staging, staging).map_err(|e| CudaError::Device(e.to_string()))?;
         cache.written = written;
+        Ok(())
+    }
+
+    /// Restores a full or lightweight `Snapshot` into `cache`, growing pages/slabs if needed
+    /// and uploading saved KV pages and compressed-key slabs when present.
+    pub fn restore_snapshot(&self, cache: &mut Cache, c: Config, snap: &Snapshot) -> Result<(), CudaError> {
+        let what = "qsa::restore_snapshot";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        let expected_staging = c.compress_ratio * c.indexer_head_dim * 4;
+        if snap.staging.len() != expected_staging || snap.written > cache.max_seq {
+            return refuse(
+                what,
+                format!(
+                    "watermark {} with {} staging bytes (expected {expected_staging})",
+                    snap.written,
+                    snap.staging.len()
+                ),
+            );
+        }
+        if !snap.pages.is_empty() || !snap.slabs.is_empty() {
+            let need_pages = snap.written.div_ceil(PAGE_TOKENS);
+            let need_slabs = (snap.written / c.compress_ratio).div_ceil(SLAB_BLOCKS);
+            let page_bytes = 2 * c.kv_heads * PAGE_TOKENS * c.head_dim * 2;
+            let slab_bytes = SLAB_BLOCKS * (c.indexer_head_dim + 4);
+            if snap.pages.len() != need_pages || snap.slabs.len() != need_slabs {
+                return refuse(
+                    what,
+                    format!(
+                        "snapshot has {} pages and {} slabs for {} tokens (expected {need_pages} and {need_slabs})",
+                        snap.pages.len(),
+                        snap.slabs.len(),
+                        snap.written
+                    ),
+                );
+            }
+            self.grow(cache, c, snap.written)?;
+            for (dst, src) in cache.pages[..need_pages].iter().zip(&snap.pages) {
+                if src.len() != page_bytes {
+                    return refuse(what, format!("snapshot page has {} bytes, expected {page_bytes}", src.len()));
+                }
+                self.dev.upload(dst, src).map_err(|e| CudaError::Device(e.to_string()))?;
+            }
+            for (dst, src) in cache.slabs[..need_slabs].iter().zip(&snap.slabs) {
+                if src.len() != slab_bytes {
+                    return refuse(what, format!("snapshot slab has {} bytes, expected {slab_bytes}", src.len()));
+                }
+                self.dev.upload(dst, src).map_err(|e| CudaError::Device(e.to_string()))?;
+            }
+        }
+        self.dev.upload(&cache.staging, &snap.staging).map_err(|e| CudaError::Device(e.to_string()))?;
+        cache.written = snap.written;
         Ok(())
     }
 

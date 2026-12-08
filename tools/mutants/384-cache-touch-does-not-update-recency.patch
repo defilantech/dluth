@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve --lib touching_an_entry_refreshes_its_recency
+# Bug: PrefixCache::touch fails to move a hit entry to the most recently used position.
+diff --git a/crates/dluth-serve/src/cache.rs b/crates/dluth-serve/src/cache.rs
+--- a/crates/dluth-serve/src/cache.rs
++++ b/crates/dluth-serve/src/cache.rs
+@@ -70,11 +70,6 @@ impl<S> PrefixCache<S> {
+     /// Marks entry `index` as most recently used and returns a reference to it.
+     pub fn touch(&mut self, index: usize) -> &CacheEntry<S> {
+-        let last = self.entries.len() - 1;
+-        if index != last {
+-            let entry = self.entries.remove(index);
+-            self.entries.push(entry);
+-        }
+-        self.entries.last().expect("non-empty after touch")
++        &self.entries[index]
+     }
+ 
+     /// Removes entry `index` and reclaims its accounted bytes.

@@ -75,6 +75,7 @@ whole, `GET /v1/models` and `GET /health`.
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
+| `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
 
@@ -92,11 +93,14 @@ What to know before relying on it:
   `tool_choice`, images and `n` above 1 are refused with a 400, not ignored.
 - The model's thinking comes back as `reasoning_content`, apart from `content`. For Qwen4, `<think>` and
   `</think>` split the stream when reasoning is enabled, and `reasoning_effort: "off"` emits only `content`.
-- The server keeps the conversation it answered last. A request that continues it (the same messages, the
-  reply as it was given, apart from spaces around it, then more) only reads the new messages; `usage.prompt_tokens_details.cached_tokens`
-  says how many tokens were not read again. For Qwen4, a committed turn-boundary snapshot restores Gated
-  DeltaNet, conv1d, PLE, sparse-attention, and MTP or DFlash2 state on continuation, and any divergence, failure, or
-  client disconnect drops the snapshot and resets the state cleanly before the next request.
+- For Inkling, the server keeps the conversation it answered last. For Qwen4, the server keeps self-contained
+  turn-boundary snapshots (Gated DeltaNet, conv1d, PLE, sparse-attention KV pages and indexer slabs, and MTP
+  or DFlash2 state) for multiple recent conversations in a host-memory LRU cache bounded by `--cache-mb`
+  (default 2048 MiB), dropping the oldest conversation first when the budget is reached. A request that
+  continues any cached conversation (the same messages, declared tools, effort, and reply apart from outer
+  whitespace, then more) restores that snapshot and only reads the new tokens;
+  `usage.prompt_tokens_details.cached_tokens` reports how many tokens were reused. Any failure or client
+  disconnect resets live model state cleanly before the next request.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.

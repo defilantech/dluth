@@ -2,11 +2,11 @@
 # Bug: Qwen4Engine reuses a committed snapshot even when the new prompt diverges from the held prefix.
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -392,7 +392,6 @@ impl<O: Qwen4Ops> Qwen4Engine<'_, '_, O> {
-         let can_reuse = self.snapshot.as_ref().is_some_and(|snap| {
-             !self.held.is_empty()
-                 && tokens.len() > self.held.len()
--                && tokens.starts_with(&self.held)
-                 && snap.position() == self.held.len()
+@@ -430,7 +430,6 @@ impl<O: Qwen4Ops> Qwen4Engine<'_, '_, O> {
+         let hit = self.cache.find_best(|entry| {
+             !entry.tokens.is_empty()
+                 && tokens.len() > entry.tokens.len()
+-                && tokens.starts_with(&entry.tokens)
+                 && entry.state.snapshot.position() == entry.tokens.len()
          });
-         let start = if can_reuse {
+         let start = if let Some(idx) = hit {
