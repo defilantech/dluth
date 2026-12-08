@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server the_idle_endpoint_reports_idle_and_busy
+# Bug: the answering counter is never decremented, so /idle stays busy after the last reply.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index dc8aa2d4..cf6da953 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -492,7 +492,6 @@ pub fn serve(
+         config.metrics.answering();
+         config.metrics.dequeued();
+         log(&answer(engine, job, number, config.keepalive, &config.metrics));
+-        config.metrics.answered();
+     }
+     let _ = acceptor.join();
+     Ok(())

@@ -5,6 +5,11 @@
 //! out is put in a short queue. The thread that called `serve` owns the model, takes the
 //! requests one at a time and writes each reply to its connection as it is produced.
 //! When the queue is full, a request is told so at once instead of waiting unseen.
+//!
+//! `GET /idle` says whether a reply is being written or a request waits, so a router or
+//! an operator can drain before a roll. A SIGTERM or SIGINT ends the run the same way
+//! `stop` does: no new requests are accepted, the ones in hand are finished, and `serve`
+//! returns.
 
 use crate::api::{self, ChatRequest, Envelope, Usage};
 use crate::engine::{Engine, EngineError};
@@ -15,7 +20,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -56,6 +61,48 @@ impl Default for Config {
 pub fn stop(addr: SocketAddr, flag: &AtomicBool) {
     flag.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(addr);
+}
+
+/// The flag the signal handlers set. A handler is a C callback and cannot capture, so
+/// the address of the run's flag is kept here; `stop_on_signals` stores it before the
+/// handlers are installed.
+static SIGNAL_FLAG: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Sets the stop flag from a signal. A lock-free atomic store, which is what a signal
+/// handler may do.
+extern "C" fn note_stop_signal(_signal: libc::c_int) {
+    // SAFETY: `stop_on_signals` stores the address before the handlers are installed,
+    // and keeps the flag alive for the life of the process, so the pointer is never
+    // null and never dangling while a signal can find it.
+    unsafe {
+        let flag = SIGNAL_FLAG.load(Ordering::SeqCst);
+        if !flag.is_null() {
+            (*flag).store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Installs handlers for SIGTERM and SIGINT that set `flag`, the same flag `stop` sets:
+/// `serve` stops accepting new requests, finishes the ones it has, and returns. The
+/// flag is kept alive for the life of the process (one small leak per call), so a
+/// signal that arrives after the run has ended is still safe.
+pub fn stop_on_signals(flag: Arc<AtomicBool>) {
+    // SAFETY: leaking keeps the flag alive for the rest of the process, so the address
+    // stored for the handler can never dangle.
+    let flag: &'static AtomicBool = Box::leak(Box::new(flag));
+    // SAFETY: the address is stored before the handlers are installed, and the handler
+    // only stores to an atomic through it. A zeroed `sigaction` has an empty signal
+    // mask (nothing is blocked while the handler runs) and a null restorer; SA_RESTART
+    // makes the kernel resume interrupted reads and writes instead of failing them.
+    unsafe {
+        SIGNAL_FLAG.store(flag as *const AtomicBool as *mut AtomicBool, Ordering::SeqCst);
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
 }
 
 struct Job {
@@ -103,6 +150,9 @@ fn refuse(stream: &mut TcpStream, status: u16, message: &str) {
 
 /// Reads one connection's request and answers it, or queues it for the model.
 fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender<Job>) {
+    // The listener is polled non-blocking; the accepted socket is set back to blocking
+    // so the timeouts below are the only pacing.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_write_timeout(Some(config.patience));
     let until = Until { stream: &stream, deadline: Instant::now() + config.patience };
     let request = match http::read_request(&mut BufReader::new(until)) {
@@ -115,8 +165,9 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
         }
     };
     let Request { method, path, .. } = &request;
-    // /health, /healthz and /metrics are probe endpoints, not API traffic, so they are
-    // not counted in dluth_requests_total; steady polling must not dilute the error rate.
+    // /health, /healthz, /metrics and /idle are probe endpoints, not API traffic, so
+    // they are not counted in dluth_requests_total; steady polling must not dilute the
+    // error rate.
     if path == "/health" || path == "/healthz" {
         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
         return;
@@ -125,6 +176,19 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
         // Open like /health: no key, and any method answers it.
         let _ =
             http::write_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &config.metrics.render());
+        return;
+    }
+    if path == "/idle" {
+        // Open like /health: no key, and any method answers it. 200 when no reply is
+        // being written and nothing waits, 503 when the model is busy; the split is
+        // what a router or LLMKube's drain-before-a-roll reads. Read waiting before
+        // answering (reverse of the answering -> dequeued handoff) so both are never
+        // observed as zero mid-handoff.
+        let waiting = config.metrics.waiting_count();
+        let answering = config.metrics.answering_count();
+        let idle = answering == 0 && waiting == 0;
+        let body = json!({ "idle": idle, "answering": answering, "waiting": waiting });
+        let _ = http::write_json(&mut stream, if idle { 200 } else { 503 }, &body.to_string());
         return;
     }
     let known = path == "/v1/models" || path == "/v1/chat/completions";
@@ -391,11 +455,18 @@ pub fn serve(
         let config = config.clone();
         let reading = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new().name("dluth-accept".into()).spawn(move || {
-            for connection in listener.incoming() {
+            // Polled rather than blocked on accept: the stop flag (set by `stop` or by
+            // a signal) is seen within one poll, and a signal never has to interrupt a
+            // blocking accept to end the run.
+            let _ = listener.set_nonblocking(true);
+            loop {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(mut stream) = connection else { continue };
+                let Ok((mut stream, _peer)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 if reading.load(Ordering::SeqCst) >= config.connections {
                     config.metrics.request(Outcome::Overloaded);
                     refuse(&mut stream, 503, "too many connections; try again shortly");
@@ -417,10 +488,13 @@ pub fn serve(
     let mut number = 0;
     while let Ok(job) = queue.recv() {
         number += 1;
-        // Every queued() is paired with a dequeued(); the pairing is what keeps the
-        // waiting gauge honest.
+        // Every queued() is paired with a dequeued(), and every answering() with an
+        // answered(); the pairings are what keep the gauges honest. answering() runs
+        // before dequeued() so /idle never reads idle while a request is in hand.
+        config.metrics.answering();
         config.metrics.dequeued();
         log(&answer(engine, job, number, config.keepalive, &config.metrics));
+        config.metrics.answered();
     }
     let _ = acceptor.join();
     Ok(())

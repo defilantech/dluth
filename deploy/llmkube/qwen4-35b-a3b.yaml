@@ -26,6 +26,10 @@ kind: InferenceService
 metadata:
   name: qwen4-35b-a3b-dluth
   namespace: default
+  # LLMKube's drain before a roll probes this path on every replica: 200 when no reply
+  # is being written and nothing waits, 503 when the model is busy. See docs/llmkube.md.
+  annotations:
+    inference.llmkube.dev/idle-endpoint: /idle
 spec:
   modelRef: qwen4-35b-a3b-dluth
   runtime: generic
@@ -52,6 +56,11 @@ spec:
   # The server holds one model and answers one conversation at a time, keeping recent
   # conversation prefixes in host memory up to `--cache-mb`.
   replicas: 1
+  # A roll waits for the replica to finish its reply before replacing the pod, for up
+  # to five minutes (`idleTimeoutSeconds` defaults to 300); after that the roll proceeds
+  # anyway. See docs/llmkube.md.
+  rolloutPolicy:
+    waitForIdle: true
   # The kernels in the image are compiled for the GB10 only (compute capability 12.1).
   nodeSelector:
     kubernetes.io/hostname: REPLACE_WITH_GB10_NODE

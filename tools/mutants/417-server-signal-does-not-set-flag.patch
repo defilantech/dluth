@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test server a_signal_stops_accepting_and_drains_the_requests_it_has
+# Bug: the signal handler never sets the stop flag, so a SIGTERM does not drain the server.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index dc8aa2d4..32f70bc5 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -77,7 +77,7 @@ extern "C" fn note_stop_signal(_signal: libc::c_int) {
+     unsafe {
+         let flag = SIGNAL_FLAG.load(Ordering::SeqCst);
+         if !flag.is_null() {
+-            (*flag).store(true, Ordering::SeqCst);
++            (*flag).store(false, Ordering::SeqCst);
+         }
+     }
+ }

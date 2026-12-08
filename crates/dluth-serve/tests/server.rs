@@ -8,7 +8,7 @@ use dluth_model::weights::Weights;
 use dluth_serve::api::{ChatRequest, Usage};
 use dluth_serve::engine::{Engine, EngineError, Finish, Options, Qwen4Engine};
 use dluth_serve::reply::Delta;
-use dluth_serve::server::{serve, stop, Config};
+use dluth_serve::server::{serve, stop, stop_on_signals, Config};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -878,4 +878,109 @@ fn a_cancelled_prefill_is_not_counted() {
     assert!(body.contains("dluth_time_to_first_token_seconds_count 1"), "{body}");
     stop(addr, &flag);
     thread.join().unwrap();
+}
+
+#[test]
+fn the_idle_endpoint_reports_idle_and_busy() {
+    let server = start(Config { api_key: Some("s3cret-key".into()), ..Config::default() });
+    // Open like /health: no key, and any method answers it.
+    let (status, body) = get(server.addr, "/idle");
+    assert_eq!((status, json(&body)["idle"].as_bool()), (200, Some(true)));
+    assert_eq!(json(&body)["answering"].as_u64(), Some(0));
+    assert_eq!(json(&body)["waiting"].as_u64(), Some(0));
+    assert_eq!(send(server.addr, "POST /idle HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").0, 200);
+
+    // A reply being written is busy; the key gates the chat, not the probe.
+    let addr = server.addr;
+    let reply = std::thread::spawn(move || post(addr, &chat("slow", ""), "Authorization: Bearer s3cret-key\r\n"));
+    // Poll for the stable window in which the reply is being written and nothing
+    // waits, rather than assuming a fixed delay landed inside the 600 ms reply.
+    let mut busy = None;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/idle");
+        let v = json(&body);
+        if status == 503
+            && v["idle"].as_bool() == Some(false)
+            && v["answering"].as_u64() == Some(1)
+            && v["waiting"].as_u64() == Some(0)
+        {
+            busy = Some(v);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(busy.is_some(), "the idle endpoint never reported the reply in progress");
+    assert_eq!(reply.join().unwrap().0, 200);
+
+    // Idle again once the reply is delivered.
+    let mut idle = false;
+    for _ in 0..50 {
+        let (status, body) = get(server.addr, "/idle");
+        if status == 200 && json(&body)["idle"].as_bool() == Some(true) {
+            idle = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(idle, "the idle endpoint never returned to idle");
+    // The probes are not counted as traffic: only the chat above counts.
+    let (status, body) = get(server.addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(body.contains("dluth_requests_total{outcome=\"success\"} 1"), "{body}");
+    server.finish();
+}
+
+#[test]
+fn a_signal_stops_accepting_and_drains_the_requests_it_has() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    stop_on_signals(flag.clone());
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Vec<String>>();
+    let thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut engine = Scripted { log: Arc::new(Mutex::new(Vec::new())) };
+        serve(listener, &mut engine, Config { queue: 1, ..Config::default() }, flag, &mut |line| {
+            lines.push(line.to_string())
+        })
+        .unwrap();
+        let _ = done_tx.send(lines);
+    });
+    // The first reply is being written (it takes 600 ms). Wait for the server to
+    // report it answering, rather than assuming a fixed delay landed.
+    let first = std::thread::spawn(move || post(addr, &chat("slow", ""), ""));
+    let mut answering = false;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/idle");
+        if status == 503 && json(&body)["answering"].as_u64() == Some(1) {
+            answering = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(answering, "the first reply never started being answered");
+    // The second is sent now and waits in the queue of one.
+    let second = std::thread::spawn(move || post(addr, &chat("brief", ""), ""));
+    let mut waiting = false;
+    for _ in 0..50 {
+        let (status, body) = get(addr, "/idle");
+        if status == 503 && json(&body)["waiting"].as_u64() == Some(1) {
+            waiting = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(waiting, "the second request never queued");
+    // SIGTERM ends the run: no new requests are accepted, the ones in hand are
+    // finished, and `serve` returns.
+    // SAFETY: `stop_on_signals` installed an async-signal-safe SIGTERM handler above,
+    // so raising SIGTERM in this process sets `flag` without terminating the test runner.
+    unsafe { assert_eq!(libc::raise(libc::SIGTERM), 0) };
+    assert_eq!(first.join().unwrap().0, 200);
+    assert_eq!(second.join().unwrap().0, 200);
+    // The server exited on its own; the log holds the two replies it drained.
+    let lines = done_rx.recv_timeout(Duration::from_secs(15)).expect("the server did not exit after the signal");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].ends_with("stop") && lines[1].ends_with("stop"), "{lines:?}");
+    thread.join().expect("the serve thread panicked");
 }

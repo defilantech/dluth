@@ -1,16 +1,14 @@
 # test: cargo test -p dluth-serve --test server the_waiting_gauge_tracks_queued_requests
 # Bug: the waiting gauge is never decremented, so it grows with every queued request.
 diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
-index a076065e..037acf56 100644
+index dc8aa2d4..5ed2506c 100644
 --- i/crates/dluth-serve/src/server.rs
 +++ w/crates/dluth-serve/src/server.rs
-@@ -417,9 +417,6 @@ pub fn serve(
-     let mut number = 0;
-     while let Ok(job) = queue.recv() {
-         number += 1;
--        // Every queued() is paired with a dequeued(); the pairing is what keeps the
--        // waiting gauge honest.
+@@ -490,7 +490,6 @@ pub fn serve(
+         // answered(); the pairings are what keep the gauges honest. answering() runs
+         // before dequeued() so /idle never reads idle while a request is in hand.
+         config.metrics.answering();
 -        config.metrics.dequeued();
          log(&answer(engine, job, number, config.keepalive, &config.metrics));
+         config.metrics.answered();
      }
-     let _ = acceptor.join();
