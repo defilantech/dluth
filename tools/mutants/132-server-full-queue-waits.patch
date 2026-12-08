@@ -1,30 +1,32 @@
-# test: cargo test -p dluth-serve --test server requests_wait_their_turn
+# test: cargo test -p dluth-serve --test server requests_wait_their_turn_and_a_full_queue_says_so
 # Bug: a request that finds the queue full waits for room.
-diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
-index 075df549..49a2ad2a 100644
---- a/crates/dluth-serve/src/server.rs
-+++ b/crates/dluth-serve/src/server.rs
-@@ -151,19 +151,10 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
-                 config.metrics.request(Outcome::Refused);
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..8f6b44c4 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -155,24 +155,8 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
                  refuse(&mut stream, 400, &why)
              }
--            Ok(chat) => match jobs.try_send(Job { request: chat, stream }) {
--                Ok(()) => {
--                    config.metrics.queued();
+             Ok(chat) => {
+-                // queued() runs before the send: the generation thread can take the job off
+-                // the queue, and off the gauge, the moment it is sent, so counting first is
+-                // what keeps the waiting gauge from ever going negative. A refusal at a full
+-                // or stopping queue takes the count straight back off.
+                 config.metrics.queued();
+-                match jobs.try_send(Job { request: chat, stream }) {
+-                    Ok(()) => {}
+-                    Err(TrySendError::Full(mut job)) => {
+-                        config.metrics.dequeued();
+-                        config.metrics.request(Outcome::Overloaded);
+-                        refuse(&mut job.stream, 503, "the model is busy and its queue is full; try again shortly")
+-                    }
+-                    Err(TrySendError::Disconnected(mut job)) => {
+-                        config.metrics.dequeued();
+-                        config.metrics.request(Outcome::Overloaded);
+-                        refuse(&mut job.stream, 503, "the server is stopping")
+-                    }
 -                }
--                Err(TrySendError::Full(mut job)) => {
--                    config.metrics.request(Outcome::Overloaded);
--                    refuse(&mut job.stream, 503, "the model is busy and its queue is full; try again shortly")
--                }
--                Err(TrySendError::Disconnected(mut job)) => {
--                    config.metrics.request(Outcome::Overloaded);
--                    refuse(&mut job.stream, 503, "the server is stopping")
--                }
--            },
-+            Ok(chat) => {
 +                let _ = jobs.send(Job { request: chat, stream });
-+                config.metrics.queued();
-+            }
+             }
          },
          _ => {
-             config.metrics.request(Outcome::Refused);
