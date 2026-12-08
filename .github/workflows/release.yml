@@ -1,0 +1,91 @@
+name: release
+# Builds and publishes a versioned GB10 image and GitHub release when a `v*` tag is pushed
+# to a commit on main. Attaches the standalone `dluth-cuda` binary and its SHA-256 checksum.
+on:
+  push:
+    tags:
+      - 'v*'
+permissions:
+  contents: write
+  packages: write
+jobs:
+  gb10:
+    runs-on: ubuntu-24.04-arm
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/dluth-cuda-gb10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check version tag is on main and matches Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          git fetch origin main --depth=50 || git fetch origin main
+          git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || {
+            echo "tag ${tag} (${GITHUB_SHA}) is not on main" >&2
+            exit 1
+          }
+          pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1)
+          if [ "v${pkg_version}" != "${tag}" ]; then
+            echo "tag ${tag} does not match Cargo.toml workspace version v${pkg_version}" >&2
+            exit 1
+          fi
+      - name: Build
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          sha12="${GITHUB_SHA::12}"
+          pkg_version="${tag#v}"
+          docker build -f deploy/Dockerfile.gb10 \
+            --build-arg "DLUTH_GIT_SHA=${sha12}" \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.version="${pkg_version}" \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "${IMAGE}:${tag}" \
+            -t "${IMAGE}:${sha12}" \
+            -t "${IMAGE}:latest" .
+      - name: Check --version and driver-only linking
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          sha12="${GITHUB_SHA::12}"
+          pkg_version="${tag#v}"
+          ver=$(docker run --rm "${IMAGE}:${tag}" --version)
+          echo "${ver}"
+          test "${ver}" = "dluth-cuda ${pkg_version} (${sha12})"
+          missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:${tag}" -c 'ldd /usr/local/bin/dluth-cuda' | grep 'not found' || true)
+          echo "${missing}"
+          test "$(echo "${missing}" | grep -c .)" = 1
+          echo "${missing}" | grep -q 'libcuda.so.1'
+      - name: Publish image
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          sha12="${GITHUB_SHA::12}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${tag}"
+          docker push "${IMAGE}:${sha12}"
+          docker push "${IMAGE}:latest"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${tag}")
+          echo "DIGEST=${digest}" >> "${GITHUB_ENV}"
+          {
+            echo "Published ${tag}:"
+            echo
+            echo '```'
+            echo "${digest}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          bin="dluth-cuda-${tag}-linux-arm64-gb10"
+          cid=$(docker create "${IMAGE}:${tag}")
+          docker cp "${cid}:/usr/local/bin/dluth-cuda" "${bin}"
+          docker rm "${cid}"
+          chmod +x "${bin}"
+          sha256sum "${bin}" > "${bin}.sha256"
+          notes=$(printf 'GB10 container image:\n\n- `%s:%s`\n- `%s`\n\nStandalone binary (`linux/arm64`, CUDA compute capability 12.1 / GB10):\n\n- `%s`\n- `%s.sha256`\n' "${IMAGE}" "${tag}" "${DIGEST}" "${bin}" "${bin}")
+          gh release create "${tag}" "${bin}" "${bin}.sha256" \
+            --title "Dlúth ${tag}" \
+            --notes "${notes}" \
+            --generate-notes

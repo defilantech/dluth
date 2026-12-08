@@ -1,0 +1,104 @@
+# Qwen4-35B-A3B (ModelOpt NVFP4) with optional DFlash2 drafting served by Dlúth on one GB10
+# machine through LLMKube's `generic` runtime. See docs/llmkube.md.
+#
+# Replace the REPLACE_ values (the PVC name holding the pre-staged weights and the GB10 node
+# name) before applying. Remove `--draft` and its path if you do not stage a DFlash2 drafter.
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen4-35b-a3b-dluth
+  namespace: default
+spec:
+  # Pre-staged model directory on a local PVC on the GB10 node.
+  source: pvc://REPLACE_WITH_MODELS_PVC/Qwen4-35B-A3B-BE-NVFP4
+  format: safetensors
+  refreshPolicy: IfNotPresent
+  hardware:
+    accelerator: cuda
+    gpu:
+      enabled: true
+      count: 1
+      vendor: nvidia
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen4-35b-a3b-dluth
+  namespace: default
+spec:
+  modelRef: qwen4-35b-a3b-dluth
+  runtime: generic
+  # Pin by version tag (`:v0.1.0`) for human-readable releases and bug reports, or by digest
+  # (`@sha256:...`) for immutable reproducibility. See docs/llmkube.md.
+  image: ghcr.io/defilantech/dluth-cuda-gb10:v0.1.0
+  args:
+    - serve
+    - --model
+    - /models/Qwen4-35B-A3B-BE-NVFP4
+    - --draft
+    - /models/Qwen4-35B-A3B-Dflash2
+    - --listen
+    - 0.0.0.0:8080
+    - --name
+    - qwen4-35b-a3b
+    - --cache-mb
+    - "4096"
+  containerPort: 8080
+  endpoint:
+    port: 8080
+    path: /v1/chat/completions
+    type: ClusterIP
+  # The server holds one model and answers one conversation at a time, keeping recent
+  # conversation prefixes in host memory up to `--cache-mb`.
+  replicas: 1
+  # The kernels in the image are compiled for the GB10 only (compute capability 12.1).
+  nodeSelector:
+    kubernetes.io/hostname: REPLACE_WITH_GB10_NODE
+  # Needed where GPU nodes are tainted; harmless where they are not.
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  resources:
+    gpu: 1
+    cpu: "8"
+    # No memory limit here: on the GB10 unified-memory weights are charged outside the pod's
+    # host memory figure. Leave room on the node (~25.2 GB device weights plus `--cache-mb`).
+  extraVolumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: REPLACE_WITH_MODELS_PVC
+        readOnly: true
+  extraVolumeMounts:
+    - name: models
+      mountPath: /models
+      readOnly: true
+  # Optional: require a key on /v1/. The Secret is yours to create; /health stays open.
+  # env:
+  #   - name: DLUTH_API_KEY
+  #     valueFrom:
+  #       secretKeyRef: {name: dluth-api-key, key: key}
+  probeOverrides:
+    # The server listens only once the weights are on the device (~19 s with DFlash2).
+    startup:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 60
+    readiness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 4

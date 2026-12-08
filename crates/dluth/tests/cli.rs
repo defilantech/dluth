@@ -74,9 +74,14 @@ fn help_flag_prints_usage_and_succeeds() {
 
 #[test]
 fn version_flag_prints_the_version() {
-    let out = dluth(&["--version"]);
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), format!("dluth {}", env!("CARGO_PKG_VERSION")));
+    let commit = dluth_serve::cli::build_commit();
+    assert!(!commit.is_empty() && commit != "unknown", "expected git commit in build_commit: {commit:?}");
+    let expected = format!("dluth {} ({commit})", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = dluth(&[flag]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    }
 }
 
 fn tiny_model_dir() -> String {

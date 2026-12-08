@@ -21,6 +21,16 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
 
+/// The git commit baked in at build time (`DLUTH_GIT_SHA`, or `git rev-parse --short=12 HEAD`).
+pub fn build_commit() -> &'static str {
+    env!("DLUTH_BUILD_COMMIT")
+}
+
+/// The version line printed by `--version`: `<program> <version> (<commit>)`.
+pub fn version_line(program: &str) -> String {
+    format!("{program} {} ({})", env!("CARGO_PKG_VERSION"), build_commit())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServeArgs {
     pub model: PathBuf,
@@ -209,5 +219,13 @@ mod tests {
             let e = parse(&args(text)).unwrap_err();
             assert!(e.contains(word), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn version_line_includes_version_and_commit() {
+        let line = version_line("dluth-cuda");
+        let commit = build_commit();
+        assert!(!commit.is_empty());
+        assert_eq!(line, format!("dluth-cuda {} ({commit})", env!("CARGO_PKG_VERSION")));
     }
 }

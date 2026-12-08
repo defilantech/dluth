@@ -290,8 +290,8 @@ fn run(args: &[String]) -> Result<(), Failure> {
             println!("{USAGE}");
             Ok(())
         }
-        Some("--version") => {
-            println!("dluth {}", env!("CARGO_PKG_VERSION"));
+        Some("--version" | "-V") => {
+            println!("{}", dluth_serve::cli::version_line("dluth"));
             Ok(())
         }
         Some("generate") => generate(parse_generate(&args[1..]).map_err(Failure::Refused)?),

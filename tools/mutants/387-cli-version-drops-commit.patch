@@ -1,0 +1,13 @@
+# test: cargo test -p dluth --test cli version_flag_prints_the_version
+# Bug: version_line omits the git commit SHA from --version output.
+diff --git a/crates/dluth-serve/src/cli.rs b/crates/dluth-serve/src/cli.rs
+--- a/crates/dluth-serve/src/cli.rs
++++ b/crates/dluth-serve/src/cli.rs
+@@ -28,5 +28,5 @@ pub fn build_commit() -> &'static str {
+ /// The version line printed by `--version`: `<program> <version> (<commit>)`.
+ pub fn version_line(program: &str) -> String {
+-    format!("{program} {} ({})", env!("CARGO_PKG_VERSION"), build_commit())
++    format!("{program} {}", env!("CARGO_PKG_VERSION"))
+ }
+ 
+ #[derive(Clone, Debug, PartialEq)]
