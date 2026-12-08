@@ -1,11 +1,16 @@
 # test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
 # Bug: time to first token is never recorded, so its histogram stays at zero.
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+index 075df549..5b63badc 100644
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -199,5 +199,2 @@
+@@ -193,9 +193,6 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, metrics: &Metrics) ->
+     let picked_up = Instant::now();
+     let mut first_token: Option<Instant> = None;
      let result = engine.chat(&request, &mut |delta| {
 -        if first_token.is_none() {
 -            first_token = Some(Instant::now());
 -        }
          if !request.stream {
+             match delta {
+                 Delta::Content(text) => content.push_str(&text),

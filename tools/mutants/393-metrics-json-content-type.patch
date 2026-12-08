@@ -1,13 +1,15 @@
 # test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
 # Bug: /metrics answers with the JSON content type instead of the Prometheus text format.
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+index 075df549..bab536bd 100644
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -123,6 +123,6 @@
-         let _ = http::write_text(
-             &mut stream,
-             200,
--            "text/plain; version=0.0.4; charset=utf-8",
-+            "application/json",
-             &config.metrics.render(),
-         );
+@@ -121,7 +121,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+         // counted before the body is rendered, so it sees its own count.
+         config.metrics.request(Outcome::Success);
+         let _ =
+-            http::write_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &config.metrics.render());
++            http::write_text(&mut stream, 200, "application/json", &config.metrics.render());
+         return;
+     }
+     let known = path == "/v1/models" || path == "/v1/chat/completions";
