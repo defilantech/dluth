@@ -1,11 +1,11 @@
 # test: cargo test -p dluth-serve --test server a_failed_reply_still_records_its_time_to_first_token
 # Bug: a failed reply's time to first token is not recorded.
-diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
-index 4c98b207..d576cf8d 100644
---- a/crates/dluth-serve/src/server.rs
-+++ b/crates/dluth-serve/src/server.rs
-@@ -220,9 +220,6 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, metrics: &Metrics) ->
-     });
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..9c648a24 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -306,9 +306,6 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
+     let mut s = state.into_inner();
      match result {
          Err(e) => {
 -            if let Some(first) = first_token {

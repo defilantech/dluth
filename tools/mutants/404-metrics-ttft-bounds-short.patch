@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --lib a_zeroed_registry_renders_the_whole_format
+# Bug: the time-to-first-token buckets stop at 10 s, clamping long prefills into +Inf.
+diff --git i/crates/dluth-serve/src/metrics.rs w/crates/dluth-serve/src/metrics.rs
+index 2bd9fb84..15447213 100644
+--- i/crates/dluth-serve/src/metrics.rs
++++ w/crates/dluth-serve/src/metrics.rs
+@@ -55,7 +55,7 @@ impl Outcome {
+ /// The upper bounds of `dluth_time_to_first_token_seconds`, in seconds. A sample above
+ /// the last bound lands in the `+Inf` bucket. The range runs to 300 s so a cold, long
+ /// prefill is not clamped into `+Inf`.
+-pub const TTFT_BOUNDS: [f64; 12] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
++pub const TTFT_BOUNDS: [f64; 8] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+ 
+ /// The server's numbers. Every field is an atomic, so the reader threads, the acceptor
+ /// and the generation thread can all update them while a scrape reads them; a scrape is

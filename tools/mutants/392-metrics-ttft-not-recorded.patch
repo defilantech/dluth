@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
+# Bug: time to first token is never recorded, so its histogram stays at zero.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..b0b3decd 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -279,11 +279,6 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
+             true
+         },
+         &mut |delta| {
+-            // The first real delta is the first token; this runs for content, reasoning and
+-            // tool-call deltas alike, and never for the on_progress keepalive comments.
+-            if first_token.is_none() {
+-                first_token = Some(Instant::now());
+-            }
+             let mut s = state.borrow_mut();
+             if !request.stream {
+                 match delta {

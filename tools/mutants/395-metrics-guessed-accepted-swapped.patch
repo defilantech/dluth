@@ -1,10 +1,10 @@
 # test: cargo test -p dluth-serve --test server metrics_count_guesses_and_reuse
 # Bug: the guessed and accepted counters are swapped.
-diff --git a/crates/dluth-serve/src/metrics.rs b/crates/dluth-serve/src/metrics.rs
-index 0e73e91f..b422fd02 100644
---- a/crates/dluth-serve/src/metrics.rs
-+++ b/crates/dluth-serve/src/metrics.rs
-@@ -100,8 +100,8 @@ impl Metrics {
+diff --git i/crates/dluth-serve/src/metrics.rs w/crates/dluth-serve/src/metrics.rs
+index 2bd9fb84..563977ee 100644
+--- i/crates/dluth-serve/src/metrics.rs
++++ w/crates/dluth-serve/src/metrics.rs
+@@ -104,8 +104,8 @@ impl Metrics {
          self.prompt_tokens.fetch_add(usage.prompt_tokens as u64, Ordering::Relaxed);
          self.completion_tokens.fetch_add(usage.completion_tokens as u64, Ordering::Relaxed);
          self.cached_tokens.fetch_add(usage.reused_tokens as u64, Ordering::Relaxed);

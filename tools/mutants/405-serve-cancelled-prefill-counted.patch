@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test server a_cancelled_prefill_is_not_counted
+# Bug: a prefill cancelled before any reply is still counted as a success.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..fe521521 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -329,7 +329,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
+             // Success reflects the engine's answer, so a reply that was produced but never
+             // delivered still counts. A prefill cancelled before any piece of the reply
+             // arrived is not counted: the connection ended before the server answered it.
+-            if !(s.client_gone && first_token.is_none()) {
++            if true {
+                 metrics.request(Outcome::Success);
+                 metrics.reply(&usage, first_token.map(|first| first.saturating_duration_since(picked_up)));
+             }

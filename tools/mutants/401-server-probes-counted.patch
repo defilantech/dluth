@@ -1,0 +1,20 @@
+# test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
+# Bug: /health and /metrics probe requests are counted in dluth_requests_total.
+diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
+index a076065e..1cb03a1d 100644
+--- i/crates/dluth-serve/src/server.rs
++++ w/crates/dluth-serve/src/server.rs
+@@ -118,11 +118,13 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+     // /health, /healthz and /metrics are probe endpoints, not API traffic, so they are
+     // not counted in dluth_requests_total; steady polling must not dilute the error rate.
+     if path == "/health" || path == "/healthz" {
++        config.metrics.request(Outcome::Success);
+         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+         return;
+     }
+     if path == "/metrics" {
+         // Open like /health: no key, and any method answers it.
++        config.metrics.request(Outcome::Success);
+         let _ =
+             http::write_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &config.metrics.render());
+         return;
