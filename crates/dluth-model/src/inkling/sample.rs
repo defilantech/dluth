@@ -25,6 +25,51 @@ impl Sampling {
     }
 }
 
+/// Presence-penalty state passed to device-side top-`k` extraction and penalty-aware drafting.
+///
+/// For a single row (`batch == 1`), every token whose bit is set in `seen_bits` has `penalty`
+/// subtracted before ranking. For a speculative verify batch of `tokens[0..batch]`, row `0` uses
+/// `seen_bits` directly (the anchor `tokens[0]` was already recorded) and row `i > 0` advances
+/// through accepted draft tokens `tokens[1..=i]`, clearing the base set whenever
+/// `reset_on == Some(tok)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresencePenalty<'a> {
+    pub penalty: f32,
+    /// Packed little-endian bitset (`u64` words; bit `id & 63` of word `id >> 6`).
+    pub seen_bits: &'a [u64],
+    /// Optional boundary token id (e.g. `</think>`) whose emission clears the seen set.
+    pub reset_on: Option<u32>,
+}
+
+impl PresencePenalty<'_> {
+    /// Whether `id` is set in the base `seen_bits` bitset.
+    #[inline]
+    pub fn is_seen(&self, id: usize) -> bool {
+        let word = id >> 6;
+        self.seen_bits.get(word).is_some_and(|w| (w & (1u64 << (id & 63))) != 0)
+    }
+
+    /// Whether `id` is penalized on a verify row after accepting `draft_prefix` (`tokens[1..=row]`).
+    #[inline]
+    pub fn row_is_seen(&self, draft_prefix: &[u32], id: usize) -> bool {
+        let mut use_base = true;
+        let mut after_reset = 0usize;
+        if let Some(reset) = self.reset_on {
+            for (j, &tok) in draft_prefix.iter().enumerate() {
+                if tok == reset {
+                    use_base = false;
+                    after_reset = j + 1;
+                }
+            }
+        }
+        if use_base && self.is_seen(id) {
+            return true;
+        }
+        let target = id as u32;
+        draft_prefix[after_reset..].contains(&target)
+    }
+}
+
 /// Draws tokens. The same seed and the same scores give the same tokens.
 pub struct Sampler {
     temperature: f32,
@@ -83,8 +128,9 @@ impl Sampler {
     }
 
     /// The smallest number of top-scoring `(token_id, logit)` pairs needed to reproduce
-    /// `pick` exactly: `Some(1)` when greedy, `Some(top_k)` when `top_k > 0`, or `None`
-    /// when full-vocabulary logits are required (including whenever `presence_penalty != 0`).
+    /// `pick` without applying `presence_penalty` on the device: `Some(1)` when greedy,
+    /// `Some(top_k)` when `top_k > 0`, or `None` when full-vocabulary logits are required
+    /// (including whenever `presence_penalty != 0`).
     pub fn effective_top_k(&self) -> Option<usize> {
         if self.presence_penalty != 0.0 {
             return None;
@@ -96,6 +142,30 @@ impl Sampler {
         } else {
             None
         }
+    }
+
+    /// The smallest number of top-scoring `(token_id, adjusted_score)` pairs needed to
+    /// reproduce `pick` once `presence_penalty` has already been applied before ranking:
+    /// `Some(1)` when `temperature == 0.0`, `Some(top_k)` when `top_k > 0`, or `None` when
+    /// full-vocabulary logits are required.
+    pub fn penalized_top_k(&self) -> Option<usize> {
+        if self.temperature == 0.0 {
+            Some(1)
+        } else if self.top_k > 0 {
+            Some(self.top_k)
+        } else {
+            None
+        }
+    }
+
+    /// Active presence-penalty state for device-side top-`k` extraction and drafting, or `None`
+    /// when `presence_penalty == 0.0`.
+    pub fn presence_penalty_state(&self) -> Option<PresencePenalty<'_>> {
+        (self.presence_penalty != 0.0).then_some(PresencePenalty {
+            penalty: self.presence_penalty,
+            seen_bits: &self.seen_bits,
+            reset_on: self.reset_seen_on,
+        })
     }
 
     #[inline]
@@ -261,6 +331,39 @@ impl Sampler {
                 let s = adj(id, v);
                 (s >= floor).then(|| (id, (((s - best_score) / self.temperature) as f64).exp()))
             })
+            .collect();
+        let chosen = self.pick_near(near);
+        self.record(chosen);
+        chosen
+    }
+
+    /// Draws from pre-extracted top-`k` `(token_id, adjusted_score)` pairs where
+    /// `presence_penalty` has already been subtracted before ranking (ordered descending by
+    /// adjusted score with ties broken by lowest token id). Matches `pick` on the full
+    /// vocabulary whenever `candidates` holds at least `penalized_top_k()` entries.
+    pub fn pick_from_adjusted_top(&mut self, candidates: &[(u32, f32)]) -> u32 {
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut best = 0;
+        let mut best_score = candidates[0].1;
+        for (i, &(id, s)) in candidates.iter().enumerate().skip(1) {
+            let bid = candidates[best].0;
+            if s > best_score || (s == best_score && id < bid) {
+                best = i;
+                best_score = s;
+            }
+        }
+        let best_id = candidates[best].0;
+        if self.temperature == 0.0 || !best_score.is_finite() {
+            self.record(best_id);
+            return best_id;
+        }
+        let floor = best_score - REACH * self.temperature;
+        let near: Vec<(u32, f64)> = candidates
+            .iter()
+            .filter(|&&(_, s)| s >= floor)
+            .map(|&(id, s)| (id, (((s - best_score) / self.temperature) as f64).exp()))
             .collect();
         let chosen = self.pick_near(near);
         self.record(chosen);
@@ -432,6 +535,76 @@ mod tests {
                 .effective_top_k(),
             None
         );
+    }
+
+    #[test]
+    fn pick_from_adjusted_top_matches_full_pick_with_presence_penalty_and_reset() {
+        let logits: Vec<f32> = (0..128)
+            .map(|i| {
+                let x = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65536.0;
+                (x * 8.0) - 4.0
+            })
+            .collect();
+        let extract_adjusted = |scores: &[f32], k: usize, presence: Option<PresencePenalty<'_>>| {
+            let mut pairs: Vec<(u32, f32)> = scores
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let s = match presence {
+                        Some(p) if p.is_seen(i) => v - p.penalty,
+                        _ => v,
+                    };
+                    (i as u32, s)
+                })
+                .collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            pairs.truncate(k);
+            pairs
+        };
+
+        for sampling in [
+            Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 1.5, seed: 0 },
+            Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: -0.8, seed: 0 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.7, seed: 17 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 8, presence_penalty: 1.5, seed: 23 },
+            Sampling { temperature: 1.1, top_p: 0.9, top_k: 5, presence_penalty: -0.5, seed: 31 },
+        ] {
+            let k = if sampling.temperature == 0.0 { 1 } else { sampling.top_k };
+            let mut full = Sampler::new(sampling);
+            let mut top = Sampler::new(sampling);
+            // Pick one token that actually gets drawn to exercise mid-stream reset_seen_on.
+            full.reset_seen_on(Some(5));
+            top.reset_seen_on(Some(5));
+            assert_eq!(full.penalized_top_k(), Some(k));
+            for step in 0..64 {
+                let pairs = extract_adjusted(&logits, k, top.presence_penalty_state());
+                assert_eq!(
+                    top.pick_from_adjusted_top(&pairs),
+                    full.pick(&logits),
+                    "mismatch at step {step} for {sampling:?}"
+                );
+            }
+        }
+        assert_eq!(
+            Sampler::new(Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.7, seed: 1 })
+                .penalized_top_k(),
+            None
+        );
+
+        // Verify speculative row seen-set evolution across draft tokens and a mid-batch reset.
+        let base_bits = [1u64 << 3];
+        let p = PresencePenalty { penalty: 1.0, seen_bits: &base_bits, reset_on: Some(9) };
+        assert!(p.row_is_seen(&[], 3));
+        assert!(!p.row_is_seen(&[], 7));
+        assert!(p.row_is_seen(&[7], 3));
+        assert!(p.row_is_seen(&[7], 7));
+        // Reset on token 9 clears both base bit 3 and earlier draft token 7.
+        assert!(!p.row_is_seen(&[7, 9], 3));
+        assert!(!p.row_is_seen(&[7, 9], 7));
+        assert!(!p.row_is_seen(&[7, 9], 9));
+        // Tokens after the reset are penalized on subsequent rows.
+        assert!(!p.row_is_seen(&[7, 9, 12], 3));
+        assert!(p.row_is_seen(&[7, 9, 12], 12));
     }
 
     #[test]

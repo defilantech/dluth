@@ -305,9 +305,21 @@ extern "C" __global__ void dflash2_split_qkv(const float* qkv, float* q, float* 
 // Deterministic per-row top-k stage 1: each block covers up to `DFLASH_TOPK_CHUNK = 2048`
 // vocabulary entries (8 registers per thread) and emits the top `k` `(id, val)` pairs
 // sorted descending with lower-index tie-breaking.
+//
+// When `penalty_meta != nullptr` and `penalty = __uint_as_float(penalty_meta[0]) != 0.0f`,
+// each slot `s` reads 10 metadata words at `penalty_meta + 1 + s * 10`:
+//   [0] = use_base (0 or 1: check `seen_words[idx >> 5] & (1u << (idx & 31u))`),
+//   [1] = extra_len (0..=8 accepted draft tokens since base or last reset),
+//   [2..10] = extra token ids.
+// Every seen token has `penalty` subtracted before ranking so top-k matches full-vocab
+// `presence_penalty` sampling bit-for-bit without transferring the full vocabulary.
 // Grid: `(blocks_per_row, num_slots, 1)`, block: `(256, 1, 1)`.
+#define DFLASH_PENALTY_ROW_WORDS 10u
+#define DFLASH_PENALTY_MAX_EXTRA 8u
+
 extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int* part_ids, float* part_vals,
-                                               unsigned int vocab, unsigned int k, unsigned int blocks_per_row) {
+                                               unsigned int vocab, unsigned int k, unsigned int blocks_per_row,
+                                               const unsigned int* seen_words, const unsigned int* penalty_meta) {
     __shared__ float warp_v[8];
     __shared__ unsigned int warp_i[8];
     __shared__ unsigned int win_idx;
@@ -319,6 +331,24 @@ extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int
     unsigned int base = blk * DFLASH_TOPK_CHUNK;
     const float* row = logits + (size_t)slot * vocab;
 
+    float penalty = 0.0f;
+    unsigned int use_base = 0u;
+    unsigned int extra_len = 0u;
+    unsigned int extra[DFLASH_PENALTY_MAX_EXTRA];
+    if (penalty_meta != nullptr) {
+        penalty = __uint_as_float(penalty_meta[0]);
+        if (penalty != 0.0f) {
+            const unsigned int* row_meta = penalty_meta + 1u + slot * DFLASH_PENALTY_ROW_WORDS;
+            use_base = row_meta[0];
+            extra_len = row_meta[1];
+            if (extra_len > DFLASH_PENALTY_MAX_EXTRA) extra_len = DFLASH_PENALTY_MAX_EXTRA;
+#pragma unroll
+            for (unsigned int e = 0u; e < DFLASH_PENALTY_MAX_EXTRA; ++e) {
+                extra[e] = (e < extra_len) ? row_meta[2u + e] : 0xffffffffu;
+            }
+        }
+    }
+
     float reg_v[8];
     unsigned int reg_i[8];
 #pragma unroll
@@ -327,7 +357,24 @@ extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int
         reg_i[r] = idx;
         if (idx < vocab) {
             float v = row[idx];
-            reg_v[r] = isnan(v) ? -INFINITY : v;
+            if (isnan(v)) {
+                reg_v[r] = -INFINITY;
+            } else {
+                if (penalty != 0.0f) {
+                    bool seen =
+                        (use_base != 0u) && (seen_words != nullptr) && ((seen_words[idx >> 5] & (1u << (idx & 31u))) != 0u);
+                    if (!seen) {
+                        for (unsigned int e = 0u; e < extra_len; ++e) {
+                            if (extra[e] == idx) {
+                                seen = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (seen) v -= penalty;
+                }
+                reg_v[r] = v;
+            }
         } else {
             reg_v[r] = -INFINITY;
         }

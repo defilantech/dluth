@@ -14,6 +14,7 @@ use crate::matmat::{Bf16Matrix, Matmat, MAX_BATCH as MATMAT_MAX_BATCH};
 use crate::module::{Kernel, Module};
 use crate::qwen4::DevVec;
 use dluth_core::{bf16_to_f32, Backend, Buffer};
+use dluth_model::inkling::sample::PresencePenalty;
 use dluth_model::qwen4::dflash2::{validate_dflash2_weights, DFlash2Config, Qwen4DFlash};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -21,6 +22,8 @@ use std::ffi::c_void;
 
 const TOPK_CHUNK: usize = 2048;
 const TOPK_MAX: usize = 32;
+/// Metadata words per proposal slot in `penalty_meta` (`DFLASH_PENALTY_ROW_WORDS`).
+const PENALTY_ROW_WORDS: usize = 10;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -124,6 +127,8 @@ pub struct CudaDFlash2Drafter<'m, 'w> {
     out_tokens: Buffer,
     d_pos: Buffer,
     d_anchor: Buffer,
+    seen_words: Buffer,
+    penalty_meta: Buffer,
 
     // Fixed scratch buffers for `ingest_context` (chunks up to `MATMAT_MAX_BATCH = 8`).
     ing_tapped: Buffer,
@@ -341,6 +346,9 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let out_tokens = b.alloc(num_pred * 4)?;
         let d_pos = b.alloc(8)?;
         let d_anchor = b.alloc(4)?;
+        let seen_words = b.alloc(cfg.vocab_size.div_ceil(32).max(1) * 4)?;
+        let penalty_meta = b.alloc((1 + num_pred * PENALTY_ROW_WORDS) * 4)?;
+        dev.upload(&penalty_meta, &0.0f32.to_le_bytes()).map_err(failed)?;
 
         let ing_batch = MATMAT_MAX_BATCH;
         let in_width = cfg.target_layer_ids.len() * h;
@@ -403,6 +411,8 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             out_tokens,
             d_pos,
             d_anchor,
+            seen_words,
+            penalty_meta,
             ing_tapped,
             ing_proj,
             ing_ctx,
@@ -718,13 +728,25 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             )
             .map_err(failed)?;
 
-        // Deterministic per-row top-k (`[num_pred, selector_top_k]`).
+        // Deterministic per-row top-k (`[num_pred, selector_top_k]`), applying any uploaded
+        // `presence_penalty` bitset before ranking so drafts stay aligned with the target sampler.
         let bpr = self.cfg.vocab_size.div_ceil(TOPK_CHUNK) as u32;
         let (mut plog, mut ppid, mut ppval) = (self.logits_buf.handle, self.part_ids.handle, self.part_vals.handle);
         let (mut vocab_u, mut k_u, mut bpr_u) = (self.cfg.vocab_size as u32, self.cfg.selector_top_k as u32, bpr);
-        let mut s1_args =
-            [ptr(&mut plog), ptr(&mut ppid), ptr(&mut ppval), num(&mut vocab_u), num(&mut k_u), num(&mut bpr_u)];
-        // SAFETY: arguments match dflash2_topk_stage1(...). Buffers are sized for `num_pred * bpr * k`.
+        let (mut pseen, mut pmeta) = (self.seen_words.handle, self.penalty_meta.handle);
+        let mut s1_args = [
+            ptr(&mut plog),
+            ptr(&mut ppid),
+            ptr(&mut ppval),
+            num(&mut vocab_u),
+            num(&mut k_u),
+            num(&mut bpr_u),
+            ptr(&mut pseen),
+            ptr(&mut pmeta),
+        ];
+        // SAFETY: arguments match dflash2_topk_stage1(const float*, unsigned*, float*, unsigned x3,
+        // const unsigned*, const unsigned*). Buffers are sized for `num_pred * bpr * k`,
+        // `ceil(vocab / 32)` u32s, and `1 + num_pred * PENALTY_ROW_WORDS` u32s.
         unsafe { self.topk_stage1.launch((bpr, num_pred as u32, 1), (256, 1, 1), &mut s1_args) }.map_err(failed)?;
 
         let (mut pcid, mut puv) = (self.cand_ids.handle, self.unary_logits.handle);
@@ -931,6 +953,16 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
     }
 
     fn draft(&mut self, anchor: u32, pos: usize, k: usize) -> Result<Vec<u32>, ModelError> {
+        self.draft_with_penalty(anchor, pos, k, None)
+    }
+
+    fn draft_with_penalty(
+        &mut self,
+        anchor: u32,
+        pos: usize,
+        k: usize,
+        presence: Option<PresencePenalty<'_>>,
+    ) -> Result<Vec<u32>, ModelError> {
         if pos != self.written {
             return Err(ModelError::Capacity(format!(
                 "CUDA dflash2 draft at pos {pos}, expected context written {}",
@@ -945,6 +977,36 @@ impl Qwen4DFlash<DevVec<'_>> for CudaDFlash2Drafter<'_, '_> {
         let start = (anchor as usize) * h * 2;
         if start + h * 2 > self.target_embed.len() {
             return Err(ModelError::Capacity(format!("dflash2 anchor token {anchor} outside vocab")));
+        }
+        if let Some(p) = presence.filter(|p| p.penalty != 0.0 && !p.seen_bits.is_empty()) {
+            let need_bytes = self.cfg.vocab_size.div_ceil(32).max(1) * 4;
+            self.staging.clear();
+            self.staging.resize(need_bytes, 0);
+            let mut off = 0usize;
+            for &word in p.seen_bits {
+                if off >= need_bytes {
+                    break;
+                }
+                let bytes = word.to_le_bytes();
+                let take = (need_bytes - off).min(8);
+                self.staging[off..off + take].copy_from_slice(&bytes[..take]);
+                off += take;
+            }
+            self.dev.upload(&self.seen_words, &self.staging).map_err(failed)?;
+
+            let num_pred = self.cfg.max_proposals();
+            self.staging.clear();
+            self.staging.reserve((1 + num_pred * PENALTY_ROW_WORDS) * 4);
+            self.staging.extend_from_slice(&p.penalty.to_bits().to_le_bytes());
+            for _ in 0..num_pred {
+                self.staging.extend_from_slice(&1u32.to_le_bytes());
+                for _ in 1..PENALTY_ROW_WORDS {
+                    self.staging.extend_from_slice(&0u32.to_le_bytes());
+                }
+            }
+            self.dev.upload(&self.penalty_meta, &self.staging).map_err(failed)?;
+        } else {
+            self.dev.upload(&self.penalty_meta, &0.0f32.to_le_bytes()).map_err(failed)?;
         }
         self.staging.clear();
         for c in self.target_embed[start..start + h * 2].as_chunks::<2>().0 {

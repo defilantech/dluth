@@ -5,6 +5,7 @@
 //! (`CpuDFlash2Drafter`) that every CUDA DFlash2 kernel is verified against.
 
 use crate::error::ModelError;
+use crate::inkling::sample::PresencePenalty;
 use crate::qwen4::config::Qwen4Config;
 use crate::qwen4::model::MAX_DRAFT;
 use crate::weights::Weights;
@@ -72,6 +73,19 @@ pub trait Qwen4DFlash<T> {
     /// Proposes up to `k` (`1..=max_proposals()`) tokens following `anchor` at absolute position
     /// `pos` (using context `0..pos` already ingested).
     fn draft(&mut self, anchor: u32, pos: usize, k: usize) -> Result<Vec<u32>, ModelError>;
+
+    /// Like `draft`, subtracting `presence.penalty` from the unary logits of tokens already
+    /// marked in `presence.seen_bits` so draft proposals stay aligned with a penalized target
+    /// sampler. Backends that do not override this fall back to unpenalized `draft`.
+    fn draft_with_penalty(
+        &mut self,
+        anchor: u32,
+        pos: usize,
+        k: usize,
+        _presence: Option<PresencePenalty<'_>>,
+    ) -> Result<Vec<u32>, ModelError> {
+        self.draft(anchor, pos, k)
+    }
 
     /// Resets the draft context cache to position 0.
     fn reset(&mut self) -> Result<(), ModelError>;
@@ -759,6 +773,16 @@ impl Qwen4DFlash<Vec<f32>> for CpuDFlash2Drafter<'_> {
     }
 
     fn draft(&mut self, anchor: u32, pos: usize, k: usize) -> Result<Vec<u32>, ModelError> {
+        self.draft_with_penalty(anchor, pos, k, None)
+    }
+
+    fn draft_with_penalty(
+        &mut self,
+        anchor: u32,
+        pos: usize,
+        k: usize,
+        presence: Option<PresencePenalty<'_>>,
+    ) -> Result<Vec<u32>, ModelError> {
         let want = k.min(self.cfg.max_proposals());
         if want == 0 {
             return Ok(Vec::new());
@@ -774,9 +798,17 @@ impl Qwen4DFlash<Vec<f32>> for CpuDFlash2Drafter<'_> {
         let mut unary_logits = Vec::with_capacity(want * top_k);
         let mut h_proj = vec![0.0f32; want * rank];
         let mut logits = vec![0.0f32; vocab];
+        let penalty = presence.filter(|p| p.penalty != 0.0 && !p.seen_bits.is_empty());
         for slot in 0..want {
             let row = &final_hidden[(slot + 1) * h..(slot + 2) * h];
             cpu::matvec_bf16(self.target_unembed, vocab, h, row, &mut logits);
+            if let Some(p) = penalty {
+                for (id, v) in logits.iter_mut().enumerate() {
+                    if p.is_seen(id) {
+                        *v -= p.penalty;
+                    }
+                }
+            }
             let (ids, vals) = k::topk_candidates(&logits, top_k);
             cand_ids.extend_from_slice(&ids);
             unary_logits.extend_from_slice(&vals);
@@ -1031,6 +1063,17 @@ mod tests {
         drafter.restore(&snap).unwrap();
         let proposals2 = drafter.draft(7, 5, 3).unwrap();
         assert_eq!(proposals1, proposals2);
+
+        // Zero penalty matches unpenalized draft; heavily penalizing the top proposed token moves
+        // slot 0 away from that token.
+        let mut seen = vec![0u64; cfg.vocab_size.div_ceil(64)];
+        let first = proposals1[0] as usize;
+        seen[first >> 6] |= 1u64 << (first & 63);
+        let zero = PresencePenalty { penalty: 0.0, seen_bits: &seen, reset_on: None };
+        assert_eq!(drafter.draft_with_penalty(7, 5, 3, Some(zero)).unwrap(), proposals1);
+        let strong = PresencePenalty { penalty: 50.0, seen_bits: &seen, reset_on: None };
+        let penalized = drafter.draft_with_penalty(7, 5, 3, Some(strong)).unwrap();
+        assert_ne!(penalized[0], proposals1[0], "heavy presence_penalty must steer draft slot 0 away from seen token");
     }
 
     #[test]

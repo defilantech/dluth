@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib cpu_dflash2_drafter_runs_ingests_snapshots_and_proposes_valid_tokens
+# Bug: CpuDFlash2Drafter::draft_with_penalty ignores presence_penalty on unary draft logits.
+diff --git a/crates/dluth-model/src/qwen4/dflash2.rs b/crates/dluth-model/src/qwen4/dflash2.rs
+--- a/crates/dluth-model/src/qwen4/dflash2.rs
++++ b/crates/dluth-model/src/qwen4/dflash2.rs
+@@ -798,7 +798,7 @@ impl Qwen4DFlash<Vec<f32>> for CpuDFlash2Drafter<'_> {
+         let mut unary_logits = Vec::with_capacity(want * top_k);
+         let mut h_proj = vec![0.0f32; want * rank];
+         let mut logits = vec![0.0f32; vocab];
+-        let penalty = presence.filter(|p| p.penalty != 0.0 && !p.seen_bits.is_empty());
++        let penalty: Option<PresencePenalty<'_>> = None;
+         for slot in 0..want {
+             let row = &final_hidden[(slot + 1) * h..(slot + 2) * h];
+             cpu::matvec_bf16(self.target_unembed, vocab, h, row, &mut logits);

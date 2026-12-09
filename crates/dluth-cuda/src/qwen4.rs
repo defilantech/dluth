@@ -35,6 +35,7 @@ use crate::qsa::{self, Qsa};
 use crate::small::Small;
 use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
 use dluth_kernels::{moe as moe_ref, ple, router};
+use dluth_model::inkling::sample::PresencePenalty;
 use dluth_model::qwen4::config::{Qwen4Config, Qwen4WeightFormat};
 use dluth_model::qwen4::dflash2::Qwen4DFlash;
 use dluth_model::qwen4::model::{
@@ -68,6 +69,8 @@ const PREFILL_SWEEP: usize = 1024;
 const VERIFY_TOPK_MAX: usize = 32;
 /// Elements scanned per CTA in `dflash2_topk_stage1` (`DFLASH_TOPK_CHUNK`).
 const VERIFY_TOPK_CHUNK: usize = 2048;
+/// Metadata words per row in `penalty_meta` (`DFLASH_PENALTY_ROW_WORDS`: `use_base`, `extra_len`, `extra[8]`).
+const PENALTY_ROW_WORDS: usize = 10;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -343,6 +346,10 @@ pub struct CudaQwen4Ops<'m> {
     pending_verify: Option<PendingVerify>,
     /// Captured CUDA graphs keyed by batch size (`1` for `step_one`, `2..=MAX_DRAFT+1` for `verify_batch`).
     graphs: HashMap<usize, GraphSlot<'m>>,
+    /// Fixed device bitset (`ceil(vocab / 32)` `u32` words) for GPU-side `presence_penalty`.
+    seen_words: Buffer,
+    /// Fixed device metadata (`1 + (MAX_DRAFT + 1) * PENALTY_ROW_WORDS` `u32` words) for GPU-side `presence_penalty`.
+    penalty_meta: Buffer,
     /// Bumped whenever a lazy weight/param/matrix/NVFP4 buffer is allocated.
     weights_gen: u64,
     /// Preloaded PLE table readers opened in parallel during `CudaQwen4Ops::new` and claimed
@@ -511,25 +518,55 @@ impl<'m> CudaQwen4Ops<'m> {
         dir: &Path,
     ) -> Result<Self, ModelError> {
         dluth_model::qwen4::validate_weights(cfg, weights)?;
+        let matmat = Matmat::new(dev, module).map_err(failed)?;
+        let tiles = Bf16Tiles::new(dev, module).map_err(failed)?;
+        let qsa = Qsa::new(dev, module).map_err(failed)?;
+        let gdn = Gdn::new(dev, module).map_err(failed)?;
+        let hyper = Hyper::new(dev, module).map_err(failed)?;
+        let moe = MoeKernels::new(dev, module).map_err(failed)?;
+        let moe_nvfp4 = MoeNvfp4::new(dev, module).map_err(failed)?;
+        let small = Small::new(dev, module).map_err(failed)?;
+        let ple_gate = module.kernel("ple_gate").map_err(failed)?;
+        let ple_conv = module.kernel("ple_conv_step").map_err(failed)?;
+        let ple_conv_batch = module.kernel("ple_conv_batch").map_err(failed)?;
+        // The same image holds hyperconn's group norm; hyperconn keeps it private, so it
+        // is fetched by name.
+        let group_norm = module.kernel("hc_group_norm").map_err(failed)?;
+        let dflash2_scatter_tap = module.kernel("dflash2_scatter_tap").map_err(failed)?;
+        let dflash2_topk_stage1 = module.kernel("dflash2_topk_stage1").map_err(failed)?;
+        let dflash2_topk_stage2 = module.kernel("dflash2_topk_stage2").map_err(failed)?;
+        let seen_bytes = cfg.vocab_size.div_ceil(32).max(1) * 4;
+        let seen_words = dev.allocate(seen_bytes).map_err(failed)?;
+        let meta_bytes = (1 + (MAX_DRAFT + 1) * PENALTY_ROW_WORDS) * 4;
+        let penalty_meta = match dev.allocate(meta_bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = dev.free(seen_words);
+                return Err(failed(e));
+            }
+        };
+        if let Err(e) = dev.upload(&penalty_meta, &0.0f32.to_le_bytes()) {
+            let _ = dev.free(seen_words);
+            let _ = dev.free(penalty_meta);
+            return Err(failed(e));
+        }
         let mut ops = CudaQwen4Ops {
             dev,
-            matmat: Matmat::new(dev, module).map_err(failed)?,
-            tiles: Bf16Tiles::new(dev, module).map_err(failed)?,
-            qsa: Qsa::new(dev, module).map_err(failed)?,
-            gdn: Gdn::new(dev, module).map_err(failed)?,
-            hyper: Hyper::new(dev, module).map_err(failed)?,
-            moe: MoeKernels::new(dev, module).map_err(failed)?,
-            moe_nvfp4: MoeNvfp4::new(dev, module).map_err(failed)?,
-            small: Small::new(dev, module).map_err(failed)?,
-            ple_gate: module.kernel("ple_gate").map_err(failed)?,
-            ple_conv: module.kernel("ple_conv_step").map_err(failed)?,
-            ple_conv_batch: module.kernel("ple_conv_batch").map_err(failed)?,
-            // The same image holds hyperconn's group norm; hyperconn keeps it private, so it
-            // is fetched by name.
-            group_norm: module.kernel("hc_group_norm").map_err(failed)?,
-            dflash2_scatter_tap: module.kernel("dflash2_scatter_tap").map_err(failed)?,
-            dflash2_topk_stage1: module.kernel("dflash2_topk_stage1").map_err(failed)?,
-            dflash2_topk_stage2: module.kernel("dflash2_topk_stage2").map_err(failed)?,
+            matmat,
+            tiles,
+            qsa,
+            gdn,
+            hyper,
+            moe,
+            moe_nvfp4,
+            small,
+            ple_gate,
+            ple_conv,
+            ple_conv_batch,
+            group_norm,
+            dflash2_scatter_tap,
+            dflash2_topk_stage1,
+            dflash2_topk_stage2,
             weights: HashMap::new(),
             nvfp4_layers: HashMap::new(),
             params: HashMap::new(),
@@ -548,6 +585,8 @@ impl<'m> CudaQwen4Ops<'m> {
             verify_qsa: HashMap::new(),
             pending_verify: None,
             graphs: HashMap::new(),
+            seen_words,
+            penalty_meta,
             weights_gen: 0,
             preloaded_ple: HashMap::new(),
             staging: Vec::new(),
@@ -914,8 +953,66 @@ impl<'m> CudaQwen4Ops<'m> {
         Ok(self.staging.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
     }
 
+    /// Uploads the presence-penalty bitset and per-row speculative delta table into the fixed
+    /// device buffers read by `dflash2_topk_stage1` (including inside captured CUDA graphs).
+    fn upload_presence(
+        &mut self,
+        vocab: usize,
+        tokens: &[u32],
+        presence: Option<PresencePenalty<'_>>,
+    ) -> Result<(), ModelError> {
+        debug_assert!(!tokens.is_empty() && tokens.len() <= MAX_DRAFT + 1);
+        let Some(p) = presence.filter(|p| p.penalty != 0.0) else {
+            self.dev.upload(&self.penalty_meta, &0.0f32.to_le_bytes()).map_err(failed)?;
+            return Ok(());
+        };
+        let has_base = !p.seen_bits.is_empty();
+        if has_base {
+            let need_bytes = vocab.div_ceil(32).max(1) * 4;
+            self.staging.clear();
+            self.staging.resize(need_bytes, 0);
+            let mut off = 0usize;
+            for &word in p.seen_bits {
+                if off >= need_bytes {
+                    break;
+                }
+                let bytes = word.to_le_bytes();
+                let take = (need_bytes - off).min(8);
+                self.staging[off..off + take].copy_from_slice(&bytes[..take]);
+                off += take;
+            }
+            self.dev.upload(&self.seen_words, &self.staging).map_err(failed)?;
+        }
+        let meta_words = 1 + tokens.len() * PENALTY_ROW_WORDS;
+        self.staging.clear();
+        self.staging.reserve(meta_words * 4);
+        self.staging.extend_from_slice(&p.penalty.to_bits().to_le_bytes());
+        let mut use_base = u32::from(has_base);
+        let mut extra = [0u32; MAX_DRAFT];
+        let mut extra_len = 0usize;
+        for (row, &tok) in tokens.iter().enumerate() {
+            if row > 0 {
+                if p.reset_on == Some(tok) {
+                    use_base = 0;
+                    extra_len = 0;
+                } else if extra_len < MAX_DRAFT {
+                    extra[extra_len] = tok;
+                    extra_len += 1;
+                }
+            }
+            self.staging.extend_from_slice(&use_base.to_le_bytes());
+            self.staging.extend_from_slice(&(extra_len as u32).to_le_bytes());
+            for j in 0..MAX_DRAFT {
+                let id = if j < extra_len { extra[j] } else { 0 };
+                self.staging.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+        self.dev.upload(&self.penalty_meta, &self.staging).map_err(failed)?;
+        Ok(())
+    }
+
     /// Runs deterministic two-stage top-`k` extraction over `[rows, vocab]` device `logits`,
-    /// writing `[rows, k]` sorted `(token_id, logit)` outputs into `out_ids` and `out_vals`.
+    /// writing `[rows, k]` sorted `(token_id, adjusted_score)` outputs into `out_ids` and `out_vals`.
     fn launch_topk_rows(
         &self,
         logits: &Buffer,
@@ -931,10 +1028,21 @@ impl<'m> CudaQwen4Ops<'m> {
         let part_vals = self.vec(rows * bpr * k)?;
         let (mut plog, mut ppid, mut ppval) = (logits.handle, part_ids.buffer().handle, part_vals.buffer().handle);
         let (mut vocab_u, mut k_u, mut bpr_u) = (vocab as u32, k as u32, bpr as u32);
-        let mut s1_args =
-            [ptr(&mut plog), ptr(&mut ppid), ptr(&mut ppval), num(&mut vocab_u), num(&mut k_u), num(&mut bpr_u)];
-        // SAFETY: arguments match dflash2_topk_stage1(const float*, unsigned*, float*, unsigned x3).
-        // `logits` holds `rows * vocab` floats, and `part_ids`/`part_vals` hold `rows * bpr * k` elements.
+        let (mut pseen, mut pmeta) = (self.seen_words.handle, self.penalty_meta.handle);
+        let mut s1_args = [
+            ptr(&mut plog),
+            ptr(&mut ppid),
+            ptr(&mut ppval),
+            num(&mut vocab_u),
+            num(&mut k_u),
+            num(&mut bpr_u),
+            ptr(&mut pseen),
+            ptr(&mut pmeta),
+        ];
+        // SAFETY: arguments match dflash2_topk_stage1(const float*, unsigned*, float*, unsigned x3,
+        // const unsigned*, const unsigned*). `logits` holds `rows * vocab` floats, `part_ids`/`part_vals`
+        // hold `rows * bpr * k` elements, `seen_words` holds `ceil(vocab / 32)` u32s, and `penalty_meta`
+        // holds `1 + (MAX_DRAFT + 1) * PENALTY_ROW_WORDS` u32s.
         unsafe { self.dflash2_topk_stage1.launch((bpr_u, rows as u32, 1), (256, 1, 1), &mut s1_args) }
             .map_err(failed)?;
         let (mut poid, mut poval) = (out_ids.handle, out_vals.handle);
@@ -3644,6 +3752,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         pos: usize,
         tap_layers: &[usize],
         top_k: usize,
+        presence: Option<PresencePenalty<'_>>,
     ) -> VerifyBatchResult<DevVec<'m>, DevVec<'m>> {
         let batch = tokens.len();
         if !(2..=MAX_DRAFT + 1).contains(&batch) {
@@ -3652,6 +3761,9 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         let effective_k = if (1..=VERIFY_TOPK_MAX).contains(&top_k) && top_k <= cfg.vocab_size { top_k } else { 0 };
         Some((|| -> Result<VerifyBatch<DevVec<'m>, DevVec<'m>>, ModelError> {
             self.ensure_verify_checkpoints(passes, batch - 1)?;
+            if effective_k > 0 {
+                self.upload_presence(cfg.vocab_size, tokens, presence)?;
+            }
             let mut window = Vec::with_capacity(history.len() + batch);
             window.extend_from_slice(history);
             window.extend_from_slice(tokens);
@@ -4314,10 +4426,12 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         unembed: &[u8],
         x: &DevVec<'m>,
         k: usize,
+        presence: Option<PresencePenalty<'_>>,
     ) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
         if !(1..=VERIFY_TOPK_MAX).contains(&k) || k > cfg.vocab_size {
             return Ok(None);
         }
+        self.upload_presence(cfg.vocab_size, &[0], presence)?;
         let unembed = self.on_device(unembed)?;
         let out = self.product(unembed, cfg.vocab_size, cfg.hidden_size, x)?;
         let ids = self.vec(k)?;
@@ -4355,6 +4469,7 @@ impl Drop for CudaQwen4Ops<'_> {
             .chain(std::mem::take(&mut self.verify_gdn).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_ple).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_qsa).into_values())
+            .chain([self.seen_words, self.penalty_meta])
             .collect();
         for buffer in buffers {
             let _ = self.dev.free(buffer);
