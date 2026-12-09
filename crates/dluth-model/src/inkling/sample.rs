@@ -32,6 +32,9 @@ pub struct Sampler {
     top_k: usize,
     presence_penalty: f32,
     seen_bits: Vec<u64>,
+    /// Optional token id (e.g. `</think>`) whose emission clears `seen_bits` so tokens
+    /// produced in an earlier channel do not penalize the following channel.
+    reset_seen_on: Option<u32>,
     state: u64,
 }
 
@@ -54,8 +57,19 @@ impl Sampler {
             top_k: sampling.top_k,
             presence_penalty,
             seen_bits: Vec::new(),
+            reset_seen_on: None,
             state: sampling.seed,
         }
+    }
+
+    /// Clears the recorded presence-penalty token set (for example, after forcing `</think>`).
+    pub fn clear_seen(&mut self) {
+        self.seen_bits.clear();
+    }
+
+    /// Configures a boundary token id whose emission clears the presence-penalty token set.
+    pub fn reset_seen_on(&mut self, token: Option<u32>) {
+        self.reset_seen_on = token;
     }
 
     /// Whether every choice is simply the highest unpenalized score.
@@ -93,6 +107,10 @@ impl Sampler {
     #[inline]
     fn record(&mut self, id: u32) {
         if self.presence_penalty == 0.0 {
+            return;
+        }
+        if self.reset_seen_on == Some(id) {
+            self.seen_bits.clear();
             return;
         }
         let idx = id as usize;
@@ -365,6 +383,17 @@ mod tests {
         let mut s = Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 2.0, seed: 0 });
         assert_eq!(s.pick(&big), 150);
         assert_eq!(s.pick(&big), 151);
+
+        // `reset_seen_on` clears seen tokens when the boundary token is emitted so tokens from
+        // an earlier channel (like `<think>`) no longer penalize the next channel.
+        let mut scoped =
+            Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 2.0, seed: 0 });
+        scoped.reset_seen_on(Some(3));
+        assert_eq!(scoped.pick(&[1.0, 2.5, 2.0, 0.0]), 1);
+        assert_eq!(scoped.pick(&[1.0, 2.5, 2.0, 0.0]), 2);
+        // Emitting boundary token 3 clears the seen set, so token 1 wins again on the next step.
+        assert_eq!(scoped.pick(&[0.0, 0.0, 0.0, 5.0]), 3);
+        assert_eq!(scoped.pick(&[1.0, 2.5, 2.0, 0.0]), 1);
     }
 
     #[test]

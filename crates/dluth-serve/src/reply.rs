@@ -299,10 +299,24 @@ fn decode_param_value(raw: &str, schema: Option<&Value>) -> Value {
     if allowed.as_slice() == ["string"] {
         return Value::String(raw.to_string());
     }
-    if let Ok(parsed) = serde_json::from_str::<Value>(raw.trim()) {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
         if allowed.is_empty() || allowed.iter().any(|ty| matches_schema_type(&parsed, ty)) {
             return parsed;
         }
+    }
+    // Qwen4 occasionally emits Python-cased boolean/null literals (`True`, `False`, `None`)
+    // inside XML tool parameters; coerce them when the tool schema expects that type.
+    if allowed.contains(&"boolean") {
+        if trimmed.eq_ignore_ascii_case("true") {
+            return Value::Bool(true);
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return Value::Bool(false);
+        }
+    }
+    if allowed.contains(&"null") && trimmed == "None" {
+        return Value::Null;
     }
     Value::String(raw.to_string())
 }
@@ -735,6 +749,7 @@ mod tests {
                             "zip": {"type": "string"},
                             "limit": {"type": "integer"},
                             "strict": {"type": "boolean"},
+                            "optional": {"type": ["string", "null"]},
                             "tags": {"type": "array"}
                         }
                     }
@@ -781,6 +796,29 @@ mod tests {
         assert_eq!(args["limit"], Value::from(5));
         assert_eq!(args["strict"], Value::Bool(true));
         assert_eq!(args["tags"], serde_json::json!(["a", "b"]));
+
+        // Python-cased True/False/None coerce when schema expects boolean/null, but a string
+        // parameter keeps "True" verbatim.
+        let (name, raw_args) = parse_qwen4_tool_call(
+            "\n<function=lookup>\n\
+             <parameter=zip>\nTrue\n</parameter>\n\
+             <parameter=strict>\nTrue\n</parameter>\n\
+             <parameter=optional>\nNone\n</parameter>\n\
+             </function>\n",
+            &tools,
+        )
+        .expect("python-cased values must parse");
+        assert_eq!(name, "lookup");
+        let py_args: Value = serde_json::from_str(&raw_args).unwrap();
+        assert_eq!(py_args["zip"], Value::String("True".into()));
+        assert_eq!(py_args["strict"], Value::Bool(true));
+        assert_eq!(py_args["optional"], Value::Null);
+        let (_, raw_false) = parse_qwen4_tool_call(
+            "\n<function=lookup>\n<parameter=strict>\nFalse\n</parameter>\n</function>\n",
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw_false).unwrap()["strict"], Value::Bool(false));
     }
 
     #[test]
