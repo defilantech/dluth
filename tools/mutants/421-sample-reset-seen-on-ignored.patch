@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-model --lib presence_penalty_penalizes_emitted_tokens_once_and_disables_device_topk
+# Bug: Sampler::record ignores reset_seen_on and never clears seen_bits at the boundary token.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -109,10 +109,6 @@ impl Sampler {
+         if self.presence_penalty == 0.0 {
+             return;
+         }
+-        if self.reset_seen_on == Some(id) {
+-            self.seen_bits.clear();
+-            return;
+-        }
+         let idx = id as usize;
+         let word = idx >> 6;
+         if word >= self.seen_bits.len() {

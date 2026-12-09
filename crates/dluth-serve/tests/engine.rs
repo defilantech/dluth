@@ -1413,10 +1413,64 @@ fn qwen4_engine_applies_presence_penalty_and_matches_direct_sampler() {
     let (_, _, want_pen) = direct_qwen4(&mut plain, &tokenizer, &prompt, 16, pen_sampling, false);
     assert_ne!(want_pen, plain_no_pen, "presence_penalty=2.0 must change greedy tokens on tiny-qwen4");
 
-    let mut engine = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 256).unwrap(), &tokenizer, Options::default());
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 256).unwrap(), &tokenizer, Options::default());
     let mut req = request(msgs, 16, 0.0, 0);
     req.effort = Some(Effort::None);
     req.presence_penalty = Some(2.0);
     let (_, got_pen, _, _) = ask_split(&mut engine, &req);
     assert_eq!(got_pen, want_pen, "Qwen4Engine must apply presence_penalty identically to direct Sampler");
+
+    // With thinking enabled and thinking_budget forcing `</think>`, presence_penalty must reset
+    // at `</think>` so tokens from `<think>` do not penalize the answer channel.
+    let think_close = tokenizer.token_id("</think>").expect("</think>");
+    let msgs_think = vec![user("plan carefully")];
+    let prompt_think = qwen4::encode_chat(&tokenizer, &msgs_think, qwen4_effort(Effort::High)).unwrap();
+    let pen_sampling = Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 2.0, seed: 0 };
+    let (phase1_toks, _, _) = direct_qwen4(&mut plain, &tokenizer, &prompt_think, 16, pen_sampling, true);
+    let mut after_think = prompt_think.clone();
+    after_think.extend_from_slice(&phase1_toks);
+    after_think.push(think_close);
+    // Fresh sampler after `</think>` has an empty seen set.
+    let (_, _, want_after_reset) = direct_qwen4(&mut plain, &tokenizer, &after_think, 16, pen_sampling, false);
+    // Verify the penalty carried across `</think>` would actually produce different content.
+    plain.feed(&prompt_think, 0).unwrap();
+    let mut unreset_sampler = Sampler::new(pen_sampling);
+    for (i, &tok) in phase1_toks.iter().enumerate() {
+        let picked = unreset_sampler.pick(&plain.next_scores().unwrap());
+        assert_eq!(picked, tok);
+        plain.feed(&[tok], prompt_think.len() + i).unwrap();
+    }
+    plain.feed(&[think_close], prompt_think.len() + phase1_toks.len()).unwrap();
+    let markers = Qwen4Markers::of(&tokenizer);
+    let mut reader = Qwen4ReplyReader::new(&tokenizer, markers, false);
+    let mut without_reset = String::new();
+    for step in 0..16 {
+        let next = unreset_sampler.pick(&plain.next_scores().unwrap());
+        if Some(next) == markers.im_end || next == cfg.eos_token_id || Some(next) == markers.end_of_text {
+            break;
+        }
+        if let Some(Delta::Content(s)) = reader.push(next) {
+            without_reset.push_str(&s);
+        }
+        plain.feed(&[next], after_think.len() + step).unwrap();
+    }
+    if let Some(Delta::Content(s)) = reader.finish() {
+        without_reset.push_str(&s);
+    }
+    assert_ne!(
+        want_after_reset, without_reset,
+        "test must choose a horizon where carrying <think> presence_penalty changes post-</think> content"
+    );
+
+    let mut engine_think = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 256).unwrap(), &tokenizer, Options::default());
+    let mut req_think = request(msgs_think, 33, 0.0, 0);
+    req_think.effort = Some(Effort::High);
+    req_think.presence_penalty = Some(2.0);
+    req_think.thinking_budget = Some(16);
+    let (_, got_after_reset, _, _) = ask_split(&mut engine_think, &req_think);
+    assert_eq!(
+        got_after_reset, want_after_reset,
+        "presence_penalty must clear when </think> closes so reasoning tokens do not penalize content"
+    );
 }

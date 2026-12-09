@@ -75,7 +75,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
-| `--presence-penalty <p>` | subtract `p` in `[-2, 2]` from logits of tokens already emitted in the reply; 0 disables | 0 |
+| `--presence-penalty <p>` | subtract `p` in `[-2, 2]` from logits of tokens already emitted in the reply (resets at `</think>` on Qwen4); 0 disables | 0 |
 | `--thinking-budget <n>` | cap Qwen4 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |

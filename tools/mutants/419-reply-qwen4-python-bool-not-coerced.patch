@@ -1,0 +1,22 @@
+# test: cargo test -p dluth-serve --lib qwen4_reply_extracts_tool_calls_with_schema_types
+# Bug: Qwen4 tool parameter decoding does not coerce Python-cased boolean/null literals.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -307,16 +307,3 @@ fn decode_param_value(raw: &str, schema: Option<&Value>) -> Value {
+     }
+-    // Qwen4 occasionally emits Python-cased boolean/null literals (`True`, `False`, `None`)
+-    // inside XML tool parameters; coerce them when the tool schema expects that type.
+-    if allowed.contains(&"boolean") {
+-        if trimmed.eq_ignore_ascii_case("true") {
+-            return Value::Bool(true);
+-        }
+-        if trimmed.eq_ignore_ascii_case("false") {
+-            return Value::Bool(false);
+-        }
+-    }
+-    if allowed.contains(&"null") && trimmed == "None" {
+-        return Value::Null;
+-    }
+     Value::String(raw.to_string())
+ }

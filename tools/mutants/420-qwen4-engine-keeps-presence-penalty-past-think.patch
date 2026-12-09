@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_applies_presence_penalty_and_matches_direct_sampler
+# Bug: Qwen4Engine does not clear presence_penalty seen tokens after forcing </think>.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -791,7 +791,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+                         return Err(refused(e));
+                     }
+                     text.push(close_id);
+-                    sampler.clear_seen();
+                     if remaining > 1 {
+                         match self.model.continue_drafted_sampled(
+                             &mut text,

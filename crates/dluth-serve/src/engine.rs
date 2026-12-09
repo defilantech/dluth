@@ -677,6 +677,11 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                 nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
         });
+        if effort != Qwen4Effort::Off {
+            // Reset presence_penalty when `</think>` closes so words discussed during
+            // reasoning never penalize tool names, JSON keys or final answer tokens.
+            sampler.reset_seen_on(self.markers.think_close);
+        }
 
         let call_prefix = format!("call_{}", self.requests);
         let mut reader = Qwen4ReplyReader::with_tools(
@@ -786,6 +791,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                         return Err(refused(e));
                     }
                     text.push(close_id);
+                    sampler.clear_seen();
                     if remaining > 1 {
                         match self.model.continue_drafted_sampled(
                             &mut text,
