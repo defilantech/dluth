@@ -127,6 +127,7 @@ pub struct Moe<'m> {
     scale_add: Kernel<'m>,
     shared_gate_up_silu: Kernel<'m>,
     shared_down_add: Kernel<'m>,
+    shared_down_add_r2: Kernel<'m>,
 }
 
 impl<'m> Moe<'m> {
@@ -142,6 +143,7 @@ impl<'m> Moe<'m> {
             scale_add: module.kernel("moe_scale_add")?,
             shared_gate_up_silu: module.kernel("moe_shared_gate_up_silu")?,
             shared_down_add: module.kernel("moe_shared_down_add")?,
+            shared_down_add_r2: module.kernel("moe_shared_down_add_r2")?,
         })
     }
 
@@ -464,9 +466,11 @@ impl<'m> Moe<'m> {
             gate_buf.handle,
             scale_buf.handle,
         );
-        // Use 32 threads/row (1 warp/row) when `si` is moderate so `blocks >= 48` saturates all SMs.
+        // Use 32 threads/row (1 warp/row) when `hidden >= 256` and smaller 64-thread blocks for
+        // `batch > 1` to eliminate the 48-SM wave tail (e.g. 257 blocks vs 65 at `si = 512`).
         let gate_segs: u32 = if d.hidden >= 256 { 32 } else { SEGS };
-        let gate_blocks = ((si + 1) as u64 * gate_segs as u64).div_ceil(256) as u32;
+        let gate_threads: u32 = if batch > 1 && gate_segs == 32 { 64 } else { 256 };
+        let gate_blocks = ((si + 1) as u64 * gate_segs as u64).div_ceil(gate_threads as u64) as u32;
         let (mut si_u, mut cols_u, mut batch_u, mut segs) = (si as u32, d.hidden as u32, batch as u32, gate_segs);
         let mut args = [
             ptr(&mut pwg),
@@ -482,11 +486,37 @@ impl<'m> Moe<'m> {
         ];
         // SAFETY: arguments match moe_shared_gate_up_silu(const unsigned short*, const unsigned
         // short*, const unsigned short*, const float*, float*, float*, unsigned x4); all matrix
-        // and scratch bounds were verified above for `batch` in 1..=8.
-        unsafe { self.shared_gate_up_silu.launch((gate_blocks, 1, 1), (256, 1, 1), &mut args)? };
+        // and scratch bounds were verified above for `batch` in 1..=8 and `gate_threads` is a
+        // multiple of `gate_segs`.
+        unsafe { self.shared_gate_up_silu.launch((gate_blocks, 1, 1), (gate_threads, 1, 1), &mut args)? };
 
         let (mut pwd, mut pg, mut ps, mut po) =
             (shared_down.buffer.handle + shared_down.offset as u64, gate_buf.handle, scale_buf.handle, out.address());
+        let r2_ok = batch > 1
+            && d.hidden >= 512
+            && si >= 256
+            && si.is_multiple_of(8)
+            && pwd.is_multiple_of(16)
+            && pg.is_multiple_of(16);
+        if r2_ok {
+            let down_segs: u32 = 32;
+            let down_blocks = (d.hidden.div_ceil(2) as u64 * down_segs as u64).div_ceil(128) as u32;
+            let (mut rows_u, mut cols_u, mut batch_u, mut segs) = (d.hidden as u32, si as u32, batch as u32, down_segs);
+            let mut args = [
+                ptr(&mut pwd),
+                ptr(&mut pg),
+                ptr(&mut ps),
+                ptr(&mut po),
+                num(&mut rows_u),
+                num(&mut cols_u),
+                num(&mut batch_u),
+                num(&mut segs),
+            ];
+            // SAFETY: arguments match moe_shared_down_add_r2(const unsigned short*, const float*,
+            // const float*, float*, unsigned x4). `r2_ok` verified `cols % 8 == 0` and 16-byte
+            // alignment on `w_down` and `gated`, and all buffer extents were verified above.
+            return unsafe { self.shared_down_add_r2.launch((down_blocks, 1, 1), (128, 1, 1), &mut args) };
+        }
         let (mut rows_u, mut cols_u, mut batch_u, mut segs) = (d.hidden as u32, si as u32, batch as u32, SEGS);
         let mut args = [
             ptr(&mut pwd),

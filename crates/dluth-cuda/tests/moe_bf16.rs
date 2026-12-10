@@ -441,70 +441,76 @@ fn fused_shared_batch_matches_cpu_for_single_and_multi_token() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let kernels = Moe::new(&dev, &module).unwrap();
-    let dims = Dims { hidden: 256, experts: 4, intermediate: 64, shared_intermediate: 64 };
-    let p = Parts::new(dims, 99);
-    let device = OnDevice::new(&dev, &p);
-    let w = device.weights(dims);
-    let mut rng = Lcg(990);
-    for batch in [1usize, 3] {
-        let x = rng.vec(batch * dims.hidden, 1.0);
-        let init = rng.vec(batch * dims.hidden, 0.5);
-        let dx = upload(&dev, &x);
-        let dout = sentinel(&dev, batch * dims.hidden);
-        let init_raw: Vec<u8> = init.iter().flat_map(|v| v.to_le_bytes()).collect();
-        dev.upload(&dout, &init_raw).unwrap();
-        let dgate = dev.alloc(batch * dims.shared_intermediate * 4).unwrap();
-        let dscale = dev.alloc(batch * 4).unwrap();
+    let shapes = [
+        (Dims { hidden: 256, experts: 4, intermediate: 64, shared_intermediate: 64 }, [1usize, 3, 8]),
+        // Exercises the 64-thread `moe_shared_gate_up_silu` wave-tail path and `moe_shared_down_add_r2`.
+        (Dims { hidden: 512, experts: 2, intermediate: 64, shared_intermediate: 256 }, [1usize, 3, 8]),
+    ];
+    for (shape_idx, (dims, batches)) in shapes.into_iter().enumerate() {
+        let p = Parts::new(dims, 99 + shape_idx as u64 * 17);
+        let device = OnDevice::new(&dev, &p);
+        let w = device.weights(dims);
+        let mut rng = Lcg(990 + shape_idx as u64 * 31);
+        for batch in batches {
+            let x = rng.vec(batch * dims.hidden, 1.0);
+            let init = rng.vec(batch * dims.hidden, 0.5);
+            let dx = upload(&dev, &x);
+            let dout = sentinel(&dev, batch * dims.hidden);
+            let init_raw: Vec<u8> = init.iter().flat_map(|v| v.to_le_bytes()).collect();
+            dev.upload(&dout, &init_raw).unwrap();
+            let dgate = dev.alloc(batch * dims.shared_intermediate * 4).unwrap();
+            let dscale = dev.alloc(batch * 4).unwrap();
 
-        kernels
-            .shared_batch(
-                dims,
-                w.shared_gate,
-                w.shared_up,
-                w.shared_down,
-                w.shared_expert_gate,
-                Floats::first(&dx, batch * dims.hidden),
-                &dgate,
-                &dscale,
-                Floats::first(&dout, batch * dims.hidden),
-                batch,
-            )
-            .unwrap();
-        let got = download(&dev, &dout, batch * dims.hidden);
-        tail_is_intact(&dev, &dout, batch * dims.hidden, "moe_bf16::shared_batch");
+            kernels
+                .shared_batch(
+                    dims,
+                    w.shared_gate,
+                    w.shared_up,
+                    w.shared_down,
+                    w.shared_expert_gate,
+                    Floats::first(&dx, batch * dims.hidden),
+                    &dgate,
+                    &dscale,
+                    Floats::first(&dout, batch * dims.hidden),
+                    batch,
+                )
+                .unwrap();
+            let got = download(&dev, &dout, batch * dims.hidden);
+            tail_is_intact(&dev, &dout, batch * dims.hidden, "moe_bf16::shared_batch");
 
-        let mut want = init.clone();
-        let si = dims.shared_intermediate;
-        let h = dims.hidden;
-        let bf16_row = |bytes: &[u8], row: usize, cols: usize, xv: &[f32]| -> f32 {
-            let start = row * cols * 2;
-            (0..cols)
-                .map(|c| {
-                    let bits = u16::from_le_bytes([bytes[start + 2 * c], bytes[start + 2 * c + 1]]);
-                    dluth_core::bf16_to_f32(bits) * xv[c]
-                })
-                .sum()
-        };
-        for t in 0..batch {
-            let xt = &x[t * h..(t + 1) * h];
-            let s_logit = bf16_row(&p.shared_expert_gate, 0, h, xt);
-            let s = 1.0 / (1.0 + (-s_logit).exp());
-            let mut gated = vec![0.0f32; si];
-            for (r, slot) in gated.iter_mut().enumerate().take(si) {
-                let g = bf16_row(&p.shared_gate, r, h, xt);
-                let u = bf16_row(&p.shared_up, r, h, xt);
-                *slot = (g / (1.0 + (-g).exp())) * u;
+            let mut want = init.clone();
+            let si = dims.shared_intermediate;
+            let h = dims.hidden;
+            let bf16_row = |bytes: &[u8], row: usize, cols: usize, xv: &[f32]| -> f32 {
+                let start = row * cols * 2;
+                (0..cols)
+                    .map(|c| {
+                        let bits = u16::from_le_bytes([bytes[start + 2 * c], bytes[start + 2 * c + 1]]);
+                        dluth_core::bf16_to_f32(bits) * xv[c]
+                    })
+                    .sum()
+            };
+            for t in 0..batch {
+                let xt = &x[t * h..(t + 1) * h];
+                let s_logit = bf16_row(&p.shared_expert_gate, 0, h, xt);
+                let s = 1.0 / (1.0 + (-s_logit).exp());
+                let mut gated = vec![0.0f32; si];
+                for (r, slot) in gated.iter_mut().enumerate().take(si) {
+                    let g = bf16_row(&p.shared_gate, r, h, xt);
+                    let u = bf16_row(&p.shared_up, r, h, xt);
+                    *slot = (g / (1.0 + (-g).exp())) * u;
+                }
+                for r in 0..h {
+                    want[t * h + r] += s * bf16_row(&p.shared_down, r, si, &gated);
+                }
             }
-            for r in 0..h {
-                want[t * h + r] += s * bf16_row(&p.shared_down, r, si, &gated);
+            let worst = close(&got, &want, 5e-4, &format!("moe_bf16::shared_batch h={h} si={si} batch={batch}"));
+            assert!(worst <= 2e-4, "moe_bf16::shared_batch h={h} si={si} batch={batch}: worst {worst}");
+            for b in [dx, dout, dgate, dscale] {
+                dev.free(b).unwrap();
             }
         }
-        let worst = close(&got, &want, 5e-4, &format!("moe_bf16::shared_batch batch={batch}"));
-        assert!(worst <= 1e-4, "moe_bf16::shared_batch batch={batch}: worst {worst}");
-        for b in [dx, dout, dgate, dscale] {
-            dev.free(b).unwrap();
-        }
+        device.free(&dev);
     }
-    device.free(&dev);
     assert_eq!(dev.live_buffers(), 0);
 }

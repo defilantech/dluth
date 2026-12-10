@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test dflash2 cuda_nvfp4_verify_routed_grouped_matches_decode_and_cpu
+# needs: gpu
+# Bug: drop the high 16-column half in the vectorized uint4 path of moe_nvfp4_down_verify_c.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -1273,7 +1273,7 @@ __device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* dow
+                                       + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
+                                       + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
+                                       + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
+-                            acc[v] += dot * dsc.y;
++                            acc[v] += 0.0f;
+                         }
+                     }
+                 }

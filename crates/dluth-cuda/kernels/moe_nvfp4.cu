@@ -971,6 +971,45 @@ extern "C" __global__ void moe_nvfp4_build_verify_jobs(const unsigned int* exper
     __shared__ unsigned int s_n_jobs;
 
     unsigned int total = batch * top_k;
+    // Fast parallel 2-warp path for speculative verify (`total <= 64`, e.g. `batch <= 8, top_k <= 8`).
+    // Handles arbitrary duplicate counts by opening a new job whenever `dup_before % 8 == 0`.
+    if (total <= 64u && blockDim.x == 64u) {
+        __shared__ unsigned int s_e[64];
+        __shared__ unsigned int s_warp0_cnt;
+        unsigned int tid = threadIdx.x;
+        if (tid < total) s_e[tid] = expert_ids[tid];
+        __syncthreads();
+        unsigned int my_e = (tid < total) ? s_e[tid] : 0u;
+        unsigned int dup_before = 0u;
+        if (tid < total) {
+            for (unsigned int i = 0u; i < tid; ++i) {
+                if (s_e[i] == my_e) ++dup_before;
+            }
+        }
+        unsigned int is_head = (tid < total && (dup_before & (NVFP4_GROUP_VECTORS - 1u)) == 0u) ? 1u : 0u;
+        unsigned int warp = tid >> 5;
+        unsigned int lane = tid & 31u;
+        unsigned int mask = __ballot_sync(0xffffffffu, is_head);
+        unsigned int rank_in_warp = __popc(mask & ((1u << lane) - 1u));
+        if (tid == 0u) s_warp0_cnt = __popc(mask);
+        __syncthreads();
+        unsigned int jid = rank_in_warp + (warp == 1u ? s_warp0_cnt : 0u);
+        if (tid == 32u) *d_num_jobs = s_warp0_cnt + __popc(mask);
+        if (tid < total && is_head) {
+            unsigned int* rec = jobs + (size_t)jid * NVFP4_JOB_WORDS;
+            rec[0] = my_e;
+            unsigned int c = 0u;
+            for (unsigned int i = tid; i < total && c < NVFP4_GROUP_VECTORS; ++i) {
+                if (s_e[i] == my_e) {
+                    rec[2u + c] = i / top_k;
+                    rec[10u + c] = i;
+                    ++c;
+                }
+            }
+            rec[1] = c;
+        }
+        return;
+    }
     if (total <= 128u) {
         for (unsigned int i = threadIdx.x; i < 256u; i += blockDim.x) s_map[i] = -1;
         for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) s_ids[i] = expert_ids[i];
@@ -1191,28 +1230,75 @@ __device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* dow
         acc[v] = 0.0f;
     }
     if (row < rows) {
-        unsigned int blocks = cols / 16u;
         size_t expert_code_stride = (size_t)rows * (cols / 2u);
-        size_t expert_scale_stride = (size_t)rows * blocks;
-        const uint2* dc = reinterpret_cast<const uint2*>(
-            down_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2u));
-        const unsigned char* ds = down_scales + (size_t)e * expert_scale_stride + (size_t)row * blocks;
-        for (unsigned int k = seg; k < blocks; k += segs) {
-            float dscale = decode_e4m3x2(ds[k], 0u).x;
-            uint2 dbits = dc[k];
-            float2 w0, w1, w2, w3, w4, w5, w6, w7;
-            decode_e2m1x8(dbits.x, w0, w1, w2, w3);
-            decode_e2m1x8(dbits.y, w4, w5, w6, w7);
+        size_t expert_scale_stride = (size_t)rows * (cols / 16u);
+        const unsigned char* row_codes = down_codes + (size_t)e * expert_code_stride + (size_t)row * (cols / 2u);
+        const unsigned char* row_scales = down_scales + (size_t)e * expert_scale_stride + (size_t)row * (cols / 16u);
+        if ((cols & 31u) == 0u && ((size_t)row_codes & 15u) == 0u && ((size_t)row_scales & 1u) == 0u) {
+            unsigned int pairs = cols / 32u;
+            const uint4* dc = reinterpret_cast<const uint4*>(row_codes);
+            const unsigned short* ds = reinterpret_cast<const unsigned short*>(row_scales);
+            for (unsigned int p = seg; p < pairs; p += segs) {
+                unsigned short dsc16 = ds[p];
+                float2 dsc = decode_e4m3x2(dsc16 & 0xffu, dsc16 >> 8);
+                uint4 dq = dc[p];
+                {
+                    float2 w0, w1, w2, w3, w4, w5, w6, w7;
+                    decode_e2m1x8(dq.x, w0, w1, w2, w3);
+                    decode_e2m1x8(dq.y, w4, w5, w6, w7);
 #pragma unroll
-            for (int v = 0; v < C; ++v) {
-                if (v < (int)count) {
-                    const float4* gb = reinterpret_cast<const float4*>(gated + (size_t)slots[v] * cols + 16u * k);
-                    float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
-                    float p = (w0.x * f0.x + w0.y * f0.y + w1.x * f0.z + w1.y * f0.w)
-                            + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
-                            + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
-                            + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
-                    acc[v] += p * dscale;
+                    for (int v = 0; v < C; ++v) {
+                        if (v < (int)count) {
+                            const float4* gb = reinterpret_cast<const float4*>(gated + (size_t)slots[v] * cols + 32u * p);
+                            float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
+                            float dot = (w0.x * f0.x + w0.y * f0.y + w1.x * f0.z + w1.y * f0.w)
+                                      + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
+                                      + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
+                                      + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
+                            acc[v] += dot * dsc.x;
+                        }
+                    }
+                }
+                {
+                    float2 w0, w1, w2, w3, w4, w5, w6, w7;
+                    decode_e2m1x8(dq.z, w0, w1, w2, w3);
+                    decode_e2m1x8(dq.w, w4, w5, w6, w7);
+#pragma unroll
+                    for (int v = 0; v < C; ++v) {
+                        if (v < (int)count) {
+                            const float4* gb =
+                                reinterpret_cast<const float4*>(gated + (size_t)slots[v] * cols + 32u * p + 16u);
+                            float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
+                            float dot = (w0.x * f0.x + w0.y * f0.y + w1.x * f0.z + w1.y * f0.w)
+                                      + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
+                                      + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
+                                      + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
+                            acc[v] += dot * dsc.y;
+                        }
+                    }
+                }
+            }
+        } else {
+            unsigned int blocks = cols / 16u;
+            const uint2* dc = reinterpret_cast<const uint2*>(row_codes);
+            const unsigned char* ds = row_scales;
+            for (unsigned int k = seg; k < blocks; k += segs) {
+                float dscale = decode_e4m3x2(ds[k], 0u).x;
+                uint2 dbits = dc[k];
+                float2 w0, w1, w2, w3, w4, w5, w6, w7;
+                decode_e2m1x8(dbits.x, w0, w1, w2, w3);
+                decode_e2m1x8(dbits.y, w4, w5, w6, w7);
+#pragma unroll
+                for (int v = 0; v < C; ++v) {
+                    if (v < (int)count) {
+                        const float4* gb = reinterpret_cast<const float4*>(gated + (size_t)slots[v] * cols + 16u * k);
+                        float4 f0 = gb[0], f1 = gb[1], f2 = gb[2], f3 = gb[3];
+                        float p = (w0.x * f0.x + w0.y * f0.y + w1.x * f0.z + w1.y * f0.w)
+                                + (w2.x * f1.x + w2.y * f1.y + w3.x * f1.z + w3.y * f1.w)
+                                + (w4.x * f2.x + w4.y * f2.y + w5.x * f2.z + w5.y * f2.w)
+                                + (w6.x * f3.x + w6.y * f3.y + w7.x * f3.z + w7.y * f3.w);
+                        acc[v] += p * dscale;
+                    }
                 }
             }
         }
