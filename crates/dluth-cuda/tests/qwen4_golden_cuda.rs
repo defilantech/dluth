@@ -2282,11 +2282,14 @@ fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
 
         for sampling in [
             Sampling::greedy(),
+            Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 1.5, seed: 0 },
             Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 7 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0, seed: 19 },
             Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: 0.0, seed: 42 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 1.5, seed: 99 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, seed: 19 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: -0.6, seed: 42 },
         ] {
             gpu_full.reset().unwrap();
             gpu_topk.reset().unwrap();
@@ -2324,6 +2327,61 @@ fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
             assert_eq!(got, want, "GPU top-k sampling diverged from full-vocab sampling for {sampling:?}");
             assert_eq!(got_stats, want_stats, "GPU top-k verify stats diverged for {sampling:?}");
         }
+
+        // Exercise mid-verify-batch `reset_seen_on` inside captured CUDA Graph replay using an
+        // oracle proposer whose draft tokens are accepted across the reset boundary, with a
+        // negative penalty (boosts seen tokens) so ignoring the reset on the post-reset row
+        // changes the chosen token.
+        let mut found = None;
+        for pen in [-0.01f32, -0.02, -0.04, -0.06, -0.08, -0.12, -0.16, -0.20, -0.30, -0.5] {
+            let s = Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: pen, seed: 0 };
+            gpu_full.reset().unwrap();
+            gpu_full.feed(&prompt, 0).unwrap();
+            let mut no_reset = prompt.to_vec();
+            let mut samp = Sampler::new(s);
+            gpu_full
+                .continue_drafted(&mut no_reset, 16, u32::MAX, 0, &mut |scores| samp.pick(scores), &mut |_| true)
+                .unwrap();
+            let first = no_reset[prompt.len()];
+            if let Some(rt) = no_reset[prompt.len() + 1..prompt.len() + 4].iter().copied().find(|&t| t != first) {
+                gpu_full.reset().unwrap();
+                gpu_full.feed(&prompt, 0).unwrap();
+                let mut with_reset = prompt.to_vec();
+                let mut samp2 = Sampler::new(s);
+                samp2.reset_seen_on(Some(rt));
+                gpu_full
+                    .continue_drafted(&mut with_reset, 16, u32::MAX, 0, &mut |scores| samp2.pick(scores), &mut |_| true)
+                    .unwrap();
+                if with_reset != no_reset {
+                    found = Some((s, rt, with_reset));
+                    break;
+                }
+            }
+        }
+        let (reset_sampling, reset_tok, want) =
+            found.expect("tiny fixture must have a mid-batch reset token that changes post-reset tokens");
+
+        gpu_topk.reset().unwrap();
+        gpu_topk.feed(&prompt, 0).unwrap();
+        let mut got = prompt.to_vec();
+        let mut s_topk = Sampler::new(reset_sampling);
+        s_topk.reset_seen_on(Some(reset_tok));
+        let got_stats = gpu_topk
+            .continue_with_proposer_sampled(
+                &mut got,
+                16,
+                u32::MAX,
+                5,
+                &mut |cur, room| {
+                    let start = cur.len();
+                    want.get(start..(start + room).min(want.len())).unwrap_or(&[]).to_vec()
+                },
+                &mut s_topk,
+                &mut |_| true,
+            )
+            .unwrap();
+        assert_eq!(got, want, "GPU penalized verify top-k diverged across mid-batch reset_seen_on");
+        assert!(got_stats.accepted >= 5, "expected accepted drafts across reset boundary, got {got_stats:?}");
     }
     assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping top-k verify models");
 }

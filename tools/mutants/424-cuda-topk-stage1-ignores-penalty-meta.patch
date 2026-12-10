@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda qwen4_cuda_verify_topk_matches_full_vocab_sampling
+# Bug: dflash2_topk_stage1 ignores penalty_meta so GPU top-k skips presence_penalty.
+diff --git a/crates/dluth-cuda/kernels/dflash2.cu b/crates/dluth-cuda/kernels/dflash2.cu
+--- a/crates/dluth-cuda/kernels/dflash2.cu
++++ b/crates/dluth-cuda/kernels/dflash2.cu
+@@ -335,7 +335,7 @@ extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int
+     unsigned int use_base = 0u;
+     unsigned int extra_len = 0u;
+     unsigned int extra[DFLASH_PENALTY_MAX_EXTRA];
+-    if (penalty_meta != nullptr) {
++    if (false && penalty_meta != nullptr) {
+         penalty = __uint_as_float(penalty_meta[0]);
+         if (penalty != 0.0f) {
+             const unsigned int* row_meta = penalty_meta + 1u + slot * DFLASH_PENALTY_ROW_WORDS;

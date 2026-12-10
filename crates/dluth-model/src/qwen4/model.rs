@@ -6,7 +6,7 @@
 //! projections and mixer matrices to `f32` when the model is opened.
 
 use crate::error::ModelError;
-use crate::inkling::sample::Sampler;
+use crate::inkling::sample::{PresencePenalty, Sampler};
 use crate::qwen4::config::{ngram_shard_shapes, read_scalar_f32, validate_weights, Qwen4Config, Qwen4WeightFormat};
 use crate::qwen4::dflash2::Qwen4DFlash;
 use crate::weights::Weights;
@@ -178,7 +178,14 @@ impl TokenPicker<'_> {
     fn top_k(&self) -> usize {
         match self {
             TokenPicker::Closure(_) => 0,
-            TokenPicker::Sampler(s) => s.effective_top_k().unwrap_or(0),
+            TokenPicker::Sampler(s) => s.penalized_top_k().unwrap_or(0),
+        }
+    }
+
+    fn presence(&self) -> Option<PresencePenalty<'_>> {
+        match self {
+            TokenPicker::Closure(_) => None,
+            TokenPicker::Sampler(s) => s.presence_penalty_state(),
         }
     }
 
@@ -194,7 +201,7 @@ impl TokenPicker<'_> {
             (TokenPicker::Closure(f), VerifyLogits::Full(scores)) => f(&scores[row * vocab..(row + 1) * vocab]),
             (TokenPicker::Sampler(s), VerifyLogits::Full(scores)) => s.pick(&scores[row * vocab..(row + 1) * vocab]),
             (TokenPicker::Sampler(s), VerifyLogits::TopK { k, pairs }) => {
-                s.pick_from_top(&pairs[row * *k..(row + 1) * *k])
+                s.pick_from_adjusted_top(&pairs[row * *k..(row + 1) * *k])
             }
             (TokenPicker::Closure(_), VerifyLogits::TopK { .. }) => {
                 unreachable!("closure picker requests top_k == 0 so backends return VerifyLogits::Full")
@@ -340,11 +347,11 @@ pub trait Qwen4Ops {
     }
 
     /// Optional batched speculative verification for `2 <= tokens.len() <= MAX_DRAFT + 1`
-    /// starting at `pos`. Computes logits (or per-row top-`top_k` `(id, logit)` pairs when
-    /// `top_k > 0` and supported by the backend), pre-final-mixer streams, and optional tapped
-    /// target features for every token while retaining per-token checkpoints so
-    /// `commit_verify(keep)` can keep the first `keep` (`1..=tokens.len()`) tokens and roll
-    /// back the rest.
+    /// starting at `pos`. Computes logits (or per-row top-`top_k` `(id, adjusted_score)` pairs
+    /// when `top_k > 0` and supported by the backend, applying `presence` row by row across
+    /// `tokens[1..=row]`), pre-final-mixer streams, and optional tapped target features for every
+    /// token while retaining per-token checkpoints so `commit_verify(keep)` can keep the first
+    /// `keep` (`1..=tokens.len()`) tokens and roll back the rest.
     #[allow(clippy::too_many_arguments)]
     fn verify_batch(
         &mut self,
@@ -359,6 +366,7 @@ pub trait Qwen4Ops {
         _pos: usize,
         _tap_layers: &[usize],
         _top_k: usize,
+        _presence: Option<PresencePenalty<'_>>,
     ) -> VerifyBatchResult<Self::Streams, Self::Tapped> {
         None
     }
@@ -498,15 +506,18 @@ pub trait Qwen4Ops {
     fn lm_head_argmax(&mut self, cfg: &Qwen4Config, unembed: &[u8], x: &Self::V) -> Result<u32, ModelError> {
         Ok(argmax(&self.lm_head(cfg, unembed, x)?))
     }
-    /// Returns the deterministic top-`k` `(token_id, logit)` pairs (descending by logit, lower
-    /// token id breaking ties) without transferring the full vocabulary logits when the backend
-    /// accelerates top-`k` extraction for `k`. Returns `Ok(None)` to fall back to `lm_head`.
+    /// Returns the deterministic top-`k` `(token_id, adjusted_score)` pairs (descending by
+    /// adjusted score, lower token id breaking ties) without transferring the full vocabulary
+    /// logits when the backend accelerates top-`k` extraction for `k`, subtracting
+    /// `presence.penalty` for tokens set in `presence.seen_bits` before ranking. Returns
+    /// `Ok(None)` to fall back to `lm_head`.
     fn lm_head_topk(
         &mut self,
         _cfg: &Qwen4Config,
         _unembed: &[u8],
         _x: &Self::V,
         _k: usize,
+        _presence: Option<PresencePenalty<'_>>,
     ) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
         Ok(None)
     }
@@ -1618,9 +1629,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         if sampler.is_greedy() {
             return self.ops.lm_head_argmax(&self.cfg, self.unembed, last);
         }
-        if let Some(k) = sampler.effective_top_k() {
-            if let Some(pairs) = self.ops.lm_head_topk(&self.cfg, self.unembed, last, k)? {
-                return Ok(sampler.pick_from_top(&pairs));
+        if let Some(k) = sampler.penalized_top_k() {
+            let presence = sampler.presence_penalty_state();
+            if let Some(pairs) = self.ops.lm_head_topk(&self.cfg, self.unembed, last, k, presence)? {
+                return Ok(sampler.pick_from_adjusted_top(&pairs));
             }
         }
         let scores = self.ops.lm_head(&self.cfg, self.unembed, last)?;
@@ -1785,13 +1797,15 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         batch: &[u32],
         pos: usize,
         top_k: usize,
+        picker: &mut TokenPicker<'_>,
         return_catchup: bool,
-        decide: impl FnOnce(&VerifyLogits) -> usize,
+        decide: impl FnOnce(&mut TokenPicker<'_>, &VerifyLogits) -> usize,
     ) -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
         debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
         let result = (|| -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
             let keep_len = self.cfg.ngram_size.saturating_sub(1);
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
+            let presence = picker.presence();
             let maybe = self.ops.verify_batch(
                 &self.cfg,
                 self.embed,
@@ -1804,11 +1818,12 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 pos,
                 &tap_layers,
                 top_k,
+                presence,
             );
             let (keep, streams, tapped) = match maybe {
                 Some(res) => {
                     let verified = res?;
-                    let keep = decide(&verified.logits);
+                    let keep = decide(picker, &verified.logits);
                     if keep == 0 || keep > batch.len() {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
@@ -1867,7 +1882,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         }
                     }
                     let full = VerifyLogits::Full(logits);
-                    let keep = decide(&full);
+                    let keep = decide(picker, &full);
                     if keep == 0 || keep > batch.len() {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
@@ -2008,7 +2023,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     let proposed = propose(text, room);
                     batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
                 } else if let Some(df) = self.dflash.as_deref_mut() {
-                    let proposed = df.draft(next, pos, room.min(df.max_proposals()))?;
+                    let proposed = df.draft_with_penalty(next, pos, room.min(df.max_proposals()), picker.presence())?;
                     batch.extend(proposed.into_iter().take(room).take_while(|&g| (g as usize) < vocab));
                 } else if self.mtp_active {
                     let proposed = self.draft_mtp(next, pos, room, deferred_mtp.take())?;
@@ -2037,7 +2052,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             stats.drafted += guessed;
             let mut kept = 0usize;
             let use_mtp = custom_propose.is_none() && self.mtp_active;
-            deferred_mtp = self.verify_and_commit(&batch, pos, top_k, use_mtp, |logits| {
+            deferred_mtp = self.verify_and_commit(&batch, pos, top_k, &mut picker, use_mtp, |picker, logits| {
                 for i in 0..batch.len() {
                     next = picker.pick_verify(logits, i, vocab);
                     kept = i + 1;
@@ -2189,11 +2204,29 @@ mod tests {
             }
         }
 
-        fn extract_topk(scores: &[f32], k: usize) -> Vec<(u32, f32)> {
+        fn extract_topk(
+            scores: &[f32],
+            k: usize,
+            presence: Option<PresencePenalty<'_>>,
+            draft_prefix: &[u32],
+        ) -> Vec<(u32, f32)> {
             let mut all: Vec<(u32, f32)> = scores
                 .iter()
                 .enumerate()
-                .map(|(i, &v)| (i as u32, if v.is_nan() { f32::NEG_INFINITY } else { v }))
+                .map(|(i, &v)| {
+                    let v = if v.is_nan() {
+                        f32::NEG_INFINITY
+                    } else if let Some(p) = presence {
+                        if p.row_is_seen(draft_prefix, i) {
+                            v - p.penalty
+                        } else {
+                            v
+                        }
+                    } else {
+                        v
+                    };
+                    (i as u32, v)
+                })
                 .collect();
             all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             all.truncate(k);
@@ -2324,13 +2357,14 @@ mod tests {
             unembed: &[u8],
             x: &Self::V,
             k: usize,
+            presence: Option<PresencePenalty<'_>>,
         ) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
             if !(1..=32).contains(&k) || k > cfg.vocab_size {
                 return Ok(None);
             }
             self.topk_single_calls += 1;
             let scores = self.inner.lm_head(cfg, unembed, x)?;
-            Ok(Some(Self::extract_topk(&scores, k)))
+            Ok(Some(Self::extract_topk(&scores, k, presence, &[])))
         }
         fn verify_batch(
             &mut self,
@@ -2345,6 +2379,7 @@ mod tests {
             pos: usize,
             _tap_layers: &[usize],
             top_k: usize,
+            presence: Option<PresencePenalty<'_>>,
         ) -> VerifyBatchResult<Self::Streams, Self::Tapped> {
             let effective_k = if (1..=32).contains(&top_k) && top_k <= cfg.vocab_size { top_k } else { 0 };
             let keep_len = cfg.ngram_size.saturating_sub(1);
@@ -2378,7 +2413,7 @@ mod tests {
                     let final_v = self.inner.final_mix(cfg, final_mixer, &s)?;
                     let scores = self.inner.lm_head(cfg, unembed, &final_v)?;
                     if effective_k > 0 {
-                        top_pairs.extend(Self::extract_topk(&scores, effective_k));
+                        top_pairs.extend(Self::extract_topk(&scores, effective_k, presence, &tokens[1..=i]));
                     } else {
                         full_logits.extend_from_slice(&scores);
                     }
@@ -2427,11 +2462,14 @@ mod tests {
 
         for sampling in [
             Sampling::greedy(),
+            Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 1.5, seed: 0 },
             Sampling { temperature: 1.0, top_p: 1.0, top_k: 1, presence_penalty: 0.0, seed: 7 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 0.0, seed: 19 },
             Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: 0.0, seed: 42 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 99 },
+            Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 1.5, seed: 99 },
             Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, presence_penalty: 1.5, seed: 19 },
+            Sampling { temperature: 0.7, top_p: 0.8, top_k: 5, presence_penalty: -0.6, seed: 42 },
         ] {
             let mut full_model = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
             let mut topk_model = Qwen4::with_ops(cfg.clone(), &weights, 64, TopKCpuOps::new()).unwrap();
@@ -2468,18 +2506,66 @@ mod tests {
 
             assert_eq!(got_text, want_text, "tokens diverged for {sampling:?}");
             assert_eq!(got_stats, want_stats, "stats diverged for {sampling:?}");
-            if sampling.presence_penalty != 0.0 {
-                assert_eq!(topk_model.ops().argmax_calls, 0);
-                assert_eq!(topk_model.ops().topk_single_calls, 0);
-                assert_eq!(topk_model.ops().topk_verify_calls, 0);
-            } else if sampling.temperature == 0.0 {
+            if sampling.temperature == 0.0 && sampling.presence_penalty == 0.0 {
                 assert!(topk_model.ops().argmax_calls > 0 && topk_model.ops().topk_verify_calls > 0);
-            } else if sampling.top_k > 0 {
+            } else if sampling.temperature == 0.0 || sampling.top_k > 0 {
+                assert_eq!(topk_model.ops().argmax_calls, 0);
                 assert!(topk_model.ops().topk_single_calls > 0 && topk_model.ops().topk_verify_calls > 0);
             } else {
                 assert_eq!(topk_model.ops().topk_single_calls, 0);
                 assert_eq!(topk_model.ops().topk_verify_calls, 0);
             }
         }
+
+        // Oracle proposer that yields exact future tokens (so every draft is accepted), with a
+        // mid-batch `reset_seen_on` token and negative `presence_penalty` (boosts seen tokens) so
+        // ignoring the reset on the post-reset verify row changes the sampled token.
+        let mut found = None;
+        for pen in [-0.01f32, -0.02, -0.04, -0.06, -0.08, -0.12, -0.16, -0.20, -0.30, -0.5] {
+            let s = Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: pen, seed: 0 };
+            let mut m = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+            m.feed(&prompt, 0).unwrap();
+            let mut no_reset = prompt.to_vec();
+            let mut samp = Sampler::new(s);
+            m.continue_drafted(&mut no_reset, 12, u32::MAX, 0, &mut |sc| samp.pick(sc), &mut |_| true).unwrap();
+            let first = no_reset[prompt.len()];
+            if let Some(rt) = no_reset[prompt.len() + 1..prompt.len() + 4].iter().copied().find(|&t| t != first) {
+                let mut m2 = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+                m2.feed(&prompt, 0).unwrap();
+                let mut with_reset = prompt.to_vec();
+                let mut samp2 = Sampler::new(s);
+                samp2.reset_seen_on(Some(rt));
+                m2.continue_drafted(&mut with_reset, 12, u32::MAX, 0, &mut |sc| samp2.pick(sc), &mut |_| true).unwrap();
+                if with_reset != no_reset {
+                    found = Some((s, rt, with_reset));
+                    break;
+                }
+            }
+        }
+        let (sampling, reset_tok, want_text) =
+            found.expect("tiny fixture must have a mid-batch reset token that changes post-reset tokens");
+
+        let mut topk_model = Qwen4::with_ops(cfg.clone(), &weights, 64, TopKCpuOps::new()).unwrap();
+        topk_model.feed(&prompt, 0).unwrap();
+        let mut got_text = prompt.to_vec();
+        let mut topk_sampler = Sampler::new(sampling);
+        topk_sampler.reset_seen_on(Some(reset_tok));
+        let got_stats = topk_model
+            .continue_with_proposer_sampled(
+                &mut got_text,
+                12,
+                u32::MAX,
+                5,
+                &mut |cur, room| {
+                    let start = cur.len();
+                    want_text.get(start..(start + room).min(want_text.len())).unwrap_or(&[]).to_vec()
+                },
+                &mut topk_sampler,
+                &mut |_| true,
+            )
+            .unwrap();
+        assert_eq!(got_text, want_text, "mid-batch reset_seen_on diverged from full-vocab sampling");
+        assert!(got_stats.accepted >= 5, "expected accepted multi-token verify batch across reset, got {got_stats:?}");
+        assert!(topk_model.ops().topk_verify_calls > 0);
     }
 }

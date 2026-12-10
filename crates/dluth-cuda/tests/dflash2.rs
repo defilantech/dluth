@@ -214,10 +214,34 @@ fn cuda_dflash2_matches_cpu_oracle_and_drafts_losslessly_with_qwen4() {
         for (i, (&a, &b)) in cpu_h.iter().zip(&gpu_h).enumerate() {
             assert!((a - b).abs() <= 2e-3, "dflash2 block hidden idx {i}: gpu {b} vs cpu {a}");
         }
+        let base_proposals = cpu_df.draft(5, ctx_tokens, 3).unwrap();
         assert_eq!(
             gpu_df.draft(5, ctx_tokens, 3).unwrap(),
-            cpu_df.draft(5, ctx_tokens, 3).unwrap(),
+            base_proposals,
             "CUDA DFlash2 proposals must match CPU oracle"
+        );
+        // Verify penalty-aware drafting matches the CPU oracle across warm, capture, and replay,
+        // then cleanly reverts when penalty is cleared.
+        let mut seen = vec![0u64; draft_cfg.vocab_size.div_ceil(64)];
+        let first = base_proposals[0] as usize;
+        seen[first >> 6] |= 1u64 << (first & 63);
+        let strong = dluth_model::inkling::sample::PresencePenalty { penalty: 50.0, seen_bits: &seen, reset_on: None };
+        let cpu_pen = cpu_df.draft_with_penalty(5, ctx_tokens, 3, Some(strong)).unwrap();
+        assert_ne!(cpu_pen[0], base_proposals[0], "heavy penalty must steer slot 0 away from seen token");
+        assert_eq!(
+            gpu_df.draft_with_penalty(5, ctx_tokens, 3, Some(strong)).unwrap(),
+            cpu_pen,
+            "CUDA DFlash2 penalized draft (capture) must match CPU oracle"
+        );
+        assert_eq!(
+            gpu_df.draft_with_penalty(5, ctx_tokens, 3, Some(strong)).unwrap(),
+            cpu_pen,
+            "CUDA DFlash2 penalized draft (replay) must match CPU oracle"
+        );
+        assert_eq!(
+            gpu_df.draft(5, ctx_tokens, 3).unwrap(),
+            base_proposals,
+            "CUDA DFlash2 unpenalized draft after penalty must match CPU oracle"
         );
         cpu_df.reset().unwrap();
         gpu_df.reset().unwrap();

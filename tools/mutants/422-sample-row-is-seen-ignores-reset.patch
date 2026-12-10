@@ -1,0 +1,20 @@
+# test: cargo test -p dluth-model --lib verify_topk_and_lm_head_topk_match_full_logits_bit_for_bit
+# Bug: PresencePenalty::row_is_seen ignores reset_on so mid-verify channel resets keep penalizing earlier tokens.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -54,14 +54,6 @@ impl PresencePenalty<'_> {
+     pub fn row_is_seen(&self, draft_prefix: &[u32], id: usize) -> bool {
+         let mut use_base = true;
+         let mut after_reset = 0usize;
+-        if let Some(reset) = self.reset_on {
+-            for (j, &tok) in draft_prefix.iter().enumerate() {
+-                if tok == reset {
+-                    use_base = false;
+-                    after_reset = j + 1;
+-                }
+-            }
+-        }
+         if use_base && self.is_seen(id) {
+             return true;
+         }

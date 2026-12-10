@@ -7,7 +7,7 @@ diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen
      fn top_k(&self) -> usize {
          match self {
              TokenPicker::Closure(_) => 0,
--            TokenPicker::Sampler(s) => s.effective_top_k().unwrap_or(0),
+-            TokenPicker::Sampler(s) => s.penalized_top_k().unwrap_or(0),
 +            TokenPicker::Sampler(_) => 0,
          }
      }
