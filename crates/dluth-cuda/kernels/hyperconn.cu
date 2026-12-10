@@ -44,7 +44,7 @@ extern "C" __global__ void hc_group_norm(const float* x, const float* w, float* 
             __syncthreads();
             if (threadIdx.x == 0u) {
                 float total = part[0] + part[1] + part[2] + part[3] + part[4] + part[5] + part[6] + part[7];
-                part[0] = rsqrtf(total / (float)hidden + eps);
+                part[0] = 1.0f / sqrtf(total / (float)hidden + eps);
             }
             __syncthreads();
             float scale = part[0];
@@ -68,7 +68,7 @@ extern "C" __global__ void hc_group_norm(const float* x, const float* w, float* 
         if (threadIdx.x == 0u) {
             float total = 0.0f;
             for (unsigned int wi = 0u; wi < (blockDim.x >> 5); ++wi) total += part[wi];
-            part[0] = rsqrtf(total / (float)hidden + eps);
+            part[0] = 1.0f / sqrtf(total / (float)hidden + eps);
         }
         __syncthreads();
         float scale = part[0];
