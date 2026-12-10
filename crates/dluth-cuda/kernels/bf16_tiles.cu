@@ -98,6 +98,63 @@ extern "C" __global__ void bf16_pack(const float* x, unsigned short* packed, uns
     }
 }
 
+// Vectorized bf16_pack: each 256-thread block packs one full 64-vector group by 32 columns using
+// coalesced `float4` reads of `x` and coalesced `uint4` (8-half, 16-byte) stores to `packed`,
+// producing bit-identical output to `bf16_pack`.
+// Requires `cols % 16 == 0`, 16-byte aligned `x`, and 32-byte aligned `packed`.
+// Grid: (n.div_ceil(64) * cols.div_ceil(32), 1, 1), block: (256, 1, 1).
+extern "C" __global__ void bf16_pack_vec4(const float* x, unsigned short* packed, unsigned int cols, unsigned int n) {
+    // 32 cols x 64 vectors, padded to 72 halfs (144 B, 16-byte aligned & bank-conflict-free).
+    __shared__ alignas(16) unsigned short tile[2][32][72];
+    unsigned int num_groups = (n + BFT_GROUP - 1u) / BFT_GROUP;
+    unsigned int group = blockIdx.x % num_groups;
+    unsigned int c0 = (blockIdx.x / num_groups) * 32u;
+    unsigned long long block = (unsigned long long)num_groups * cols * BFT_GROUP;
+    unsigned int tid = threadIdx.x;
+
+    // 64 vectors x 8 float4s = 512 float4s -> 2 float4s per thread.
+    for (unsigned int idx = tid; idx < BFT_GROUP * 8u; idx += 256u) {
+        unsigned int v = idx >> 3;
+        unsigned int c4 = (idx & 7u) << 2;
+        unsigned int vec = group * BFT_GROUP + v;
+        if (vec < n && c0 + c4 < cols) {
+            float4 fv = *reinterpret_cast<const float4*>(x + (size_t)vec * cols + c0 + c4);
+            unsigned short h0, l0, h1, l1, h2, l2, h3, l3;
+            bf16_two(fv.x, &h0, &l0);
+            bf16_two(fv.y, &h1, &l1);
+            bf16_two(fv.z, &h2, &l2);
+            bf16_two(fv.w, &h3, &l3);
+            tile[0][c4][v] = h0;
+            tile[0][c4 + 1u][v] = h1;
+            tile[0][c4 + 2u][v] = h2;
+            tile[0][c4 + 3u][v] = h3;
+            tile[1][c4][v] = l0;
+            tile[1][c4 + 1u][v] = l1;
+            tile[1][c4 + 2u][v] = l2;
+            tile[1][c4 + 3u][v] = l3;
+        } else {
+            tile[0][c4][v] = 0u;
+            tile[0][c4 + 1u][v] = 0u;
+            tile[0][c4 + 2u][v] = 0u;
+            tile[0][c4 + 3u][v] = 0u;
+            tile[1][c4][v] = 0u;
+            tile[1][c4 + 1u][v] = 0u;
+            tile[1][c4 + 2u][v] = 0u;
+            tile[1][c4 + 3u][v] = 0u;
+        }
+    }
+    __syncthreads();
+
+    // 32 cols x 8 uint4s (64 halfs) = 256 uint4s -> 1 uint4 per piece per thread.
+    unsigned int c = tid >> 3;
+    unsigned int v8 = (tid & 7u) << 3;
+    if (c0 + c < cols) {
+        size_t at = ((size_t)group * cols + c0 + c) * BFT_GROUP + v8;
+        *reinterpret_cast<uint4*>(packed + at) = *reinterpret_cast<const uint4*>(&tile[0][c][v8]);
+        *reinterpret_cast<uint4*>(packed + block + at) = *reinterpret_cast<const uint4*>(&tile[1][c][v8]);
+    }
+}
+
 extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned short* packed, float* y,
                                       unsigned int rows, unsigned int cols, unsigned int n) {
     using namespace nvcuda;
@@ -192,18 +249,19 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
 // Two-stage `cp.async` pipelined BF16 tensor-core matmul covering 64 rows by 128 vectors (two
 // consecutive 64-vector packed groups from `bf16_pack`) per CTA with `BK = 32`. Each of the 8
 // warps computes a 32x32 tile (`2` M-tiles of 16 by `4` N-tiles of 8) using `ldmatrix` and
-// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, writing directly from registers without
-// a shared-memory epilogue.
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, then flushes coalesced `float4` outputs
+// through shared memory (reusing the stage buffer).
 //
 // `PIECES == 2` sums both BF16 pieces (17-bit inputs, matching `bf16_tiles`); `PIECES == 1` uses
-// only the primary rounded BF16 piece (`bf16_tiles_g128_1p`) for accuracy/speed probing.
-// Static shared memory (2 stages): 2 * (64 * 40 + 4 * 32 * 72) * 2 = 47,104 bytes (< 48 KB).
+// only the primary rounded BF16 piece (`bf16_tiles_g128_1p`).
+// Static shared memory (2 stages, PIECES=2): 2 * (64 * 40 + 4 * 32 * 72) * 2 = 47,104 bytes (< 48 KB).
 #define BFT128_BM 64
 #define BFT128_BK 32
 #define BFT128_APAD 8
 #define BFT128_ASTRIDE (BFT128_BK + BFT128_APAD)
 #define BFT128_BROW 72
 #define BFT128_AS (BFT128_BM * BFT128_ASTRIDE)
+#define BFT128_EPI_STRIDE 68
 
 __device__ __forceinline__ void bft_cp_async_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
     unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
@@ -267,8 +325,15 @@ __device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, co
     unsigned int row_tiles = (rows + BFT128_BM - 1u) / BFT128_BM;
     unsigned int num_groups = (n + BFT_GROUP - 1u) / BFT_GROUP;
     unsigned int num_g128 = (num_groups + 1u) >> 1;
-    unsigned int row_tile = blockIdx.x % row_tiles;
-    unsigned int block_g128 = blockIdx.x / row_tiles;
+    // Swizzle block order in 8-row-tile bands so both A and B stay hot in L2 cache.
+    unsigned int band = 8u;
+    unsigned int blocks_per_band = band * num_g128;
+    unsigned int band_idx = blockIdx.x / blocks_per_band;
+    unsigned int in_band = blockIdx.x % blocks_per_band;
+    unsigned int r_start = band_idx * band;
+    unsigned int r_len = (row_tiles - r_start < band) ? (row_tiles - r_start) : band;
+    unsigned int row_tile = r_start + (in_band % r_len);
+    unsigned int block_g128 = in_band / r_len;
     if (block_g128 >= num_g128) return;
 
     unsigned int first_row = row_tile * BFT128_BM;
@@ -380,32 +445,63 @@ __device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, co
                 }
             }
         }
-        if (step + 1u < steps) __syncthreads();
+        __syncthreads();
     }
 
-    unsigned int my_group = group0 + warp_grp;
-    if (my_group < num_groups) {
-        unsigned int group = lane >> 2;
-        unsigned int tin = lane & 3u;
+    // Coalesced float4 shared-memory epilogue: 64 vectors x 68 floats = 17,408 B per group
+    // (fits inside both PIECES=1 28.6 KB and PIECES=2 47.1 KB stage buffers).
+    float (*epi)[BFT128_EPI_STRIDE] = reinterpret_cast<float (*)[BFT128_EPI_STRIDE]>(smem);
+    unsigned int group = lane >> 2;
+    unsigned int tin = lane & 3u;
+    bool vec4_ok = ((rows & 3u) == 0u) && (((size_t)y & 15u) == 0u) && (first_row + BFT128_BM <= rows);
+
+    for (unsigned int grp = 0u; grp < 2u; ++grp) {
+        unsigned int g = group0 + grp;
+        if (g >= num_groups) break;
+        if (warp_grp == grp) {
 #pragma unroll
-        for (int s = 0; s < 2; ++s) {
-            unsigned int row0 = first_row + warp_row * 32u + (unsigned int)s * 16u + group;
-            unsigned int row1 = row0 + 8u;
+            for (int s = 0; s < 2; ++s) {
+                unsigned int r0 = warp_row * 32u + (unsigned int)s * 16u + group;
+                unsigned int r1 = r0 + 8u;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
-                unsigned long long vec0 =
-                    (unsigned long long)my_group * BFT_GROUP + warp_sub * 32u + (unsigned int)nt * 8u + tin * 2u;
-                unsigned long long vec1 = vec0 + 1ULL;
-                if (vec0 < n) {
-                    if (row0 < rows) y[vec0 * rows + row0] = acc[s][nt][0];
-                    if (row1 < rows) y[vec0 * rows + row1] = acc[s][nt][2];
-                }
-                if (vec1 < n) {
-                    if (row0 < rows) y[vec1 * rows + row0] = acc[s][nt][1];
-                    if (row1 < rows) y[vec1 * rows + row1] = acc[s][nt][3];
+                for (int nt = 0; nt < 4; ++nt) {
+                    unsigned int lv0 = warp_sub * 32u + (unsigned int)nt * 8u + tin * 2u;
+                    unsigned int lv1 = lv0 + 1u;
+                    epi[lv0][r0] = acc[s][nt][0];
+                    epi[lv0][r1] = acc[s][nt][2];
+                    epi[lv1][r0] = acc[s][nt][1];
+                    epi[lv1][r1] = acc[s][nt][3];
                 }
             }
         }
+        __syncthreads();
+
+        if (vec4_ok) {
+            // 64 vectors x 16 float4s (64 floats) = 1024 float4s -> 4 float4s/thread, 100% coalesced.
+            unsigned int r4 = (tid & 15u) << 2;
+            unsigned int row_out = first_row + r4;
+#pragma unroll
+            for (unsigned int pass = 0u; pass < 4u; ++pass) {
+                unsigned int lv = (tid >> 4) + pass * 16u;
+                unsigned long long vec = (unsigned long long)g * BFT_GROUP + lv;
+                if (vec < n) {
+                    *reinterpret_cast<float4*>(y + vec * rows + row_out) =
+                        *reinterpret_cast<const float4*>(&epi[lv][r4]);
+                }
+            }
+        } else {
+            unsigned int lr = tid & 63u;
+            unsigned int row_out = first_row + lr;
+            if (row_out < rows) {
+                for (unsigned int lv = tid >> 6; lv < BFT_GROUP; lv += 4u) {
+                    unsigned long long vec = (unsigned long long)g * BFT_GROUP + lv;
+                    if (vec < n) {
+                        y[vec * rows + row_out] = epi[lv][lr];
+                    }
+                }
+            }
+        }
+        if (grp == 0u) __syncthreads();
     }
 }
 

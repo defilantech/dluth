@@ -36,6 +36,7 @@ pub const MAX_VECTORS: usize = 1 << 16;
 pub struct Bf16Tiles<'m> {
     dev: &'m CudaDevice,
     pack: Kernel<'m>,
+    pack_vec4: Kernel<'m>,
     tiles: Kernel<'m>,
     tiles_g128: Kernel<'m>,
     tiles_g128_1p: Kernel<'m>,
@@ -46,6 +47,7 @@ impl<'m> Bf16Tiles<'m> {
         Ok(Bf16Tiles {
             dev,
             pack: module.kernel("bf16_pack")?,
+            pack_vec4: module.kernel("bf16_pack_vec4")?,
             tiles: module.kernel("bf16_tiles")?,
             tiles_g128: module.kernel("bf16_tiles_g128")?,
             tiles_g128_1p: module.kernel("bf16_tiles_g128_1p")?,
@@ -94,16 +96,24 @@ impl<'m> Bf16Tiles<'m> {
             &mut c as *mut u32 as *mut c_void,
             &mut count as *mut u32 as *mut c_void,
         ];
-        // A block takes 32 vectors of 32 columns, and the grid covers whole groups of 64 so
-        // that the vectors past the last are written as zeros.
-        let blocks = (n.div_ceil(GROUP) * 2 * cols.div_ceil(PACK_TILE)) as u64;
-        // SAFETY: the arguments match bf16_pack(const float*, unsigned short*, unsigned,
-        // unsigned). One block transposes a tile of PACK_TILE vectors by PACK_TILE columns:
-        // every read is one of the group's vectors of that column, within the n * cols
-        // floats checked, and every write is one of the two pieces at that vector's place in
-        // the packed_bytes checked, for a column below cols. A block is PACK_TILE threads
-        // across and PACK_TILE / 4 down.
-        unsafe { self.pack.launch((blocks as u32, 1, 1), (PACK_TILE as u32, (PACK_TILE / 4) as u32, 1), &mut args) }
+        if x.address().is_multiple_of(16) {
+            let blocks = (n.div_ceil(GROUP) * cols.div_ceil(PACK_TILE)) as u64;
+            // SAFETY: arguments match bf16_pack_vec4(const float*, unsigned short*, unsigned,
+            // unsigned). `x` is 16-byte aligned, `cols % 16 == 0`, and `packed` is 32-byte aligned
+            // with `packed_bytes(cols, n)` capacity verified above.
+            unsafe { self.pack_vec4.launch((blocks as u32, 1, 1), (256, 1, 1), &mut args) }
+        } else {
+            // A block takes 32 vectors of 32 columns, and the grid covers whole groups of 64 so
+            // that the vectors past the last are written as zeros.
+            let blocks = (n.div_ceil(GROUP) * 2 * cols.div_ceil(PACK_TILE)) as u64;
+            // SAFETY: the arguments match bf16_pack(const float*, unsigned short*, unsigned,
+            // unsigned). One block transposes a tile of PACK_TILE vectors by PACK_TILE columns:
+            // every read is one of the group's vectors of that column, within the n * cols
+            // floats checked, and every write is one of the two pieces at that vector's place in
+            // the packed_bytes checked, for a column below cols. A block is PACK_TILE threads
+            // across and PACK_TILE / 4 down.
+            unsafe { self.pack.launch((blocks as u32, 1, 1), (PACK_TILE as u32, (PACK_TILE / 4) as u32, 1), &mut args) }
+        }
     }
 
     /// Starts `y[v][r] = sum_c w[r][c] * x[v][c]` for the `n` vectors last packed into
