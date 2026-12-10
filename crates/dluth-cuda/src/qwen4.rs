@@ -337,10 +337,10 @@ pub struct CudaQwen4Ops<'m> {
     states: Vec<gdn::State>,
     ple_convs: Vec<Buffer>,
     /// Lazily allocated device rollback slots for `verify_batch`, indexed by state/ple/cache id.
-    /// Device-resident GDN recurrent checkpoints for speculative verify rollback (one per `0..batch-1`).
+    /// Compact per-position `(decay, kn, delta)` replay buffers for GDN speculative verify commit.
     /// The conv ring has `kernel - 1 + MAX_CHUNK` slots, so a verify batch (`<= MAX_DRAFT + 1`)
     /// never overwrites the pre-batch history slots and needs no conv checkpoint copy.
-    verify_gdn: HashMap<usize, Vec<Buffer>>,
+    verify_gdn: HashMap<usize, gdn::VerifyReplay>,
     verify_ple: HashMap<usize, Vec<Buffer>>,
     verify_qsa: HashMap<usize, Buffer>,
     pending_verify: Option<PendingVerify>,
@@ -2380,13 +2380,19 @@ impl<'m> CudaQwen4Ops<'m> {
 
     /// Ensures lazily allocated device rollback buffers exist for `slots` (`batch - 1`)
     /// intermediate token states across every layer in `passes`.
-    fn ensure_verify_checkpoints(&mut self, passes: &[CudaPass], slots: usize) -> Result<(), ModelError> {
+    fn ensure_verify_checkpoints(
+        &mut self,
+        cfg: &Qwen4Config,
+        passes: &[CudaPass],
+        slots: usize,
+    ) -> Result<(), ModelError> {
+        let gdn_dims = Self::dims(cfg);
+        let max_verify_positions = MAX_DRAFT + 1;
         for pass in passes {
             if let Some((state_idx, _)) = pass.state {
-                let rec_bytes = self.states[state_idx].recurrent.bytes;
-                let entry = self.verify_gdn.entry(state_idx).or_default();
-                while entry.len() < slots {
-                    entry.push(self.dev.alloc(rec_bytes).map_err(failed)?);
+                if let std::collections::hash_map::Entry::Vacant(e) = self.verify_gdn.entry(state_idx) {
+                    let replay = self.gdn.alloc_verify_replay(gdn_dims, max_verify_positions).map_err(failed)?;
+                    e.insert(replay);
                 }
             }
             if let Some(ple) = pass.ple.as_ref() {
@@ -2620,7 +2626,7 @@ impl<'m> CudaQwen4Ops<'m> {
         let mixed = self.vec(batch * conv_dim)?;
         let normed = self.vec(batch * value_dim)?;
         let live = &self.states[state];
-        let ckpts = &self.verify_gdn[&state];
+        let replay = &self.verify_gdn[&state];
         let qkv_span = (batch - 1) * total_rows + conv_dim;
         self.gdn
             .conv_strided(
@@ -2635,11 +2641,10 @@ impl<'m> CudaQwen4Ops<'m> {
                 d_pos,
             )
             .map_err(failed)?;
-        let rec_ckpts: Vec<Buffer> = ckpts.iter().take(batch - 1).copied().collect();
         let ab_span = (batch - 1) * total_rows + d.heads_v;
         let z_span = (batch - 1) * total_rows + value_dim;
         self.gdn
-            .recurrent_gated_norm(
+            .recurrent_verify_replay(
                 live,
                 mixed.floats(),
                 Floats { buffer: packed_in.buffer(), at: conv_dim + value_dim + d.heads_v, len: ab_span },
@@ -2650,7 +2655,7 @@ impl<'m> CudaQwen4Ops<'m> {
                 Floats::first(&a_log, d.heads_v),
                 Floats::first(&dt_bias, d.heads_v),
                 Floats::first(&norm, d.v_dim),
-                &rec_ckpts,
+                replay,
                 normed.floats(),
                 d,
                 cfg.rms_norm_eps,
@@ -3760,7 +3765,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         }
         let effective_k = if (1..=VERIFY_TOPK_MAX).contains(&top_k) && top_k <= cfg.vocab_size { top_k } else { 0 };
         Some((|| -> Result<VerifyBatch<DevVec<'m>, DevVec<'m>>, ModelError> {
-            self.ensure_verify_checkpoints(passes, batch - 1)?;
+            self.ensure_verify_checkpoints(cfg, passes, batch - 1)?;
             if effective_k > 0 {
                 self.upload_presence(cfg.vocab_size, tokens, presence)?;
             }
@@ -4024,42 +4029,43 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         })())
     }
 
-    fn commit_verify(&mut self, _cfg: &Qwen4Config, passes: &mut [CudaPass], keep: usize) -> Result<(), ModelError> {
+    fn commit_verify(&mut self, cfg: &Qwen4Config, passes: &mut [CudaPass], keep: usize) -> Result<(), ModelError> {
         let Some(pending) = self.pending_verify.take() else {
             return Err(ModelError::Device("commit_verify called with no pending verify_batch".into()));
         };
         if keep == 0 || keep > pending.batch {
             return Err(ModelError::Device(format!("commit_verify keep {keep} outside 1..={}", pending.batch)));
         }
-        if keep == pending.batch {
-            return Ok(());
-        }
-        let slot = keep - 1;
+        let gdn_dims = Self::dims(cfg);
         for pass in passes.iter_mut() {
             if let Some((state_idx, _)) = pass.state {
                 let live = &self.states[state_idx];
-                let ckpt_rec = self.verify_gdn[&state_idx][slot];
-                self.dev.copy_dto_d(&live.recurrent, 0, &ckpt_rec, 0, live.recurrent.bytes).map_err(failed)?;
+                let replay = &self.verify_gdn[&state_idx];
+                self.gdn.recurrent_commit_replay(live, replay, gdn_dims, keep).map_err(failed)?;
                 pass.positions = pending.pos + keep;
             }
-            if let Some(ple) = pass.ple.as_ref() {
-                let live = self.ple_convs[ple.conv];
-                let ckpt = self.verify_ple[&ple.conv][slot];
-                self.dev.copy_dto_d(&live, 0, &ckpt, 0, live.bytes).map_err(failed)?;
+            if keep < pending.batch {
+                if let Some(ple) = pass.ple.as_ref() {
+                    let live = self.ple_convs[ple.conv];
+                    let ckpt = self.verify_ple[&ple.conv][keep - 1];
+                    self.dev.copy_dto_d(&live, 0, &ckpt, 0, live.bytes).map_err(failed)?;
+                }
             }
         }
-        for (cache_idx, config, index_k_norm) in pending.qsa_norms {
-            let staging_before = self.verify_qsa[&cache_idx];
-            self.qsa
-                .rollback_after_step(
-                    &mut self.caches[cache_idx],
-                    config,
-                    pending.pos,
-                    keep,
-                    &staging_before,
-                    &index_k_norm,
-                )
-                .map_err(failed)?;
+        if keep < pending.batch {
+            for (cache_idx, config, index_k_norm) in pending.qsa_norms {
+                let staging_before = self.verify_qsa[&cache_idx];
+                self.qsa
+                    .rollback_after_step(
+                        &mut self.caches[cache_idx],
+                        config,
+                        pending.pos,
+                        keep,
+                        &staging_before,
+                        &index_k_norm,
+                    )
+                    .map_err(failed)?;
+            }
         }
         Ok(())
     }
@@ -4466,7 +4472,7 @@ impl Drop for CudaQwen4Ops<'_> {
             .chain(self.converted.values().copied())
             .chain(self.fused_matrices.values().copied())
             .chain(std::mem::take(&mut self.ple_convs))
-            .chain(std::mem::take(&mut self.verify_gdn).into_values().flatten())
+            .chain(std::mem::take(&mut self.verify_gdn).into_values().map(|r| r.buffer))
             .chain(std::mem::take(&mut self.verify_ple).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_qsa).into_values())
             .chain([self.seen_words, self.penalty_meta])

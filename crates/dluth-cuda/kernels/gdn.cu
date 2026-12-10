@@ -440,3 +440,264 @@ extern "C" __global__ void gdn_recurrent_gated_norm(
         }
     }
 }
+
+// Verify-only delta-rule step + per-head gated RMS norm (`positions <= MAX_CHUNK`).
+// Reads `state` once into registers without modifying it (using 16-byte `float4` loads when
+// `v_dim == 128` and `state` is 16-byte aligned), writes the gated-norm outputs, and records
+// compact per-position `(decay, kn, delta)` updates (`~257 KB/layer` for 8 positions instead of
+// 7 full `2.1 MB` state checkpoints). `gdn_recurrent_commit_replay` later advances `state` in
+// place by the accepted token count `keep` with identical FP32 arithmetic.
+extern "C" __global__ void gdn_recurrent_verify_replay(
+    const float* mixed, const float* a, const float* b, const float* z, const float* a_log, const float* dt_bias,
+    const float* norm_w, const float* state, float* out, float* replay_decay, float* replay_kn, float* replay_delta,
+    unsigned int heads_k, unsigned int heads_v, unsigned int k_dim, unsigned int v_dim, unsigned int conv_dim,
+    unsigned int ab_stride, unsigned int z_stride, unsigned int positions, float eps) {
+    __shared__ float qn[GDN_KDIM_MAX];
+    __shared__ float kn[GDN_KDIM_MAX];
+    __shared__ float delta[GDN_VDIM_MAX];
+    __shared__ float part[GDN_WARPS][GDN_VDIM_MAX];
+    __shared__ float scratch[2][256];
+    __shared__ float scalars[2];
+    unsigned int h = blockIdx.x;
+    unsigned int key_width = heads_k * k_dim;
+    unsigned int value_dim = heads_v * v_dim;
+    unsigned int key_head = h / (heads_v / heads_k);
+    unsigned int warp = threadIdx.x / 32;
+    unsigned int lane = threadIdx.x % 32;
+    const float* base = state + (size_t)h * k_dim * v_dim;
+
+    float s[GDN_ROWS][GDN_COLS];
+    bool vec4 = (v_dim == 128u) && (((size_t)base & 15u) == 0u);
+    if (vec4) {
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+            if (kk < k_dim) {
+                float4 sv = *reinterpret_cast<const float4*>(base + (size_t)kk * 128u + lane * 4u);
+                s[r][0] = sv.x;
+                s[r][1] = sv.y;
+                s[r][2] = sv.z;
+                s[r][3] = sv.w;
+            } else {
+                s[r][0] = 0.0f;
+                s[r][1] = 0.0f;
+                s[r][2] = 0.0f;
+                s[r][3] = 0.0f;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < GDN_ROWS; ++r) {
+            unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) {
+                unsigned int dv = lane + 32 * c;
+                s[r][c] = (kk < k_dim && dv < v_dim) ? base[(size_t)kk * v_dim + dv] : 0.0f;
+            }
+        }
+    }
+
+    float a_scale = expf(a_log[h]);
+    float bias = dt_bias[h];
+    float inv_sqrt_k = 1.0f / sqrtf((float)k_dim);
+    float nw = threadIdx.x < v_dim ? norm_w[threadIdx.x] : 0.0f;
+
+    for (unsigned int p = 0; p < positions; ++p) {
+        const float* row = mixed + (size_t)p * conv_dim;
+        float q = threadIdx.x < k_dim ? row[key_head * k_dim + threadIdx.x] : 0.0f;
+        float k = threadIdx.x < k_dim ? row[key_width + key_head * k_dim + threadIdx.x] : 0.0f;
+        float q2 = q * q;
+        float k2 = k * k;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            q2 += __shfl_xor_sync(0xffffffffu, q2, off);
+            k2 += __shfl_xor_sync(0xffffffffu, k2, off);
+        }
+        if (lane == 0u) {
+            scratch[0][warp] = q2;
+            scratch[1][warp] = k2;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float qs = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
+            float ks = scratch[1][0] + scratch[1][1] + scratch[1][2] + scratch[1][3];
+            scratch[0][0] = (1.0f / sqrtf(qs + 1e-6f)) * inv_sqrt_k;
+            scratch[1][0] = 1.0f / sqrtf(ks + 1e-6f);
+            float gate = a[(size_t)p * ab_stride + h] + bias;
+            float softplus = gate > 20.0f ? gate : logf(1.0f + expf(gate));
+            scalars[0] = expf(-a_scale * softplus);
+            scalars[1] = 1.0f / (1.0f + expf(-b[(size_t)p * ab_stride + h]));
+            replay_decay[(size_t)p * heads_v + h] = scalars[0];
+        }
+        __syncthreads();
+        if (threadIdx.x < k_dim) {
+            float qnv = q * scratch[0][0];
+            float knv = k * scratch[1][0];
+            qn[threadIdx.x] = qnv;
+            kn[threadIdx.x] = knv;
+            replay_kn[((size_t)p * heads_v + h) * k_dim + threadIdx.x] = knv;
+        }
+        float decay = scalars[0];
+        float beta = scalars[1];
+        __syncthreads();
+
+        float memory[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) memory[c] = 0.0f;
+        if (vec4) {
+#pragma unroll
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                unsigned int kk = warp * GDN_ROWS + r;
+                if (kk < k_dim) {
+                    float kv = kn[kk];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        s[r][c] *= decay;
+                        memory[c] += s[r][c] * kv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) part[warp][lane * 4u + c] = memory[c];
+        } else {
+#pragma unroll
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                unsigned int kk = warp * GDN_ROWS + r;
+#pragma unroll
+                for (int c = 0; c < GDN_COLS; ++c) {
+                    unsigned int dv = lane + 32 * c;
+                    if (kk < k_dim && dv < v_dim) {
+                        s[r][c] *= decay;
+                        memory[c] += s[r][c] * kn[kk];
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = memory[c];
+        }
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float total = 0.0f;
+#pragma unroll
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) total += part[w][threadIdx.x];
+            float v = row[2 * key_width + h * v_dim + threadIdx.x];
+            float dv_val = (v - total) * beta;
+            delta[threadIdx.x] = dv_val;
+            replay_delta[((size_t)p * heads_v + h) * v_dim + threadIdx.x] = dv_val;
+        }
+        __syncthreads();
+
+        float value[GDN_COLS];
+#pragma unroll
+        for (int c = 0; c < GDN_COLS; ++c) value[c] = 0.0f;
+        if (vec4) {
+            float4 d4 = *reinterpret_cast<const float4*>(delta + lane * 4u);
+            float d0 = d4.x, d1 = d4.y, d2 = d4.z, d3 = d4.w;
+#pragma unroll
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                unsigned int kk = warp * GDN_ROWS + r;
+                if (kk < k_dim) {
+                    float kv = kn[kk];
+                    float qv = qn[kk];
+                    s[r][0] += kv * d0;
+                    value[0] += s[r][0] * qv;
+                    s[r][1] += kv * d1;
+                    value[1] += s[r][1] * qv;
+                    s[r][2] += kv * d2;
+                    value[2] += s[r][2] * qv;
+                    s[r][3] += kv * d3;
+                    value[3] += s[r][3] * qv;
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) part[warp][lane * 4u + c] = value[c];
+        } else {
+#pragma unroll
+            for (int r = 0; r < GDN_ROWS; ++r) {
+                unsigned int kk = warp * GDN_ROWS + r;
+                float kv = kk < k_dim ? kn[kk] : 0.0f;
+                float qv = kk < k_dim ? qn[kk] : 0.0f;
+#pragma unroll
+                for (int c = 0; c < GDN_COLS; ++c) {
+                    unsigned int dv = lane + 32 * c;
+                    if (kk < k_dim && dv < v_dim) {
+                        s[r][c] += kv * delta[dv];
+                        value[c] += s[r][c] * qv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < GDN_COLS; ++c) part[warp][lane + 32 * c] = value[c];
+        }
+        __syncthreads();
+
+        float head_val = 0.0f;
+        if (threadIdx.x < v_dim) {
+#pragma unroll
+            for (unsigned int w = 0; w < GDN_WARPS; ++w) head_val += part[w][threadIdx.x];
+        }
+        float sq_w = head_val * head_val;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq_w += __shfl_xor_sync(0xffffffffu, sq_w, off);
+        if (lane == 0u) scratch[0][warp] = sq_w;
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float sq = scratch[0][0] + scratch[0][1] + scratch[0][2] + scratch[0][3];
+            scratch[0][0] = 1.0f / sqrtf(sq / (float)v_dim + eps);
+        }
+        __syncthreads();
+        if (threadIdx.x < v_dim) {
+            float zv = z[(size_t)p * z_stride + h * v_dim + threadIdx.x];
+            out[(size_t)p * value_dim + h * v_dim + threadIdx.x] =
+                head_val * scratch[0][0] * nw / (1.0f + expf(-zv));
+        }
+        __syncthreads();
+    }
+}
+
+// Advances `state` in place by `keep` accepted verify steps using the compact `(decay, kn, delta)`
+// records saved by `gdn_recurrent_verify_replay`. Every `(h, k, v)` state entry is independent so
+// this runs fully coalesced across all SMs with zero barriers. `__fmul_rn` prevents fusing `s * dec`
+// with `+ kv * d`, matching the separate decay and delta-update steps in `gdn_recurrent_gated_norm`
+// bit-for-bit.
+extern "C" __global__ void gdn_recurrent_commit_replay(
+    float* state, const float* replay_decay, const float* replay_kn, const float* replay_delta,
+    unsigned int heads_v, unsigned int k_dim, unsigned int v_dim, unsigned int keep, unsigned int vec4) {
+    if (vec4) {
+        unsigned int v4_dim = v_dim >> 2;
+        size_t total4 = (size_t)heads_v * k_dim * v4_dim;
+        size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total4) return;
+        unsigned int v4 = (unsigned int)(idx % v4_dim);
+        size_t hk = idx / v4_dim;
+        unsigned int k = (unsigned int)(hk % k_dim);
+        unsigned int h = (unsigned int)(hk / k_dim);
+        float4 s = reinterpret_cast<const float4*>(state)[idx];
+        for (unsigned int p = 0; p < keep; ++p) {
+            float dec = replay_decay[(size_t)p * heads_v + h];
+            float kv = replay_kn[((size_t)p * heads_v + h) * k_dim + k];
+            float4 d = reinterpret_cast<const float4*>(replay_delta + ((size_t)p * heads_v + h) * v_dim)[v4];
+            s.x = __fmul_rn(s.x, dec) + kv * d.x;
+            s.y = __fmul_rn(s.y, dec) + kv * d.y;
+            s.z = __fmul_rn(s.z, dec) + kv * d.z;
+            s.w = __fmul_rn(s.w, dec) + kv * d.w;
+        }
+        reinterpret_cast<float4*>(state)[idx] = s;
+    } else {
+        size_t total = (size_t)heads_v * k_dim * v_dim;
+        size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= total) return;
+        unsigned int v = (unsigned int)(idx % v_dim);
+        size_t hk = idx / v_dim;
+        unsigned int k = (unsigned int)(hk % k_dim);
+        unsigned int h = (unsigned int)(hk / k_dim);
+        float s = state[idx];
+        for (unsigned int p = 0; p < keep; ++p) {
+            float dec = replay_decay[(size_t)p * heads_v + h];
+            float kv = replay_kn[((size_t)p * heads_v + h) * k_dim + k];
+            float d = replay_delta[((size_t)p * heads_v + h) * v_dim + v];
+            s = __fmul_rn(s, dec) + kv * d;
+        }
+        state[idx] = s;
+    }
+}

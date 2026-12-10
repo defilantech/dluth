@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test gdn recurrent_verify_and_commit_replay_match_cpu_for_all_keep_counts
+# needs: gpu
+# Bug: gdn_recurrent_commit_replay drops the state decay factor on the vectorized path.
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -677,7 +677,7 @@ extern "C" __global__ void gdn_recurrent_commit_replay(
+             float dec = replay_decay[(size_t)p * heads_v + h];
+             float kv = replay_kn[((size_t)p * heads_v + h) * k_dim + k];
+             float4 d = reinterpret_cast<const float4*>(replay_delta + ((size_t)p * heads_v + h) * v_dim)[v4];
+-            s.x = __fmul_rn(s.x, dec) + kv * d.x;
++            s.x = s.x + kv * d.x;
+             s.y = __fmul_rn(s.y, dec) + kv * d.y;
+             s.z = __fmul_rn(s.z, dec) + kv * d.z;
+             s.w = __fmul_rn(s.w, dec) + kv * d.w;
