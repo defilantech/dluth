@@ -43,7 +43,9 @@ extern "C" __global__ void gdn_conv_step(const float* x, float* ring, const floa
 }
 
 // Same causal convolution and SiLU as `gdn_conv_step`, reading each token's `channels` inputs
-// from a strided packed buffer (`x[b * x_stride + c]`) so a whole verify batch runs in one launch.
+// from a strided packed buffer (`x[b * x_stride + c]`) so a whole verify/prefill batch runs in one launch.
+// Specializes `kernel == 4` to keep weights and the 3-element tap history in registers across the
+// entire batch (1 DRAM read of `x` per element instead of 4) with bit-identical addition order.
 extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const float* weight, float* out,
                                             unsigned int channels, unsigned int x_stride, unsigned int kernel,
                                             unsigned long long pos, unsigned int batch, unsigned int slots,
@@ -52,6 +54,27 @@ extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const f
     if (c >= channels) return;
     unsigned long long base_pos = d_pos ? *d_pos : pos;
     const float* w = weight + (size_t)c * kernel;
+    if (kernel == 4u) {
+        float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        float h0 = (base_pos >= 3ull) ? ring[((base_pos - 3ull) % slots) * channels + c] : 0.0f;
+        float h1 = (base_pos >= 2ull) ? ring[((base_pos - 2ull) % slots) * channels + c] : 0.0f;
+        float h2 = (base_pos >= 1ull) ? ring[((base_pos - 1ull) % slots) * channels + c] : 0.0f;
+        for (unsigned int b = 0u; b < batch; ++b) {
+            float cur = x[(size_t)b * x_stride + c];
+            float sum = w3 * cur;
+            sum += w0 * h0;
+            sum += w1 * h1;
+            sum += w2 * h2;
+            out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+        unsigned int start = batch > slots ? (batch - slots) : 0u;
+        for (unsigned int b = start; b < batch; ++b)
+            ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * x_stride + c];
+        return;
+    }
     for (unsigned int b = 0; b < batch; ++b) {
         float sum = w[kernel - 1u] * x[(size_t)b * x_stride + c];
         for (unsigned int j = 0; j + 1u < kernel; ++j) {
@@ -70,6 +93,55 @@ extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const f
     unsigned int start = batch > slots ? (batch - slots) : 0u;
     for (unsigned int b = start; b < batch; ++b)
         ring[((base_pos + b) % slots) * channels + c] = x[(size_t)b * x_stride + c];
+}
+
+// Batch-tiled causal convolution + SiLU for wide `kernel == 4` prefill batches (`batch > 128`).
+// Tiles the batch dimension in 128-token chunks across `blockIdx.y` so all SMs stay saturated
+// while keeping `ring` read-only (race-free); followed by `gdn_conv_ring_store`.
+// Grid: (channels.div_ceil(256), batch.div_ceil(128), 1), block: (256, 1, 1).
+extern "C" __global__ void gdn_conv_strided_k4_wide(const float* x, const float* ring, const float* weight, float* out,
+                                                    unsigned int channels, unsigned int x_stride,
+                                                    unsigned long long pos, unsigned int batch, unsigned int slots) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    unsigned int b_start = blockIdx.y * 128u;
+    if (b_start >= batch) return;
+    unsigned int b_end = b_start + 128u;
+    if (b_end > batch) b_end = batch;
+    const float* w = weight + (size_t)c * 4u;
+    float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    auto tap = [&](unsigned int lag) -> float {
+        if (b_start >= lag) return x[(size_t)(b_start - lag) * x_stride + c];
+        unsigned long long at = pos + b_start;
+        return (at >= lag) ? ring[((at - lag) % slots) * channels + c] : 0.0f;
+    };
+    float h0 = tap(3u);
+    float h1 = tap(2u);
+    float h2 = tap(1u);
+    for (unsigned int b = b_start; b < b_end; ++b) {
+        float cur = x[(size_t)b * x_stride + c];
+        float sum = w3 * cur;
+        sum += w0 * h0;
+        sum += w1 * h1;
+        sum += w2 * h2;
+        out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+}
+
+// Writes the trailing `min(batch, slots)` tokens of a wide convolution batch into `ring`.
+// Grid: (channels.div_ceil(256), 1, 1), block: (256, 1, 1).
+extern "C" __global__ void gdn_conv_ring_store(const float* x, float* ring, unsigned int channels,
+                                               unsigned int x_stride, unsigned long long pos, unsigned int batch,
+                                               unsigned int slots) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    unsigned int start = batch > slots ? (batch - slots) : 0u;
+    for (unsigned int b = start; b < batch; ++b) {
+        ring[((pos + b) % slots) * channels + c] = x[(size_t)b * x_stride + c];
+    }
 }
 
 // Splits a fused `[batch, conv_dim + value_dim + 2 * heads_v]` GDN input projection into its
@@ -95,32 +167,74 @@ extern "C" __global__ void gdn_split_in(const float* fused, float* qkv, float* z
     }
 }
 
+// Vectorized `float4` variant of `gdn_split_in` (zero integer division/modulo).
+// Requires `conv_dim`, `value_dim`, and `heads_v` multiples of 4 and 16-byte aligned buffers.
+// Grid: (((conv_dim + value_dim + 2 * heads_v) / 4).div_ceil(256), batch, 1), block: (256, 1, 1).
+extern "C" __global__ void gdn_split_in_vec4(const float* fused, float* qkv, float* z, float* b_out, float* a_out,
+                                             unsigned int batch, unsigned int conv_dim, unsigned int value_dim,
+                                             unsigned int heads_v) {
+    unsigned int t = blockIdx.y;
+    if (t >= batch) return;
+    unsigned int cv = conv_dim >> 2;
+    unsigned int vv = value_dim >> 2;
+    unsigned int hv = heads_v >> 2;
+    unsigned int sv = cv + vv + 2u * hv;
+    unsigned int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= sv) return;
+    float4 val = reinterpret_cast<const float4*>(fused + (size_t)t * (sv << 2))[v];
+    if (v < cv) {
+        reinterpret_cast<float4*>(qkv + (size_t)t * conv_dim)[v] = val;
+    } else if (v < cv + vv) {
+        reinterpret_cast<float4*>(z + (size_t)t * value_dim)[v - cv] = val;
+    } else if (v < cv + vv + hv) {
+        reinterpret_cast<float4*>(b_out + (size_t)t * heads_v)[v - cv - vv] = val;
+    } else {
+        reinterpret_cast<float4*>(a_out + (size_t)t * heads_v)[v - cv - vv - hv] = val;
+    }
+}
+
 // The gated root-mean-square normalization of one head's `v_dim` values, with the stored
 // weight and the gate's sigmoid:
 //     out = x / sqrt(mean(x^2) + eps) * weight * sigmoid(gate)
-// One block per (position, value head). CPU reference: gdn::gated_norm.
+// One warp per `(position, value head)`, 4 warps per 128-thread CTA (zero shared memory and
+// zero `__syncthreads()`). Keeps `x` in registers when `v_dim <= 128` (single DRAM read).
+// Grid: ((batch * heads).div_ceil(4), 1, 1), block: (128, 1, 1).
+// CPU reference: gdn::gated_norm.
 extern "C" __global__ void gdn_gated_norm(const float* x, const float* gate, const float* weight, float* out,
                                           unsigned int heads, unsigned int v_dim, float eps, unsigned int batch) {
-    __shared__ float part[256];
-    unsigned int run = blockIdx.x;
-    unsigned int b = run / heads;
-    if (b >= batch) return;
-    unsigned int h = run % heads;
-    const float* v = x + ((size_t)b * heads + h) * v_dim;
-    const float* z = gate + ((size_t)b * heads + h) * v_dim;
-    float* o = out + ((size_t)b * heads + h) * v_dim;
-    float squares = 0.0f;
-    for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x) squares += v[i] * v[i];
-    part[threadIdx.x] = squares;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        for (unsigned int t = 1; t < blockDim.x; ++t) squares += part[t];
-        part[0] = 1.0f / sqrtf(squares / (float)v_dim + eps);
+    unsigned int run = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int total = batch * heads;
+    if (run >= total) return;
+    unsigned int lane = threadIdx.x & 31u;
+    const float* v = x + (size_t)run * v_dim;
+    const float* z = gate + (size_t)run * v_dim;
+    float* o = out + (size_t)run * v_dim;
+
+    if (v_dim <= 128u) {
+        float xv[4];
+        float squares = 0.0f;
+#pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            unsigned int i = lane + k * 32u;
+            float val = (i < v_dim) ? v[i] : 0.0f;
+            xv[k] = val;
+            squares += val * val;
+        }
+        for (int off = 16; off > 0; off >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, off);
+        float inv = 1.0f / sqrtf(squares / (float)v_dim + eps);
+#pragma unroll
+        for (unsigned int k = 0u; k < 4u; ++k) {
+            unsigned int i = lane + k * 32u;
+            if (i < v_dim) o[i] = xv[k] * inv * weight[i] / (1.0f + expf(-z[i]));
+        }
+        return;
     }
-    __syncthreads();
-    float inv = part[0];
-    for (unsigned int i = threadIdx.x; i < v_dim; i += blockDim.x)
-        o[i] = v[i] * inv * weight[i] / (1.0f + expf(-z[i]));
+
+    float squares = 0.0f;
+    for (unsigned int i = lane; i < v_dim; i += 32u) squares += v[i] * v[i];
+    for (int off = 16; off > 0; off >>= 1) squares += __shfl_xor_sync(0xffffffffu, squares, off);
+    float inv = 1.0f / sqrtf(squares / (float)v_dim + eps);
+    for (unsigned int i = lane; i < v_dim; i += 32u) o[i] = v[i] * inv * weight[i] / (1.0f + expf(-z[i]));
 }
 
 // One value head's `k_dim x v_dim` state, stepped through the positions of a batch.

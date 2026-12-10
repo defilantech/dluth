@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test gdn split_in_and_long_conv_match_cpu
+# needs: gpu
+# Bug: gdn_conv_strided_k4_wide drops the lag-3 tap term on batch-tiled wide prefill.
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -120,7 +120,6 @@ extern "C" __global__ void gdn_conv_strided_k4_wide(const float* x, const float*
+     for (unsigned int b = b_start; b < b_end; ++b) {
+         float cur = x[(size_t)b * x_stride + c];
+         float sum = w3 * cur;
+-        sum += w0 * h0;
+         sum += w1 * h1;
+         sum += w2 * h2;
+         out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));

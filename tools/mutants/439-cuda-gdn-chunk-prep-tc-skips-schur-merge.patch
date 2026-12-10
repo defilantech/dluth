@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test gdn chunked_wy_matches_sequential_across_shapes_and_lengths
+# needs: gpu
+# Bug: gdn_chunk_prep_tc drops the 32x32 Schur merge step of (I + M)^{-1}.
+--- a/crates/dluth-cuda/kernels/gdn_chunk.cu
++++ b/crates/dluth-cuda/kernels/gdn_chunk.cu
+@@ -617,7 +617,7 @@ extern "C" __global__ void gdn_chunk_prep_tc(const float* mixed, const float* a,
+         for (unsigned int m = c; m < 32u; ++m) {
+             s += tile.f[r][m] * mat.f[m][c];
+         }
+-        mat.f[32u + r][c] = -s;
++        mat.f[32u + r][c] = 0.0f;
+     }
+     __syncthreads();
+ 
