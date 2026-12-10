@@ -91,13 +91,18 @@ pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
     conv_strided: Kernel<'m>,
+    conv_strided_k4_wide: Kernel<'m>,
+    conv_ring_store: Kernel<'m>,
     split_in: Kernel<'m>,
+    split_in_vec4: Kernel<'m>,
     recurrent: Kernel<'m>,
     recurrent_gated_norm: Kernel<'m>,
     recurrent_verify_replay: Kernel<'m>,
     recurrent_commit_replay: Kernel<'m>,
     chunk_prep: Kernel<'m>,
+    chunk_prep_tc: Kernel<'m>,
     chunk_state_out: Kernel<'m>,
+    chunk_state_out_tc: Kernel<'m>,
     gated_norm: Kernel<'m>,
     chunk_scratch: RefCell<Option<ChunkScratch>>,
 }
@@ -119,13 +124,18 @@ impl<'m> Gdn<'m> {
             dev,
             conv: module.kernel("gdn_conv_step")?,
             conv_strided: module.kernel("gdn_conv_strided")?,
+            conv_strided_k4_wide: module.kernel("gdn_conv_strided_k4_wide")?,
+            conv_ring_store: module.kernel("gdn_conv_ring_store")?,
             split_in: module.kernel("gdn_split_in")?,
+            split_in_vec4: module.kernel("gdn_split_in_vec4")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
             recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
             recurrent_verify_replay: module.kernel("gdn_recurrent_verify_replay")?,
             recurrent_commit_replay: module.kernel("gdn_recurrent_commit_replay")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
+            chunk_prep_tc: module.kernel("gdn_chunk_prep_tc")?,
             chunk_state_out: module.kernel("gdn_chunk_state_and_out")?,
+            chunk_state_out_tc: module.kernel("gdn_chunk_state_and_out_tc")?,
             gated_norm: module.kernel("gdn_gated_norm")?,
             chunk_scratch: RefCell::new(None),
         })
@@ -326,10 +336,26 @@ impl<'m> Gdn<'m> {
             num(&mut vd_u),
             num(&mut hv_u),
         ];
-        let total = (batch * stride) as u64;
-        // SAFETY: arguments match gdn_split_in(const float*, float* x4, unsigned x4); all
-        // five buffer extents were checked above.
-        unsafe { self.split_in.launch((total.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut args) }
+        if batch < (1 << 16)
+            && conv_dim.is_multiple_of(4)
+            && value_dim.is_multiple_of(4)
+            && hv.is_multiple_of(4)
+            && pf.is_multiple_of(16)
+            && pqkv.is_multiple_of(16)
+            && pz.is_multiple_of(16)
+            && pb.is_multiple_of(16)
+            && pa.is_multiple_of(16)
+        {
+            let grid_x = ((stride / 4) as u32).div_ceil(256);
+            // SAFETY: arguments match gdn_split_in_vec4(const float*, float* x4, unsigned x4);
+            // all five extents, multiples of 4, and 16-byte alignments were verified above.
+            unsafe { self.split_in_vec4.launch((grid_x, batch as u32, 1), (256, 1, 1), &mut args) }
+        } else {
+            let total = (batch * stride) as u64;
+            // SAFETY: arguments match gdn_split_in(const float*, float* x4, unsigned x4); all
+            // five buffer extents were checked above.
+            unsafe { self.split_in.launch((total.div_ceil(256) as u32, 1, 1), (256, 1, 1), &mut args) }
+        }
     }
 
     /// The convolution and SiLU for `batch` consecutive positions, the first at `pos`, with
@@ -421,6 +447,31 @@ impl<'m> Gdn<'m> {
         let (mut px, mut pr, mut pw, mut po) = (x.address(), ring.address(), weight.address(), out.address());
         let (mut c, mut xs, mut n, mut p, mut b, mut s) =
             (channels as u32, x_stride as u32, d.kernel as u32, pos, batch as u32, Self::slots(d) as u32);
+        if d_pos.is_none() && d.kernel == 4 && batch > 128 && batch.div_ceil(128) < (1 << 16) {
+            let grid_x = (channels as u32).div_ceil(256);
+            let grid_y = batch.div_ceil(128) as u32;
+            let mut wide_args = [
+                ptr(&mut px),
+                ptr(&mut pr),
+                ptr(&mut pw),
+                ptr(&mut po),
+                num(&mut c),
+                num(&mut xs),
+                ptr(&mut p),
+                num(&mut b),
+                num(&mut s),
+            ];
+            // SAFETY: arguments match gdn_conv_strided_k4_wide(const float*, const float*,
+            // const float*, float*, unsigned, unsigned, unsigned long long, unsigned, unsigned).
+            // All buffer extents and non-overlap were checked above, and `ring` is read-only here.
+            unsafe { self.conv_strided_k4_wide.launch((grid_x, grid_y, 1), (256, 1, 1), &mut wide_args)? };
+            let mut store_args =
+                [ptr(&mut px), ptr(&mut pr), num(&mut c), num(&mut xs), ptr(&mut p), num(&mut b), num(&mut s)];
+            // SAFETY: arguments match gdn_conv_ring_store(const float*, float*, unsigned,
+            // unsigned, unsigned long long, unsigned, unsigned); runs after the wide conv launch
+            // on the same stream so `ring` writes cannot race with `ring` reads.
+            return unsafe { self.conv_ring_store.launch((grid_x, 1, 1), (256, 1, 1), &mut store_args) };
+        }
         let mut args = [
             ptr(&mut px),
             ptr(&mut pr),
@@ -961,10 +1012,18 @@ impl<'m> Gdn<'m> {
                 num(&mut vd),
                 num(&mut cd),
             ];
-            // SAFETY: the arguments match gdn_chunk_prep(const float* x5, float* x6,
-            // unsigned x5). Every input and workspace buffer extent was checked or allocated
-            // for `num_chunks * WY_CHUNK` positions and `d.heads_v` heads above.
-            unsafe { self.chunk_prep.launch((d.heads_v as u32, num_chunks as u32, 1), (256, 1, 1), &mut args)? };
+            let prep_kernel =
+                if d.k_dim.is_multiple_of(16) && d.v_dim.is_multiple_of(16) && mixed.address().is_multiple_of(16) {
+                    &self.chunk_prep_tc
+                } else {
+                    &self.chunk_prep
+                };
+            // SAFETY: the arguments match gdn_chunk_prep / gdn_chunk_prep_tc(const float* x5,
+            // float* x6, unsigned x5). Every input and workspace buffer extent was checked or
+            // allocated for `num_chunks * WY_CHUNK` positions and `d.heads_v` heads above, and
+            // `chunk_prep_tc` is selected only when `k_dim` and `v_dim` are multiples of 16 and
+            // `mixed` is 16-byte aligned.
+            unsafe { prep_kernel.launch((d.heads_v as u32, num_chunks as u32, 1), (256, 1, 1), &mut args)? };
 
             let (mut pqn, mut pkn, mut pg, mut pw, mut pu, mut pp) =
                 (qn_buf.handle, kn_buf.handle, g_buf.handle, w_buf.handle, u_buf.handle, p_buf.handle);
@@ -986,10 +1045,20 @@ impl<'m> Gdn<'m> {
                 num(&mut nc),
             ];
             let v_tiles = d.v_dim.div_ceil(32) as u32;
-            // SAFETY: the arguments match gdn_chunk_state_and_out(const float* x6, float*,
-            // float*, unsigned x4). Workspace buffers, `state`, and `out` cover `num_chunks`
-            // chunks of `WY_CHUNK` positions and `k_dim, v_dim <= 128`.
-            unsafe { self.chunk_state_out.launch((d.heads_v as u32, v_tiles, 1), (256, 1, 1), &mut args)? };
+            let use_state_tc =
+                d.k_dim.is_multiple_of(16) && d.v_dim.is_multiple_of(32) && out.address().is_multiple_of(16);
+            if use_state_tc {
+                // SAFETY: the arguments match gdn_chunk_state_and_out_tc(const float* x6, float*,
+                // float*, unsigned x4). Grid `(v_tiles, heads_v, 1)` schedules all v-tiles of a
+                // head concurrently for L2 reuse; extents, multiples of 16/32, and 16-byte
+                // alignment of `out` were verified above.
+                unsafe { self.chunk_state_out_tc.launch((v_tiles, d.heads_v as u32, 1), (256, 1, 1), &mut args)? };
+            } else {
+                // SAFETY: the arguments match gdn_chunk_state_and_out(const float* x6, float*,
+                // float*, unsigned x4). Workspace buffers, `state`, and `out` cover `num_chunks`
+                // chunks of `WY_CHUNK` positions and `k_dim, v_dim <= 128`.
+                unsafe { self.chunk_state_out.launch((d.heads_v as u32, v_tiles, 1), (256, 1, 1), &mut args)? };
+            }
         }
 
         let mut done = num_chunks * WY_CHUNK;
@@ -1051,9 +1120,8 @@ impl<'m> Gdn<'m> {
             num(&mut b),
         ];
         // SAFETY: the arguments match gdn_gated_norm(const float*, const float*, const float*,
-        // float*, unsigned, unsigned, float, unsigned). One block of 256 threads per
-        // (position, head) reads `v_dim` floats of `x`, of `gate` and of `weight` and writes
-        // `v_dim` to `out`, all checked.
-        unsafe { self.gated_norm.launch(((batch * heads) as u32, 1, 1), (256, 1, 1), &mut args) }
+        // float*, unsigned, unsigned, float, unsigned). Four warps per 128-thread block each
+        // process one `(position, head)` vector of `v_dim` floats, all extents checked above.
+        unsafe { self.gated_norm.launch((((batch * heads) as u32).div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
     }
 }

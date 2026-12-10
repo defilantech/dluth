@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test gdn chunked_wy_matches_sequential_across_shapes_and_lengths
+# needs: gpu
+# Bug: gdn_chunk_state_and_out_tc drops the intra-chunk P @ Delta contribution.
+--- a/crates/dluth-cuda/kernels/gdn_chunk.cu
++++ b/crates/dluth-cuda/kernels/gdn_chunk.cu
+@@ -1030,8 +1030,6 @@ extern "C" __global__ void gdn_chunk_state_and_out_tc(const float* qn_buf, const
+                         unsigned int col = n0 + vn * 8u + g;
+                         unsigned int b0 = delta_sh[p0 + kk + lt][col];
+                         unsigned int b1 = delta_sh[p0 + kk + lt + 4u][col];
+-                        gdn_mma_tf32_m16n8k8(acc_o[vn][0], acc_o[vn][1], acc_o[vn][2], acc_o[vn][3], a0, a1, a2, a3,
+-                                             b0, b1);
+                     }
+                 }
+             }

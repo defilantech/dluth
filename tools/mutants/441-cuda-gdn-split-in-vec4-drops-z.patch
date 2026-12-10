@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test gdn split_in_and_long_conv_match_cpu
+# needs: gpu
+# Bug: gdn_split_in_vec4 zeros the gate z slice.
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -136,7 +136,7 @@ extern "C" __global__ void gdn_split_in_vec4(const float* fused, float* qkv, flo
+     if (v < cv) {
+         reinterpret_cast<float4*>(qkv + (size_t)t * conv_dim)[v] = val;
+     } else if (v < cv + vv) {
+-        reinterpret_cast<float4*>(z + (size_t)t * value_dim)[v - cv] = val;
++        reinterpret_cast<float4*>(z + (size_t)t * value_dim)[v - cv] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+     } else if (v < cv + vv + hv) {
+         reinterpret_cast<float4*>(b_out + (size_t)t * heads_v)[v - cv - vv] = val;
+     } else {

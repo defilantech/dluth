@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test gdn split_in_and_long_conv_match_cpu
+# needs: gpu
+# Bug: gdn_conv_strided drops the lag-3 tap term in the kernel == 4 register-ring fast path.
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -62,7 +62,6 @@ extern "C" __global__ void gdn_conv_strided(const float* x, float* ring, const f
+         for (unsigned int b = 0u; b < batch; ++b) {
+             float cur = x[(size_t)b * x_stride + c];
+             float sum = w3 * cur;
+-            sum += w0 * h0;
+             sum += w1 * h1;
+             sum += w2 * h2;
+             out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));

@@ -607,7 +607,8 @@ fn chunked_wy_matches_sequential_across_shapes_and_lengths() {
     let module = Module::load_embedded(&dev).unwrap();
     let kernels = Gdn::new(&dev, &module).unwrap();
 
-    let shapes = [("tiny", TINY), ("asym", ASYM), ("real", REAL)];
+    let mid_tc = Dims { hidden: 64, heads_k: 2, heads_v: 4, k_dim: 64, v_dim: 64, kernel: 4 };
+    let shapes = [("tiny", TINY), ("asym", ASYM), ("mid_tc", mid_tc), ("real", REAL)];
     let lengths = [64usize, 65, 128, 256, 512, 1024];
 
     for (name, d) in shapes {
@@ -959,112 +960,117 @@ fn split_in_and_long_conv_match_cpu() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let kernels = Gdn::new(&dev, &module).unwrap();
-    let d = TINY;
-    let (conv_dim, value_dim, heads_v) = (d.conv_dim(), d.value_dim(), d.heads_v);
-    let total_rows = conv_dim + value_dim + 2 * heads_v;
-    // Long batch > MAX_CHUNK (32) plus a trailing 1-token continuation so the trailing-slots
-    // ring update in gdn_conv_strided is verified end-to-end.
-    let long_len = 96usize;
-    let tail_len = 3usize;
-    let total_len = long_len + tail_len;
+    let scalar_dims = Dims { hidden: 24, heads_k: 1, heads_v: 2, k_dim: 6, v_dim: 6, kernel: 4 };
+    let vec4_dims = Dims { hidden: 64, heads_k: 2, heads_v: 4, k_dim: 16, v_dim: 32, kernel: 4 };
+    for (d, long_len) in [(TINY, 96usize), (scalar_dims, 96usize), (vec4_dims, 260usize)] {
+        let (conv_dim, value_dim, heads_v) = (d.conv_dim(), d.value_dim(), d.heads_v);
+        let total_rows = conv_dim + value_dim + 2 * heads_v;
+        // Long batch > MAX_CHUNK (32) (and > 128 for the tiled wide conv path) plus a trailing
+        // continuation so ring writeback in both gdn_conv_strided and gdn_conv_ring_store is checked.
+        let tail_len = 3usize;
+        let total_len = long_len + tail_len;
 
-    let mut rng = Lcg(2026);
-    let combined = rng.vec(total_len * total_rows, 1.0);
-    let weight = rng.vec(conv_dim * d.kernel, 0.4);
-    let d_combined = upload(&dev, &combined);
-    let d_qkv = sentinel(&dev, long_len * conv_dim);
-    let d_z = sentinel(&dev, long_len * value_dim);
-    let d_b = sentinel(&dev, long_len * heads_v);
-    let d_a = sentinel(&dev, long_len * heads_v);
+        let mut rng = Lcg(2026 ^ (conv_dim as u64));
+        let combined = rng.vec(total_len * total_rows, 1.0);
+        let weight = rng.vec(conv_dim * d.kernel, 0.4);
+        let d_combined = upload(&dev, &combined);
+        let d_qkv = sentinel(&dev, long_len * conv_dim);
+        let d_z = sentinel(&dev, long_len * value_dim);
+        let d_b = sentinel(&dev, long_len * heads_v);
+        let d_a = sentinel(&dev, long_len * heads_v);
 
-    kernels
-        .split_in(
-            Floats::first(&d_combined, long_len * total_rows),
-            Floats::first(&d_qkv, long_len * conv_dim),
-            Floats::first(&d_z, long_len * value_dim),
-            Floats::first(&d_b, long_len * heads_v),
-            Floats::first(&d_a, long_len * heads_v),
-            d,
-            long_len,
-        )
-        .unwrap();
-    let got_qkv = download(&dev, &d_qkv, long_len * conv_dim);
-    let got_z = download(&dev, &d_z, long_len * value_dim);
-    let got_b = download(&dev, &d_b, long_len * heads_v);
-    let got_a = download(&dev, &d_a, long_len * heads_v);
-    tail_is_intact(&dev, &d_qkv, long_len * conv_dim, "gdn::split_in qkv");
-    tail_is_intact(&dev, &d_z, long_len * value_dim, "gdn::split_in z");
-    tail_is_intact(&dev, &d_b, long_len * heads_v, "gdn::split_in b");
-    tail_is_intact(&dev, &d_a, long_len * heads_v, "gdn::split_in a");
-
-    for t in 0..long_len {
-        let base = t * total_rows;
-        assert_eq!(&got_qkv[t * conv_dim..(t + 1) * conv_dim], &combined[base..base + conv_dim]);
-        assert_eq!(&got_z[t * value_dim..(t + 1) * value_dim], &combined[base + conv_dim..base + conv_dim + value_dim]);
-        assert_eq!(
-            &got_b[t * heads_v..(t + 1) * heads_v],
-            &combined[base + conv_dim + value_dim..base + conv_dim + value_dim + heads_v]
-        );
-        assert_eq!(
-            &got_a[t * heads_v..(t + 1) * heads_v],
-            &combined[base + conv_dim + value_dim + heads_v..base + total_rows]
-        );
-    }
-
-    let mut all_qkv = vec![0.0f32; total_len * conv_dim];
-    for t in 0..total_len {
-        let base = t * total_rows;
-        all_qkv[t * conv_dim..(t + 1) * conv_dim].copy_from_slice(&combined[base..base + conv_dim]);
-    }
-    let d_all_qkv = upload(&dev, &all_qkv);
-    let d_w = upload(&dev, &weight);
-    let d_out = sentinel(&dev, total_len * conv_dim);
-    let state = kernels.zeros(d).unwrap();
-    kernels
-        .conv_long(
-            &state,
-            Floats::first(&d_all_qkv, long_len * conv_dim),
-            Floats::first(&d_w, conv_dim * d.kernel),
-            Floats::first(&d_out, long_len * conv_dim),
-            d,
-            0,
-            long_len,
-        )
-        .unwrap();
-    for step in 0..tail_len {
-        let pos = long_len + step;
         kernels
-            .conv(
-                &state,
-                slice(&d_all_qkv, pos * conv_dim, conv_dim),
-                Floats::first(&d_w, conv_dim * d.kernel),
-                slice(&d_out, pos * conv_dim, conv_dim),
+            .split_in(
+                Floats::first(&d_combined, long_len * total_rows),
+                Floats::first(&d_qkv, long_len * conv_dim),
+                Floats::first(&d_z, long_len * value_dim),
+                Floats::first(&d_b, long_len * heads_v),
+                Floats::first(&d_a, long_len * heads_v),
                 d,
-                pos as u64,
-                1,
+                long_len,
             )
             .unwrap();
-    }
-    let got_conv = download(&dev, &d_out, total_len * conv_dim);
-    tail_is_intact(&dev, &d_out, total_len * conv_dim, "gdn::conv_long");
+        let got_qkv = download(&dev, &d_qkv, long_len * conv_dim);
+        let got_z = download(&dev, &d_z, long_len * value_dim);
+        let got_b = download(&dev, &d_b, long_len * heads_v);
+        let got_a = download(&dev, &d_a, long_len * heads_v);
+        tail_is_intact(&dev, &d_qkv, long_len * conv_dim, "gdn::split_in qkv");
+        tail_is_intact(&dev, &d_z, long_len * value_dim, "gdn::split_in z");
+        tail_is_intact(&dev, &d_b, long_len * heads_v, "gdn::split_in b");
+        tail_is_intact(&dev, &d_a, long_len * heads_v, "gdn::split_in a");
 
-    let mut want_conv = vec![0.0f32; total_len * conv_dim];
-    let mut history = vec![0.0f32; conv_dim * (d.kernel - 1)];
-    for t in 0..total_len {
-        gdn::conv_step(
-            &mut history,
-            &all_qkv[t * conv_dim..(t + 1) * conv_dim],
-            &weight,
-            conv_dim,
-            d.kernel,
-            &mut want_conv[t * conv_dim..(t + 1) * conv_dim],
-        );
-    }
-    close(&got_conv, &want_conv, 1e-4, "gdn::conv_long + continuation");
+        for t in 0..long_len {
+            let base = t * total_rows;
+            assert_eq!(&got_qkv[t * conv_dim..(t + 1) * conv_dim], &combined[base..base + conv_dim]);
+            assert_eq!(
+                &got_z[t * value_dim..(t + 1) * value_dim],
+                &combined[base + conv_dim..base + conv_dim + value_dim]
+            );
+            assert_eq!(
+                &got_b[t * heads_v..(t + 1) * heads_v],
+                &combined[base + conv_dim + value_dim..base + conv_dim + value_dim + heads_v]
+            );
+            assert_eq!(
+                &got_a[t * heads_v..(t + 1) * heads_v],
+                &combined[base + conv_dim + value_dim + heads_v..base + total_rows]
+            );
+        }
 
-    kernels.free(state).unwrap();
-    for buf in [d_combined, d_qkv, d_z, d_b, d_a, d_all_qkv, d_w, d_out] {
-        dev.free(buf).unwrap();
+        let mut all_qkv = vec![0.0f32; total_len * conv_dim];
+        for t in 0..total_len {
+            let base = t * total_rows;
+            all_qkv[t * conv_dim..(t + 1) * conv_dim].copy_from_slice(&combined[base..base + conv_dim]);
+        }
+        let d_all_qkv = upload(&dev, &all_qkv);
+        let d_w = upload(&dev, &weight);
+        let d_out = sentinel(&dev, total_len * conv_dim);
+        let state = kernels.zeros(d).unwrap();
+        kernels
+            .conv_long(
+                &state,
+                Floats::first(&d_all_qkv, long_len * conv_dim),
+                Floats::first(&d_w, conv_dim * d.kernel),
+                Floats::first(&d_out, long_len * conv_dim),
+                d,
+                0,
+                long_len,
+            )
+            .unwrap();
+        for step in 0..tail_len {
+            let pos = long_len + step;
+            kernels
+                .conv(
+                    &state,
+                    slice(&d_all_qkv, pos * conv_dim, conv_dim),
+                    Floats::first(&d_w, conv_dim * d.kernel),
+                    slice(&d_out, pos * conv_dim, conv_dim),
+                    d,
+                    pos as u64,
+                    1,
+                )
+                .unwrap();
+        }
+        let got_conv = download(&dev, &d_out, total_len * conv_dim);
+        tail_is_intact(&dev, &d_out, total_len * conv_dim, "gdn::conv_long");
+
+        let mut want_conv = vec![0.0f32; total_len * conv_dim];
+        let mut history = vec![0.0f32; conv_dim * (d.kernel - 1)];
+        for t in 0..total_len {
+            gdn::conv_step(
+                &mut history,
+                &all_qkv[t * conv_dim..(t + 1) * conv_dim],
+                &weight,
+                conv_dim,
+                d.kernel,
+                &mut want_conv[t * conv_dim..(t + 1) * conv_dim],
+            );
+        }
+        close(&got_conv, &want_conv, 1e-4, "gdn::conv_long + continuation");
+
+        kernels.free(state).unwrap();
+        for buf in [d_combined, d_qkv, d_z, d_b, d_a, d_all_qkv, d_w, d_out] {
+            dev.free(buf).unwrap();
+        }
     }
     assert_eq!(dev.live_buffers(), 0);
 }
