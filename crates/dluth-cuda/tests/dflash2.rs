@@ -73,6 +73,18 @@ fn write_bf16_safetensors(path: &Path, entries: &[(&str, &[usize], &[u8])]) {
 }
 
 fn write_tiny_dflash2(dir: &Path, target: &Qwen4Config) -> DFlash2Config {
+    write_dflash2_with_shape(dir, target, 4, 2, 8, 16, 4)
+}
+
+fn write_dflash2_with_shape(
+    dir: &Path,
+    target: &Qwen4Config,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    sliding_window: usize,
+    block_size: usize,
+) -> DFlash2Config {
     let cfg_json = serde_json::json!({
         "architectures": ["DFlash2DraftModel"],
         "hidden_size": target.hidden_size,
@@ -83,13 +95,13 @@ fn write_tiny_dflash2(dir: &Path, target: &Qwen4Config) -> DFlash2Config {
         "hidden_act": "silu",
         "rms_norm_eps": 1e-6,
         "use_gemma_norm": false,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": 8,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
         "attention_bias": false,
         "is_causal": true,
         "layer_types": ["sliding_attention", "sliding_attention"],
-        "sliding_window": 16,
+        "sliding_window": sliding_window,
         "use_sliding_window": true,
         "rope_theta": 10000.0,
         "partial_rotary_factor": 1.0,
@@ -97,9 +109,9 @@ fn write_tiny_dflash2(dir: &Path, target: &Qwen4Config) -> DFlash2Config {
         "tie_word_embeddings": false,
         "has_embed_tokens": false,
         "attention_sink_bias": false,
-        "block_size": 4,
+        "block_size": block_size,
         "dflash_config": {
-            "block_size": 4,
+            "block_size": block_size,
             "target_layer_ids": [0, 2],
             "mask_token_id": target.vocab_size - 1,
             "attention_mode": "gqa",
@@ -508,4 +520,58 @@ fn real_qwen4_dflash2_matches_greedy_and_measures_acceptance_on_gb10() {
         assert!(al >= 2.5, "expected real DFlash2 acceptance length >= 2.5, got {al:.2}");
     }
     assert_eq!(dev.live_buffers(), base_bufs, "real BE-NVFP4 DFlash2 leaked device buffers");
+}
+
+#[test]
+fn cuda_dflash2_attend_split_matches_cpu_at_head_dim_128_and_ring_wrap() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4");
+    let target_cfg = load_config(&fixture).unwrap();
+    let target_weights = Weights::open_dir(&fixture).unwrap();
+    let draft_dir = TempDir::new();
+    // Exact real-model GQA geometry (`heads=16, kv_heads=2, head_dim=128, block_size=8`) with
+    // `sliding_window=192` (3 splits of 64) to exercise the `uint4` fast path, multi-split
+    // log-sum-exp reduction, empty trailing splits, and ring-buffer wrap-around past `window`.
+    let draft_cfg = write_dflash2_with_shape(draft_dir.path(), &target_cfg, 16, 2, 128, 192, 8);
+    let draft_weights = Weights::open_dir(draft_dir.path()).unwrap();
+    let embed = target_weights.bytes("model.language_model.embed_tokens.weight").unwrap();
+    let unembed = target_weights.bytes("lm_head.weight").unwrap();
+
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let before = dev.live_buffers();
+    {
+        let mut cpu_df = CpuDFlash2Drafter::new(draft_cfg.clone(), &draft_weights, embed, unembed).unwrap();
+        let mut ops = CudaQwen4Ops::new(&dev, &module, &target_weights, &target_cfg, &fixture).unwrap();
+        let unembed_dev = ops.device_weight(unembed).unwrap();
+        let mut gpu_df =
+            CudaDFlash2Drafter::new(&dev, &module, draft_cfg.clone(), &draft_weights, embed, unembed_dev).unwrap();
+
+        let tap_w = draft_cfg.target_layer_ids.len() * draft_cfg.hidden_size;
+        let check_at =
+            |cpu_df: &mut CpuDFlash2Drafter<'_>, gpu_df: &mut CudaDFlash2Drafter<'_, '_>, pos: usize, anchor: u32| {
+                let cpu_h = cpu_df.forward_block_hidden(anchor, pos).unwrap();
+                let gpu_h = gpu_df.debug_forward_block_hidden(anchor, pos).unwrap();
+                let max_err = cpu_h.iter().zip(&gpu_h).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_err <= 2e-3, "dflash2 split-K hidden mismatch at pos {pos}: max_err={max_err}");
+                let want = cpu_df.draft(anchor, pos, 7).unwrap();
+                // Exercise warm, CUDA graph capture, and graph replay across pos changes.
+                assert_eq!(gpu_df.draft(anchor, pos, 7).unwrap(), want, "draft mismatch at pos {pos}");
+            };
+
+        // 0 tokens (only causal draft keys `0..=t` in split 0; splits 1.. empty).
+        check_at(&mut cpu_df, &mut gpu_df, 0, 3);
+
+        // Ingest across partial ring (19), full ring (192), and wrapped ring (277 > window).
+        let mut pos = 0usize;
+        for chunk in [19usize, 173, 85] {
+            let tapped_host: Vec<f32> =
+                (0..chunk * tap_w).map(|i| (((i + pos * 7) % 31) as f32 - 15.0) * 0.04).collect();
+            cpu_df.ingest_context(&tapped_host, pos, chunk).unwrap();
+            let tapped_dev = ops.restore_streams(&tapped_host).unwrap();
+            gpu_df.ingest_context(&tapped_dev, pos, chunk).unwrap();
+            pos += chunk;
+            check_at(&mut cpu_df, &mut gpu_df, pos, ((pos % 13) + 1) as u32);
+        }
+    }
+    assert_eq!(dev.live_buffers(), before, "head_dim=128 split-K dflash2 test leaked device buffers");
 }

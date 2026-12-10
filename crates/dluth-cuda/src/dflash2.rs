@@ -22,6 +22,10 @@ use std::ffi::c_void;
 
 const TOPK_CHUNK: usize = 2048;
 const TOPK_MAX: usize = 32;
+/// Maximum `head_dim` supported by `dflash2_attend_split` / `dflash2_attend_reduce`.
+const ATTEND_SPLIT_MAX_HD: usize = 128;
+/// Q heads processed per block in `dflash2_attend_split` (`DFLASH_ATTEND_WARPS`).
+const ATTEND_WARPS: usize = 8;
 /// Metadata words per proposal slot in `penalty_meta` (`DFLASH_PENALTY_ROW_WORDS`).
 const PENALTY_ROW_WORDS: usize = 10;
 
@@ -82,6 +86,8 @@ pub struct CudaDFlash2Drafter<'m, 'w> {
     qk_norm_rope: Kernel<'m>,
     ring_write: Kernel<'m>,
     attend: Kernel<'m>,
+    attend_split: Kernel<'m>,
+    attend_reduce: Kernel<'m>,
     split_qkv: Kernel<'m>,
     silu_mul_packed: Kernel<'m>,
     topk_stage1: Kernel<'m>,
@@ -112,6 +118,10 @@ pub struct CudaDFlash2Drafter<'m, 'w> {
     k_draft: Buffer,
     v_draft: Buffer,
     attn_raw: Buffer,
+    attend_part_m: Buffer,
+    attend_part_l: Buffer,
+    attend_part_o: Buffer,
+    attend_splits: usize,
     attn_proj: Buffer,
     gate_up_buf: Buffer,
     gate_buf: Buffer,
@@ -187,6 +197,8 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let qk_norm_rope = module.kernel("dflash2_qk_norm_rope").map_err(failed)?;
         let ring_write = module.kernel("dflash2_ring_write").map_err(failed)?;
         let attend = module.kernel("dflash2_attend").map_err(failed)?;
+        let attend_split = module.kernel("dflash2_attend_split").map_err(failed)?;
+        let attend_reduce = module.kernel("dflash2_attend_reduce").map_err(failed)?;
         let split_qkv = module.kernel("dflash2_split_qkv").map_err(failed)?;
         let silu_mul_packed = module.kernel("dflash2_silu_mul_packed").map_err(failed)?;
         let topk_stage1 = module.kernel("dflash2_topk_stage1").map_err(failed)?;
@@ -330,7 +342,19 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
         let q_buf = b.alloc(bs * q_w * 4)?;
         let k_draft = b.alloc(bs * kv_w * 4)?;
         let v_draft = b.alloc(bs * kv_w * 4)?;
+        let attend_splits = if cfg.head_dim <= ATTEND_SPLIT_MAX_HD {
+            if cfg.sliding_window >= 64 {
+                cfg.sliding_window.div_ceil(64).clamp(1, 32)
+            } else {
+                cfg.sliding_window.div_ceil(4).clamp(1, 4)
+            }
+        } else {
+            1
+        };
         let attn_raw = b.alloc(bs * q_w * 4)?;
+        let attend_part_m = b.alloc(bs * cfg.num_attention_heads * attend_splits * 4)?;
+        let attend_part_l = b.alloc(bs * cfg.num_attention_heads * attend_splits * 4)?;
+        let attend_part_o = b.alloc(bs * q_w * attend_splits * 4)?;
         let attn_proj = b.alloc(bs * h * 4)?;
         let gate_up_buf = b.alloc(bs * 2 * cfg.intermediate_size * 4)?;
         let gate_buf = b.alloc(bs * cfg.intermediate_size * 4)?;
@@ -372,6 +396,8 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             qk_norm_rope,
             ring_write,
             attend,
+            attend_split,
+            attend_reduce,
             split_qkv,
             silu_mul_packed,
             topk_stage1,
@@ -396,6 +422,10 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
             k_draft,
             v_draft,
             attn_raw,
+            attend_part_m,
+            attend_part_l,
+            attend_part_o,
+            attend_splits,
             attn_proj,
             gate_up_buf,
             gate_buf,
@@ -617,22 +647,66 @@ impl<'m, 'w> CudaDFlash2Drafter<'m, 'w> {
                 self.cfg.sliding_window as u32,
             );
             let (mut p_u, mut pdp) = (pos as u64, pdpos);
-            let mut attn_args = [
-                ptr(&mut pq),
-                ptr(&mut pkr),
-                ptr(&mut pvr),
-                ptr(&mut pkd),
-                ptr(&mut pvd),
-                ptr(&mut po),
-                num(&mut heads),
-                num(&mut kv_heads),
-                num(&mut hd),
-                num(&mut win),
-                ptr(&mut p_u),
-                ptr(&mut pdp),
-            ];
-            // SAFETY: arguments match dflash2_attend(...). All buffers are pre-allocated in `new`.
-            unsafe { self.attend.launch((heads, bs as u32, 1), (32, 1, 1), &mut attn_args) }.map_err(failed)?;
+            if self.cfg.head_dim <= ATTEND_SPLIT_MAX_HD {
+                let (mut pm, mut pl, mut ppo) =
+                    (self.attend_part_m.handle, self.attend_part_l.handle, self.attend_part_o.handle);
+                let mut splits_u = self.attend_splits as u32;
+                let mut split_args = [
+                    ptr(&mut pq),
+                    ptr(&mut pkr),
+                    ptr(&mut pvr),
+                    ptr(&mut pkd),
+                    ptr(&mut pvd),
+                    ptr(&mut pm),
+                    ptr(&mut pl),
+                    ptr(&mut ppo),
+                    num(&mut heads),
+                    num(&mut kv_heads),
+                    num(&mut hd),
+                    num(&mut win),
+                    num(&mut splits_u),
+                    ptr(&mut p_u),
+                    ptr(&mut pdp),
+                ];
+                let group = self.cfg.num_attention_heads / self.cfg.num_key_value_heads;
+                let g_blocks = group.div_ceil(ATTEND_WARPS) as u32;
+                // SAFETY: arguments match dflash2_attend_split(...). `head_dim <= 128` and all
+                // ring, draft, and partial buffers were sized for `(bs, heads, attend_splits)` in `new`.
+                unsafe {
+                    self.attend_split.launch((kv_heads * g_blocks, bs as u32, splits_u), (256, 1, 1), &mut split_args)
+                }
+                .map_err(failed)?;
+                let mut red_args = [
+                    ptr(&mut pm),
+                    ptr(&mut pl),
+                    ptr(&mut ppo),
+                    ptr(&mut po),
+                    num(&mut heads),
+                    num(&mut hd),
+                    num(&mut splits_u),
+                ];
+                // SAFETY: arguments match dflash2_attend_reduce(...). Partial and output buffers
+                // were sized for `(bs, heads, attend_splits, head_dim)` in `new`.
+                unsafe { self.attend_reduce.launch((heads, bs as u32, 1), (32, 1, 1), &mut red_args) }
+                    .map_err(failed)?;
+            } else {
+                let mut attn_args = [
+                    ptr(&mut pq),
+                    ptr(&mut pkr),
+                    ptr(&mut pvr),
+                    ptr(&mut pkd),
+                    ptr(&mut pvd),
+                    ptr(&mut po),
+                    num(&mut heads),
+                    num(&mut kv_heads),
+                    num(&mut hd),
+                    num(&mut win),
+                    ptr(&mut p_u),
+                    ptr(&mut pdp),
+                ];
+                // SAFETY: arguments match dflash2_attend(...). All buffers are pre-allocated in `new`.
+                unsafe { self.attend.launch((heads, bs as u32, 1), (32, 1, 1), &mut attn_args) }.map_err(failed)?;
+            }
 
             self.matmat
                 .bf16(

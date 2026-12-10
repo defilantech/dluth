@@ -16,6 +16,9 @@
 #define DFLASH_MAX_HD 256
 #define DFLASH_LANES 32
 #define DFLASH_GROUP (DFLASH_MAX_HD / DFLASH_LANES)
+#define DFLASH_ATTEND_TILE 16u
+#define DFLASH_ATTEND_WARPS 8u
+#define DFLASH_ATTEND_MAX_HD 128u
 #define DFLASH_TOPK_MAX 32
 #define DFLASH_TOPK_CHUNK 2048
 
@@ -205,10 +208,11 @@ extern "C" __global__ void dflash2_attend(const float* q, const unsigned short* 
     float running_max = -INFINITY;
     float running_sum = 0.0f;
 
-    // 1. Committed target context keys in the BF16 ring buffer.
+    // 1. Committed target context keys in the BF16 ring buffer (single modulo before loop).
+    unsigned int slot = (ctx_start < base_pos) ? (unsigned int)(ctx_start % (unsigned long long)window) : 0u;
     for (unsigned long long p = ctx_start; p < base_pos; ++p) {
-        unsigned long long slot = p % (unsigned long long)window;
         size_t base = (size_t)slot * kv_width + (size_t)kv_head * head_dim;
+        if (++slot == window) slot = 0u;
         float dot = 0.0f;
 #pragma unroll
         for (int j = 0; j < DFLASH_GROUP; ++j) {
@@ -258,6 +262,252 @@ extern "C" __global__ void dflash2_attend(const float* q, const unsigned short* 
 #pragma unroll
     for (int j = 0; j < DFLASH_GROUP; ++j) {
         unsigned int d = lane + DFLASH_LANES * j;
+        if (d < head_dim) dst[d] = acc[j] * inv;
+    }
+}
+
+// Split-K FlashDecoding GQA attention stage 1 for `head_dim <= 128`:
+// Each 256-thread block (8 warps) serves up to 8 Q heads sharing one `kv_head`, one draft
+// query slot `t`, and one split `s` of the BF16 sliding-window ring, cooperatively loading
+// 16-token KV tiles into shared memory with 128-bit `uint4` loads (when `head_dim == 128`)
+// and zero per-token 64-bit modulo. Split 0 also includes the causal draft-block keys `0..=t`.
+// Grid: `(kv_heads * ceil(group / 8), block_size, splits)`, block: `(256, 1, 1)`.
+extern "C" __global__ void dflash2_attend_split(const float* q, const unsigned short* k_ring,
+                                                const unsigned short* v_ring, const float* k_draft,
+                                                const float* v_draft, float* part_m, float* part_l, float* part_o,
+                                                unsigned int heads, unsigned int kv_heads, unsigned int head_dim,
+                                                unsigned int window, unsigned int splits, unsigned long long pos,
+                                                const unsigned long long* d_pos) {
+    __shared__ float k_smem[DFLASH_ATTEND_TILE][DFLASH_ATTEND_MAX_HD];
+    __shared__ float v_smem[DFLASH_ATTEND_TILE][DFLASH_ATTEND_MAX_HD];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int group = heads / kv_heads;
+    unsigned int g_blocks = (group + DFLASH_ATTEND_WARPS - 1u) / DFLASH_ATTEND_WARPS;
+    unsigned int kv_head = blockIdx.x / g_blocks;
+    unsigned int g_blk = blockIdx.x % g_blocks;
+    unsigned int local_g = g_blk * DFLASH_ATTEND_WARPS + warp;
+    bool active = local_g < group;
+    unsigned int head = kv_head * group + local_g;
+    unsigned int t = blockIdx.y;
+    unsigned int s = blockIdx.z;
+
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
+    unsigned long long q_pos = base_pos + (unsigned long long)t;
+    unsigned long long ctx_start = (q_pos + 1ull > (unsigned long long)window)
+                                       ? (q_pos + 1ull - (unsigned long long)window)
+                                       : 0ull;
+    if (ctx_start > base_pos) ctx_start = base_pos;
+    unsigned long long ctx_len = base_pos - ctx_start;
+    unsigned long long chunk = (ctx_len + (unsigned long long)splits - 1ull) / (unsigned long long)splits;
+    unsigned long long p_start = ctx_start + (unsigned long long)s * chunk;
+    unsigned long long p_end = p_start + chunk;
+    if (p_start > base_pos) p_start = base_pos;
+    if (p_end > base_pos) p_end = base_pos;
+
+    if (p_start >= p_end && s > 0u) {
+        if (active && lane == 0u) {
+            size_t part_idx = ((size_t)t * heads + head) * splits + s;
+            part_m[part_idx] = -INFINITY;
+            part_l[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    unsigned int kv_width = kv_heads * head_dim;
+    size_t kv_off = (size_t)kv_head * head_dim;
+    float scale = rsqrtf((float)head_dim);
+
+    float qreg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (active) {
+        const float* qv = q + ((size_t)t * heads + head) * head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int d = lane + 32u * j;
+            if (d < head_dim) qreg[j] = qv[d];
+        }
+    }
+
+    float running_max = -INFINITY;
+    float running_sum = 0.0f;
+
+    unsigned int split_len = (unsigned int)(p_end - p_start);
+    unsigned int slot0 = (split_len > 0u) ? (unsigned int)(p_start % (unsigned long long)window) : 0u;
+    for (unsigned int tile_base = 0u; tile_base < split_len; tile_base += DFLASH_ATTEND_TILE) {
+        unsigned int tile_len = split_len - tile_base;
+        if (tile_len > DFLASH_ATTEND_TILE) tile_len = DFLASH_ATTEND_TILE;
+        unsigned int slot_tile = slot0 + tile_base;
+        if (slot_tile >= window) slot_tile -= window;
+
+        if (head_dim == 128u) {
+            unsigned int tok = tid >> 4;
+            unsigned int col = (tid & 15u) << 3;
+            if (tok < tile_len) {
+                unsigned int slot = slot_tile + tok;
+                if (slot >= window) slot -= window;
+                size_t base = (size_t)slot * kv_width + kv_off + col;
+                uint4 kb = *reinterpret_cast<const uint4*>(k_ring + base);
+                uint4 vb = *reinterpret_cast<const uint4*>(v_ring + base);
+                float* kd = &k_smem[tok][col];
+                float* vd = &v_smem[tok][col];
+                kd[0] = __uint_as_float(kb.x << 16);
+                kd[1] = __uint_as_float(kb.x & 0xffff0000u);
+                kd[2] = __uint_as_float(kb.y << 16);
+                kd[3] = __uint_as_float(kb.y & 0xffff0000u);
+                kd[4] = __uint_as_float(kb.z << 16);
+                kd[5] = __uint_as_float(kb.z & 0xffff0000u);
+                kd[6] = __uint_as_float(kb.w << 16);
+                kd[7] = __uint_as_float(kb.w & 0xffff0000u);
+                vd[0] = __uint_as_float(vb.x << 16);
+                vd[1] = __uint_as_float(vb.x & 0xffff0000u);
+                vd[2] = __uint_as_float(vb.y << 16);
+                vd[3] = __uint_as_float(vb.y & 0xffff0000u);
+                vd[4] = __uint_as_float(vb.z << 16);
+                vd[5] = __uint_as_float(vb.z & 0xffff0000u);
+                vd[6] = __uint_as_float(vb.w << 16);
+                vd[7] = __uint_as_float(vb.w & 0xffff0000u);
+            }
+        } else {
+            unsigned int total = tile_len * head_dim;
+            for (unsigned int elem = tid; elem < total; elem += 256u) {
+                unsigned int tok = elem / head_dim;
+                unsigned int d = elem % head_dim;
+                unsigned int slot = slot_tile + tok;
+                if (slot >= window) slot -= window;
+                size_t base = (size_t)slot * kv_width + kv_off + d;
+                k_smem[tok][d] = dflash2_bf16_f32(k_ring[base]);
+                v_smem[tok][d] = dflash2_bf16_f32(v_ring[base]);
+            }
+        }
+        __syncthreads();
+
+        if (active) {
+            if (head_dim == 128u) {
+                for (unsigned int tok = 0u; tok < tile_len; ++tok) {
+                    const float* ks = k_smem[tok];
+                    const float* vs = v_smem[tok];
+                    float dot = qreg[0] * ks[lane] + qreg[1] * ks[lane + 32u] + qreg[2] * ks[lane + 64u]
+                                + qreg[3] * ks[lane + 96u];
+                    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                    float score = dot * scale;
+                    float next = fmaxf(running_max, score);
+                    float corr = expf(running_max - next);
+                    float weight = expf(score - next);
+                    running_sum = running_sum * corr + weight;
+                    acc[0] = acc[0] * corr + weight * vs[lane];
+                    acc[1] = acc[1] * corr + weight * vs[lane + 32u];
+                    acc[2] = acc[2] * corr + weight * vs[lane + 64u];
+                    acc[3] = acc[3] * corr + weight * vs[lane + 96u];
+                    running_max = next;
+                }
+            } else {
+                for (unsigned int tok = 0u; tok < tile_len; ++tok) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned int d = lane + 32u * j;
+                        if (d < head_dim) dot += qreg[j] * k_smem[tok][d];
+                    }
+                    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                    float score = dot * scale;
+                    float next = fmaxf(running_max, score);
+                    float corr = expf(running_max - next);
+                    float weight = expf(score - next);
+                    running_sum = running_sum * corr + weight;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        unsigned int d = lane + 32u * j;
+                        if (d < head_dim) acc[j] = acc[j] * corr + weight * v_smem[tok][d];
+                    }
+                    running_max = next;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (s == 0u && active) {
+        for (unsigned int j_tok = 0u; j_tok <= t; ++j_tok) {
+            size_t base = (size_t)j_tok * kv_width + kv_off;
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned int d = lane + 32u * j;
+                if (d < head_dim) dot += qreg[j] * k_draft[base + d];
+            }
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+            float score = dot * scale;
+            float next = fmaxf(running_max, score);
+            float corr = expf(running_max - next);
+            float weight = expf(score - next);
+            running_sum = running_sum * corr + weight;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned int d = lane + 32u * j;
+                if (d < head_dim) acc[j] = acc[j] * corr + weight * v_draft[base + d];
+            }
+            running_max = next;
+        }
+    }
+
+    if (active) {
+        size_t part_idx = ((size_t)t * heads + head) * splits + s;
+        if (lane == 0u) {
+            part_m[part_idx] = running_max;
+            part_l[part_idx] = running_sum;
+        }
+        if (running_sum > 0.0f) {
+            float* po = part_o + part_idx * head_dim;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned int d = lane + 32u * j;
+                if (d < head_dim) po[d] = acc[j];
+            }
+        }
+    }
+}
+
+// Split-K FlashDecoding GQA attention stage 2: merges `splits` partial log-sum-exp states
+// into the final normalized attention output for each `(head, t)`.
+// Grid: `(heads, block_size, 1)`, block: `(32, 1, 1)`.
+extern "C" __global__ void dflash2_attend_reduce(const float* part_m, const float* part_l, const float* part_o,
+                                                 float* out, unsigned int heads, unsigned int head_dim,
+                                                 unsigned int splits) {
+    unsigned int head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int lane = threadIdx.x;
+    size_t base_idx = ((size_t)t * heads + head) * splits;
+
+    float gmax = -INFINITY;
+    for (unsigned int s = 0u; s < splits; ++s) {
+        if (part_l[base_idx + s] > 0.0f) {
+            gmax = fmaxf(gmax, part_m[base_idx + s]);
+        }
+    }
+
+    float total_sum = 0.0f;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int s = 0u; s < splits; ++s) {
+        float l_s = part_l[base_idx + s];
+        if (l_s <= 0.0f) continue;
+        float w = expf(part_m[base_idx + s] - gmax);
+        total_sum += l_s * w;
+        const float* po = part_o + (base_idx + s) * head_dim;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            unsigned int d = lane + 32u * j;
+            if (d < head_dim) acc[j] += w * po[d];
+        }
+    }
+
+    float inv = 1.0f / total_sum;
+    float* dst = out + ((size_t)t * heads + head) * head_dim;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        unsigned int d = lane + 32u * j;
         if (d < head_dim) dst[d] = acc[j] * inv;
     }
 }
