@@ -344,6 +344,7 @@ pub struct Qsa<'m> {
     append: Kernel<'m>,
     attend: Kernel<'m>,
     attend_gqa8: Kernel<'m>,
+    attend_gqa8_tc: Kernel<'m>,
     attend_split: Kernel<'m>,
     attend_reduce: Kernel<'m>,
     index_q: Kernel<'m>,
@@ -369,6 +370,7 @@ impl<'m> Qsa<'m> {
         let append = module.kernel("qsa_append")?;
         let attend = module.kernel("qsa_attend")?;
         let attend_gqa8 = module.kernel("qsa_attend_gqa8")?;
+        let attend_gqa8_tc = module.kernel("qsa_attend_gqa8_tc")?;
         let attend_split = module.kernel("qsa_attend_split")?;
         let attend_reduce = module.kernel("qsa_attend_reduce")?;
         let index_q = module.kernel("qsa_index_q")?;
@@ -394,6 +396,7 @@ impl<'m> Qsa<'m> {
             append,
             attend,
             attend_gqa8,
+            attend_gqa8_tc,
             attend_split,
             attend_reduce,
             index_q,
@@ -1330,6 +1333,7 @@ impl<'m> Qsa<'m> {
                 Floats::first(&attended_buf, batch * q_width),
                 c,
                 list_len,
+                active_len,
                 batch,
             )?;
         }
@@ -1552,6 +1556,7 @@ impl<'m> Qsa<'m> {
         out: Floats,
         c: Config,
         list_len: usize,
+        active_len: usize,
         batch: usize,
     ) -> Result<(), CudaError> {
         let mut pq = q.address();
@@ -1574,7 +1579,12 @@ impl<'m> Qsa<'m> {
             num(&mut len),
             real(&mut scale),
         ];
-        if c.head_dim == 256 && c.heads == c.kv_heads * 8 && batch >= 4 {
+        if c.head_dim == 256 && c.heads == c.kv_heads * 8 && batch >= 4 && active_len >= 64 {
+            // SAFETY: the arguments match qsa_attend_gqa8_tc (identical signature to qsa_attend).
+            // Each 256-thread block covers all 8 query heads of one `(kv_head, token)` pair in
+            // 32-token KV tiles and reads only valid page-table entries below `list_len`.
+            unsafe { self.attend_gqa8_tc.launch((c.kv_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+        } else if c.head_dim == 256 && c.heads == c.kv_heads * 8 && batch >= 4 {
             // SAFETY: the arguments match qsa_attend_gqa8 (identical signature to qsa_attend).
             // Each 256-thread block covers all 8 query heads of one `(kv_head, token)` pair and
             // reads only valid page-table entries for indices below `list_len`.

@@ -544,3 +544,289 @@ extern "C" __global__ void qsa_attend_gqa8(const float* q, const unsigned int* t
     *reinterpret_cast<float4*>(dst + d0) = olo;
     *reinterpret_cast<float4*>(dst + d0 + 4u) = ohi;
 }
+
+__device__ __forceinline__ void qsa_cp_async_16(void* smem_ptr, const void* gmem_ptr, int src_size) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+}
+
+__device__ __forceinline__ void qsa_ldmatrix_x4(unsigned int& r0, unsigned int& r1, unsigned int& r2,
+                                                unsigned int& r3, const void* smem_ptr) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void qsa_ldmatrix_x4_trans(unsigned int& r0, unsigned int& r1, unsigned int& r2,
+                                                      unsigned int& r3, const void* smem_ptr) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void qsa_ldmatrix_x2(unsigned int& r0, unsigned int& r1, const void* smem_ptr) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void qsa_mma_m16n8k16_bf16(float& d0, float& d1, float& d2, float& d3, unsigned int a0,
+                                                      unsigned int a1, unsigned int a2, unsigned int a3,
+                                                      unsigned int b0, unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ const unsigned short* qsa_resolve_k_ptr(unsigned int p, const unsigned long long* table,
+                                                                   unsigned int kv_head,
+                                                                   unsigned long long page_tokens, bool pow2_page,
+                                                                   unsigned int page_shift,
+                                                                   unsigned long long page_mask) {
+    if (p == 0xffffffffu) return nullptr;
+    unsigned long long page = pow2_page ? ((unsigned long long)p >> page_shift) : ((unsigned long long)p / page_tokens);
+    unsigned long long slot = pow2_page ? ((unsigned long long)p & page_mask) : ((unsigned long long)p % page_tokens);
+    return (const unsigned short*)table[page] + ((size_t)kv_head * (size_t)page_tokens + (size_t)slot) * 256u;
+}
+
+// Tensor-core GQA-8 FlashAttention over paged BF16 keys and values for `dim == 256` and
+// `heads / kv_heads == 8`. One 256-thread block covers all 8 query heads of one `(kv_head, token)`
+// pair in 32-token KV tiles. Both `Q` and softmax weights `W` use 2-piece BF16 splitting
+// (`bf16_two`), matching the precision of `bf16_tiles_g128` while reading cached BF16 K/V directly
+// via `cp.async` and computing `K @ Q^T` and `V^T @ W^T` on `mma.sync.aligned.m16n8k16`.
+// Grid: `(kv_heads, batch, 1)`, block: `(256, 1, 1)`.
+extern "C" __global__ void qsa_attend_gqa8_tc(const float* q, const unsigned int* tokens,
+                                              const unsigned long long* table, float* out,
+                                              unsigned int heads, unsigned int kv_heads, unsigned int dim,
+                                              unsigned long long page_tokens, unsigned int list_len,
+                                              float scale) {
+    __shared__ __align__(16) unsigned short q_sh[2][8][264];
+    __shared__ __align__(16) union {
+        unsigned short kv[32][264];
+        float o_stage[8][260];
+    } kv_u;
+    __shared__ float s_part[4][32][9];
+    __shared__ __align__(16) unsigned short w_sh[2][8][40];
+    __shared__ const unsigned short* k_ptr_sh[2][32];
+    __shared__ float corr_sh[8];
+    __shared__ float l_sh[8];
+
+    unsigned int kv_head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int group = lane >> 2;
+    unsigned int tin = lane & 3u;
+    unsigned int sub = lane >> 3;
+    unsigned int sub_r = lane & 7u;
+
+    const unsigned int* list = tokens + (size_t)t * list_len;
+    size_t kv_stride = (size_t)kv_heads * (size_t)page_tokens * 256u;
+
+    bool pow2_page = (page_tokens & (page_tokens - 1ULL)) == 0ULL;
+    unsigned int page_shift = pow2_page ? (unsigned int)(__ffsll((long long)page_tokens) - 1) : 0u;
+    unsigned long long page_mask = page_tokens - 1ULL;
+
+    // Load and 2-piece BF16-pack all 8 query heads once (warp h owns query head kv_head * 8 + h).
+    {
+        const float* qv = q + ((size_t)t * heads + (kv_head * 8u + warp)) * 256u;
+        unsigned int d0 = lane * 8u;
+        float4 qlo = *reinterpret_cast<const float4*>(qv + d0);
+        float4 qhi = *reinterpret_cast<const float4*>(qv + d0 + 4u);
+        float qvals[8] = {qlo.x, qlo.y, qlo.z, qlo.w, qhi.x, qhi.y, qhi.z, qhi.w};
+        unsigned short hi[8], lo[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            bf16_two(qvals[j], &hi[j], &lo[j]);
+        }
+        uint4 p_hi = make_uint4((unsigned int)hi[0] | ((unsigned int)hi[1] << 16),
+                                (unsigned int)hi[2] | ((unsigned int)hi[3] << 16),
+                                (unsigned int)hi[4] | ((unsigned int)hi[5] << 16),
+                                (unsigned int)hi[6] | ((unsigned int)hi[7] << 16));
+        uint4 p_lo = make_uint4((unsigned int)lo[0] | ((unsigned int)lo[1] << 16),
+                                (unsigned int)lo[2] | ((unsigned int)lo[3] << 16),
+                                (unsigned int)lo[4] | ((unsigned int)lo[5] << 16),
+                                (unsigned int)lo[6] | ((unsigned int)lo[7] << 16));
+        *reinterpret_cast<uint4*>(&q_sh[0][warp][d0]) = p_hi;
+        *reinterpret_cast<uint4*>(&q_sh[1][warp][d0]) = p_lo;
+    }
+
+    // Resolve the first 32 token pointers into k_ptr_sh[0].
+    if (tid < 32u) {
+        unsigned int p = (tid < list_len) ? list[tid] : 0xffffffffu;
+        k_ptr_sh[0][tid] = qsa_resolve_k_ptr(p, table, kv_head, page_tokens, pow2_page, page_shift, page_mask);
+    }
+    __syncthreads();
+
+    // Per-warp online softmax state: warp h owns query head h during softmax.
+    float running_m = -INFINITY;
+    float running_l = 0.0f;
+
+    // Per-warp output accumulator: warp w owns output dims [w * 32, w * 32 + 32) across all 8 heads.
+    float o_acc[2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        o_acc[mt][0] = 0.0f;
+        o_acc[mt][1] = 0.0f;
+        o_acc[mt][2] = 0.0f;
+        o_acc[mt][3] = 0.0f;
+    }
+
+    unsigned int d0 = lane * 8u;
+    unsigned int m_strip = warp >> 2;
+    unsigned int k_slice = warp & 3u;
+    unsigned int m0 = m_strip * 16u;
+    unsigned int k0 = k_slice * 64u;
+    unsigned int out_d_base = warp * 32u;
+
+    unsigned int cur = 0u;
+    for (unsigned int i0 = 0u; i0 < list_len; i0 += 32u, cur ^= 1u) {
+        const unsigned short* first_k = k_ptr_sh[cur][0];
+        if (first_k == nullptr) break;
+
+        // 1. Async-load 32 BF16 K rows into kv_u.kv[32][264] (4 rows per warp, 16B per lane).
+#pragma unroll
+        for (unsigned int pass = 0u; pass < 4u; ++pass) {
+            unsigned int local_i = warp + pass * 8u;
+            const unsigned short* kp = k_ptr_sh[cur][local_i];
+            const unsigned short* src = kp ? kp : first_k;
+            qsa_cp_async_16(&kv_u.kv[local_i][d0], src + d0, kp ? 16 : 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        // Overlap resolving the next tile's K pointers while K loads are in flight.
+        if (tid < 32u) {
+            unsigned int idx = i0 + 32u + tid;
+            unsigned int p = (idx < list_len) ? list[idx] : 0xffffffffu;
+            k_ptr_sh[cur ^ 1u][tid] =
+                qsa_resolve_k_ptr(p, table, kv_head, page_tokens, pow2_page, page_shift, page_mask);
+        }
+
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        // 2. Compute S = K[32, 256] @ Q[8, 256]^T using all 8 warps (2 M-strips x 4 K-slices).
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+        for (unsigned int ks = 0u; ks < 64u; ks += 16u) {
+            unsigned int col = k0 + ks;
+            unsigned int a0, a1, a2, a3;
+            qsa_ldmatrix_x4(a0, a1, a2, a3, &kv_u.kv[m0 + (sub & 1u) * 8u + sub_r][col + (sub >> 1) * 8u]);
+            unsigned int b_hi0, b_hi1, b_lo0, b_lo1;
+            unsigned int q_col = col + ((lane >> 3) & 1u) * 8u;
+            qsa_ldmatrix_x2(b_hi0, b_hi1, &q_sh[0][sub_r][q_col]);
+            qsa_ldmatrix_x2(b_lo0, b_lo1, &q_sh[1][sub_r][q_col]);
+            qsa_mma_m16n8k16_bf16(s0, s1, s2, s3, a0, a1, a2, a3, b_hi0, b_hi1);
+            qsa_mma_m16n8k16_bf16(s0, s1, s2, s3, a0, a1, a2, a3, b_lo0, b_lo1);
+        }
+        s_part[k_slice][m0 + group][tin * 2u] = s0;
+        s_part[k_slice][m0 + group][tin * 2u + 1u] = s1;
+        s_part[k_slice][m0 + 8u + group][tin * 2u] = s2;
+        s_part[k_slice][m0 + 8u + group][tin * 2u + 1u] = s3;
+        __syncthreads();
+
+        // 3. Issue async V loads into kv_u.kv[32][264] (K is no longer needed) so V transfer
+        //    overlaps with online softmax across all 8 query heads.
+#pragma unroll
+        for (unsigned int pass = 0u; pass < 4u; ++pass) {
+            unsigned int local_i = warp + pass * 8u;
+            const unsigned short* kp = k_ptr_sh[cur][local_i];
+            const unsigned short* vsrc = (kp ? kp : first_k) + kv_stride;
+            qsa_cp_async_16(&kv_u.kv[local_i][d0], vsrc + d0, kp ? 16 : 0);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+        // 4. Online softmax: warp h handles query head h across all 32 KV tokens (1 token/lane).
+        bool valid = (k_ptr_sh[cur][lane] != nullptr);
+        float score = -INFINITY;
+        if (valid) {
+            float dot = (s_part[0][lane][warp] + s_part[1][lane][warp]) +
+                        (s_part[2][lane][warp] + s_part[3][lane][warp]);
+            score = dot * scale;
+        }
+        float tile_m = score;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, o));
+        }
+        float next_m = fmaxf(running_m, tile_m);
+        float corr = (running_m == -INFINITY) ? 0.0f : expf(running_m - next_m);
+        float w = valid ? expf(score - next_m) : 0.0f;
+        float tile_l = w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            tile_l += __shfl_xor_sync(0xffffffffu, tile_l, o);
+        }
+        running_l = running_l * corr + tile_l;
+        running_m = next_m;
+        unsigned short w_hi, w_lo;
+        bf16_two(w, &w_hi, &w_lo);
+        w_sh[0][warp][lane] = w_hi;
+        w_sh[1][warp][lane] = w_lo;
+        if (lane == 0u) {
+            corr_sh[warp] = corr;
+            l_sh[warp] = running_l;
+        }
+
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        // 5. Rescale running accumulators and compute O += V^T[256, 32] @ W^T[32, 8].
+        float c0 = corr_sh[tin * 2u];
+        float c1 = corr_sh[tin * 2u + 1u];
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            o_acc[mt][0] *= c0;
+            o_acc[mt][1] *= c1;
+            o_acc[mt][2] *= c0;
+            o_acc[mt][3] *= c1;
+        }
+#pragma unroll
+        for (unsigned int kb = 0u; kb < 32u; kb += 16u) {
+            unsigned int b_hi0, b_hi1, b_lo0, b_lo1;
+            unsigned int w_col = kb + ((lane >> 3) & 1u) * 8u;
+            qsa_ldmatrix_x2(b_hi0, b_hi1, &w_sh[0][sub_r][w_col]);
+            qsa_ldmatrix_x2(b_lo0, b_lo1, &w_sh[1][sub_r][w_col]);
+            unsigned int row_k = kb + (sub >> 1) * 8u + sub_r;
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) {
+                unsigned int d_tile = out_d_base + (unsigned int)mt * 16u;
+                unsigned int a0, a1, a2, a3;
+                qsa_ldmatrix_x4_trans(a0, a1, a2, a3, &kv_u.kv[row_k][d_tile + (sub & 1u) * 8u]);
+                qsa_mma_m16n8k16_bf16(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3], a0, a1, a2, a3, b_hi0,
+                                      b_hi1);
+                qsa_mma_m16n8k16_bf16(o_acc[mt][0], o_acc[mt][1], o_acc[mt][2], o_acc[mt][3], a0, a1, a2, a3, b_lo0,
+                                      b_lo1);
+            }
+        }
+
+        if (k_ptr_sh[cur][31] == nullptr) break;
+        __syncthreads();
+    }
+
+    // 6. Normalize by final running_l and stage through kv_u.o_stage for coalesced float4 stores.
+    float inv0 = 1.0f / l_sh[tin * 2u];
+    float inv1 = 1.0f / l_sh[tin * 2u + 1u];
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        unsigned int d_tile = out_d_base + (unsigned int)mt * 16u;
+        kv_u.o_stage[tin * 2u][d_tile + group] = o_acc[mt][0] * inv0;
+        kv_u.o_stage[tin * 2u + 1u][d_tile + group] = o_acc[mt][1] * inv1;
+        kv_u.o_stage[tin * 2u][d_tile + 8u + group] = o_acc[mt][2] * inv0;
+        kv_u.o_stage[tin * 2u + 1u][d_tile + 8u + group] = o_acc[mt][3] * inv1;
+    }
+    __syncthreads();
+
+    float* dst = out + ((size_t)t * heads + (kv_head * 8u + warp)) * 256u;
+    *reinterpret_cast<float4*>(dst + d0) = *reinterpret_cast<const float4*>(&kv_u.o_stage[warp][d0]);
+    *reinterpret_cast<float4*>(dst + d0 + 4u) = *reinterpret_cast<const float4*>(&kv_u.o_stage[warp][d0 + 4u]);
+}
