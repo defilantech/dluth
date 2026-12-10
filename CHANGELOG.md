@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/defilantech/dluth/compare/v0.1.1...v0.1.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **ci:** sync Cargo.lock for 0.1.1 and auto-update lockfile on Release Please PRs ([#132](https://github.com/defilantech/dluth/issues/132)) ([8bdd0b3](https://github.com/defilantech/dluth/commit/8bdd0b34529031227102c3c8a5bcb3d079a057e0))
+
 ## [0.1.1](https://github.com/defilantech/dluth/compare/v0.1.0...v0.1.1) (2026-12-10)
 
 
