@@ -58,7 +58,8 @@ pub struct VerifyReplay {
 
 impl VerifyReplay {
     fn matches_dims(&self, d: Dims) -> bool {
-        self.dims.heads_k == d.heads_k
+        self.dims.hidden == d.hidden
+            && self.dims.heads_k == d.heads_k
             && self.dims.heads_v == d.heads_v
             && self.dims.k_dim == d.k_dim
             && self.dims.v_dim == d.v_dim

@@ -1079,7 +1079,7 @@ fn recurrent_verify_and_commit_replay_match_cpu_for_all_keep_counts() {
     // fast path (`v_dim = 128`, matching Qwen4-35B-A3B).
     let cases = [
         ("scalar_tiny", TINY, 4usize, 701u64),
-        ("vec4_128", Dims { heads_k: 2, heads_v: 4, k_dim: 128, v_dim: 128, kernel: 4 }, 4usize, 907u64),
+        ("vec4_128", Dims { hidden: 32, heads_k: 2, heads_v: 4, k_dim: 128, v_dim: 128, kernel: 4 }, 4usize, 907u64),
     ];
 
     for (label, d, batch, seed) in cases {
