@@ -189,27 +189,71 @@ extern "C" __global__ void bf16_tiles(const unsigned short* w, const unsigned sh
     }
 }
 
-// BF16 tensor-core matmul covering 64 rows by 128 vectors (two consecutive 64-vector packed
-// groups from `bf16_pack`) per CTA with `BK = 32`. Each of the 8 warps keeps a 32x32 tile
-// (`acc[2][2]`, matching `bf16_tiles`'s ~80-register footprint and occupancy) while sharing
-// every 64-row weight tile across 128 vectors, halving weight DRAM reads for `n > 64` with
-// identical two-piece BF16 arithmetic.
-// Static shared memory: (64 * 40 + 4 * 32 * 80) * 2 = 25,600 bytes (< 48 KB).
+// Two-stage `cp.async` pipelined BF16 tensor-core matmul covering 64 rows by 128 vectors (two
+// consecutive 64-vector packed groups from `bf16_pack`) per CTA with `BK = 32`. Each of the 8
+// warps computes a 32x32 tile (`2` M-tiles of 16 by `4` N-tiles of 8) using `ldmatrix` and
+// `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`, writing directly from registers without
+// a shared-memory epilogue.
+//
+// `PIECES == 2` sums both BF16 pieces (17-bit inputs, matching `bf16_tiles`); `PIECES == 1` uses
+// only the primary rounded BF16 piece (`bf16_tiles_g128_1p`) for accuracy/speed probing.
+// Static shared memory (2 stages): 2 * (64 * 40 + 4 * 32 * 72) * 2 = 47,104 bytes (< 48 KB).
 #define BFT128_BM 64
 #define BFT128_BK 32
 #define BFT128_APAD 8
 #define BFT128_ASTRIDE (BFT128_BK + BFT128_APAD)
-#define BFT128_BROW 80
+#define BFT128_BROW 72
 #define BFT128_AS (BFT128_BM * BFT128_ASTRIDE)
-#define BFT128_BS (4 * BFT128_BK * BFT128_BROW)
-#define BFT128_SMEM ((BFT128_AS + BFT128_BS) * 2)
 
-extern "C" __global__ void bf16_tiles_g128(const unsigned short* w, const unsigned short* packed, float* y,
-                                           unsigned int rows, unsigned int cols, unsigned int n) {
-    using namespace nvcuda;
-    __shared__ __align__(32) unsigned char smem[BFT128_SMEM];
-    __nv_bfloat16* As = reinterpret_cast<__nv_bfloat16*>(smem);
-    __nv_bfloat16* Bs = As + BFT128_AS;
+__device__ __forceinline__ void bft_cp_async_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    int src_size = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :
+                 : "r"(smem_addr), "l"(gmem_ptr), "r"(src_size));
+}
+
+__device__ __forceinline__ void bft_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void bft_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void bft_ldmatrix_x4(unsigned int& r0, unsigned int& r1, unsigned int& r2,
+                                                unsigned int& r3, const void* smem_ptr) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void bft_ldmatrix_x4_trans(unsigned int& r0, unsigned int& r1, unsigned int& r2,
+                                                      unsigned int& r3, const void* smem_ptr) {
+    unsigned int smem_addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void bft_mma_m16n8k16(float& d0, float& d1, float& d2, float& d3, unsigned int a0,
+                                                 unsigned int a1, unsigned int a2, unsigned int a3, unsigned int b0,
+                                                 unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <int PIECES>
+__device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, const unsigned short* packed, float* y,
+                                                     unsigned int rows, unsigned int cols, unsigned int n) {
+    constexpr size_t BS_HALFS = (size_t)(2 * PIECES) * BFT128_BK * BFT128_BROW;
+    constexpr size_t STAGE_HALFS = BFT128_AS + BS_HALFS;
+    __shared__ __align__(32) unsigned short smem[2 * STAGE_HALFS];
 
     unsigned int tid = threadIdx.x;
     unsigned int lane = tid & 31u;
@@ -230,92 +274,147 @@ extern "C" __global__ void bf16_tiles_g128(const unsigned short* w, const unsign
     unsigned int first_row = row_tile * BFT128_BM;
     unsigned int group0 = block_g128 * 2u;
     unsigned long long block = (unsigned long long)num_groups * cols * BFT_GROUP;
-    const __nv_bfloat16* weights = reinterpret_cast<const __nv_bfloat16*>(w);
-    const __nv_bfloat16* packed_bf = reinterpret_cast<const __nv_bfloat16*>(packed);
+    unsigned int steps = (cols + BFT128_BK - 1u) / BFT128_BK;
 
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+    // Precompute thread-invariant indices for the cooperative A and B tile copies.
+    unsigned int a_row = tid >> 2;
+    unsigned int a_seg = tid & 3u;
+    bool a_row_valid = (first_row + a_row) < rows;
+
+    auto issue_stage = [&](unsigned int stage, unsigned int c) {
+        unsigned short* As = smem + (size_t)stage * STAGE_HALFS;
+        unsigned short* Bs = As + BFT128_AS;
+
+        // 64 rows * 32 halfs = 256 16-byte copies -> 1 cp.async per thread.
+        unsigned int a_col = c + a_seg * 8u;
+        bool a_pred = a_row_valid && (a_col + 8u <= cols);
+        const unsigned short* a_src = a_pred ? (w + (size_t)(first_row + a_row) * cols + a_col) : w;
+        bft_cp_async_16(As + a_row * BFT128_ASTRIDE + a_seg * 8u, a_src, a_pred);
+
+        // 2 groups * PIECES * 32 cols * 64 vectors = 512 * PIECES 16-byte copies.
+#pragma unroll
+        for (int i = 0; i < 2 * PIECES; ++i) {
+            unsigned int at = tid + (unsigned int)i * 256u;
+            unsigned int grp, piece, k_row, seg;
+            if (PIECES == 2) {
+                grp = at >> 9;
+                unsigned int rem = at & 511u;
+                k_row = rem >> 4;
+                unsigned int rest = rem & 15u;
+                piece = rest >> 3;
+                seg = rest & 7u;
+            } else {
+                grp = at >> 8;
+                unsigned int rem = at & 255u;
+                k_row = rem >> 3;
+                piece = 0u;
+                seg = rem & 7u;
+            }
+            unsigned int column = c + k_row;
+            unsigned int g = group0 + grp;
+            bool b_pred = (g < num_groups) && (column < cols);
+            const unsigned short* b_src =
+                b_pred ? (packed + (size_t)piece * block + ((size_t)g * cols + column) * BFT_GROUP + seg * 8u) : packed;
+            bft_cp_async_16(
+                Bs + (((size_t)grp * (unsigned int)PIECES + piece) * BFT128_BK + k_row) * BFT128_BROW + seg * 8u,
+                b_src, b_pred);
+        }
+        bft_cp_async_commit();
+    };
+
+    float acc[2][4][4];
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
 #pragma unroll
-        for (int t = 0; t < 2; ++t) wmma::fill_fragment(acc[s][t], 0.0f);
+        for (int nt = 0; nt < 4; ++nt) {
+            acc[s][nt][0] = 0.0f;
+            acc[s][nt][1] = 0.0f;
+            acc[s][nt][2] = 0.0f;
+            acc[s][nt][3] = 0.0f;
+        }
     }
 
-    for (unsigned int c = 0u; c < cols; c += BFT128_BK) {
-        // 64 rows * 32 halfs = 256 16-byte loads -> 1 load per thread.
-        {
-            unsigned int row = tid >> 2;
-            unsigned int seg = tid & 3u;
-            unsigned int column = c + seg * 8u;
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (first_row + row < rows && column + 8u <= cols)
-                v = *reinterpret_cast<const uint4*>(weights + (size_t)(first_row + row) * cols + column);
-            *reinterpret_cast<uint4*>(As + row * BFT128_ASTRIDE + seg * 8u) = v;
-        }
-        // 2 groups * 2 pieces * 32 cols * 64 vectors = 1024 16-byte loads -> 4 loads per thread.
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            unsigned int at = tid + (unsigned int)i * 256u;
-            unsigned int grp = at >> 9;
-            unsigned int rem = at & 511u;
-            unsigned int k_row = rem >> 4;
-            unsigned int rest = rem & 15u;
-            unsigned int piece = rest >> 3;
-            unsigned int seg = rest & 7u;
-            unsigned int column = c + k_row;
-            unsigned int g = group0 + grp;
-            uint4 v = make_uint4(0u, 0u, 0u, 0u);
-            if (g < num_groups && column < cols)
-                v = *reinterpret_cast<const uint4*>(
-                    packed_bf + (size_t)piece * block + ((size_t)g * cols + column) * BFT_GROUP + seg * 8u);
-            *reinterpret_cast<uint4*>(
-                Bs + (((size_t)grp * 2u + piece) * BFT128_BK + k_row) * BFT128_BROW + seg * 8u) = v;
+    unsigned int ld_row = lane & 15u;
+    unsigned int ld_col8 = (lane >> 4) * 8u;
+
+    // Prologue: prefetch step 0 into stage 0.
+    issue_stage(0u, 0u);
+
+    for (unsigned int step = 0u; step < steps; ++step) {
+        unsigned int cur = step & 1u;
+        if (step + 1u < steps) {
+            issue_stage(cur ^ 1u, (step + 1u) * BFT128_BK);
+            bft_cp_async_wait<1>();
+        } else {
+            bft_cp_async_wait<0>();
         }
         __syncthreads();
+
+        const unsigned short* As = smem + (size_t)cur * STAGE_HALFS;
+        const unsigned short* Bs = As + BFT128_AS;
 
 #pragma unroll
         for (unsigned int k = 0u; k < BFT128_BK; k += 16u) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[2];
+            unsigned int a0[2], a1[2], a2[2], a3[2];
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
-                wmma::load_matrix_sync(
-                    a[s], As + (warp_row * 32u + (unsigned int)s * 16u) * BFT128_ASTRIDE + k, BFT128_ASTRIDE);
+                unsigned int mr = warp_row * 32u + (unsigned int)s * 16u + ld_row;
+                bft_ldmatrix_x4(a0[s], a1[s], a2[s], a3[s], As + mr * BFT128_ASTRIDE + k + ld_col8);
             }
 #pragma unroll
-            for (unsigned int piece = 0u; piece < 2u; ++piece) {
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b[2];
-                __nv_bfloat16* b_base =
-                    Bs + (((size_t)warp_grp * 2u + piece) * BFT128_BK + k) * BFT128_BROW + warp_sub * 32u;
+            for (unsigned int piece = 0u; piece < (unsigned int)PIECES; ++piece) {
+                const unsigned short* b_base =
+                    Bs + (((size_t)warp_grp * (unsigned int)PIECES + piece) * BFT128_BK + k) * BFT128_BROW
+                    + warp_sub * 32u;
 #pragma unroll
-                for (int t = 0; t < 2; ++t) wmma::load_matrix_sync(b[t], b_base + (unsigned int)t * 16u, BFT128_BROW);
+                for (int t = 0; t < 2; ++t) {
+                    unsigned int b0, b1, b2, b3;
+                    bft_ldmatrix_x4_trans(b0, b1, b2, b3, b_base + ld_row * BFT128_BROW + (unsigned int)t * 16u + ld_col8);
 #pragma unroll
-                for (int s = 0; s < 2; ++s) {
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) wmma::mma_sync(acc[s][t], a[s], b[t], acc[s][t]);
+                    for (int s = 0; s < 2; ++s) {
+                        bft_mma_m16n8k16(acc[s][2 * t][0], acc[s][2 * t][1], acc[s][2 * t][2], acc[s][2 * t][3], a0[s],
+                                         a1[s], a2[s], a3[s], b0, b1);
+                        bft_mma_m16n8k16(acc[s][2 * t + 1][0], acc[s][2 * t + 1][1], acc[s][2 * t + 1][2],
+                                         acc[s][2 * t + 1][3], a0[s], a1[s], a2[s], a3[s], b2, b3);
+                    }
                 }
             }
         }
-        __syncthreads();
+        if (step + 1u < steps) __syncthreads();
     }
 
-    float* mine = reinterpret_cast<float*>(smem) + warp * 256u;
     unsigned int my_group = group0 + warp_grp;
     if (my_group < num_groups) {
-        for (int s = 0; s < 2; ++s) {
-            for (int t = 0; t < 2; ++t) {
-                wmma::store_matrix_sync(mine, acc[s][t], 16, wmma::mem_col_major);
-                __syncwarp();
+        unsigned int group = lane >> 2;
+        unsigned int tin = lane & 3u;
 #pragma unroll
-                for (unsigned int i = 0; i < 8u; ++i) {
-                    unsigned int at = lane + i * 32u;
-                    unsigned int v = at >> 4;
-                    unsigned int r = at & 15u;
-                    unsigned long long vector =
-                        (unsigned long long)my_group * BFT_GROUP + warp_sub * 32u + (unsigned int)t * 16u + v;
-                    unsigned int row = first_row + warp_row * 32u + (unsigned int)s * 16u + r;
-                    if (vector < n && row < rows) y[vector * rows + row] = mine[at];
+        for (int s = 0; s < 2; ++s) {
+            unsigned int row0 = first_row + warp_row * 32u + (unsigned int)s * 16u + group;
+            unsigned int row1 = row0 + 8u;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                unsigned long long vec0 =
+                    (unsigned long long)my_group * BFT_GROUP + warp_sub * 32u + (unsigned int)nt * 8u + tin * 2u;
+                unsigned long long vec1 = vec0 + 1ULL;
+                if (vec0 < n) {
+                    if (row0 < rows) y[vec0 * rows + row0] = acc[s][nt][0];
+                    if (row1 < rows) y[vec0 * rows + row1] = acc[s][nt][2];
                 }
-                __syncwarp();
+                if (vec1 < n) {
+                    if (row0 < rows) y[vec1 * rows + row0] = acc[s][nt][1];
+                    if (row1 < rows) y[vec1 * rows + row1] = acc[s][nt][3];
+                }
             }
         }
     }
+}
+
+extern "C" __global__ void bf16_tiles_g128(const unsigned short* w, const unsigned short* packed, float* y,
+                                           unsigned int rows, unsigned int cols, unsigned int n) {
+    bf16_tiles_g128_impl<2>(w, packed, y, rows, cols, n);
+}
+
+extern "C" __global__ void bf16_tiles_g128_1p(const unsigned short* w, const unsigned short* packed, float* y,
+                                              unsigned int rows, unsigned int cols, unsigned int n) {
+    bf16_tiles_g128_impl<1>(w, packed, y, rows, cols, n);
 }

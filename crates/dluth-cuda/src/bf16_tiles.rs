@@ -38,6 +38,7 @@ pub struct Bf16Tiles<'m> {
     pack: Kernel<'m>,
     tiles: Kernel<'m>,
     tiles_g128: Kernel<'m>,
+    tiles_g128_1p: Kernel<'m>,
 }
 
 impl<'m> Bf16Tiles<'m> {
@@ -47,6 +48,7 @@ impl<'m> Bf16Tiles<'m> {
             pack: module.kernel("bf16_pack")?,
             tiles: module.kernel("bf16_tiles")?,
             tiles_g128: module.kernel("bf16_tiles_g128")?,
+            tiles_g128_1p: module.kernel("bf16_tiles_g128_1p")?,
         })
     }
 
@@ -154,13 +156,15 @@ impl<'m> Bf16Tiles<'m> {
         unsafe { self.tiles.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
     }
 
-    /// Like [`product`](Self::product), using the two-stage `cp.async` 128-vector kernel
-    /// (`bf16_tiles_g128`) whenever `n > GROUP` to halve weight DRAM reads.
-    pub fn product_wide(&self, w: Bf16Matrix, packed: &Buffer, n: usize, y: Floats) -> Result<(), CudaError> {
-        if n <= GROUP {
-            return self.product(w, packed, n, y);
-        }
-        let what = "bf16_tiles_g128";
+    fn launch_g128(
+        &self,
+        what: &str,
+        kernel: &Kernel<'m>,
+        w: Bf16Matrix,
+        packed: &Buffer,
+        n: usize,
+        y: Floats,
+    ) -> Result<(), CudaError> {
         self.check_packed(what, packed, w.cols, n)?;
         if w.rows == 0 || w.rows > 1 << 24 {
             return Err(CudaError::Refused(format!("{what}: a matrix of {} rows", w.rows)));
@@ -195,9 +199,24 @@ impl<'m> Bf16Tiles<'m> {
         ];
         let num_g128 = n.div_ceil(GROUP).div_ceil(2);
         let blocks = (num_g128 * w.rows.div_ceil(64)) as u64;
-        // SAFETY: arguments match bf16_tiles_g128(const unsigned short*, const unsigned short*,
-        // float*, unsigned x3). Buffer bounds, 32-byte alignment, and cols % 16 == 0 were
+        // SAFETY: arguments match bf16_tiles_g128{,_1p}(const unsigned short*, const unsigned
+        // short*, float*, unsigned x3). Buffer bounds, 32-byte alignment, and cols % 16 == 0 were
         // verified above; each block covers up to 64 rows and 2 consecutive 64-vector packed groups.
-        unsafe { self.tiles_g128.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
+        unsafe { kernel.launch((blocks as u32, 1, 1), ((WARPS * 32) as u32, 1, 1), &mut args) }
+    }
+
+    /// Like [`product`](Self::product), using the two-stage `cp.async` 128-vector kernel
+    /// (`bf16_tiles_g128`) whenever `n > GROUP` to halve weight DRAM reads.
+    pub fn product_wide(&self, w: Bf16Matrix, packed: &Buffer, n: usize, y: Floats) -> Result<(), CudaError> {
+        if n <= GROUP {
+            return self.product(w, packed, n, y);
+        }
+        self.launch_g128("bf16_tiles_g128", &self.tiles_g128, w, packed, n, y)
+    }
+
+    /// Single-piece BF16 probe variant of [`product_wide`](Self::product_wide) reading only the
+    /// primary BF16 piece of each packed input vector (`bf16_tiles_g128_1p`).
+    pub fn product_wide_1p(&self, w: Bf16Matrix, packed: &Buffer, n: usize, y: Floats) -> Result<(), CudaError> {
+        self.launch_g128("bf16_tiles_g128_1p", &self.tiles_g128_1p, w, packed, n, y)
     }
 }
