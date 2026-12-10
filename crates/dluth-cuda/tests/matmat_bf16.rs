@@ -105,6 +105,8 @@ fn matches_the_cpu_reference_for_every_shape_and_batch() {
             (32, 2304),
             (256, 1024),
             (257, 1024),
+            (4096, 256),
+            (4097, 256),
         ]
     {
         for batch in [1, 2, 8, MAX_BATCH] {

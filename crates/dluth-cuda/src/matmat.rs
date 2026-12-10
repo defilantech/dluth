@@ -39,6 +39,8 @@ pub struct Matmat<'m> {
     dev: &'m CudaDevice,
     /// `bf16[b - 1]` multiplies a batch of `b`.
     bf16: Vec<Kernel<'m>>,
+    /// Two-rows-per-warp fast path for wide matrices (`rows >= 4096`, `batch` 4..=8).
+    bf16_r2: Vec<Kernel<'m>>,
     /// Four-rows-per-warp fast path for `batch` 4..=8 (`segs == 32`, `wide == 1`).
     bf16_r4: Vec<Kernel<'m>>,
     /// For a matrix of few, long rows.
@@ -48,8 +50,9 @@ pub struct Matmat<'m> {
 impl<'m> Matmat<'m> {
     pub fn new(dev: &'m CudaDevice, module: &'m Module<'m>) -> Result<Self, CudaError> {
         let bf16 = (1..=MAX_BATCH).map(|b| module.kernel(&format!("matmat_bf16_b{b}"))).collect::<Result<_, _>>()?;
+        let bf16_r2 = (4..=8).map(|b| module.kernel(&format!("matmat_bf16_r2_b{b}"))).collect::<Result<_, _>>()?;
         let bf16_r4 = (4..=8).map(|b| module.kernel(&format!("matmat_bf16_r4_b{b}"))).collect::<Result<_, _>>()?;
-        Ok(Matmat { dev, bf16, bf16_r4, short: module.kernel("matmat_bf16_short")? })
+        Ok(Matmat { dev, bf16, bf16_r2, bf16_r4, short: module.kernel("matmat_bf16_short")? })
     }
 
     /// Starts `y[b][r] = sum_c w[r][c] * x[b][c]` for `batch` vectors and returns without
@@ -108,6 +111,25 @@ impl<'m> Matmat<'m> {
             // writes one float: the extents checked above, and `wide` says the loads are
             // aligned and a row is a whole number of them.
             return unsafe { self.short.launch(((w.rows * batch) as u32, 1, 1), (256, 1, 1), &mut args) };
+        }
+        if wide == 1
+            && segs == 32
+            && (4..=8).contains(&batch)
+            && ((4096..=65536).contains(&w.rows) || (batch == 8 && w.rows >= 4096))
+        {
+            let r2_blocks = (w.rows.div_ceil(2) as u64 * 32).div_ceil(256) as u32;
+            let mut args = [
+                &mut pw as *mut u64 as *mut c_void,
+                &mut px as *mut u64 as *mut c_void,
+                &mut py as *mut u64 as *mut c_void,
+                &mut rows as *mut u32 as *mut c_void,
+                &mut cols as *mut u32 as *mut c_void,
+            ];
+            // SAFETY: the arguments match matmat_bf16_r2_bN(const unsigned short*, const float*,
+            // float*, unsigned, unsigned). `wide == 1` verified 16-byte alignment and `cols % 8 == 0`,
+            // every buffer extent was checked above, and each warp processes up to 2 rows with
+            // bounds checks on `row0 + k < rows`.
+            return unsafe { self.bf16_r2[batch - 4].launch((r2_blocks, 1, 1), (256, 1, 1), &mut args) };
         }
         if wide == 1 && segs == 32 && (4..=8).contains(&batch) && w.rows >= 1024 {
             let r4_blocks = (w.rows.div_ceil(4) as u64 * 32).div_ceil(256) as u32;

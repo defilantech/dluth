@@ -1,10 +1,10 @@
 # test: cargo test --release -p dluth-cuda --test hyperconn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu
 # needs: gpu
-# Bug: hc_down_r4_nb drops the SiLU activation on the low-rank projection.
+# Bug: hc_down_r2_nb drops the SiLU activation on the low-rank projection.
 --- a/crates/dluth-cuda/kernels/hyperconn.cu
 +++ b/crates/dluth-cuda/kernels/hyperconn.cu
-@@ -848,7 +848,7 @@
-             float sum = part[r][0][v] + part[r][1][v] + part[r][2][v] + part[r][3][v];
+@@ -1168,7 +1168,7 @@ __device__ __forceinline__ void hc_down_r2_nb(
+                       + part[r][4][v] + part[r][5][v] + part[r][6][v] + part[r][7][v];
              if (row < lowrank) {
                  float val = sum / (float)hc;
 -                low[(size_t)(b0 + v) * lowrank + row] = val / (1.0f + expf(-val));
