@@ -1,0 +1,90 @@
+# Changelog
+
+## [0.1.1](https://github.com/defilantech/dluth/compare/v0.1.0...v0.1.1) (2026-12-10)
+
+
+### Features
+
+* a prompt's projections in two-value BF16 on the tensor cores ([#81](https://github.com/defilantech/dluth/issues/81)) ([f07fa8c](https://github.com/defilantech/dluth/commit/f07fa8cb854bdc858f3679483f3d634e73a6c843))
+* attention's projections for a whole sweep on the tensor cores ([#74](https://github.com/defilantech/dluth/issues/74)) ([9e3c9fb](https://github.com/defilantech/dluth/commit/9e3c9fb4549e6e9b764a46bb46be96d8a5cb1178))
+* attention's scores and weighted sums on the tensor cores ([#75](https://github.com/defilantech/dluth/issues/75)) ([3a1ba0f](https://github.com/defilantech/dluth/commit/3a1ba0ff87ee4d68b632bb47e3975c422c58bcda))
+* **cli:** run Inkling 2 Mini; golden check of the real checkpoint ([#18](https://github.com/defilantech/dluth/issues/18)) ([3b6366f](https://github.com/defilantech/dluth/commit/3b6366fcfb076dd980322b518e31af123fb09b36))
+* **core:** dtypes, host tensors, backend trait and CPU backend ([#2](https://github.com/defilantech/dluth/issues/2)) ([#10](https://github.com/defilantech/dluth/issues/10)) ([aac391c](https://github.com/defilantech/dluth/commit/aac391c80d4b30d9c85f33d5a055781f4bc35e21))
+* **cuda:** ahead-of-time vecadd kernel, own driver bindings and a checked CUDA backend ([#11](https://github.com/defilantech/dluth/issues/11)) ([da87046](https://github.com/defilantech/dluth/commit/da870467eed4821c57d1846980ea0f8c4fe76084))
+* **cuda:** BF16 matrix times a batch of vectors ([#22](https://github.com/defilantech/dluth/issues/22)) ([78864b6](https://github.com/defilantech/dluth/commit/78864b67e17982ac59ad5017ba621b310bd8caf9))
+* **cuda:** every kernel timed by itself, and the time the host waits for the device ([#35](https://github.com/defilantech/dluth/issues/35)) ([49aae62](https://github.com/defilantech/dluth/commit/49aae62d5aec9c6e3d45531752820089e5c3eaf4))
+* **cuda:** matrix products straight from 4-bit and 8-bit expert weights ([#23](https://github.com/defilantech/dluth/issues/23)) ([3e2895f](https://github.com/defilantech/dluth/commit/3e2895f6f11e15f00fdc96eac70a7f1e1cc62cb6))
+* **cuda:** probe kernels that measure the machine ([#21](https://github.com/defilantech/dluth/issues/21)) ([d70d90a](https://github.com/defilantech/dluth/commit/d70d90a4d0c911d09741bb3e5118059063255f6e))
+* **cuda:** Qwen4 Hyper-Connections, Gated DeltaNet and BF16 MoE kernels ([#97](https://github.com/defilantech/dluth/issues/97)) ([586c723](https://github.com/defilantech/dluth/commit/586c723ab0c0ddefcdd7e4fccea23b4651f9625d))
+* **cuda:** Qwen4 sparse attention with a paged BF16 key and value store ([#98](https://github.com/defilantech/dluth/issues/98)) ([4429aa3](https://github.com/defilantech/dluth/commit/4429aa3feb5cb27af685873b0f0be619ee6102b0))
+* **cuda:** several positions per sweep of the weights on the device ([#30](https://github.com/defilantech/dluth/issues/30)) ([a2d560d](https://github.com/defilantech/dluth/commit/a2d560daf9ea989caa39963fb50a8193c8ec0ca4))
+* **cuda:** the Inkling model with every value on the device ([#27](https://github.com/defilantech/dluth/issues/27)) ([b88a966](https://github.com/defilantech/dluth/commit/b88a966ad97d03753eece5df2a2ec4b68cafae85))
+* **cuda:** the Inkling model's matrix products on the GPU ([#25](https://github.com/defilantech/dluth/issues/25)) ([eb6ed09](https://github.com/defilantech/dluth/commit/eb6ed09f25e14601da29e4e57d140d8c90fd9289))
+* **cuda:** the whole Qwen4 pass on the GPU with a bounded-RSS PLE reader ([#99](https://github.com/defilantech/dluth/issues/99)) ([94ada46](https://github.com/defilantech/dluth/commit/94ada466a6821f4ed60cae50f9ffff7e7794de1e))
+* dluth measure, and Dlúth measured against a baseline on the GB10 by one method ([#70](https://github.com/defilantech/dluth/issues/70)) ([ffd65ae](https://github.com/defilantech/dluth/commit/ffd65aefe295cd4b7dcd0e0e41430a416329df30))
+* **kernels:** CPU reference operations ([#6](https://github.com/defilantech/dluth/issues/6)) ([b8895ac](https://github.com/defilantech/dluth/commit/b8895ac0db2b002c6a340db2d77b954316eb2b38))
+* **kernels:** CPU reference operations for the Inkling model ([#15](https://github.com/defilantech/dluth/issues/15)) ([e8dec70](https://github.com/defilantech/dluth/commit/e8dec709e0a284493326a15e5dea6682a29b48c1))
+* **kernels:** decode 4-bit and 8-bit block-scaled weights (NVFP4, MXFP8) ([#12](https://github.com/defilantech/dluth/issues/12)) ([ee82fb0](https://github.com/defilantech/dluth/commit/ee82fb05fe5d077f8019317930a1adccf4126021))
+* **model:** byte-level BPE tokenizer driven by tokenizer.json ([#5](https://github.com/defilantech/dluth/issues/5)) ([760ec78](https://github.com/defilantech/dluth/commit/760ec780a4bfbd96d9771f97c3333eb85c838476))
+* **model:** guessed tokens checked in one sweep, and undone when wrong ([#31](https://github.com/defilantech/dluth/issues/31)) ([7ff6e8c](https://github.com/defilantech/dluth/commit/7ff6e8c54682bb49ce5a82ab4bf75bb858114b99))
+* **model:** in-house safetensors reader with strict header validation ([#3](https://github.com/defilantech/dluth/issues/3)) ([2825cd6](https://github.com/defilantech/dluth/commit/2825cd637ea4710649a20daa1e533bef28ed7973))
+* **model:** Inkling configuration and strict weight validation ([#14](https://github.com/defilantech/dluth/issues/14)) ([57c79dd](https://github.com/defilantech/dluth/commit/57c79dd0a51edf4fbcf81f14731ee626c99a7d48))
+* **model:** Inkling CPU reference forward pass ([#17](https://github.com/defilantech/dluth/issues/17)) ([46360eb](https://github.com/defilantech/dluth/commit/46360ebcebdbb24d72dd04806dc6353d7439c724))
+* **model:** Qwen3 CPU reference forward pass, greedy generation and the dluth CLI ([#7](https://github.com/defilantech/dluth/issues/7)) ([5cf52f2](https://github.com/defilantech/dluth/commit/5cf52f248da67d5c56838769085f99b07fbfd02e))
+* **model:** sharded weights and strict Qwen3 dense config validation ([#4](https://github.com/defilantech/dluth/issues/4)) ([9a31c4a](https://github.com/defilantech/dluth/commit/9a31c4a138d030e142f93fdd8f6e8957b7c44585))
+* **model:** the operations take a batch of consecutive positions ([#29](https://github.com/defilantech/dluth/issues/29)) ([6a8c2a1](https://github.com/defilantech/dluth/commit/6a8c2a170a71b3507dc2120d0f7e8769515cac52))
+* **model:** whole-piece tokenizer option and the Inkling single-turn prompt ([#13](https://github.com/defilantech/dluth/issues/13)) ([dcf64d8](https://github.com/defilantech/dluth/commit/dcf64d832b5e9b5a3b953c5f48115fc71c5db4ff))
+* prompts read in wide sweeps, with the experts on the tensor cores ([#72](https://github.com/defilantech/dluth/issues/72)) ([bef1add](https://github.com/defilantech/dluth/commit/bef1add05aa8def151660cd2da15807333cd4eb3))
+* **qwen4:** add 256K hardening, chunked WY prefill, and batched sweeps ([#104](https://github.com/defilantech/dluth/issues/104)) ([601aaa2](https://github.com/defilantech/dluth/commit/601aaa2aafbd46ab13a3dab26a84502b0678583e)), closes [#92](https://github.com/defilantech/dluth/issues/92)
+* **qwen4:** add built-in MTP speculative decoding and device rollback ([#106](https://github.com/defilantech/dluth/issues/106)) ([6b37801](https://github.com/defilantech/dluth/commit/6b37801c69c3335c7b9add37ec8bd3c8d41013e1))
+* **qwen4:** add DFlash2 block-diffusion drafter and grouped NVFP4 verify ([#108](https://github.com/defilantech/dluth/issues/108)) ([9600eae](https://github.com/defilantech/dluth/commit/9600eae42ce04dfbfc18a2bdd8e0d008ad19e80d)), closes [#46](https://github.com/defilantech/dluth/issues/46)
+* **qwen4:** config, weight validation and chat encoding ([#94](https://github.com/defilantech/dluth/issues/94)) ([8221c68](https://github.com/defilantech/dluth/commit/8221c685b79539bff686b57c7e7d3857980bf169))
+* **qwen4:** CPU reference kernels for hyper-connections, PLE, GDN and QSA ([#95](https://github.com/defilantech/dluth/issues/95)) ([77a8704](https://github.com/defilantech/dluth/commit/77a87043f71c21a1f9883b2633590800ab79f7fc))
+* **qwen4:** support ModelOpt NVFP4 experts, resident FP8 PLE, and GPU routing ([#103](https://github.com/defilantech/dluth/issues/103)) ([7615bd5](https://github.com/defilantech/dluth/commit/7615bd5f644593a5ad43217ec0e7a0c3c4de32f5)), closes [#93](https://github.com/defilantech/dluth/issues/93)
+* **qwen4:** the CPU forward pass, Qwen4Ops and dluth generate ([#96](https://github.com/defilantech/dluth/issues/96)) ([06564b4](https://github.com/defilantech/dluth/commit/06564b402296b32fbeb49f6465672d5c5691c2ac))
+* **serve:** a /metrics endpoint in the Prometheus text format ([#117](https://github.com/defilantech/dluth/issues/117)) ([85aa973](https://github.com/defilantech/dluth/commit/85aa973aef94292091ebf8daeb041e6c1c7ee09a))
+* **serve:** a chat-completions server, on the CPU and from the GPU ([#32](https://github.com/defilantech/dluth/issues/32)) ([d1b1480](https://github.com/defilantech/dluth/commit/d1b1480563418ab48eb142828983be582e10ff14))
+* **serve:** add presence_penalty, thinking_budget, and length-cutoff live prefix reuse ([#123](https://github.com/defilantech/dluth/issues/123)) ([8c0a998](https://github.com/defilantech/dluth/commit/8c0a998af685ed663eb46738ea0fc7f32010147e))
+* **serve:** add Qwen4 tool calling to chat completions ([#111](https://github.com/defilantech/dluth/issues/111)) ([a8d2dd2](https://github.com/defilantech/dluth/commit/a8d2dd26ef26fc4ad43da4413bb0f0603b20e507))
+* **serve:** an idle endpoint and a graceful drain on SIGTERM and SIGINT ([#122](https://github.com/defilantech/dluth/issues/122)) ([a71997d](https://github.com/defilantech/dluth/commit/a71997d2b64e4f98fe2d52e07f4b6dd87a32dddc))
+* **serve:** report reasoning_tokens, fix test flake, and pin workflows ([#119](https://github.com/defilantech/dluth/issues/119)) ([8edefb4](https://github.com/defilantech/dluth/commit/8edefb4e324c66bbb7129137bfddaf1c022effb2))
+* **serve:** serve Qwen4-35B-A3B with &lt;think&gt; channel parsing and GB10 benchmark ([#91](https://github.com/defilantech/dluth/issues/91)) ([#102](https://github.com/defilantech/dluth/issues/102)) ([f464994](https://github.com/defilantech/dluth/commit/f464994a3d7f66c4073d4d4717a8c5dd574de8a1))
+* the model's draft head as the guesser, on the CPU, on the device and in the server ([#34](https://github.com/defilantech/dluth/issues/34)) ([f8fdebc](https://github.com/defilantech/dluth/commit/f8fdebcc61a0578a5d65052edfbdf8825d0c9e94))
+
+
+### Bug Fixes
+
+* **serve:** cancel prefill on disconnect, emit SSE keepalives, and cache partial prefills ([#116](https://github.com/defilantech/dluth/issues/116)) ([ee35ba0](https://github.com/defilantech/dluth/commit/ee35ba04f5f6f9cad1be4b8df04833e8ec521742)), closes [#114](https://github.com/defilantech/dluth/issues/114) [#115](https://github.com/defilantech/dluth/issues/115)
+* **serve:** coerce Python bool/null tool params and reset presence_penalty at &lt;/think&gt; ([#124](https://github.com/defilantech/dluth/issues/124)) ([eb5d37d](https://github.com/defilantech/dluth/commit/eb5d37dd7fff5cc15f906b42c5ba76c7c3ce281b))
+* the draft head's local layers see only their window ([#71](https://github.com/defilantech/dluth/issues/71)) ([a0c96fa](https://github.com/defilantech/dluth/commit/a0c96faf83af168312c54dd1b4636dcb317b4ca8))
+
+
+### Performance Improvements
+
+* **cuda:** a fused blend, warp sums, a kernel for short wide matrices, a shared value sum ([#33](https://github.com/defilantech/dluth/issues/33)) ([3ffc0ba](https://github.com/defilantech/dluth/commit/3ffc0ba49c6cd064de3f006633b14cbf24c1ac71))
+* **cuda:** add 128-vector BF16 MMA, GQA attention, 512-tok sweeps, and overlapped boot ([#110](https://github.com/defilantech/dluth/issues/110)) ([ccb58fe](https://github.com/defilantech/dluth/commit/ccb58fe4f866d6216c658b62bdc3cb1b7d1fa0ad))
+* **cuda:** add sm_121a NVFP4 MMA, FlashDecoding QSA, and BF16 mixers ([#105](https://github.com/defilantech/dluth/issues/105)) ([1c1d4e0](https://github.com/defilantech/dluth/commit/1c1d4e080b3a6e5951d204e471e4063109e68c66))
+* **cuda:** add split-K GQA FlashDecoding attention for DFlash2 ([#126](https://github.com/defilantech/dluth/issues/126)) ([54649fe](https://github.com/defilantech/dluth/commit/54649fee2dc6406cdc0380a9e3150025aec97837))
+* **cuda:** fuse Qwen4 decode kernels and add CUDA Graph replay ([#107](https://github.com/defilantech/dluth/issues/107)) ([21bda70](https://github.com/defilantech/dluth/commit/21bda702de434026b9e97b50a20b860a9e6e9e29))
+* **cuda:** one fused attention launch per wide sweep ([#82](https://github.com/defilantech/dluth/issues/82)) ([4a4d603](https://github.com/defilantech/dluth/commit/4a4d603f47efc2a67d8ecdf1775d00a0a89816e0))
+* **cuda:** one host copy per expert step; the query-input products as one ([#28](https://github.com/defilantech/dluth/issues/28)) ([bca343b](https://github.com/defilantech/dluth/commit/bca343bdc9547447358088e1694d2d7d1e07ee7a))
+* **cuda:** optimize BF16 shared MoE and NVFP4 MoE verify kernels ([#128](https://github.com/defilantech/dluth/issues/128)) ([8703dc4](https://github.com/defilantech/dluth/commit/8703dc4ffc14b266a1354b222191a8fb43a681c0))
+* **cuda:** optimize Hyper-Connections kernels and add wide matmat_bf16_r2 ([#129](https://github.com/defilantech/dluth/issues/129)) ([79c2f62](https://github.com/defilantech/dluth/commit/79c2f628ea1671e56f6a6d5481b5c15eb13acdfc))
+* **cuda:** parallelize Qwen4 boot and fuse prefill and verify kernels ([#109](https://github.com/defilantech/dluth/issues/109)) ([7047e1c](https://github.com/defilantech/dluth/commit/7047e1cb16da8187b750c51b34cb92ef23416985))
+* **cuda:** replace GDN verify checkpoints with compact delta-rule replay ([#127](https://github.com/defilantech/dluth/issues/127)) ([df89acd](https://github.com/defilantech/dluth/commit/df89acd205520927ccfff7336cebb1666bfde81c))
+* **qwen4:** add top-k defaults, live-sequence reuse, and GPU verify top-k ([#118](https://github.com/defilantech/dluth/issues/118)) ([0aea332](https://github.com/defilantech/dluth/commit/0aea3324c9c151afbeb61e8711b3a066e09594e3))
+* **qwen4:** apply presence_penalty on GPU in verify top-k and DFlash2 ([#125](https://github.com/defilantech/dluth/issues/125)) ([5447d67](https://github.com/defilantech/dluth/commit/5447d6703198c8b8595a992a7657f1e3a0bc695c))
+* **serve:** add budgeted LRU multi-prefix cache for Qwen4 ([#112](https://github.com/defilantech/dluth/issues/112)) ([72404bc](https://github.com/defilantech/dluth/commit/72404bcb87fa91f60918c9fb3f82c016032d7945))
+
+
+### Documentation
+
+* a mark for Dlúth, and the README header ([#36](https://github.com/defilantech/dluth/issues/36)) ([0029447](https://github.com/defilantech/dluth/commit/0029447885ccb69abff6bba13fa73b33bea43463))
+* add AGENTS.md as the conventions entry point ([#101](https://github.com/defilantech/dluth/issues/101)) ([6b4e293](https://github.com/defilantech/dluth/commit/6b4e2934c930440abe6da43958b9e3b31fd86a10))
+* describe later-milestone pieces in the future tense; set rust-version ([66c408c](https://github.com/defilantech/dluth/commit/66c408c22b1f0b452b81b22a9de31b8f61e1da4f))
+* document adding a model ([#73](https://github.com/defilantech/dluth/issues/73)) ([1d2bf25](https://github.com/defilantech/dluth/commit/1d2bf25150377c0c48da1958ac8ee263a9a307bb))
+* how a change reaches main ([#42](https://github.com/defilantech/dluth/issues/42)) ([047e564](https://github.com/defilantech/dluth/commit/047e56424a2245d0f1bf3c06af539e72045ca72a))
+* README status with the second model ([#19](https://github.com/defilantech/dluth/issues/19)) ([d53052c](https://github.com/defilantech/dluth/commit/d53052c74526c6a7a1e54190013b336462fbdb2e))
+* serving under LLMKube's generic runtime, with a Dockerfile and a sample manifest ([#37](https://github.com/defilantech/dluth/issues/37)) ([5e7faa6](https://github.com/defilantech/dluth/commit/5e7faa6a03fba76fa85e520e2517c56f708f5cd7))
+* the LLMKube sample has run in a cluster ([#40](https://github.com/defilantech/dluth/issues/40)) ([be56fd6](https://github.com/defilantech/dluth/commit/be56fd6d7b3140b02f81e25d192642af25b6b668))
+* the LLMKube sample points at the published image ([#39](https://github.com/defilantech/dluth/issues/39)) ([bb6d68f](https://github.com/defilantech/dluth/commit/bb6d68f50cb428d7e080b4b5ccb3b0884cfdc3f6))
