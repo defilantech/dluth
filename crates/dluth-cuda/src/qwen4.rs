@@ -1002,8 +1002,8 @@ impl<'m> CudaQwen4Ops<'m> {
             }
             self.staging.extend_from_slice(&use_base.to_le_bytes());
             self.staging.extend_from_slice(&(extra_len as u32).to_le_bytes());
-            for j in 0..MAX_DRAFT {
-                let id = if j < extra_len { extra[j] } else { 0 };
+            for (j, &e) in extra.iter().enumerate() {
+                let id = if j < extra_len { e } else { 0 };
                 self.staging.extend_from_slice(&id.to_le_bytes());
             }
         }
