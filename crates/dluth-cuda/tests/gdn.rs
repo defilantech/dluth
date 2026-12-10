@@ -1068,3 +1068,157 @@ fn split_in_and_long_conv_match_cpu() {
     }
     assert_eq!(dev.live_buffers(), 0);
 }
+
+#[test]
+fn recurrent_verify_and_commit_replay_match_cpu_for_all_keep_counts() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let kernels = Gdn::new(&dev, &module).unwrap();
+
+    // Exercise both the scalar path (`v_dim = 6`, non-multiple-of-4) and the 128-dim `float4`
+    // fast path (`v_dim = 128`, matching Qwen4-35B-A3B).
+    let cases = [
+        ("scalar_tiny", TINY, 4usize, 701u64),
+        ("vec4_128", Dims { heads_k: 2, heads_v: 4, k_dim: 128, v_dim: 128, kernel: 4 }, 4usize, 907u64),
+    ];
+
+    for (label, d, batch, seed) in cases {
+        let mut rng = Lcg(seed);
+        let (conv_dim, value_dim) = (d.conv_dim(), d.value_dim());
+        let state_elems = d.heads_v * d.k_dim * d.v_dim;
+        let total_rows = conv_dim + value_dim + 2 * d.heads_v;
+
+        let init_state = rng.vec(state_elems, 0.25);
+        let x = rng.vec(batch * conv_dim, 0.5);
+        let weight = rng.vec(conv_dim * d.kernel, 0.3);
+        let a = rng.vec(batch * d.heads_v, 0.4);
+        let b = rng.vec(batch * d.heads_v, 0.4);
+        let a_log = rng.vec(d.heads_v, 0.2);
+        let dt_bias = rng.vec(d.heads_v, 0.2);
+        let z = rng.vec(batch * value_dim, 0.6);
+        let norm_w = rng.vec(d.v_dim, 0.5);
+
+        let mut packed = vec![0.0f32; batch * total_rows];
+        for t in 0..batch {
+            let base = t * total_rows;
+            packed[base..base + conv_dim].copy_from_slice(&x[t * conv_dim..(t + 1) * conv_dim]);
+            packed[base + conv_dim..base + conv_dim + value_dim]
+                .copy_from_slice(&z[t * value_dim..(t + 1) * value_dim]);
+            packed[base + conv_dim + value_dim..base + conv_dim + value_dim + d.heads_v]
+                .copy_from_slice(&b[t * d.heads_v..(t + 1) * d.heads_v]);
+            packed[base + conv_dim + value_dim + d.heads_v..base + total_rows]
+                .copy_from_slice(&a[t * d.heads_v..(t + 1) * d.heads_v]);
+        }
+
+        // CPU reference starting from `init_state`, recording exact state after every step.
+        let mut cpu_conv = vec![0.0f32; conv_dim * (d.kernel - 1)];
+        let mut cpu_rec = init_state.clone();
+        let mut want_out = vec![0.0f32; batch * value_dim];
+        let mut want_states = Vec::with_capacity(batch);
+        let key_width = d.heads_k * d.k_dim;
+        for t in 0..batch {
+            let mut mixed = vec![0.0f32; conv_dim];
+            gdn::conv_step(
+                &mut cpu_conv,
+                &x[t * conv_dim..(t + 1) * conv_dim],
+                &weight,
+                conv_dim,
+                d.kernel,
+                &mut mixed,
+            );
+            let mut core = vec![0.0f32; value_dim];
+            gdn::step(
+                &mut cpu_rec,
+                &mixed[..key_width],
+                &mixed[key_width..2 * key_width],
+                &mixed[2 * key_width..],
+                &a[t * d.heads_v..(t + 1) * d.heads_v],
+                &b[t * d.heads_v..(t + 1) * d.heads_v],
+                &a_log,
+                &dt_bias,
+                d,
+                &mut core,
+            );
+            want_states.push(cpu_rec.clone());
+            gdn::gated_norm(
+                &core,
+                &z[t * value_dim..(t + 1) * value_dim],
+                &norm_w,
+                d.heads_v,
+                d.v_dim,
+                1e-6,
+                &mut want_out[t * value_dim..(t + 1) * value_dim],
+            );
+        }
+
+        let state = kernels.zeros(d).unwrap();
+        let init_bytes: Vec<u8> = init_state.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&state.recurrent, &init_bytes).unwrap();
+        let replay = kernels.alloc_verify_replay(d, batch).unwrap();
+        let dpacked = upload(&dev, &packed);
+        let dw = upload(&dev, &weight);
+        let dal = upload(&dev, &a_log);
+        let ddt = upload(&dev, &dt_bias);
+        let dnorm = upload(&dev, &norm_w);
+        let dmixed = dev.alloc(batch * conv_dim * 4).unwrap();
+        let dout = sentinel(&dev, batch * value_dim);
+
+        let qkv_span = (batch - 1) * total_rows + conv_dim;
+        kernels
+            .conv_strided(
+                &state,
+                slice(&dpacked, 0, qkv_span),
+                total_rows,
+                Floats::first(&dw, conv_dim * d.kernel),
+                Floats::first(&dmixed, batch * conv_dim),
+                d,
+                0,
+                batch,
+                None,
+            )
+            .unwrap();
+        let ab_span = (batch - 1) * total_rows + d.heads_v;
+        let z_span = (batch - 1) * total_rows + value_dim;
+        kernels
+            .recurrent_verify_replay(
+                &state,
+                Floats::first(&dmixed, batch * conv_dim),
+                slice(&dpacked, conv_dim + value_dim + d.heads_v, ab_span),
+                slice(&dpacked, conv_dim + value_dim, ab_span),
+                slice(&dpacked, conv_dim, z_span),
+                total_rows,
+                total_rows,
+                Floats::first(&dal, d.heads_v),
+                Floats::first(&ddt, d.heads_v),
+                Floats::first(&dnorm, d.v_dim),
+                &replay,
+                Floats::first(&dout, batch * value_dim),
+                d,
+                1e-6,
+            )
+            .unwrap();
+
+        let got_out = download(&dev, &dout, batch * value_dim);
+        tail_is_intact(&dev, &dout, batch * value_dim, &format!("{label} verify_replay out"));
+        close(&got_out, &want_out, 1e-4, &format!("{label} verify_replay out"));
+
+        // `recurrent_verify_replay` must leave `state.recurrent` untouched at the pre-verify state.
+        let untouched = download(&dev, &state.recurrent, state_elems);
+        assert_eq!(untouched, init_state, "{label}: verify_replay mutated live recurrent state");
+
+        // Replaying `keep = 1..=batch` from `init_state` must match every CPU intermediate state.
+        for keep in 1..=batch {
+            dev.upload(&state.recurrent, &init_bytes).unwrap();
+            kernels.recurrent_commit_replay(&state, &replay, d, keep).unwrap();
+            let got_state = download(&dev, &state.recurrent, state_elems);
+            close(&got_state, &want_states[keep - 1], 1e-4, &format!("{label} commit_replay keep={keep}"));
+        }
+
+        kernels.free_verify_replay(replay).unwrap();
+        kernels.free(state).unwrap();
+        for buf in [dpacked, dw, dal, ddt, dnorm, dmixed, dout] {
+            dev.free(buf).unwrap();
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

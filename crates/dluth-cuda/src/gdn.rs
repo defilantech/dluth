@@ -42,6 +42,34 @@ pub struct State {
     pub recurrent: Buffer,
 }
 
+/// Compact per-position `(decay, kn, delta)` replay buffers packed inside one device allocation
+/// so `Gdn::recurrent_verify_replay` can skip writing full state checkpoints and
+/// `Gdn::recurrent_commit_replay` can advance `State::recurrent` by `keep` accepted tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifyReplay {
+    pub buffer: Buffer,
+    pub max_positions: usize,
+    pub dims: Dims,
+    decay_offset: usize,
+    kn_offset: usize,
+    delta_offset: usize,
+    total_bytes: usize,
+}
+
+impl VerifyReplay {
+    fn decay_addr(&self) -> u64 {
+        self.buffer.handle + self.decay_offset as u64
+    }
+
+    fn kn_addr(&self) -> u64 {
+        self.buffer.handle + self.kn_offset as u64
+    }
+
+    fn delta_addr(&self) -> u64 {
+        self.buffer.handle + self.delta_offset as u64
+    }
+}
+
 /// Reusable device workspace for `Gdn::recurrent_chunked` so prefill layers share one
 /// allocation across the default stream without per-layer alloc/free/synchronize stalls.
 struct ChunkScratch {
@@ -57,6 +85,8 @@ pub struct Gdn<'m> {
     split_in: Kernel<'m>,
     recurrent: Kernel<'m>,
     recurrent_gated_norm: Kernel<'m>,
+    recurrent_verify_replay: Kernel<'m>,
+    recurrent_commit_replay: Kernel<'m>,
     chunk_prep: Kernel<'m>,
     chunk_state_out: Kernel<'m>,
     gated_norm: Kernel<'m>,
@@ -83,6 +113,8 @@ impl<'m> Gdn<'m> {
             split_in: module.kernel("gdn_split_in")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
             recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
+            recurrent_verify_replay: module.kernel("gdn_recurrent_verify_replay")?,
+            recurrent_commit_replay: module.kernel("gdn_recurrent_commit_replay")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
             chunk_state_out: module.kernel("gdn_chunk_state_and_out")?,
             gated_norm: module.kernel("gdn_gated_norm")?,
@@ -652,6 +684,186 @@ impl<'m> Gdn<'m> {
         // SAFETY: arguments match gdn_recurrent_gated_norm(...). Every input, output, live state,
         // and non-null checkpoint buffer was verified above; k_dim and v_dim are at most 128.
         unsafe { self.recurrent_gated_norm.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Allocates a packed device replay buffer sized for up to `max_positions` speculative verify
+    /// steps of a GDN layer with dimensions `d`.
+    pub fn alloc_verify_replay(&self, d: Dims, max_positions: usize) -> Result<VerifyReplay, CudaError> {
+        let what = "gdn::alloc_verify_replay";
+        Self::checked_dims(what, d)?;
+        if max_positions == 0 || max_positions > MAX_CHUNK {
+            return refuse(what, format!("{max_positions} max_positions outside 1..={MAX_CHUNK}"));
+        }
+        let decay_bytes = max_positions * d.heads_v * 4;
+        let kn_offset = decay_bytes.next_multiple_of(16);
+        let kn_bytes = max_positions * d.heads_v * d.k_dim * 4;
+        let delta_offset = (kn_offset + kn_bytes).next_multiple_of(16);
+        let delta_bytes = max_positions * d.heads_v * d.v_dim * 4;
+        let total_bytes = (delta_offset + delta_bytes).max(16);
+        let buffer = self.dev.alloc(total_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
+        Ok(VerifyReplay { buffer, max_positions, dims: d, decay_offset: 0, kn_offset, delta_offset, total_bytes })
+    }
+
+    /// Frees a `VerifyReplay` buffer created by `alloc_verify_replay`.
+    pub fn free_verify_replay(&self, replay: VerifyReplay) -> Result<(), CudaError> {
+        self.dev.free(replay.buffer).map_err(|e| CudaError::Refused(e.to_string()))
+    }
+
+    /// Verify-only delta-rule step + per-head gated RMS norm over `positions` (`1..=MAX_CHUNK`).
+    /// Leaves `state.recurrent` untouched at the pre-verify state and writes compact `(decay, kn,
+    /// delta)` records into `replay` so `recurrent_commit_replay` can advance `state.recurrent`
+    /// by the accepted token count without writing full intermediate state checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_verify_replay(
+        &self,
+        state: &State,
+        mixed: Floats,
+        a: Floats,
+        b: Floats,
+        z: Floats,
+        ab_stride: usize,
+        z_stride: usize,
+        a_log: Floats,
+        dt_bias: Floats,
+        norm_w: Floats,
+        replay: &VerifyReplay,
+        out: Floats,
+        d: Dims,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_recurrent_verify_replay";
+        Self::checked_dims(what, d)?;
+        let channels = d.conv_dim();
+        let value_dim = d.value_dim();
+        if mixed.len == 0 || !mixed.len.is_multiple_of(channels) {
+            return refuse(what, format!("{} floats for channels of {channels}", mixed.len));
+        }
+        let positions = mixed.len / channels;
+        if positions == 0 || positions > replay.max_positions {
+            return refuse(what, format!("{positions} positions; replay holds at most {}", replay.max_positions));
+        }
+        if replay.dims != d {
+            return refuse(what, "replay buffer dims do not match layer dims".into());
+        }
+        if ab_stride < d.heads_v || z_stride < value_dim || eps < 0.0 || !eps.is_finite() {
+            return refuse(what, format!("strides ({ab_stride}, {z_stride}), eps {eps}"));
+        }
+        mixed.check(self.dev, what, positions * channels)?;
+        out.check(self.dev, what, positions * value_dim)?;
+        let ab_span = (positions - 1) * ab_stride + d.heads_v;
+        let z_span = (positions - 1) * z_stride + value_dim;
+        a.check(self.dev, what, ab_span)?;
+        b.check(self.dev, what, ab_span)?;
+        z.check(self.dev, what, z_span)?;
+        a_log.check(self.dev, what, d.heads_v)?;
+        dt_bias.check(self.dev, what, d.heads_v)?;
+        norm_w.check(self.dev, what, d.v_dim)?;
+        let state_elems = d.heads_v * d.k_dim * d.v_dim;
+        let recurrent = Floats::first(&state.recurrent, state_elems);
+        recurrent.check(self.dev, what, state_elems)?;
+        let replay_have = self.dev.size_of(&replay.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+        if replay_have < replay.total_bytes {
+            return refuse(what, format!("replay buffer has {replay_have} bytes, need {}", replay.total_bytes));
+        }
+        if mixed.overlaps(&out)
+            || a.overlaps(&out)
+            || b.overlaps(&out)
+            || z.overlaps(&out)
+            || recurrent.overlaps(&out)
+            || recurrent.overlaps(&mixed)
+            || replay.buffer.handle == state.recurrent.handle
+            || replay.buffer.handle == out.buffer.handle
+        {
+            return refuse(what, "the output, state, or replay buffer overlaps".into());
+        }
+        let (mut pm, mut pa, mut pb, mut pz) = (mixed.address(), a.address(), b.address(), z.address());
+        let (mut pl, mut pd, mut pnw) = (a_log.address(), dt_bias.address(), norm_w.address());
+        let (mut ps, mut po) = (recurrent.address(), out.address());
+        let (mut rdec, mut rkn, mut rdel) = (replay.decay_addr(), replay.kn_addr(), replay.delta_addr());
+        let (mut hk, mut hv, mut kd, mut vd, mut cd) =
+            (d.heads_k as u32, d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, channels as u32);
+        let (mut abs, mut zs, mut n, mut e) = (ab_stride as u32, z_stride as u32, positions as u32, eps);
+        let mut args = [
+            ptr(&mut pm),
+            ptr(&mut pa),
+            ptr(&mut pb),
+            ptr(&mut pz),
+            ptr(&mut pl),
+            ptr(&mut pd),
+            ptr(&mut pnw),
+            ptr(&mut ps),
+            ptr(&mut po),
+            ptr(&mut rdec),
+            ptr(&mut rkn),
+            ptr(&mut rdel),
+            num(&mut hk),
+            num(&mut hv),
+            num(&mut kd),
+            num(&mut vd),
+            num(&mut cd),
+            num(&mut abs),
+            num(&mut zs),
+            num(&mut n),
+            real(&mut e),
+        ];
+        // SAFETY: arguments match gdn_recurrent_verify_replay(...). Every input, output, live
+        // state, and packed replay region extent was verified above; `k_dim` and `v_dim` are at
+        // most 128, and `state` is read-only.
+        unsafe { self.recurrent_verify_replay.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Advances `state.recurrent` in place by `keep` (`1..=replay.max_positions`) accepted tokens
+    /// using the compact `(decay, kn, delta)` records saved by `recurrent_verify_replay`.
+    pub fn recurrent_commit_replay(
+        &self,
+        state: &State,
+        replay: &VerifyReplay,
+        d: Dims,
+        keep: usize,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_recurrent_commit_replay";
+        Self::checked_dims(what, d)?;
+        if keep == 0 || keep > replay.max_positions {
+            return refuse(what, format!("keep {keep} outside 1..={}", replay.max_positions));
+        }
+        if replay.dims != d {
+            return refuse(what, "replay buffer dims do not match layer dims".into());
+        }
+        let state_elems = d.heads_v * d.k_dim * d.v_dim;
+        let recurrent = Floats::first(&state.recurrent, state_elems);
+        recurrent.check(self.dev, what, state_elems)?;
+        let replay_have = self.dev.size_of(&replay.buffer).map_err(|e| CudaError::Refused(e.to_string()))?;
+        if replay_have < replay.total_bytes {
+            return refuse(what, format!("replay buffer has {replay_have} bytes, need {}", replay.total_bytes));
+        }
+        if replay.buffer.handle == state.recurrent.handle {
+            return refuse(what, "the replay buffer overlaps the live state".into());
+        }
+        let vec4_ok = d.v_dim.is_multiple_of(4)
+            && recurrent.address().is_multiple_of(16)
+            && replay.delta_addr().is_multiple_of(16);
+        let work_items = if vec4_ok { state_elems / 4 } else { state_elems };
+        let grid_x = (work_items as u64).div_ceil(256) as u32;
+        let (mut ps, mut rdec, mut rkn, mut rdel) =
+            (recurrent.address(), replay.decay_addr(), replay.kn_addr(), replay.delta_addr());
+        let (mut hv, mut kd, mut vd, mut k_u, mut v4) =
+            (d.heads_v as u32, d.k_dim as u32, d.v_dim as u32, keep as u32, u32::from(vec4_ok));
+        let mut args = [
+            ptr(&mut ps),
+            ptr(&mut rdec),
+            ptr(&mut rkn),
+            ptr(&mut rdel),
+            num(&mut hv),
+            num(&mut kd),
+            num(&mut vd),
+            num(&mut k_u),
+            num(&mut v4),
+        ];
+        // SAFETY: arguments match gdn_recurrent_commit_replay(float*, const float* x3, unsigned
+        // x5). Both `state.recurrent` (`heads_v * k_dim * v_dim` floats) and the three replay
+        // regions (`keep` positions) were checked above; `vec4 == 1` verified `v_dim % 4 == 0`
+        // and 16-byte alignment on `state` and `replay_delta`.
+        unsafe { self.recurrent_commit_replay.launch((grid_x, 1, 1), (256, 1, 1), &mut args) }
     }
 
     /// Runs Gated DeltaNet over any `positions >= 1`: full `WY_CHUNK` (64-token) chunks use

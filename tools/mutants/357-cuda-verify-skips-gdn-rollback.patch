@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_qwen4_verify_and_rollback_matches_cpu_across_accept_counts
 # needs: gpu
-# Bug: CUDA commit_verify skips restoring GDN recurrent state on rejected speculative guesses.
+# Bug: CUDA commit_verify skips replaying GDN recurrent state updates for accepted speculative tokens.
 --- a/crates/dluth-cuda/src/qwen4.rs
 +++ b/crates/dluth-cuda/src/qwen4.rs
-@@ -3647,7 +3647,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+@@ -4041,7 +4041,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
              if let Some((state_idx, _)) = pass.state {
                  let live = &self.states[state_idx];
-                 let ckpt_rec = self.verify_gdn[&state_idx][slot];
--                self.dev.copy_dto_d(&live.recurrent, 0, &ckpt_rec, 0, live.recurrent.bytes).map_err(failed)?;
-+                let _ = ckpt_rec;
+                 let replay = &self.verify_gdn[&state_idx];
+-                self.gdn.recurrent_commit_replay(live, replay, gdn_dims, keep).map_err(failed)?;
++                let _ = (live, replay, gdn_dims);
                  pass.positions = pending.pos + keep;
              }
-             if let Some(ple) = pass.ple.as_ref() {
+             if keep < pending.batch {
