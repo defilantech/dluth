@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda nvfp4_mma_prefill_matches_decode_across_shapes_and_counts
+# needs: gpu
+# Bug: moe_nvfp4_gate_up_mma skips the second 32-token epilogue half when count > 32.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -1087,7 +1087,7 @@ extern "C" __global__ void moe_nvfp4_gate_up_mma(const unsigned char* gate_codes
+     float s2 = is_up ? up_scale2[e] : gate_scale2[e];
+     nvfp4_gate_up_epi_half<0u>(smem.epi, d_hi, d_lo, s_g0, s_g1, s_slots, gated, intermediate, m_tile, count, n_tiles,
+                                is_up, r0_smem, r1_smem, t, tid, s2);
+-    if (count > 32u) {
++    if (count > 64u) {
+         __syncthreads();
+         nvfp4_gate_up_epi_half<1u>(smem.epi, d_hi, d_lo, s_g0, s_g1, s_slots, gated, intermediate, m_tile, count,
+                                    n_tiles, is_up, r0_smem, r1_smem, t, tid, s2);
