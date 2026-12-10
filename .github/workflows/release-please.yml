@@ -28,6 +28,23 @@ jobs:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+      - name: Sync Cargo.lock on release PR
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+        run: |
+          branch=$(printf '%s' "${PR_JSON}" | jq -r '.headBranchName // "release-please--branches--main"')
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git clone --depth=1 --branch "${branch}" "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" /tmp/rp
+          cd /tmp/rp
+          cargo metadata --format-version 1 > /dev/null
+          if ! git diff --quiet Cargo.lock; then
+            git add Cargo.lock
+            git commit -s -m "chore: update Cargo.lock for release"
+            git push origin "${branch}"
+          fi
 
   release:
     needs: release-please
