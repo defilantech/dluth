@@ -1413,10 +1413,12 @@ fn gqa8_attend_matches_cpu() {
     let dev = CudaDevice::open(0).expect("GPU");
     let module = Module::load_embedded(&dev).unwrap();
     let layer = Qsa::new(&dev, &module).unwrap();
-    // REAL has heads=16, kv_heads=2 (group=8), head_dim=256, exercising qsa_attend_gqa8.
+    // REAL has heads=16, kv_heads=2 (group=8), head_dim=256: seq=20 exercises qsa_attend_gqa8
+    // while seq=64 (exact 32-token tiles), seq=70 (partial tail tile), and seq=80 exercise
+    // qsa_attend_gqa8_tc.
     let c = REAL;
     let f = Fixture::new(&dev, c, 509);
-    for seq in [20usize, 80] {
+    for seq in [20usize, 64, 70, 80] {
         let input = inputs(511 + seq as u64, seq, c.hidden);
         let want = reference(&f, &input, seq);
         let (got, cache) = prefill(&layer, &dev, &f, &input, seq, seq, seq);

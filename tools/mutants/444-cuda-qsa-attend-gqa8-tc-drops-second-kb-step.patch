@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa gqa8_attend_matches_cpu
+# needs: gpu
+# Bug: qsa_attend_gqa8_tc drops the second 16-token half of each 32-token KV tile in V^T @ W^T.
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -790,7 +790,7 @@
+             o_acc[mt][3] *= c1;
+         }
+ #pragma unroll
+-        for (unsigned int kb = 0u; kb < 32u; kb += 16u) {
++        for (unsigned int kb = 0u; kb < 16u; kb += 16u) {
+             unsigned int b_hi0, b_hi1, b_lo0, b_lo1;
+             unsigned int w_col = kb + ((lane >> 3) & 1u) * 8u;
+             qsa_ldmatrix_x2(b_hi0, b_hi1, &w_sh[0][sub_r][w_col]);
