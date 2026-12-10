@@ -1,10 +1,16 @@
 name: release
-# Builds and publishes a versioned GB10 image and GitHub release when a `v*` tag is pushed
-# to a commit on main. Attaches the standalone `dluth-cuda` binary and its SHA-256 checksum.
+# Builds and publishes a versioned GB10 image and GitHub release artifacts when a `v*` tag
+# is pushed to a commit on main or when called by release-please.yml. Attaches the
+# standalone `dluth-cuda` binary and its SHA-256 checksum.
 on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
 permissions:
   contents: write
   packages: write
@@ -13,16 +19,20 @@ jobs:
     runs-on: ubuntu-24.04-arm
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/dluth-cuda-gb10
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
       - name: Check version tag is on main and matches Cargo.toml
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${TAG}"
+          commit_sha=$(git rev-parse HEAD)
+          echo "COMMIT_SHA=${commit_sha}" >> "${GITHUB_ENV}"
           git fetch origin main --depth=50 || git fetch origin main
-          git merge-base --is-ancestor "${GITHUB_SHA}" origin/main || {
-            echo "tag ${tag} (${GITHUB_SHA}) is not on main" >&2
+          git merge-base --is-ancestor "${commit_sha}" origin/main || {
+            echo "tag ${tag} (${commit_sha}) is not on main" >&2
             exit 1
           }
           pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1)
@@ -32,13 +42,13 @@ jobs:
           fi
       - name: Build
         run: |
-          tag="${GITHUB_REF_NAME}"
-          sha12="${GITHUB_SHA::12}"
+          tag="${TAG}"
+          sha12="${COMMIT_SHA::12}"
           pkg_version="${tag#v}"
           docker build -f deploy/Dockerfile.gb10 \
             --build-arg "DLUTH_GIT_SHA=${sha12}" \
             --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
-            --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.revision="${COMMIT_SHA}" \
             --label org.opencontainers.image.version="${pkg_version}" \
             --label org.opencontainers.image.licenses=Apache-2.0 \
             -t "${IMAGE}:${tag}" \
@@ -46,15 +56,15 @@ jobs:
             -t "${IMAGE}:latest" .
       - name: The program needs only the driver's library
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${TAG}"
           missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:${tag}" -c 'ldd /usr/local/bin/dluth-cuda' | grep 'not found' || true)
           echo "${missing}"
           test "$(echo "${missing}" | grep -c .)" = 1
           echo "${missing}" | grep -q 'libcuda.so.1'
       - name: Publish image
         run: |
-          tag="${GITHUB_REF_NAME}"
-          sha12="${GITHUB_SHA::12}"
+          tag="${TAG}"
+          sha12="${COMMIT_SHA::12}"
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push "${IMAGE}:${tag}"
           docker push "${IMAGE}:${sha12}"
@@ -72,7 +82,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="${TAG}"
           bin="dluth-cuda-${tag}-linux-arm64-gb10"
           cid=$(docker create "${IMAGE}:${tag}")
           docker cp "${cid}:/usr/local/bin/dluth-cuda" "${bin}"
@@ -80,7 +90,16 @@ jobs:
           chmod +x "${bin}"
           sha256sum "${bin}" > "${bin}.sha256"
           notes=$(printf 'GB10 container image:\n\n- `%s:%s`\n- `%s`\n\nStandalone binary (`linux/arm64`, CUDA compute capability 12.1 / GB10):\n\n- `%s`\n- `%s.sha256`\n' "${IMAGE}" "${tag}" "${DIGEST}" "${bin}" "${bin}")
-          gh release create "${tag}" "${bin}" "${bin}.sha256" \
-            --title "Dlúth ${tag}" \
-            --notes "${notes}" \
-            --generate-notes
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${bin}" "${bin}.sha256" --clobber
+            existing=$(gh release view "${tag}" --json body -q .body)
+            if ! echo "${existing}" | grep -q 'GB10 container image:'; then
+              combined=$(printf '%s\n\n---\n\n%s\n' "${existing}" "${notes}")
+              gh release edit "${tag}" --notes "${combined}"
+            fi
+          else
+            gh release create "${tag}" "${bin}" "${bin}.sha256" \
+              --title "Dlúth ${tag}" \
+              --notes "${notes}" \
+              --generate-notes
+          fi
