@@ -3,11 +3,12 @@
 # Bug: bf16_tiles_g128 drops the second BF16 input piece, cutting precision to 8 bits.
 --- a/crates/dluth-cuda/kernels/bf16_tiles.cu
 +++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
-@@ -282,6 +282,6 @@
+@@ -362,7 +362,7 @@ __device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, co
+                 bft_ldmatrix_x4(a0[s], a1[s], a2[s], a3[s], As + mr * BFT128_ASTRIDE + k + ld_col8);
              }
  #pragma unroll
--            for (unsigned int piece = 0u; piece < 2u; ++piece) {
+-            for (unsigned int piece = 0u; piece < (unsigned int)PIECES; ++piece) {
 +            for (unsigned int piece = 0u; piece < 1u; ++piece) {
-                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> b[2];
-                 __nv_bfloat16* b_base =
-                     Bs + (((size_t)warp_grp * 2u + piece) * BFT128_BK + k) * BFT128_BROW + warp_sub * 32u;
+                 const unsigned short* b_base =
+                     Bs + (((size_t)warp_grp * (unsigned int)PIECES + piece) * BFT128_BK + k) * BFT128_BROW
+                     + warp_sub * 32u;

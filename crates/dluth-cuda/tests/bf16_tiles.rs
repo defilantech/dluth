@@ -437,7 +437,7 @@ fn product_wide_matches_product_and_cpu() {
     let module = Module::load_embedded(&dev).unwrap();
     let tiles = Bf16Tiles::new(&dev, &module).unwrap();
     let mut seed = 700u64;
-    for (rows, cols) in [(64usize, 64usize), (129, 96), (256, 128), (320, 256)] {
+    for (rows, cols) in [(64usize, 16usize), (64, 48), (64, 64), (129, 96), (256, 128), (320, 256)] {
         for n in [65usize, 128, 129, 256] {
             seed += 1;
             let mut rng = Lcg(seed);
@@ -480,6 +480,64 @@ fn product_wide_matches_product_and_cpu() {
                 assert!((a - b).abs() <= 1e-4, "product_wide ({rows}x{cols}, n={n}) idx {i}: wide {b} vs product {a}");
             }
             for buf in [dw, dx, packed, dy_ref, dy_wide] {
+                dev.free(buf).unwrap();
+            }
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}
+
+#[test]
+fn product_wide_1p_matches_once_rounded_cpu() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let tiles = Bf16Tiles::new(&dev, &module).unwrap();
+    let mut seed = 900u64;
+    let spare = 16usize;
+    for (rows, cols) in [(64usize, 16usize), (129, 48), (192, 128)] {
+        for n in [1usize, 65, 129] {
+            seed += 1;
+            let mut rng = Lcg(seed);
+            let bits: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(rng.next_f32() * 0.1)).collect();
+            let w_bytes = bf16_bytes(&bits);
+            let x: Vec<f32> = (0..n * cols).map(|_| rng.next_f32() * 2.0).collect();
+
+            let dw = upload(&dev, &w_bytes);
+            let dx = upload(&dev, &f32_bytes(&x));
+            let packed = dev.alloc(Bf16Tiles::packed_bytes(cols, n)).unwrap();
+            let dy = upload(&dev, &f32_bytes(&vec![UNTOUCHED; n * rows + 2 * spare]));
+
+            tiles.pack(Floats::first(&dx, n * cols), cols, n, &packed).unwrap();
+            tiles
+                .product_wide_1p(
+                    Bf16Matrix { buffer: &dw, offset: 0, rows, cols },
+                    &packed,
+                    n,
+                    Floats { buffer: &dy, at: spare, len: n * rows },
+                )
+                .unwrap();
+            let got = download(&dev, &dy, n * rows + 2 * spare);
+
+            let mut want = vec![0.0f32; rows];
+            for v in 0..n {
+                let xv: Vec<f32> = (0..cols).map(|c| bf16_to_f32(pieces(x[v * cols + c]).0)).collect();
+                dluth_kernels::cpu::matvec_bf16(&w_bytes, rows, cols, &xv, &mut want);
+                for r in 0..rows {
+                    let size: f32 = (0..cols).map(|c| bf16_to_f32(bits[r * cols + c]).abs() * xv[c].abs()).sum();
+                    let bound = 16.0 * ((cols + 1) as f32).sqrt() * (f32::EPSILON / 2.0) * size;
+                    let g = got[spare + v * rows + r];
+                    assert!(
+                        (g - want[r]).abs() <= bound,
+                        "product_wide_1p ({rows}x{cols}, n={n}) v={v} r={r}: {g} vs {} (bound {bound})",
+                        want[r]
+                    );
+                }
+            }
+            assert!(
+                got[..spare].iter().chain(&got[spare + n * rows..]).all(|&v| v == UNTOUCHED),
+                "product_wide_1p ({rows}x{cols}, n={n}) wrote outside output"
+            );
+            for buf in [dw, dx, packed, dy] {
                 dev.free(buf).unwrap();
             }
         }
