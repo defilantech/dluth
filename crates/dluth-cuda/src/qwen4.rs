@@ -536,9 +536,9 @@ impl<'m> CudaQwen4Ops<'m> {
         let dflash2_topk_stage1 = module.kernel("dflash2_topk_stage1").map_err(failed)?;
         let dflash2_topk_stage2 = module.kernel("dflash2_topk_stage2").map_err(failed)?;
         let seen_bytes = cfg.vocab_size.div_ceil(32).max(1) * 4;
-        let seen_words = dev.allocate(seen_bytes).map_err(failed)?;
+        let seen_words = dev.alloc(seen_bytes).map_err(failed)?;
         let meta_bytes = (1 + (MAX_DRAFT + 1) * PENALTY_ROW_WORDS) * 4;
-        let penalty_meta = match dev.allocate(meta_bytes) {
+        let penalty_meta = match dev.alloc(meta_bytes) {
             Ok(b) => b,
             Err(e) => {
                 let _ = dev.free(seen_words);
