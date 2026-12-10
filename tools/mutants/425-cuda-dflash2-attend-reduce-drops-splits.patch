@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test dflash2 cuda_dflash2_attend_split_matches_cpu_at_head_dim_128_and_ring_wrap
+# Bug: dflash2_attend_reduce uses only split 0, dropping all remaining split-K ring chunks.
+diff --git a/crates/dluth-cuda/kernels/dflash2.cu b/crates/dluth-cuda/kernels/dflash2.cu
+--- a/crates/dluth-cuda/kernels/dflash2.cu
++++ b/crates/dluth-cuda/kernels/dflash2.cu
+@@ -490,7 +490,7 @@ extern "C" __global__ void dflash2_attend_reduce(const float* part_m, const floa
+ 
+     float total_sum = 0.0f;
+     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+-    for (unsigned int s = 0u; s < splits; ++s) {
++    for (unsigned int s = 0u; s < 1u; ++s) {
+         float l_s = part_l[base_idx + s];
+         if (l_s <= 0.0f) continue;
+         float w = expf(part_m[base_idx + s] - gmax);

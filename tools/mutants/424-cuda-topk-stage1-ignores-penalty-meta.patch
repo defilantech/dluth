@@ -4,7 +4,7 @@
 diff --git a/crates/dluth-cuda/kernels/dflash2.cu b/crates/dluth-cuda/kernels/dflash2.cu
 --- a/crates/dluth-cuda/kernels/dflash2.cu
 +++ b/crates/dluth-cuda/kernels/dflash2.cu
-@@ -335,7 +335,7 @@ extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int
+@@ -585,7 +585,7 @@ extern "C" __global__ void dflash2_topk_stage1(const float* logits, unsigned int
      unsigned int use_base = 0u;
      unsigned int extra_len = 0u;
      unsigned int extra[DFLASH_PENALTY_MAX_EXTRA];
