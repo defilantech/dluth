@@ -45,7 +45,7 @@ pub struct State {
 /// Compact per-position `(decay, kn, delta)` replay buffers packed inside one device allocation
 /// so `Gdn::recurrent_verify_replay` can skip writing full state checkpoints and
 /// `Gdn::recurrent_commit_replay` can advance `State::recurrent` by `keep` accepted tokens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct VerifyReplay {
     pub buffer: Buffer,
     pub max_positions: usize,
@@ -57,6 +57,14 @@ pub struct VerifyReplay {
 }
 
 impl VerifyReplay {
+    fn matches_dims(&self, d: Dims) -> bool {
+        self.dims.heads_k == d.heads_k
+            && self.dims.heads_v == d.heads_v
+            && self.dims.k_dim == d.k_dim
+            && self.dims.v_dim == d.v_dim
+            && self.dims.kernel == d.kernel
+    }
+
     fn decay_addr(&self) -> u64 {
         self.buffer.handle + self.decay_offset as u64
     }
@@ -742,7 +750,7 @@ impl<'m> Gdn<'m> {
         if positions == 0 || positions > replay.max_positions {
             return refuse(what, format!("{positions} positions; replay holds at most {}", replay.max_positions));
         }
-        if replay.dims != d {
+        if !replay.matches_dims(d) {
             return refuse(what, "replay buffer dims do not match layer dims".into());
         }
         if ab_stride < d.heads_v || z_stride < value_dim || eps < 0.0 || !eps.is_finite() {
@@ -826,7 +834,7 @@ impl<'m> Gdn<'m> {
         if keep == 0 || keep > replay.max_positions {
             return refuse(what, format!("keep {keep} outside 1..={}", replay.max_positions));
         }
-        if replay.dims != d {
+        if !replay.matches_dims(d) {
             return refuse(what, "replay buffer dims do not match layer dims".into());
         }
         let state_elems = d.heads_v * d.k_dim * d.v_dim;
