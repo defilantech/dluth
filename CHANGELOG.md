@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.3](https://github.com/defilantech/dluth/compare/v0.1.2...v0.1.3) (2026-12-10)
+
+
+### Performance Improvements
+
+* **cuda:** add 2-stage cp.async tiled moe_nvfp4 prefill MMA and register-resident quantizer ([#144](https://github.com/defilantech/dluth/issues/144)) ([384bfc9](https://github.com/defilantech/dluth/commit/384bfc9177d2dfec9d45bfd70a382ce5207a7594))
+* **cuda:** add L2 swizzle + coalesced epilogue to bf16_tiles_g128 and vectorize bf16_pack ([#146](https://github.com/defilantech/dluth/issues/146)) ([a759e47](https://github.com/defilantech/dluth/commit/a759e471cd12ad30c359b967597612b05d7eaf91))
+* **cuda:** add tensor-core QSA indexer scoring and parallel block compression ([#140](https://github.com/defilantech/dluth/issues/140)) ([896c75a](https://github.com/defilantech/dluth/commit/896c75ac5e3346cbac6277026d696204c7889be6))
+* **cuda:** add tensor-core qsa_attend_gqa8_tc for GQA-8 sparse attention ([#147](https://github.com/defilantech/dluth/issues/147)) ([dd49a88](https://github.com/defilantech/dluth/commit/dd49a889d9a45d90202f47073dcc4b2eb7ce7b3f))
+* **cuda:** add TF32 tensor-core gdn_chunk WY prefill and optimize GDN conv/split/norm ([#145](https://github.com/defilantech/dluth/issues/145)) ([c22216e](https://github.com/defilantech/dluth/commit/c22216e6f332f6196908d58cb7475d54145a12ff))
+* **cuda:** fuse Hyper-Connections prefill up+sigmoid+mean and register-ring ple_conv_batch ([#141](https://github.com/defilantech/dluth/issues/141)) ([ad82f7e](https://github.com/defilantech/dluth/commit/ad82f7e1cdeec8dc516c11aab0080b4213c13e04))
+* **cuda:** pipeline bf16_tiles_g128 with 2-stage cp.async and mma.sync ([#142](https://github.com/defilantech/dluth/issues/142)) ([e74f0b8](https://github.com/defilantech/dluth/commit/e74f0b87595ec0c3a5aae7c9e832278fbfeecc8e))
+
 ## [0.1.2](https://github.com/defilantech/dluth/compare/v0.1.1...v0.1.2) (2026-12-10)
 
 
