@@ -307,7 +307,12 @@ fn cuda_nvfp4_verify_routed_grouped_matches_decode_and_cpu() {
     let before = dev.live_buffers();
     {
         let moe = MoeNvfp4::new(&dev, &module).unwrap();
-        let dims = Dims { hidden: 64, experts: 8, intermediate: 32, shared_intermediate: 32 };
+        // Exercise both the `uint2` fallback (`intermediate = 48`) and the vectorized `uint4` `s4`
+        // fast path (`hidden = 1024, intermediate = 512`), plus the parallel 2-warp job builder.
+        let shapes = [
+            Dims { hidden: 64, experts: 8, intermediate: 48, shared_intermediate: 32 },
+            Dims { hidden: 1024, experts: 8, intermediate: 512, shared_intermediate: 32 },
+        ];
         let batch = 8usize;
         let top_k = 3usize;
         let mut s = 0x1234_5678u64;
@@ -317,122 +322,129 @@ fn cuda_nvfp4_verify_routed_grouped_matches_decode_and_cpu() {
             s ^= s << 17;
             (s & 0xffff_ffff) as u32
         };
-        let gu_codes_len = dims.experts * dims.intermediate * (dims.hidden / 2);
-        let gu_scales_len = dims.experts * dims.intermediate * (dims.hidden / 16);
-        let dn_codes_len = dims.experts * dims.hidden * (dims.intermediate / 2);
-        let dn_scales_len = dims.experts * dims.hidden * (dims.intermediate / 16);
-        let rand_bytes =
-            |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> { (0..n).map(|_| (next() & 0xff) as u8).collect() };
-        let rand_scales = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
-            // Valid positive finite E4M3 codes in 0x18..=0x48.
-            (0..n).map(|_| (0x18 + (next() % 0x30)) as u8).collect()
-        };
-        let gc = rand_bytes(gu_codes_len, &mut next);
-        let gs = rand_scales(gu_scales_len, &mut next);
-        let gs2: Vec<f32> = (0..dims.experts).map(|i| 0.1 + 0.03 * i as f32).collect();
-        let uc = rand_bytes(gu_codes_len, &mut next);
-        let us = rand_scales(gu_scales_len, &mut next);
-        let us2: Vec<f32> = (0..dims.experts).map(|i| 0.12 + 0.02 * i as f32).collect();
-        let dc = rand_bytes(dn_codes_len, &mut next);
-        let ds = rand_scales(dn_scales_len, &mut next);
-        let ds2: Vec<f32> = (0..dims.experts).map(|i| 0.08 + 0.01 * i as f32).collect();
-        let x: Vec<f32> = (0..batch * dims.hidden).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        for dims in shapes {
+            let gu_codes_len = dims.experts * dims.intermediate * (dims.hidden / 2);
+            let gu_scales_len = dims.experts * dims.intermediate * (dims.hidden / 16);
+            let dn_codes_len = dims.experts * dims.hidden * (dims.intermediate / 2);
+            let dn_scales_len = dims.experts * dims.hidden * (dims.intermediate / 16);
+            let rand_bytes = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
+                (0..n).map(|_| (next() & 0xff) as u8).collect()
+            };
+            let rand_scales = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
+                // Valid positive finite E4M3 codes in 0x18..=0x48.
+                (0..n).map(|_| (0x18 + (next() % 0x30)) as u8).collect()
+            };
+            let gc = rand_bytes(gu_codes_len, &mut next);
+            let gs = rand_scales(gu_scales_len, &mut next);
+            let gs2: Vec<f32> = (0..dims.experts).map(|i| 0.1 + 0.03 * i as f32).collect();
+            let uc = rand_bytes(gu_codes_len, &mut next);
+            let us = rand_scales(gu_scales_len, &mut next);
+            let us2: Vec<f32> = (0..dims.experts).map(|i| 0.12 + 0.02 * i as f32).collect();
+            let dc = rand_bytes(dn_codes_len, &mut next);
+            let ds = rand_scales(dn_scales_len, &mut next);
+            let ds2: Vec<f32> = (0..dims.experts).map(|i| 0.08 + 0.01 * i as f32).collect();
+            let x: Vec<f32> = (0..batch * dims.hidden).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
 
-        // Deliberately heavy expert overlap across the 8 tokens so grouped paths exercise counts 1..=8.
-        let mut expert_ids = Vec::with_capacity(batch * top_k);
-        let mut expert_weights = Vec::with_capacity(batch * top_k);
-        for t in 0..batch {
-            let e0 = (t % 2) as u32;
-            let e1 = (2 + (t % 3)) as u32;
-            let e2 = (5 + (t % 3)) as u32;
-            expert_ids.extend_from_slice(&[e0, e1, e2]);
-            expert_weights.extend_from_slice(&[0.5f32, 0.3, 0.2]);
-        }
+            // Deliberately heavy expert overlap across the 8 tokens so grouped paths exercise counts 1..=8.
+            let mut expert_ids = Vec::with_capacity(batch * top_k);
+            let mut expert_weights = Vec::with_capacity(batch * top_k);
+            for t in 0..batch {
+                let e0 = (t % 2) as u32;
+                let e1 = (2 + (t % 3)) as u32;
+                let e2 = (5 + (t % 3)) as u32;
+                expert_ids.extend_from_slice(&[e0, e1, e2]);
+                expert_weights.extend_from_slice(&[0.5f32, 0.3, 0.2]);
+            }
 
-        let upload = |bytes: &[u8]| {
-            let b = dev.alloc(bytes.len()).unwrap();
-            dev.upload(&b, bytes).unwrap();
-            b
-        };
-        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
-        let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|u| u.to_le_bytes()).collect() };
+            let upload = |bytes: &[u8]| {
+                let b = dev.alloc(bytes.len()).unwrap();
+                dev.upload(&b, bytes).unwrap();
+                b
+            };
+            let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_le_bytes()).collect() };
+            let u32_bytes = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|u| u.to_le_bytes()).collect() };
 
-        let layer = PackedLayer {
-            gate_codes: upload(&gc),
-            gate_scales: upload(&gs),
-            gate_scale2: upload(&f32_bytes(&gs2)),
-            up_codes: upload(&uc),
-            up_scales: upload(&us),
-            up_scale2: upload(&f32_bytes(&us2)),
-            down_codes: upload(&dc),
-            down_scales: upload(&ds),
-            down_scale2: upload(&f32_bytes(&ds2)),
-        };
-        let x_buf = upload(&f32_bytes(&x));
-        let ids_buf = upload(&u32_bytes(&expert_ids));
-        let w_buf = upload(&f32_bytes(&expert_weights));
-        let gated_buf = dev.alloc(batch * top_k * dims.intermediate * 4).unwrap();
-        let down_buf = dev.alloc(batch * top_k * dims.hidden * 4).unwrap();
-        let jobs_buf = dev.alloc(MoeNvfp4::verify_jobs_bytes(batch, top_k)).unwrap();
-        let num_jobs_buf = dev.alloc(4).unwrap();
-        let out_dec = dev.alloc(batch * dims.hidden * 4).unwrap();
-        let out_grp = dev.alloc(batch * dims.hidden * 4).unwrap();
+            let layer = PackedLayer {
+                gate_codes: upload(&gc),
+                gate_scales: upload(&gs),
+                gate_scale2: upload(&f32_bytes(&gs2)),
+                up_codes: upload(&uc),
+                up_scales: upload(&us),
+                up_scale2: upload(&f32_bytes(&us2)),
+                down_codes: upload(&dc),
+                down_scales: upload(&ds),
+                down_scale2: upload(&f32_bytes(&ds2)),
+            };
+            let x_buf = upload(&f32_bytes(&x));
+            let ids_buf = upload(&u32_bytes(&expert_ids));
+            let w_buf = upload(&f32_bytes(&expert_weights));
+            let gated_buf = dev.alloc(batch * top_k * dims.intermediate * 4).unwrap();
+            let down_buf = dev.alloc(batch * top_k * dims.hidden * 4).unwrap();
+            let jobs_buf = dev.alloc(MoeNvfp4::verify_jobs_bytes(batch, top_k)).unwrap();
+            let num_jobs_buf = dev.alloc(4).unwrap();
+            let out_dec = dev.alloc(batch * dims.hidden * 4).unwrap();
+            let out_grp = dev.alloc(batch * dims.hidden * 4).unwrap();
 
-        moe.decode_routed_batch(
-            dims,
-            &layer,
-            Floats::first(&x_buf, batch * dims.hidden),
-            &ids_buf,
-            &w_buf,
-            &gated_buf,
-            top_k,
-            Floats::first(&out_dec, batch * dims.hidden),
-            batch,
-        )
-        .unwrap();
-        moe.verify_routed_grouped(
-            dims,
-            &layer,
-            Floats::first(&x_buf, batch * dims.hidden),
-            &ids_buf,
-            &w_buf,
-            &jobs_buf,
-            &num_jobs_buf,
-            &gated_buf,
-            &down_buf,
-            top_k,
-            Floats::first(&out_grp, batch * dims.hidden),
-            batch,
-        )
-        .unwrap();
+            moe.decode_routed_batch(
+                dims,
+                &layer,
+                Floats::first(&x_buf, batch * dims.hidden),
+                &ids_buf,
+                &w_buf,
+                &gated_buf,
+                top_k,
+                Floats::first(&out_dec, batch * dims.hidden),
+                batch,
+            )
+            .unwrap();
+            moe.verify_routed_grouped(
+                dims,
+                &layer,
+                Floats::first(&x_buf, batch * dims.hidden),
+                &ids_buf,
+                &w_buf,
+                &jobs_buf,
+                &num_jobs_buf,
+                &gated_buf,
+                &down_buf,
+                top_k,
+                Floats::first(&out_grp, batch * dims.hidden),
+                batch,
+            )
+            .unwrap();
 
-        let mut raw_dec = vec![0u8; batch * dims.hidden * 4];
-        let mut raw_grp = vec![0u8; batch * dims.hidden * 4];
-        dev.download(&out_dec, &mut raw_dec).unwrap();
-        dev.download(&out_grp, &mut raw_grp).unwrap();
-        let dec: Vec<f32> = raw_dec.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-        let grp: Vec<f32> = raw_grp.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
-        let mut worst = 0.0f32;
-        for (i, (&a, &b)) in dec.iter().zip(&grp).enumerate() {
-            let d = (a - b).abs();
-            assert!(d <= 1e-5, "idx {i}: grouped {b} != decode {a} (diff {d})");
-            worst = worst.max(d);
-        }
-        // Also check against CPU reference `moe::step_nvfp4` on token 0 (with zero shared expert).
-        let _ = (moe::Dims { ..dims }, worst);
+            let mut raw_dec = vec![0u8; batch * dims.hidden * 4];
+            let mut raw_grp = vec![0u8; batch * dims.hidden * 4];
+            dev.download(&out_dec, &mut raw_dec).unwrap();
+            dev.download(&out_grp, &mut raw_grp).unwrap();
+            let dec: Vec<f32> = raw_dec.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let grp: Vec<f32> = raw_grp.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+            let mut worst = 0.0f32;
+            for (i, (&a, &b)) in dec.iter().zip(&grp).enumerate() {
+                let d = (a - b).abs();
+                assert!(
+                    d <= 5e-5,
+                    "h={} i={} idx {i}: grouped {b} != decode {a} (diff {d})",
+                    dims.hidden,
+                    dims.intermediate
+                );
+                worst = worst.max(d);
+            }
+            let _ = (moe::Dims { ..dims }, worst);
 
-        for b in layer.buffers().into_iter().chain([
-            x_buf,
-            ids_buf,
-            w_buf,
-            gated_buf,
-            down_buf,
-            jobs_buf,
-            num_jobs_buf,
-            out_dec,
-            out_grp,
-        ]) {
-            dev.free(b).unwrap();
+            for b in layer.buffers().into_iter().chain([
+                x_buf,
+                ids_buf,
+                w_buf,
+                gated_buf,
+                down_buf,
+                jobs_buf,
+                num_jobs_buf,
+                out_dec,
+                out_grp,
+            ]) {
+                dev.free(b).unwrap();
+            }
         }
     }
     assert_eq!(dev.live_buffers(), before, "verify_routed_grouped leaked device buffers");

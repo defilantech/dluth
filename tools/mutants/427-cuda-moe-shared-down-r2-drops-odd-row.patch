@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test moe_bf16 fused_shared_batch_matches_cpu_for_single_and_multi_token
+# needs: gpu
+# Bug: drop the odd-row output write in moe_shared_down_add_r2_nb.
+--- a/crates/dluth-cuda/kernels/moe_bf16.cu
++++ b/crates/dluth-cuda/kernels/moe_bf16.cu
+@@ -434,7 +434,7 @@ __device__ __forceinline__ void moe_shared_down_add_r2_nb(const unsigned short*
+         if (v1) {
+ #pragma unroll
+             for (int t = 0; t < NB; ++t) {
+-                if (t < (int)batch) out[(size_t)t * rows + row0 + 1u] += scale[t] * s1[t];
++                if (t < (int)batch) out[(size_t)t * rows + row0 + 1u] += 0.0f;
+             }
+         }
+     }

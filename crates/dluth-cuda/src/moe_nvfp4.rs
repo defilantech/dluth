@@ -481,8 +481,19 @@ impl<'m> MoeNvfp4<'m> {
             (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
         let (mut pgated, mut pjobs, mut pnj, mut pdown) =
             (gated.handle, jobs.handle, d_num_jobs.handle, down_out.handle);
-        let down_segs: u32 = if d.hidden >= 1024 && d.intermediate <= 512 { 8 } else { SEGS };
-        let down_blocks = ((d.hidden as u64 * down_segs as u64).div_ceil(256)) as u32;
+        let wide_down = d.hidden >= 1024
+            && d.intermediate <= 512
+            && d.intermediate.is_multiple_of(32)
+            && pdc.is_multiple_of(16)
+            && pds.is_multiple_of(2);
+        let (down_segs, down_threads): (u32, u32) = if wide_down {
+            (4, 128)
+        } else if d.hidden >= 1024 && d.intermediate <= 512 {
+            (8, 256)
+        } else {
+            (SEGS, 256)
+        };
+        let down_blocks = ((d.hidden as u64 * down_segs as u64).div_ceil(down_threads as u64)) as u32;
         let (mut rows, mut cols, mut segs) = (d.hidden as u32, d.intermediate as u32, down_segs);
         let mut dn_args = [
             ptr(&mut pdc),
@@ -497,8 +508,11 @@ impl<'m> MoeNvfp4<'m> {
             num(&mut segs),
         ];
         // SAFETY: arguments match moe_nvfp4_down_verify_jobs(...). Every weight, gated, job,
-        // counter, and down_out buffer extent was checked above.
-        unsafe { self.down_verify_jobs.launch((down_blocks, total_slots as u32, 1), (256, 1, 1), &mut dn_args)? };
+        // counter, and down_out buffer extent and alignment was checked above, and `down_threads`
+        // is a multiple of `down_segs`.
+        unsafe {
+            self.down_verify_jobs.launch((down_blocks, total_slots as u32, 1), (down_threads, 1, 1), &mut dn_args)?
+        };
 
         let (mut pdown, mut pw, mut pout) = (down_out.handle, expert_weights.handle, out.address());
         let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
