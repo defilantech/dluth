@@ -1425,3 +1425,135 @@ fn gqa8_attend_matches_cpu() {
     }
     f.drop_device(&dev);
 }
+
+#[test]
+fn wide_indexer_scores_and_parallel_compress_match_cpu_across_boundaries() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let layer = Qsa::new(&dev, &module).unwrap();
+
+    let dim16 = Config { indexer_head_dim: 16, ..TINY };
+    let dim48 = Config { indexer_head_dim: 48, rotary_dim: 16, head_dim: 16, ..TINY };
+
+    struct Case<'a> {
+        name: &'a str,
+        cfg: Config,
+        chunks: &'a [usize],
+        query_pos: usize,
+        query_batch: usize,
+        seed: u64,
+    }
+
+    // Test unaligned batches, partial leading/trailing staging blocks, non-multiple-of-32 dims,
+    // non-zero continuation positions, and slab boundaries (REAL seq=4110 -> 1027 blocks > SLAB_BLOCKS=1024).
+    let cases = [
+        Case { name: "dim16", cfg: dim16, chunks: &[19, 67, 17], query_pos: 19, query_batch: 65, seed: 601 },
+        Case { name: "dim48", cfg: dim48, chunks: &[21, 65, 34], query_pos: 21, query_batch: 65, seed: 607 },
+        Case {
+            name: "real_multislab",
+            cfg: REAL,
+            chunks: &[1025, 1025, 1025, 1035],
+            query_pos: 3980,
+            query_batch: 130,
+            seed: 613,
+        },
+    ];
+
+    for Case { name, cfg: c, chunks, query_pos, query_batch, seed } in cases {
+        let seq: usize = chunks.iter().sum();
+        let ratio = c.compress_ratio;
+        let blocks = seq / ratio;
+        let f = Fixture::new(&dev, c, seed);
+        let input = inputs(seed + 1, seq, c.hidden);
+        let (q_idx, cpu_block_k) = qsa::indexer_inputs(&input, seq, &c, &f.cpu());
+
+        let mut cache = layer.cache(c, seq).unwrap();
+        let x_all = upload(&dev, &input);
+        let y_all = upload(&dev, &vec![0.0f32; seq * c.hidden]);
+        let weights = f.gpu();
+
+        dev.time_kernels(true);
+        let mut pos = 0usize;
+        for &chunk in chunks {
+            layer
+                .step(
+                    &mut cache,
+                    slice(&x_all, pos * c.hidden, chunk * c.hidden),
+                    &weights,
+                    c,
+                    pos,
+                    chunk,
+                    slice(&y_all, pos * c.hidden, chunk * c.hidden),
+                )
+                .unwrap();
+            pos += chunk;
+        }
+        let compress_times = dev.kernel_times();
+        dev.time_kernels(false);
+        assert!(
+            compress_times.keys().any(|(k, _)| k == "qsa_index_compress_blocks"),
+            "{name}: expected parallel qsa_index_compress_blocks to launch"
+        );
+        assert!(
+            compress_times.keys().any(|(k, _)| k == "qsa_index_compress_tail"),
+            "{name}: expected qsa_index_compress_tail to launch for non-multiple-of-ratio chunk"
+        );
+
+        let gpu_keys = layer.gathered_block_keys(&cache, c, blocks).unwrap();
+        close_fp8_keys(&gpu_keys, &cpu_block_k, c.indexer_head_dim, &format!("{name} parallel block keys"));
+
+        // Score a non-zero continuation slice (`query_pos..query_pos + query_batch`) via the
+        // tensor-core wide kernel and verify both causal zeros and <= 1e-4 parity with the CPU
+        // formula on the GPU's own compressed keys.
+        let score_blocks = (query_pos + query_batch) / ratio;
+        dev.time_kernels(true);
+        let got_scores = layer
+            .index_scores(
+                slice(&x_all, query_pos * c.hidden, query_batch * c.hidden),
+                &weights,
+                &cache,
+                c,
+                query_pos,
+                query_batch,
+            )
+            .unwrap();
+        let score_times = dev.kernel_times();
+        dev.time_kernels(false);
+        assert!(
+            score_times.keys().any(|(k, _)| k == "qsa_index_scores_wide"),
+            "{name}: expected tensor-core qsa_index_scores_wide to launch"
+        );
+
+        let scale = 1.0f32 / (c.indexer_head_dim as f32).sqrt();
+        let mut mine = Vec::new();
+        let mut theirs = Vec::new();
+        for t in 0..query_batch {
+            let p = query_pos + t;
+            let complete = (p + 1) / ratio;
+            for b in 0..score_blocks {
+                let got = got_scores[t * score_blocks + b];
+                if b >= complete {
+                    assert_eq!(got, 0.0, "{name}: query {t} (pos {p}) scored incomplete block {b}");
+                } else {
+                    let mut sum = 0.0f32;
+                    for h in 0..c.indexer_heads {
+                        let qh = &q_idx[(p * c.indexer_heads + h) * c.indexer_head_dim..][..c.indexer_head_dim];
+                        let kb = &gpu_keys[b * c.indexer_head_dim..][..c.indexer_head_dim];
+                        let dot: f32 = qh.iter().zip(kb).map(|(a, b)| a * b).sum();
+                        if dot > 0.0 {
+                            sum += dot;
+                        }
+                    }
+                    mine.push(got);
+                    theirs.push(sum * scale);
+                }
+            }
+        }
+        close(&mine, &theirs, 1e-4, &format!("{name}: wide indexer scores vs CPU on GPU keys"));
+
+        dev.free(x_all).unwrap();
+        dev.free(y_all).unwrap();
+        layer.free(cache).unwrap();
+        f.drop_device(&dev);
+    }
+}

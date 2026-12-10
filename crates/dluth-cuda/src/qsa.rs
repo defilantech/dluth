@@ -348,7 +348,10 @@ pub struct Qsa<'m> {
     attend_reduce: Kernel<'m>,
     index_q: Kernel<'m>,
     index_compress: Kernel<'m>,
+    index_compress_blocks: Kernel<'m>,
+    index_compress_tail: Kernel<'m>,
     index_scores: Kernel<'m>,
+    index_scores_wide: Kernel<'m>,
     select: Kernel<'m>,
     /// Its `sigmoid_mul` applies the output gate.
     attention: Attention<'m>,
@@ -370,7 +373,10 @@ impl<'m> Qsa<'m> {
         let attend_reduce = module.kernel("qsa_attend_reduce")?;
         let index_q = module.kernel("qsa_index_q")?;
         let index_compress = module.kernel("qsa_index_compress")?;
+        let index_compress_blocks = module.kernel("qsa_index_compress_blocks")?;
+        let index_compress_tail = module.kernel("qsa_index_compress_tail")?;
         let index_scores = module.kernel("qsa_index_scores")?;
+        let index_scores_wide = module.kernel("qsa_index_scores_wide")?;
         let select = module.kernel("qsa_select")?;
         let attention = Attention::new(dev, module)?;
         let matmat = Matmat::new(dev, module)?;
@@ -392,7 +398,10 @@ impl<'m> Qsa<'m> {
             attend_reduce,
             index_q,
             index_compress,
+            index_compress_blocks,
+            index_compress_tail,
             index_scores,
+            index_scores_wide,
             select,
             attention,
             matmat,
@@ -1418,6 +1427,55 @@ impl<'m> Qsa<'m> {
             ptr(&mut slab_blocks),
             ptr(&mut pdpos),
         ];
+        if d_pos == 0 && batch > MATMAT_MAX_BATCH {
+            let first_block = pos / c.compress_ratio;
+            let end = pos + batch;
+            let last_complete_block = end / c.compress_ratio;
+            let num_blocks = last_complete_block.saturating_sub(first_block);
+            if num_blocks > 0 {
+                let mut block_args = [
+                    ptr(&mut pqk),
+                    ptr(&mut pw),
+                    ptr(&mut table),
+                    ptr(&mut staging),
+                    num(&mut heads),
+                    num(&mut dim),
+                    num(&mut ratio),
+                    num(&mut rotary),
+                    real(&mut theta),
+                    real(&mut eps),
+                    ptr(&mut at),
+                    num(&mut n),
+                    ptr(&mut slab_blocks),
+                ];
+                // SAFETY: the arguments match qsa_index_compress_blocks(const float*, const float*,
+                // unsigned long long*, const float*, unsigned x4, float, float, unsigned long long,
+                // unsigned, unsigned long long). Each of the `num_blocks` 256-thread blocks reads
+                // `ratio` raw keys from `staging` (leading partial block only) and `qk` (checked by
+                // the caller) and writes one disjoint block key into a slab the table names.
+                unsafe { self.index_compress_blocks.launch((num_blocks as u32, 1, 1), (256, 1, 1), &mut block_args) }?;
+            }
+            let trail_pos = pos.max(last_complete_block * c.compress_ratio);
+            let tail_count = end.saturating_sub(trail_pos);
+            if tail_count > 0 {
+                let mut tp = trail_pos as u64;
+                let mut tail_args = [
+                    ptr(&mut pqk),
+                    ptr(&mut staging),
+                    num(&mut heads),
+                    num(&mut dim),
+                    num(&mut ratio),
+                    ptr(&mut at),
+                    ptr(&mut tp),
+                ];
+                // SAFETY: the arguments match qsa_index_compress_tail(const float*, float*,
+                // unsigned x3, unsigned long long x2). Launches strictly after
+                // `qsa_index_compress_blocks` on the same stream, copying `tail_count < ratio`
+                // trailing raw keys from `qk` into disjoint slots of `staging`.
+                unsafe { self.index_compress_tail.launch((tail_count as u32, 1, 1), (256, 1, 1), &mut tail_args) }?;
+            }
+            return Ok(());
+        }
         // SAFETY: the arguments match qsa_index_compress(const float*, const float*,
         // unsigned long long*, float*, unsigned x4, float, float, unsigned long long,
         // unsigned, unsigned long long, const unsigned long long*). One block of 256 threads
@@ -1466,6 +1524,15 @@ impl<'m> Qsa<'m> {
             ptr(&mut slab_blocks),
             ptr(&mut pdpos),
         ];
+        if batch >= 16 && blocks >= 16 && c.indexer_head_dim <= 128 && c.indexer_head_dim.is_multiple_of(16) {
+            let grid_x = (blocks as u32).div_ceil(64);
+            let grid_y = (batch as u32).div_ceil(64);
+            // SAFETY: the arguments match qsa_index_scores_wide (identical signature to
+            // qsa_index_scores). `indexer_head_dim` is a multiple of 16 at most 128, so every
+            // slab block key is 16-byte aligned and fits in `k_sh[64][136]`; every read and
+            // write is bounded by `batch` and `blocks`.
+            return unsafe { self.index_scores_wide.launch((grid_x, grid_y, 1), (256, 1, 1), &mut args) };
+        }
         let warps = 4u32;
         let grid_x = (blocks as u32).div_ceil(warps);
         // SAFETY: the arguments match qsa_index_scores(const float*, const unsigned long

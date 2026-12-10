@@ -1,16 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qsa indexer_keys_and_scores_match_the_cpu
 # needs: gpu
 # Bug: a compressed block key is scaled by 1 + weight but not by its own root mean square.
-diff --git i/crates/dluth-cuda/kernels/qsa_indexer.cu w/crates/dluth-cuda/kernels/qsa_indexer.cu
-index 4fa9e8ac..b45c1080 100644
---- i/crates/dluth-cuda/kernels/qsa_indexer.cu
-+++ w/crates/dluth-cuda/kernels/qsa_indexer.cu
-@@ -97,7 +97,7 @@ extern "C" __global__ void qsa_index_compress(const float* qk, const float* weig
-         }
-         __syncthreads();
-         float inv = part[0];
--        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * inv * (1.0f + weight[d]);
-+        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * (1.0f + weight[d]);
-         __syncthreads();
-         unsigned int half = rotary_dim / 2;
-         for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -110,7 +110,7 @@ __device__ __forceinline__ void qsa_compress_finalize_block(float* mean, float*
+     }
+     __syncthreads();
+     float inv = part[0];
+-    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * inv * (1.0f + weight[d]);
++    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * (1.0f + weight[d]);
+     __syncthreads();
+     unsigned int half = rotary_dim / 2;
+     for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {

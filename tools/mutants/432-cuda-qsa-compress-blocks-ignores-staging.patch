@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa wide_indexer_scores_and_parallel_compress_match_cpu_across_boundaries
+# needs: gpu
+# Bug: qsa_index_compress_blocks skips reading leading partial keys from staging when pos % ratio != 0.
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -209,8 +209,7 @@ extern "C" __global__ void qsa_index_compress_blocks(const float* qk, const floa
+         for (unsigned int j = 0; j < ratio; ++j) {
+             unsigned long long p = block_start + j;
+             if (p < pos) {
+-                sum += staging[(size_t)j * dim + d];
+             } else {
+                 unsigned long long b = p - pos;
+                 if (b < (unsigned long long)batch) sum += qk[(size_t)b * width + heads * dim + d];
+             }

@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qsa wide_indexer_scores_and_parallel_compress_match_cpu_across_boundaries
+# needs: gpu
+# Bug: qsa_index_scores_wide drops the second BF16 query residual piece, losing precision past 1e-4.
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -575,8 +575,6 @@ extern "C" __global__ void qsa_index_scores_wide(const float* q_idx, const unsig
+                     unsigned int b1_w = *reinterpret_cast<const unsigned int*>(&k_sh[nb][k_full + tin * 2u + 8u]);
+                     qsa_idx_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a_hi0, a_hi1, a_hi2,
+                                               a_hi3, b0_w, b1_w);
+-                    qsa_idx_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a_lo0, a_lo1, a_lo2,
+-                                              a_lo3, b0_w, b1_w);
+                 }
+             }
+             __syncthreads();
