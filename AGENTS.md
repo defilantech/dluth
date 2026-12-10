@@ -162,9 +162,10 @@ default member. The GPU commands name it explicitly.
 
 ## Commits
 
-- Prefixes in use: `feat`, `fix`, `perf`, `docs`, `test`, `refactor` and `ci`,
-  with an optional scope naming the area or crate, as in `feat(cuda):` or
-  `test(mutants):`. No release automation depends on them.
+- Prefixes in use: `feat`, `fix`, `perf`, `docs`, `test`, `refactor`, `ci` and
+  `chore`, with an optional scope naming the area or crate, as in `feat(cuda):`
+  or `test(mutants):`. Release Please reads them to bump versions and build
+  `CHANGELOG.md`.
 - The subject says what changed. The body says why. No play-by-play.
 - One logical change per commit.
 - Sign off every commit with `git commit -s`. The Developer Certificate of Origin
@@ -203,7 +204,7 @@ default member. The GPU commands name it explicitly.
 | `tools/golden/` | The scripts that record the reference fixtures |
 | `tests/fixtures/` | Committed tiny models and recordings |
 | `deploy/` | The GB10 image and the LLMKube sample |
-| `.github/` | CI, DCO, the image workflow, CODEOWNERS and the ruleset |
+| `.github/` | CI, DCO, image, release and Release Please workflows, CODEOWNERS and the ruleset |
 
 ## Architecture invariants
 
