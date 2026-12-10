@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 # The model, its tokenizer and its chat format: what a request is turned into and answered with.
-dluth-model = { version = "0.1.0", path = "../dluth-model" }
+dluth-model = { version = "0.1.1", path = "../dluth-model" }
 # Requests and responses are JSON. Already a dependency of dluth-model.
 serde_json = "1.0.154"
 # Signals for a graceful stop: `sigaction`, which `std` does not expose. Already in the
