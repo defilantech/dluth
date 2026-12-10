@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test bf16_tiles the_packed_form_is_the_two_pieces_side_by_side
+# needs: gpu
+# Bug: bf16_pack_vec4 writes zeros for the second BF16 residual piece.
+--- a/crates/dluth-cuda/kernels/bf16_tiles.cu
++++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
+@@ -143,7 +143,7 @@ extern "C" __global__ void bf16_pack_vec4(const float* x, unsigned short* packed
+     if (c0 + c < cols) {
+         size_t at = ((size_t)group * cols + c0 + c) * BFT_GROUP + v8;
+         *reinterpret_cast<uint4*>(packed + at) = *reinterpret_cast<const uint4*>(&tile[0][c][v8]);
+-        *reinterpret_cast<uint4*>(packed + block + at) = *reinterpret_cast<const uint4*>(&tile[1][c][v8]);
++        *reinterpret_cast<uint4*>(packed + block + at) = make_uint4(0u, 0u, 0u, 0u);
+     }
+ }
+ 

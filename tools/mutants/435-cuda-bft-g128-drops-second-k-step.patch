@@ -1,9 +1,9 @@
 # test: cargo test --release -p dluth-cuda --test bf16_tiles product_wide_1p_matches_once_rounded_cpu
 # needs: gpu
-# Bug: bf16_tiles_g128_impl skips the second 16-column K substep in each BK=32 stage.
+# Bug: bf16_tiles_g128_impl drops the second 16-column k-step of each BK=32 stage.
 --- a/crates/dluth-cuda/kernels/bf16_tiles.cu
 +++ b/crates/dluth-cuda/kernels/bf16_tiles.cu
-@@ -354,7 +354,7 @@ __device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, co
+@@ -419,7 +419,7 @@ __device__ __forceinline__ void bf16_tiles_g128_impl(const unsigned short* w, co
          const unsigned short* Bs = As + BFT128_AS;
  
  #pragma unroll
