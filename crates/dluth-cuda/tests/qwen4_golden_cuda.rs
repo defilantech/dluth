@@ -1023,7 +1023,13 @@ fn nvfp4_mma_prefill_matches_decode_across_shapes_and_counts() {
     };
     let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
 
-    for (hidden, intermediate, experts, top_k) in [(64usize, 64usize, 4usize, 2usize), (256, 128, 6, 2)] {
+    for (hidden, intermediate, experts, top_k, batches) in [
+        (64usize, 64usize, 4usize, 2usize, &[1usize, 7, 8, 9, 16, 17, 25][..]),
+        (256, 128, 6, 2, &[1, 7, 8, 9, 16, 17, 25]),
+        // Exercises `cols > 512` (CTA quantizer) + `cols <= 512` (`w32` quantizer),
+        // the `count > 32` second epilogue half (`batch = 33`), and `count > 64` multi-job split (`batch = 65`).
+        (768, 128, 2, 2, &[33, 65]),
+    ] {
         let dims = dluth_kernels::moe::Dims { hidden, experts, intermediate, shared_intermediate: 0 };
         let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ ((hidden as u64) << 16) ^ (intermediate as u64);
         let gu_codes = experts * intermediate * (hidden / 2);
@@ -1043,7 +1049,7 @@ fn nvfp4_mma_prefill_matches_decode_across_shapes_and_counts() {
             down_scale2: upload(&f32_bytes(&rand_s2(&mut rng, experts))),
         };
 
-        for batch in [1usize, 7, 8, 9, 16, 17, 25] {
+        for &batch in batches {
             let mut x_host = vec![0.0f32; batch * hidden];
             for (i, v) in x_host.iter_mut().enumerate() {
                 let raw = ((next(&mut rng) % 2001) as f32 / 1000.0) - 1.0;

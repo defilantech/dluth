@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda nvfp4_prefill_routed_device_matches_host_prefill
 # needs: gpu
-# Bug: moe_nvfp4_build_mma_jobs drops the last token slot when packing expert MMA jobs.
+# Bug: moe_nvfp4_build_mma_jobs drops the last token slot when scattering expert MMA jobs.
 --- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
 +++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
-@@ -1271,7 +1271,7 @@
-         unsigned int job_idx = s_off[e];
-         unsigned int in_job = 0u;
-         unsigned int* rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
--        for (unsigned int slot = 0u; slot < total; ++slot) {
-+        for (unsigned int slot = 0u; slot + 1u < total; ++slot) {
-             if (s_ids[slot] != e) continue;
-             if (in_job == 0u) {
-                 rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
+@@ -1690,7 +1690,7 @@ extern "C" __global__ void moe_nvfp4_build_mma_jobs(const unsigned int* expert_i
+         }
+     }
+ 
+-    for (unsigned int slot = tid; slot < total; slot += blockDim.x) {
++    for (unsigned int slot = tid; slot + 1u < total; slot += blockDim.x) {
+         unsigned int e = s_ids[slot];
+         unsigned int pos = atomicAdd(&s_pos[e], 1u);
+         unsigned int j = s_joff[e] + (pos / NVFP4_MMA_VECTORS);

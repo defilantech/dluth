@@ -460,10 +460,62 @@ extern "C" __global__ void moe_nvfp4_weighted_reduce(const float* down_out, cons
     out[(size_t)t * rows + r] = total;
 }
 
+// Vectorized deterministic weighted sum of each token's `top_k` expert down projections.
+// Requires `rows % 4 == 0`, `top_k <= MAX_ROUTER_TOPK`, and 16-byte aligned `down_out`/`out`.
+// Grid: ((rows / 4).div_ceil(256), batch, 1), block: (256, 1, 1).
+extern "C" __global__ void moe_nvfp4_weighted_reduce_vec4(const float* down_out, const float* weights, float* out,
+                                                          unsigned int rows, unsigned int top_k) {
+    __shared__ float s_w[MAX_ROUTER_TOPK];
+    unsigned int t = blockIdx.y;
+    if (threadIdx.x < top_k) s_w[threadIdx.x] = weights[(size_t)t * top_k + threadIdx.x];
+    __syncthreads();
+    unsigned int v = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int vecs = rows >> 2;
+    if (v >= vecs) return;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4* d4 = reinterpret_cast<const float4*>(down_out + (size_t)t * top_k * rows);
+    for (unsigned int s = 0u; s < top_k; ++s) {
+        float w = s_w[s];
+        float4 x = d4[(size_t)s * vecs + v];
+        acc.x += w * x.x;
+        acc.y += w * x.y;
+        acc.z += w * x.z;
+        acc.w += w * x.w;
+    }
+    reinterpret_cast<float4*>(out + (size_t)t * rows)[v] = acc;
+}
+
 // --- Blackwell sm_121a native block-scaled NVFP4 MMA routed expert prefill ---
 
-#define NVFP4_MMA_VECTORS 16
+#define NVFP4_MMA_VECTORS 64
 #define NVFP4_MMA_JOB_WORDS (2 + 2 * NVFP4_MMA_VECTORS)
+#define NVFP4_ACT_PIECES 3
+// Shared-memory code row stride in u32s: 12 u32s = 48 bytes (16-byte aligned for cp.async.cg and
+// bank-conflict-free for m16n8k64 lane mapping `(g * 12 + t) % 32`).
+#define NVFP4_SROW 12
+
+__device__ __forceinline__ void nvfp4_cp_async_16(void* dst_smem, const void* src_gmem, bool pred) {
+    unsigned int dst = static_cast<unsigned int>(__cvta_generic_to_shared(dst_smem));
+    unsigned int src_size = pred ? 16u : 0u;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src_gmem), "r"(src_size)
+                 : "memory");
+}
+
+__device__ __forceinline__ void nvfp4_cp_async_4(void* dst_smem, const void* src_gmem, bool pred) {
+    unsigned int dst = static_cast<unsigned int>(__cvta_generic_to_shared(dst_smem));
+    unsigned int src_size = pred ? 4u : 0u;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src_gmem), "r"(src_size)
+                 : "memory");
+}
+
+__device__ __forceinline__ void nvfp4_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void nvfp4_cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
 
 // Rounds a non-negative float to unsigned E4M3FN (0x00..0x7e, max finite 448.0).
 __device__ __forceinline__ unsigned char nvfp4_f32_to_ue4m3(float v) {
@@ -507,25 +559,223 @@ __device__ __forceinline__ unsigned char nvfp4_f32_to_e2m1(float v, float* out_v
     return (unsigned char)(sign | c);
 }
 
+// Quantizes 16 floats in `vals` to one NVFP4 block (piece 0), subtracts the quantized value
+// in place so `vals` holds the residual, and returns `max(|residual|)`.
+__device__ __forceinline__ float nvfp4_quantize_block16_piece0(float vals[16], float bmax, float g0,
+                                                               unsigned char* out_scale,
+                                                               unsigned long long* out_code) {
+    unsigned char sb0_byte = nvfp4_f32_to_ue4m3(bmax / (6.0f * g0));
+    *out_scale = sb0_byte;
+    float sb0 = decode_e4m3x2(sb0_byte, 0u).x * g0;
+    float inv0 = (sb0 > 0.0f) ? (1.0f / sb0) : 0.0f;
+    unsigned long long packed0 = 0ull;
+    float rmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float q0, q1;
+        unsigned int lo = nvfp4_f32_to_e2m1(vals[2 * i] * inv0, &q0);
+        unsigned int hi = nvfp4_f32_to_e2m1(vals[2 * i + 1] * inv0, &q1);
+        packed0 |= ((unsigned long long)((hi << 4) | lo)) << (8 * i);
+        float r0 = vals[2 * i] - q0 * sb0;
+        float r1 = vals[2 * i + 1] - q1 * sb0;
+        vals[2 * i] = r0;
+        vals[2 * i + 1] = r1;
+        float a0 = fabsf(r0);
+        float a1 = fabsf(r1);
+        if (a0 > rmax) rmax = a0;
+        if (a1 > rmax) rmax = a1;
+    }
+    *out_code = packed0;
+    return rmax;
+}
+
+// Quantizes 16 residual floats in `vals` to the final NVFP4 piece (piece 1).
+__device__ __forceinline__ void nvfp4_quantize_block16_final(const float vals[16], float rmax, float g1,
+                                                             unsigned char* out_scale,
+                                                             unsigned long long* out_code) {
+    unsigned char sb1_byte = nvfp4_f32_to_ue4m3(rmax / (6.0f * g1));
+    *out_scale = sb1_byte;
+    float sb1 = decode_e4m3x2(sb1_byte, 0u).x * g1;
+    float inv1 = (sb1 > 0.0f) ? (1.0f / sb1) : 0.0f;
+    unsigned long long packed1 = 0ull;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float q0, q1;
+        unsigned int lo = nvfp4_f32_to_e2m1(vals[2 * i] * inv1, &q0);
+        unsigned int hi = nvfp4_f32_to_e2m1(vals[2 * i + 1] * inv1, &q1);
+        packed1 |= ((unsigned long long)((hi << 4) | lo)) << (8 * i);
+    }
+    *out_code = packed1;
+}
+
+// Warp-per-vector single-pass register-resident 3-piece NVFP4 activation quantizer for
+// `cols <= 512` (`blocks = cols / 16 <= 32`, multiple of 64). Each lane owns one 16-float
+// block across all 3 pieces with zero shared memory, zero `__syncthreads()`, and one DRAM read.
+// Grid: (n_vecs.div_ceil(4), 1, 1), block: (128, 1, 1).
+extern "C" __global__ void moe_nvfp4_quantize_acts_w32(const float* x, unsigned char* codes, unsigned char* scales,
+                                                       float* global_scales, unsigned int n_vecs, unsigned int cols) {
+    unsigned int v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (v >= n_vecs) return;
+    unsigned int b = threadIdx.x & 31u;
+    unsigned int blocks = cols >> 4;
+    bool live = b < blocks;
+
+    float vals[16];
+    float bmax = 0.0f;
+    if (live) {
+        const float4* xb = reinterpret_cast<const float4*>(x + (size_t)v * cols + 16u * b);
+        float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+        vals[0] = f0.x; vals[1] = f0.y; vals[2] = f0.z; vals[3] = f0.w;
+        vals[4] = f1.x; vals[5] = f1.y; vals[6] = f1.z; vals[7] = f1.w;
+        vals[8] = f2.x; vals[9] = f2.y; vals[10] = f2.z; vals[11] = f2.w;
+        vals[12] = f3.x; vals[13] = f3.y; vals[14] = f3.z; vals[15] = f3.w;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            float a = fabsf(vals[i]);
+            if (a > bmax) bmax = a;
+        }
+    }
+    float m0 = bmax;
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, m0, o);
+        if (other > m0) m0 = other;
+    }
+    float g0 = (m0 > 0.0f) ? (m0 / (6.0f * 448.0f)) : 1.0f;
+    if (b == 0u) global_scales[2 * (size_t)v] = g0;
+
+    size_t piece_code_stride = (size_t)n_vecs * (cols >> 1);
+    size_t piece_scale_stride = (size_t)n_vecs * blocks;
+    float rmax = 0.0f;
+    if (live) {
+        unsigned long long* code0 = reinterpret_cast<unsigned long long*>(codes + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale0 = scales + (size_t)v * blocks + b;
+        rmax = nvfp4_quantize_block16_piece0(vals, bmax, g0, scale0, code0);
+    }
+
+    float m1 = rmax;
+    for (int o = 16; o > 0; o >>= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, m1, o);
+        if (other > m1) m1 = other;
+    }
+    float g1 = (m1 > 0.0f) ? (m1 / (6.0f * 448.0f)) : 1.0f;
+    if (b == 0u) global_scales[2 * (size_t)v + 1] = g1;
+
+    if (live) {
+        unsigned long long* code1 =
+            reinterpret_cast<unsigned long long*>(codes + piece_code_stride + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale1 = scales + piece_scale_stride + (size_t)v * blocks + b;
+        float rmax2 = nvfp4_quantize_block16_piece0(vals, rmax, g1, scale1, code1);
+        unsigned long long* code2 =
+            reinterpret_cast<unsigned long long*>(codes + 2u * piece_code_stride + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale2 = scales + 2u * piece_scale_stride + (size_t)v * blocks + b;
+        nvfp4_quantize_block16_final(vals, rmax2, g1, scale2, code2);
+    }
+}
+
 // Dynamically quantizes `n_vecs` activation vectors of `cols` floats (multiple of 64) into
 // 3-piece, 2-scale residual per-16-element NVFP4:
 //   - Piece 0 uses `g0 = max(|x|) / (6 * 448)`, capturing outliers and coarse magnitudes.
 //   - Pieces 1 & 2 share `g1 = max(|x - q0|) / (6 * 448)`, zooming into small blocks even in
 //     the presence of massive outlier channels.
+// When `blocks <= blockDim.x` (e.g. `cols <= 4096`), each thread owns one 16-float block and
+// keeps the residual in registers across all 3 pieces (single DRAM read of `x`).
 // Layout: `codes` is `[3, n_vecs, cols/2]`, `scales` is `[3, n_vecs, cols/16]`,
 // `global_scales` is `[n_vecs, 2]` (`[2*v + 0] = g0`, `[2*v + 1] = g1`).
-// Grid: (n_vecs, 1, 1), block: (256, 1, 1).
-#define NVFP4_ACT_PIECES 3
-
+// Grid: (n_vecs, 1, 1), block: (min(256, max(32, cols / 16 rounded to 32)), 1, 1).
 extern "C" __global__ void moe_nvfp4_quantize_acts(const float* x, const float* e4m3, unsigned char* codes,
                                                    unsigned char* scales, float* global_scales, unsigned int n_vecs,
                                                    unsigned int cols) {
+    (void)e4m3;
     __shared__ float smax[8];
     unsigned int v = blockIdx.x;
     if (v >= n_vecs) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int n_warps = blockDim.x >> 5;
     const float* xv = x + (size_t)v * cols;
+    unsigned int blocks = cols >> 4;
+    size_t piece_code_stride = (size_t)n_vecs * (cols >> 1);
+    size_t piece_scale_stride = (size_t)n_vecs * blocks;
+
+    if (blocks <= blockDim.x) {
+        // Fast single-pass register-resident path (1 block per thread, 1 DRAM read of `x`).
+        float vals[16];
+        float bmax = 0.0f;
+        bool live = tid < blocks;
+        if (live) {
+            const float4* xb = reinterpret_cast<const float4*>(xv + 16u * tid);
+            float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+            vals[0] = f0.x; vals[1] = f0.y; vals[2] = f0.z; vals[3] = f0.w;
+            vals[4] = f1.x; vals[5] = f1.y; vals[6] = f1.z; vals[7] = f1.w;
+            vals[8] = f2.x; vals[9] = f2.y; vals[10] = f2.z; vals[11] = f2.w;
+            vals[12] = f3.x; vals[13] = f3.y; vals[14] = f3.z; vals[15] = f3.w;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                float a = fabsf(vals[i]);
+                if (a > bmax) bmax = a;
+            }
+        }
+        float wmax = bmax;
+        for (int o = 16; o > 0; o >>= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, wmax, o);
+            if (other > wmax) wmax = other;
+        }
+        if (lane == 0u) smax[warp] = wmax;
+        __syncthreads();
+        if (tid == 0u) {
+            float m = 0.0f;
+            for (unsigned int w = 0u; w < n_warps; ++w) {
+                if (smax[w] > m) m = smax[w];
+            }
+            float g0 = (m > 0.0f) ? (m / (6.0f * 448.0f)) : 1.0f;
+            smax[0] = g0;
+            global_scales[2 * (size_t)v] = g0;
+        }
+        __syncthreads();
+        float g0 = smax[0];
+
+        float rmax = 0.0f;
+        if (live) {
+            unsigned long long* code0 = reinterpret_cast<unsigned long long*>(codes + (size_t)v * (cols >> 1)) + tid;
+            unsigned char* scale0 = scales + (size_t)v * blocks + tid;
+            rmax = nvfp4_quantize_block16_piece0(vals, bmax, g0, scale0, code0);
+        }
+        float wrmax = rmax;
+        for (int o = 16; o > 0; o >>= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, wrmax, o);
+            if (other > wrmax) wrmax = other;
+        }
+        if (lane == 0u) smax[warp] = wrmax;
+        __syncthreads();
+        if (tid == 0u) {
+            float m1 = 0.0f;
+            for (unsigned int w = 0u; w < n_warps; ++w) {
+                if (smax[w] > m1) m1 = smax[w];
+            }
+            float g1 = (m1 > 0.0f) ? (m1 / (6.0f * 448.0f)) : 1.0f;
+            smax[0] = g1;
+            global_scales[2 * (size_t)v + 1] = g1;
+        }
+        __syncthreads();
+        float g1 = smax[0];
+
+        if (live) {
+            unsigned long long* code1 =
+                reinterpret_cast<unsigned long long*>(codes + piece_code_stride + (size_t)v * (cols >> 1)) + tid;
+            unsigned char* scale1 = scales + piece_scale_stride + (size_t)v * blocks + tid;
+            float rmax2 = nvfp4_quantize_block16_piece0(vals, rmax, g1, scale1, code1);
+            unsigned long long* code2 =
+                reinterpret_cast<unsigned long long*>(codes + 2u * piece_code_stride + (size_t)v * (cols >> 1)) + tid;
+            unsigned char* scale2 = scales + 2u * piece_scale_stride + (size_t)v * blocks + tid;
+            nvfp4_quantize_block16_final(vals, rmax2, g1, scale2, code2);
+        }
+        return;
+    }
+
+    // Fallback two-pass path for very wide activations (`cols > 4096`).
     float local_max = 0.0f;
-    for (unsigned int c = threadIdx.x; c < cols; c += blockDim.x) {
+    for (unsigned int c = tid; c < cols; c += blockDim.x) {
         float a = fabsf(xv[c]);
         if (a > local_max) local_max = a;
     }
@@ -533,11 +783,11 @@ extern "C" __global__ void moe_nvfp4_quantize_acts(const float* x, const float* 
         float other = __shfl_xor_sync(0xffffffffu, local_max, o);
         if (other > local_max) local_max = other;
     }
-    if ((threadIdx.x & 31) == 0) smax[threadIdx.x >> 5] = local_max;
+    if (lane == 0u) smax[warp] = local_max;
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0u) {
         float m = 0.0f;
-        for (int w = 0; w < 8; ++w) {
+        for (unsigned int w = 0u; w < n_warps; ++w) {
             if (smax[w] > m) m = smax[w];
         }
         float g0 = (m > 0.0f) ? (m / (6.0f * 448.0f)) : 1.0f;
@@ -546,14 +796,10 @@ extern "C" __global__ void moe_nvfp4_quantize_acts(const float* x, const float* 
     }
     __syncthreads();
     float g0 = smax[0];
-    unsigned int blocks = cols / 16;
-    size_t piece_code_stride = (size_t)n_vecs * (cols / 2);
-    size_t piece_scale_stride = (size_t)n_vecs * blocks;
 
-    // Pass 1: quantize piece 0 with `g0` and find `m1 = max(|x - q0|)` across the vector.
     float local_rmax = 0.0f;
-    for (unsigned int b = threadIdx.x; b < blocks; b += blockDim.x) {
-        const float4* xb = reinterpret_cast<const float4*>(xv + 16 * b);
+    for (unsigned int b = tid; b < blocks; b += blockDim.x) {
+        const float4* xb = reinterpret_cast<const float4*>(xv + 16u * b);
         float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
         float vals[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w,
                           f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
@@ -563,33 +809,20 @@ extern "C" __global__ void moe_nvfp4_quantize_acts(const float* x, const float* 
             float a = fabsf(vals[i]);
             if (a > bmax) bmax = a;
         }
-        unsigned char sb0_byte = nvfp4_f32_to_ue4m3(bmax / (6.0f * g0));
-        scales[(size_t)v * blocks + b] = sb0_byte;
-        float sb0 = e4m3[sb0_byte] * g0;
-        float inv0 = (sb0 > 0.0f) ? (1.0f / sb0) : 0.0f;
-        unsigned long long packed0 = 0ull;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float q0, q1;
-            unsigned int lo = nvfp4_f32_to_e2m1(vals[2 * i] * inv0, &q0);
-            unsigned int hi = nvfp4_f32_to_e2m1(vals[2 * i + 1] * inv0, &q1);
-            packed0 |= ((unsigned long long)((hi << 4) | lo)) << (8 * i);
-            float a0 = fabsf(vals[2 * i] - q0 * sb0);
-            float a1 = fabsf(vals[2 * i + 1] - q1 * sb0);
-            if (a0 > local_rmax) local_rmax = a0;
-            if (a1 > local_rmax) local_rmax = a1;
-        }
-        reinterpret_cast<unsigned long long*>(codes + (size_t)v * (cols / 2))[b] = packed0;
+        unsigned long long* code0 = reinterpret_cast<unsigned long long*>(codes + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale0 = scales + (size_t)v * blocks + b;
+        float rmax = nvfp4_quantize_block16_piece0(vals, bmax, g0, scale0, code0);
+        if (rmax > local_rmax) local_rmax = rmax;
     }
     for (int o = 16; o > 0; o >>= 1) {
         float other = __shfl_xor_sync(0xffffffffu, local_rmax, o);
         if (other > local_rmax) local_rmax = other;
     }
-    if ((threadIdx.x & 31) == 0) smax[threadIdx.x >> 5] = local_rmax;
+    if (lane == 0u) smax[warp] = local_rmax;
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0u) {
         float m1 = 0.0f;
-        for (int w = 0; w < 8; ++w) {
+        for (unsigned int w = 0u; w < n_warps; ++w) {
             if (smax[w] > m1) m1 = smax[w];
         }
         float g1 = (m1 > 0.0f) ? (m1 / (6.0f * 448.0f)) : 1.0f;
@@ -599,50 +832,34 @@ extern "C" __global__ void moe_nvfp4_quantize_acts(const float* x, const float* 
     __syncthreads();
     float g1 = smax[0];
 
-    // Pass 2: quantize residuals `x - q0` into pieces 1 and 2 using `g1`.
-    for (unsigned int b = threadIdx.x; b < blocks; b += blockDim.x) {
-        const float4* xb = reinterpret_cast<const float4*>(xv + 16 * b);
+    for (unsigned int b = tid; b < blocks; b += blockDim.x) {
+        const float4* xb = reinterpret_cast<const float4*>(xv + 16u * b);
         float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
         float res[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w,
                          f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
-        float sb0 = e4m3[scales[(size_t)v * blocks + b]] * g0;
-        unsigned long long packed0 = reinterpret_cast<const unsigned long long*>(codes + (size_t)v * (cols / 2))[b];
-        const float e2m1_lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        float sb0 = decode_e4m3x2(scales[(size_t)v * blocks + b], 0u).x * g0;
+        uint2 p0 = reinterpret_cast<const uint2*>(codes + (size_t)v * (cols >> 1))[b];
+        float2 q0, q1, q2, q3, q4, q5, q6, q7;
+        decode_e2m1x8(p0.x, q0, q1, q2, q3);
+        decode_e2m1x8(p0.y, q4, q5, q6, q7);
+        res[0] -= q0.x * sb0; res[1] -= q0.y * sb0; res[2] -= q1.x * sb0; res[3] -= q1.y * sb0;
+        res[4] -= q2.x * sb0; res[5] -= q2.y * sb0; res[6] -= q3.x * sb0; res[7] -= q3.y * sb0;
+        res[8] -= q4.x * sb0; res[9] -= q4.y * sb0; res[10] -= q5.x * sb0; res[11] -= q5.y * sb0;
+        res[12] -= q6.x * sb0; res[13] -= q6.y * sb0; res[14] -= q7.x * sb0; res[15] -= q7.y * sb0;
+        float rmax = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            unsigned int byte = (unsigned int)(packed0 >> (8 * i)) & 0xffu;
-            unsigned int lo = byte & 0xfu;
-            unsigned int hi = byte >> 4;
-            float q0 = (lo & 8u) ? -e2m1_lut[lo & 7u] : e2m1_lut[lo & 7u];
-            float q1 = (hi & 8u) ? -e2m1_lut[hi & 7u] : e2m1_lut[hi & 7u];
-            res[2 * i] -= q0 * sb0;
-            res[2 * i + 1] -= q1 * sb0;
+        for (int i = 0; i < 16; ++i) {
+            float a = fabsf(res[i]);
+            if (a > rmax) rmax = a;
         }
-#pragma unroll
-        for (int p = 1; p < NVFP4_ACT_PIECES; ++p) {
-            float bmax = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                float a = fabsf(res[i]);
-                if (a > bmax) bmax = a;
-            }
-            unsigned char sb_byte = nvfp4_f32_to_ue4m3(bmax / (6.0f * g1));
-            scales[(size_t)p * piece_scale_stride + (size_t)v * blocks + b] = sb_byte;
-            float sb = e4m3[sb_byte] * g1;
-            float inv = (sb > 0.0f) ? (1.0f / sb) : 0.0f;
-            unsigned long long packed = 0ull;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                float q0, q1;
-                unsigned int lo = nvfp4_f32_to_e2m1(res[2 * i] * inv, &q0);
-                unsigned int hi = nvfp4_f32_to_e2m1(res[2 * i + 1] * inv, &q1);
-                packed |= ((unsigned long long)((hi << 4) | lo)) << (8 * i);
-                res[2 * i] -= q0 * sb;
-                res[2 * i + 1] -= q1 * sb;
-            }
-            reinterpret_cast<unsigned long long*>(
-                codes + (size_t)p * piece_code_stride + (size_t)v * (cols / 2))[b] = packed;
-        }
+        unsigned long long* code1 =
+            reinterpret_cast<unsigned long long*>(codes + piece_code_stride + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale1 = scales + piece_scale_stride + (size_t)v * blocks + b;
+        float rmax2 = nvfp4_quantize_block16_piece0(res, rmax, g1, scale1, code1);
+        unsigned long long* code2 =
+            reinterpret_cast<unsigned long long*>(codes + 2u * piece_code_stride + (size_t)v * (cols >> 1)) + b;
+        unsigned char* scale2 = scales + 2u * piece_scale_stride + (size_t)v * blocks + b;
+        nvfp4_quantize_block16_final(res, rmax2, g1, scale2, code2);
     }
 }
 
@@ -656,10 +873,79 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(float& d0, float& d1, float& 
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
 }
 
-// Native sm_121a NVFP4 block-scaled MMA gate+up+SwiGLU for grouped prefill jobs (up to 16 tokens/job)
-// using 3-piece, 2-scale residual activation quantization while reading weights once.
-// Requires `intermediate % 16 == 0` and `cols % 64 == 0`.
-// Grid: ((n_jobs * (intermediate / 16)).div_ceil(4), 1, 1), block: (128, 1, 1).
+// 2-stage cp.async CTA-tiled sm_121a NVFP4 block-scaled MMA gate+up+SwiGLU for grouped prefill
+// jobs (up to 64 tokens/job) using 3-piece, 2-scale residual activation quantization.
+// Each CTA owns a 64-row x up-to-64-token tile across 8 warps (4 M-strips x 2 gate/up warps),
+// loading both weight matrices and activations into shared memory once per K-tile and flushing
+// coalesced float4 SwiGLU outputs through a shared-memory epilogue.
+// Requires `intermediate % 64 == 0` and `cols % 64 == 0`.
+// Grid: (n_jobs * (intermediate / 64), 1, 1), block: (256, 1, 1).
+struct Nvfp4GateUpStage {
+    unsigned int a_codes[2][64][NVFP4_SROW];
+    unsigned int a_scales[2][64];
+    unsigned int b_codes[NVFP4_ACT_PIECES][64][NVFP4_SROW];
+    unsigned int b_scales[NVFP4_ACT_PIECES][64];
+};
+struct Nvfp4GateUpEpi {
+    float gate[32][68];
+    float up[32][68];
+};
+union Nvfp4GateUpSmem {
+    Nvfp4GateUpStage st[2];
+    Nvfp4GateUpEpi epi;
+};
+
+template <unsigned int HALF>
+__device__ __forceinline__ void nvfp4_gate_up_epi_half(Nvfp4GateUpEpi& epi, const float d_hi[8][4],
+                                                       const float d_lo[8][4], const float s_g0[64],
+                                                       const float s_g1[64], const unsigned int s_slots[64],
+                                                       float* gated, unsigned int intermediate, unsigned int m_tile,
+                                                       unsigned int count, unsigned int n_tiles, unsigned int is_up,
+                                                       unsigned int r0_smem, unsigned int r1_smem, unsigned int t,
+                                                       unsigned int tid, float s2) {
+    constexpr unsigned int n_start = HALF * 32u;
+    constexpr unsigned int nt_lo = HALF * 4u;
+    unsigned int n_end = count < (n_start + 32u) ? count : (n_start + 32u);
+    unsigned int c0_base = t * 2u;
+    unsigned int c1_base = c0_base + 1u;
+    float (*dst)[68] = is_up ? epi.up : epi.gate;
+#pragma unroll
+    for (unsigned int k = 0u; k < 4u; ++k) {
+        constexpr unsigned int nt_off = nt_lo;
+        unsigned int nt = nt_off + k;
+        if (nt < n_tiles) {
+            unsigned int col0 = nt * 8u + c0_base;
+            unsigned int col1 = nt * 8u + c1_base;
+            if (col0 < n_end) {
+                float g0 = s_g0[col0], g1 = s_g1[col0];
+                dst[col0 - n_start][r0_smem] = (d_hi[nt_lo + k][0] * g0 + d_lo[nt_lo + k][0] * g1) * s2;
+                dst[col0 - n_start][r1_smem] = (d_hi[nt_lo + k][2] * g0 + d_lo[nt_lo + k][2] * g1) * s2;
+            }
+            if (col1 < n_end) {
+                float g0 = s_g0[col1], g1 = s_g1[col1];
+                dst[col1 - n_start][r0_smem] = (d_hi[nt_lo + k][1] * g0 + d_lo[nt_lo + k][1] * g1) * s2;
+                dst[col1 - n_start][r1_smem] = (d_hi[nt_lo + k][3] * g0 + d_lo[nt_lo + k][3] * g1) * s2;
+            }
+        }
+    }
+    __syncthreads();
+
+    unsigned int r_vec = (tid & 15u) * 4u;
+    unsigned int row_base = m_tile * 64u + r_vec;
+    unsigned int local_cnt = n_end - n_start;
+    for (unsigned int ln = tid >> 4; ln < local_cnt; ln += 16u) {
+        size_t sl = s_slots[n_start + ln];
+        float4 gv = *reinterpret_cast<const float4*>(&epi.gate[ln][r_vec]);
+        float4 uv = *reinterpret_cast<const float4*>(&epi.up[ln][r_vec]);
+        float4 out_v;
+        out_v.x = (gv.x / (1.0f + expf(-gv.x))) * uv.x;
+        out_v.y = (gv.y / (1.0f + expf(-gv.y))) * uv.y;
+        out_v.z = (gv.z / (1.0f + expf(-gv.z))) * uv.z;
+        out_v.w = (gv.w / (1.0f + expf(-gv.w))) * uv.w;
+        *reinterpret_cast<float4*>(gated + sl * intermediate + row_base) = out_v;
+    }
+}
+
 extern "C" __global__ void moe_nvfp4_gate_up_mma(const unsigned char* gate_codes, const unsigned char* gate_scales,
                                                  const float* gate_scale2, const unsigned char* up_codes,
                                                  const unsigned char* up_scales, const float* up_scale2,
@@ -667,291 +953,374 @@ extern "C" __global__ void moe_nvfp4_gate_up_mma(const unsigned char* gate_codes
                                                  const float* act_gscales, const unsigned int* jobs, float* gated,
                                                  unsigned int intermediate, unsigned int cols, unsigned int n_vecs,
                                                  unsigned int n_jobs, const unsigned int* d_num_jobs) {
-    unsigned long long warp = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    unsigned int strips = intermediate >> 4;
-    unsigned long long job = warp / strips;
+    unsigned int strips64 = intermediate >> 6;
+    unsigned int job = blockIdx.x / strips64;
     unsigned int total_jobs = d_num_jobs ? *d_num_jobs : n_jobs;
     if (job >= total_jobs) return;
-    unsigned int strip = (unsigned int)(warp % strips);
-    unsigned int lane = threadIdx.x & 31;
-    unsigned int g = lane >> 2;
-    unsigned int t = lane & 3;
+    unsigned int m_tile = blockIdx.x % strips64;
 
-    const unsigned int* rec = jobs + job * NVFP4_MMA_JOB_WORDS;
+    __shared__ alignas(16) Nvfp4GateUpSmem smem;
+    __shared__ unsigned int s_toks[64];
+    __shared__ unsigned int s_slots[64];
+    __shared__ float s_g0[64];
+    __shared__ float s_g1[64];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int m_warp = warp >> 1;
+    unsigned int is_up = warp & 1u;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3u;
+
+    const unsigned int* rec = jobs + (size_t)job * NVFP4_MMA_JOB_WORDS;
     unsigned int e = rec[0];
     unsigned int count = rec[1];
-    unsigned int row0 = strip * 16 + g;
-    unsigned int row1 = row0 + 8;
+    unsigned int n_tiles = (count + 7u) >> 3;
+    unsigned int active_n = n_tiles << 3;
 
-    size_t code_row_stride = cols / 2;
-    size_t scale_row_stride = cols / 16;
+    if (tid < 64u) {
+        bool live = tid < count;
+        unsigned int tok = live ? rec[2u + tid] : 0u;
+        s_toks[tid] = tok;
+        s_slots[tid] = live ? rec[2u + NVFP4_MMA_VECTORS + tid] : 0u;
+        s_g0[tid] = live ? act_gscales[2u * (size_t)tok] : 0.0f;
+        s_g1[tid] = live ? act_gscales[2u * (size_t)tok + 1u] : 0.0f;
+    }
+    __syncthreads();
+
+    size_t code_row_stride = cols >> 1;
+    size_t scale_row_stride = cols >> 4;
     size_t expert_code_stride = (size_t)intermediate * code_row_stride;
     size_t expert_scale_stride = (size_t)intermediate * scale_row_stride;
     size_t piece_code_stride = (size_t)n_vecs * code_row_stride;
     size_t piece_scale_stride = (size_t)n_vecs * scale_row_stride;
 
-    const unsigned char* gc0 = gate_codes + (size_t)e * expert_code_stride + (size_t)row0 * code_row_stride;
-    const unsigned char* gc1 = gc0 + 8 * code_row_stride;
-    const unsigned char* gs0 = gate_scales + (size_t)e * expert_scale_stride + (size_t)row0 * scale_row_stride;
-    const unsigned char* gs1 = gs0 + 8 * scale_row_stride;
+    size_t m_code_off = (size_t)e * expert_code_stride + (size_t)(m_tile * 64u) * code_row_stride;
+    size_t m_scale_off = (size_t)e * expert_scale_stride + (size_t)(m_tile * 64u) * scale_row_stride;
+    const unsigned char* gc_base = gate_codes + m_code_off;
+    const unsigned char* gs_base = gate_scales + m_scale_off;
+    const unsigned char* uc_base = up_codes + m_code_off;
+    const unsigned char* us_base = up_scales + m_scale_off;
 
-    const unsigned char* uc0 = up_codes + (size_t)e * expert_code_stride + (size_t)row0 * code_row_stride;
-    const unsigned char* uc1 = uc0 + 8 * code_row_stride;
-    const unsigned char* us0 = up_scales + (size_t)e * expert_scale_stride + (size_t)row0 * scale_row_stride;
-    const unsigned char* us1 = us0 + 8 * scale_row_stride;
+    unsigned int am = tid >> 7;
+    unsigned int ar = (tid >> 1) & 63u;
+    unsigned int ah = tid & 1u;
+    const unsigned char* a_row_ptr = ((am == 0u) ? gc_base : uc_base) + (size_t)ar * code_row_stride + ah * 16u;
 
-    bool has_b0 = g < count;
-    unsigned int tok0 = has_b0 ? rec[2 + g] : 0u;
-    const unsigned char* ac0 = act_codes + (size_t)tok0 * code_row_stride;
-    const unsigned char* as0 = act_scales + (size_t)tok0 * scale_row_stride;
+    unsigned int bp = tid >> 7;
+    unsigned int bn_ld = (tid >> 1) & 63u;
+    unsigned int bh = tid & 1u;
+    bool b_in_active = bn_ld < active_n;
+    bool b_live = bn_ld < count;
+    const unsigned char* b_row_ptr =
+        act_codes + (size_t)bp * piece_code_stride + (size_t)s_toks[bn_ld] * code_row_stride + bh * 16u;
 
-    bool has_tile1 = count > 8;
-    bool has_b1 = (8 + g) < count;
-    unsigned int tok1 = has_b1 ? rec[2 + 8 + g] : 0u;
-    const unsigned char* ac1 = act_codes + (size_t)tok1 * code_row_stride;
-    const unsigned char* as1 = act_scales + (size_t)tok1 * scale_row_stride;
+    unsigned int sc_grp = tid >> 6;
+    unsigned int sc_idx = tid & 63u;
+    const unsigned char* sc_ptr = nullptr;
+    bool sc_need = true;
+    bool sc_live = true;
+    if (sc_grp == 0u) {
+        sc_ptr = gs_base + (size_t)sc_idx * scale_row_stride;
+    } else if (sc_grp == 1u) {
+        sc_ptr = us_base + (size_t)sc_idx * scale_row_stride;
+    } else {
+        unsigned int sp = sc_grp - 2u;
+        sc_need = sc_idx < active_n;
+        sc_live = sc_idx < count;
+        sc_ptr = act_scales + (size_t)sp * piece_scale_stride + (size_t)s_toks[sc_idx] * scale_row_stride;
+    }
 
-    float dg0_hi0 = 0.0f, dg0_hi1 = 0.0f, dg0_hi2 = 0.0f, dg0_hi3 = 0.0f;
-    float du0_hi0 = 0.0f, du0_hi1 = 0.0f, du0_hi2 = 0.0f, du0_hi3 = 0.0f;
-    float dg0_lo0 = 0.0f, dg0_lo1 = 0.0f, dg0_lo2 = 0.0f, dg0_lo3 = 0.0f;
-    float du0_lo0 = 0.0f, du0_lo1 = 0.0f, du0_lo2 = 0.0f, du0_lo3 = 0.0f;
+    const unsigned char* bs2_ptr =
+        (tid < 64u) ? (act_scales + 2u * piece_scale_stride + (size_t)s_toks[tid] * scale_row_stride) : nullptr;
+    bool bs2_need = tid < active_n;
+    bool bs2_live = tid < count;
 
-    float dg1_hi0 = 0.0f, dg1_hi1 = 0.0f, dg1_hi2 = 0.0f, dg1_hi3 = 0.0f;
-    float du1_hi0 = 0.0f, du1_hi1 = 0.0f, du1_hi2 = 0.0f, du1_hi3 = 0.0f;
-    float dg1_lo0 = 0.0f, dg1_lo1 = 0.0f, dg1_lo2 = 0.0f, dg1_lo3 = 0.0f;
-    float du1_lo0 = 0.0f, du1_lo1 = 0.0f, du1_lo2 = 0.0f, du1_lo3 = 0.0f;
+    auto load_stage = [&](unsigned int st_idx, unsigned int kt) {
+        size_t coff = (size_t)kt * 32u;
+        size_t soff = (size_t)kt * 4u;
+        nvfp4_cp_async_16(&smem.st[st_idx].a_codes[am][ar][ah * 4u], a_row_ptr + coff, true);
+        if (b_in_active) {
+            nvfp4_cp_async_16(&smem.st[st_idx].b_codes[bp][bn_ld][bh * 4u], b_row_ptr + coff, b_live);
+            if (bp == 0u) {
+                nvfp4_cp_async_16(&smem.st[st_idx].b_codes[2][bn_ld][bh * 4u],
+                                  b_row_ptr + 2u * piece_code_stride + coff, b_live);
+            }
+        }
+        if (sc_need) {
+            unsigned int* sc_dst = (sc_grp < 2u) ? &smem.st[st_idx].a_scales[sc_grp][sc_idx]
+                                                 : &smem.st[st_idx].b_scales[sc_grp - 2u][sc_idx];
+            nvfp4_cp_async_4(sc_dst, sc_ptr + soff, sc_live);
+        }
+        if (tid < 64u && bs2_need) {
+            nvfp4_cp_async_4(&smem.st[st_idx].b_scales[2][tid], bs2_ptr + soff, bs2_live);
+        }
+        nvfp4_cp_async_commit();
+    };
+
+    float d_hi[8][4];
+    float d_lo[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        d_hi[nt][0] = 0.0f; d_hi[nt][1] = 0.0f; d_hi[nt][2] = 0.0f; d_hi[nt][3] = 0.0f;
+        d_lo[nt][0] = 0.0f; d_lo[nt][1] = 0.0f; d_lo[nt][2] = 0.0f; d_lo[nt][3] = 0.0f;
+    }
 
     unsigned int k_tiles = cols >> 6;
-    for (unsigned int kt = 0; kt < k_tiles; ++kt) {
-        size_t coff = (size_t)kt * 32 + t * 4;
-        size_t soff = (size_t)kt * 4;
-        unsigned int ga0 = *reinterpret_cast<const unsigned int*>(gc0 + coff);
-        unsigned int ga1 = *reinterpret_cast<const unsigned int*>(gc1 + coff);
-        unsigned int ga2 = *reinterpret_cast<const unsigned int*>(gc0 + coff + 16);
-        unsigned int ga3 = *reinterpret_cast<const unsigned int*>(gc1 + coff + 16);
-        unsigned int sga = (t == 0) ? *reinterpret_cast<const unsigned int*>(gs0 + soff)
-                         : ((t == 1) ? *reinterpret_cast<const unsigned int*>(gs1 + soff) : 0u);
+    load_stage(0u, 0u);
 
-        unsigned int ua0 = *reinterpret_cast<const unsigned int*>(uc0 + coff);
-        unsigned int ua1 = *reinterpret_cast<const unsigned int*>(uc1 + coff);
-        unsigned int ua2 = *reinterpret_cast<const unsigned int*>(uc0 + coff + 16);
-        unsigned int ua3 = *reinterpret_cast<const unsigned int*>(uc1 + coff + 16);
-        unsigned int sua = (t == 0) ? *reinterpret_cast<const unsigned int*>(us0 + soff)
-                         : ((t == 1) ? *reinterpret_cast<const unsigned int*>(us1 + soff) : 0u);
+    unsigned int r0_smem = m_warp * 16u + g;
+    unsigned int r1_smem = r0_smem + 8u;
 
-        // Piece 0 (scale g0) -> hi accumulators
-        {
-            unsigned int b0 = has_b0 ? *reinterpret_cast<const unsigned int*>(ac0 + coff) : 0u;
-            unsigned int b1 = has_b0 ? *reinterpret_cast<const unsigned int*>(ac0 + coff + 16) : 0u;
-            unsigned int sb = (t == 0 && has_b0) ? *reinterpret_cast<const unsigned int*>(as0 + soff) : 0u;
-            mma_nvfp4_m16n8k64(dg0_hi0, dg0_hi1, dg0_hi2, dg0_hi3, ga0, ga1, ga2, ga3, b0, b1, sga, sb);
-            mma_nvfp4_m16n8k64(du0_hi0, du0_hi1, du0_hi2, du0_hi3, ua0, ua1, ua2, ua3, b0, b1, sua, sb);
-            if (has_tile1) {
-                unsigned int b1_0 = has_b1 ? *reinterpret_cast<const unsigned int*>(ac1 + coff) : 0u;
-                unsigned int b1_1 = has_b1 ? *reinterpret_cast<const unsigned int*>(ac1 + coff + 16) : 0u;
-                unsigned int sb1 = (t == 0 && has_b1) ? *reinterpret_cast<const unsigned int*>(as1 + soff) : 0u;
-                mma_nvfp4_m16n8k64(dg1_hi0, dg1_hi1, dg1_hi2, dg1_hi3, ga0, ga1, ga2, ga3, b1_0, b1_1, sga, sb1);
-                mma_nvfp4_m16n8k64(du1_hi0, du1_hi1, du1_hi2, du1_hi3, ua0, ua1, ua2, ua3, b1_0, b1_1, sua, sb1);
-            }
+    for (unsigned int kt = 0u; kt < k_tiles; ++kt) {
+        unsigned int cur = kt & 1u;
+        if (kt + 1u < k_tiles) {
+            load_stage(cur ^ 1u, kt + 1u);
+            nvfp4_cp_async_wait<1>();
+        } else {
+            nvfp4_cp_async_wait<0>();
         }
-        // Pieces 1 & 2 (scale g1) -> lo accumulators
+        __syncthreads();
+
+        unsigned int a0 = smem.st[cur].a_codes[is_up][r0_smem][t];
+        unsigned int a1 = smem.st[cur].a_codes[is_up][r1_smem][t];
+        unsigned int a2 = smem.st[cur].a_codes[is_up][r0_smem][4u + t];
+        unsigned int a3 = smem.st[cur].a_codes[is_up][r1_smem][4u + t];
+        unsigned int sa = (t == 0u) ? smem.st[cur].a_scales[is_up][r0_smem]
+                        : ((t == 1u) ? smem.st[cur].a_scales[is_up][r1_smem] : 0u);
+
 #pragma unroll
-        for (int p = 1; p < NVFP4_ACT_PIECES; ++p) {
-            size_t pc = (size_t)p * piece_code_stride;
-            size_t ps = (size_t)p * piece_scale_stride;
-            unsigned int b0 = has_b0 ? *reinterpret_cast<const unsigned int*>(ac0 + pc + coff) : 0u;
-            unsigned int b1 = has_b0 ? *reinterpret_cast<const unsigned int*>(ac0 + pc + coff + 16) : 0u;
-            unsigned int sb = (t == 0 && has_b0) ? *reinterpret_cast<const unsigned int*>(as0 + ps + soff) : 0u;
-            mma_nvfp4_m16n8k64(dg0_lo0, dg0_lo1, dg0_lo2, dg0_lo3, ga0, ga1, ga2, ga3, b0, b1, sga, sb);
-            mma_nvfp4_m16n8k64(du0_lo0, du0_lo1, du0_lo2, du0_lo3, ua0, ua1, ua2, ua3, b0, b1, sua, sb);
-            if (has_tile1) {
-                unsigned int b1_0 = has_b1 ? *reinterpret_cast<const unsigned int*>(ac1 + pc + coff) : 0u;
-                unsigned int b1_1 = has_b1 ? *reinterpret_cast<const unsigned int*>(ac1 + pc + coff + 16) : 0u;
-                unsigned int sb1 = (t == 0 && has_b1) ? *reinterpret_cast<const unsigned int*>(as1 + ps + soff) : 0u;
-                mma_nvfp4_m16n8k64(dg1_lo0, dg1_lo1, dg1_lo2, dg1_lo3, ga0, ga1, ga2, ga3, b1_0, b1_1, sga, sb1);
-                mma_nvfp4_m16n8k64(du1_lo0, du1_lo1, du1_lo2, du1_lo3, ua0, ua1, ua2, ua3, b1_0, b1_1, sua, sb1);
+        for (unsigned int nt = 0u; nt < 8u; ++nt) {
+            if (nt < n_tiles) {
+                unsigned int bn = nt * 8u + g;
+                unsigned int b0 = smem.st[cur].b_codes[0][bn][t];
+                unsigned int b1 = smem.st[cur].b_codes[0][bn][4u + t];
+                unsigned int sb = (t == 0u) ? smem.st[cur].b_scales[0][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_hi[nt][0], d_hi[nt][1], d_hi[nt][2], d_hi[nt][3], a0, a1, a2, a3, b0, b1, sa, sb);
+
+                unsigned int b0_1 = smem.st[cur].b_codes[1][bn][t];
+                unsigned int b1_1 = smem.st[cur].b_codes[1][bn][4u + t];
+                unsigned int sb_1 = (t == 0u) ? smem.st[cur].b_scales[1][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_lo[nt][0], d_lo[nt][1], d_lo[nt][2], d_lo[nt][3], a0, a1, a2, a3, b0_1, b1_1, sa,
+                                   sb_1);
+
+                unsigned int b0_2 = smem.st[cur].b_codes[2][bn][t];
+                unsigned int b1_2 = smem.st[cur].b_codes[2][bn][4u + t];
+                unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_lo[nt][0], d_lo[nt][1], d_lo[nt][2], d_lo[nt][3], a0, a1, a2, a3, b0_2, b1_2, sa,
+                                   sb_2);
             }
         }
+        __syncthreads();
     }
 
-    float gs2 = gate_scale2[e];
-    float us2 = up_scale2[e];
-    unsigned int c0 = t * 2;
-    unsigned int c1 = c0 + 1;
-    if (c0 < count) {
-        size_t tok = rec[2 + c0];
-        float gv0 = act_gscales[2 * tok], gv1 = act_gscales[2 * tok + 1];
-        unsigned int slot = rec[2 + NVFP4_MMA_VECTORS + c0];
-        float g0 = (dg0_hi0 * gv0 + dg0_lo0 * gv1) * gs2;
-        float u0 = (du0_hi0 * gv0 + du0_lo0 * gv1) * us2;
-        gated[(size_t)slot * intermediate + row0] = (g0 / (1.0f + expf(-g0))) * u0;
-        float g2 = (dg0_hi2 * gv0 + dg0_lo2 * gv1) * gs2;
-        float u2 = (du0_hi2 * gv0 + du0_lo2 * gv1) * us2;
-        gated[(size_t)slot * intermediate + row1] = (g2 / (1.0f + expf(-g2))) * u2;
-    }
-    if (c1 < count) {
-        size_t tok = rec[2 + c1];
-        float gv0 = act_gscales[2 * tok], gv1 = act_gscales[2 * tok + 1];
-        unsigned int slot = rec[2 + NVFP4_MMA_VECTORS + c1];
-        float g1 = (dg0_hi1 * gv0 + dg0_lo1 * gv1) * gs2;
-        float u1 = (du0_hi1 * gv0 + du0_lo1 * gv1) * us2;
-        gated[(size_t)slot * intermediate + row0] = (g1 / (1.0f + expf(-g1))) * u1;
-        float g3 = (dg0_hi3 * gv0 + dg0_lo3 * gv1) * gs2;
-        float u3 = (du0_hi3 * gv0 + du0_lo3 * gv1) * us2;
-        gated[(size_t)slot * intermediate + row1] = (g3 / (1.0f + expf(-g3))) * u3;
-    }
-    if (has_tile1) {
-        unsigned int c2 = 8 + c0;
-        unsigned int c3 = 8 + c1;
-        if (c2 < count) {
-            size_t tok = rec[2 + c2];
-            float gv0 = act_gscales[2 * tok], gv1 = act_gscales[2 * tok + 1];
-            unsigned int slot = rec[2 + NVFP4_MMA_VECTORS + c2];
-            float g0 = (dg1_hi0 * gv0 + dg1_lo0 * gv1) * gs2;
-            float u0 = (du1_hi0 * gv0 + du1_lo0 * gv1) * us2;
-            gated[(size_t)slot * intermediate + row0] = (g0 / (1.0f + expf(-g0))) * u0;
-            float g2 = (dg1_hi2 * gv0 + dg1_lo2 * gv1) * gs2;
-            float u2 = (du1_hi2 * gv0 + du1_lo2 * gv1) * us2;
-            gated[(size_t)slot * intermediate + row1] = (g2 / (1.0f + expf(-g2))) * u2;
-        }
-        if (c3 < count) {
-            size_t tok = rec[2 + c3];
-            float gv0 = act_gscales[2 * tok], gv1 = act_gscales[2 * tok + 1];
-            unsigned int slot = rec[2 + NVFP4_MMA_VECTORS + c3];
-            float g1 = (dg1_hi1 * gv0 + dg1_lo1 * gv1) * gs2;
-            float u1 = (du1_hi1 * gv0 + du1_lo1 * gv1) * us2;
-            gated[(size_t)slot * intermediate + row0] = (g1 / (1.0f + expf(-g1))) * u1;
-            float g3 = (dg1_hi3 * gv0 + dg1_lo3 * gv1) * gs2;
-            float u3 = (du1_hi3 * gv0 + du1_lo3 * gv1) * us2;
-            gated[(size_t)slot * intermediate + row1] = (g3 / (1.0f + expf(-g3))) * u3;
-        }
+    float s2 = is_up ? up_scale2[e] : gate_scale2[e];
+    nvfp4_gate_up_epi_half<0u>(smem.epi, d_hi, d_lo, s_g0, s_g1, s_slots, gated, intermediate, m_tile, count, n_tiles,
+                               is_up, r0_smem, r1_smem, t, tid, s2);
+    if (count > 32u) {
+        __syncthreads();
+        nvfp4_gate_up_epi_half<1u>(smem.epi, d_hi, d_lo, s_g0, s_g1, s_slots, gated, intermediate, m_tile, count,
+                                   n_tiles, is_up, r0_smem, r1_smem, t, tid, s2);
     }
 }
 
-// Native sm_121a NVFP4 block-scaled MMA down projection for grouped prefill jobs (up to 16 tokens/job)
-// using 3-piece, 2-scale residual activation quantization.
-// Requires `rows % 16 == 0` and `cols % 64 == 0`.
-// Grid: ((n_jobs * (rows / 16)).div_ceil(4), 1, 1), block: (128, 1, 1).
+// 2-stage cp.async CTA-tiled sm_121a NVFP4 block-scaled MMA down projection for grouped prefill
+// jobs (up to 64 tokens/job) using 3-piece, 2-scale residual activation quantization.
+// Each CTA owns a 64-row x up-to-64-token tile across 4 warps (4 M-strips), sharing the
+// activation tile across all 4 warps and flushing coalesced float4 outputs through shared memory.
+// Requires `rows % 64 == 0` and `cols % 64 == 0`.
+// Grid: (n_jobs * (rows / 64), 1, 1), block: (128, 1, 1).
+struct Nvfp4DownStage {
+    unsigned int a_codes[64][NVFP4_SROW];
+    unsigned int a_scales[64];
+    unsigned int b_codes[NVFP4_ACT_PIECES][64][NVFP4_SROW];
+    unsigned int b_scales[NVFP4_ACT_PIECES][64];
+};
+union Nvfp4DownSmem {
+    Nvfp4DownStage st[2];
+    float epi[64][68];
+};
+
 extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, const unsigned char* down_scales,
                                               const float* down_scale2, const unsigned char* gated_codes,
                                               const unsigned char* gated_scales, const float* gated_gscales,
                                               const unsigned int* jobs, float* down_out, unsigned int rows,
                                               unsigned int cols, unsigned int n_vecs, unsigned int n_jobs,
                                               const unsigned int* d_num_jobs) {
-    unsigned long long warp = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    unsigned int strips = rows >> 4;
-    unsigned long long job = warp / strips;
+    unsigned int strips64 = rows >> 6;
+    unsigned int job = blockIdx.x / strips64;
     unsigned int total_jobs = d_num_jobs ? *d_num_jobs : n_jobs;
     if (job >= total_jobs) return;
-    unsigned int strip = (unsigned int)(warp % strips);
-    unsigned int lane = threadIdx.x & 31;
-    unsigned int g = lane >> 2;
-    unsigned int t = lane & 3;
+    unsigned int m_tile = blockIdx.x % strips64;
 
-    const unsigned int* rec = jobs + job * NVFP4_MMA_JOB_WORDS;
+    __shared__ alignas(16) Nvfp4DownSmem smem;
+    __shared__ unsigned int s_slots[64];
+    __shared__ float s_g0[64];
+    __shared__ float s_g1[64];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3u;
+
+    const unsigned int* rec = jobs + (size_t)job * NVFP4_MMA_JOB_WORDS;
     unsigned int e = rec[0];
     unsigned int count = rec[1];
-    unsigned int row0 = strip * 16 + g;
-    unsigned int row1 = row0 + 8;
+    unsigned int n_tiles = (count + 7u) >> 3;
+    unsigned int active_n = n_tiles << 3;
 
-    size_t code_row_stride = cols / 2;
-    size_t scale_row_stride = cols / 16;
+    if (tid < 64u) {
+        bool live = tid < count;
+        unsigned int sl = live ? rec[2u + NVFP4_MMA_VECTORS + tid] : 0u;
+        s_slots[tid] = sl;
+        s_g0[tid] = live ? gated_gscales[2u * (size_t)sl] : 0.0f;
+        s_g1[tid] = live ? gated_gscales[2u * (size_t)sl + 1u] : 0.0f;
+    }
+    __syncthreads();
+
+    size_t code_row_stride = cols >> 1;
+    size_t scale_row_stride = cols >> 4;
     size_t expert_code_stride = (size_t)rows * code_row_stride;
     size_t expert_scale_stride = (size_t)rows * scale_row_stride;
     size_t piece_code_stride = (size_t)n_vecs * code_row_stride;
     size_t piece_scale_stride = (size_t)n_vecs * scale_row_stride;
 
-    const unsigned char* dc0 = down_codes + (size_t)e * expert_code_stride + (size_t)row0 * code_row_stride;
-    const unsigned char* dc1 = dc0 + 8 * code_row_stride;
-    const unsigned char* ds0 = down_scales + (size_t)e * expert_scale_stride + (size_t)row0 * scale_row_stride;
-    const unsigned char* ds1 = ds0 + 8 * scale_row_stride;
+    const unsigned char* dc_base =
+        down_codes + (size_t)e * expert_code_stride + (size_t)(m_tile * 64u) * code_row_stride;
+    const unsigned char* ds_base =
+        down_scales + (size_t)e * expert_scale_stride + (size_t)(m_tile * 64u) * scale_row_stride;
 
-    bool has_b0 = g < count;
-    unsigned int slot0 = has_b0 ? rec[2 + NVFP4_MMA_VECTORS + g] : 0u;
-    const unsigned char* gc0 = gated_codes + (size_t)slot0 * code_row_stride;
-    const unsigned char* gs0 = gated_scales + (size_t)slot0 * scale_row_stride;
+    unsigned int ar = tid >> 1;
+    unsigned int ah = tid & 1u;
+    const unsigned char* a_row_ptr = dc_base + (size_t)ar * code_row_stride + ah * 16u;
 
-    bool has_tile1 = count > 8;
-    bool has_b1 = (8 + g) < count;
-    unsigned int slot1 = has_b1 ? rec[2 + NVFP4_MMA_VECTORS + 8 + g] : 0u;
-    const unsigned char* gc1 = gated_codes + (size_t)slot1 * code_row_stride;
-    const unsigned char* gs1 = gated_scales + (size_t)slot1 * scale_row_stride;
+    unsigned int bn_ld = tid >> 1;
+    unsigned int bh = tid & 1u;
+    bool b_in_active = bn_ld < active_n;
+    bool b_live = bn_ld < count;
+    const unsigned char* b0_row_ptr = gated_codes + (size_t)s_slots[bn_ld] * code_row_stride + bh * 16u;
 
-    float d0_hi0 = 0.0f, d0_hi1 = 0.0f, d0_hi2 = 0.0f, d0_hi3 = 0.0f;
-    float d0_lo0 = 0.0f, d0_lo1 = 0.0f, d0_lo2 = 0.0f, d0_lo3 = 0.0f;
-    float d1_hi0 = 0.0f, d1_hi1 = 0.0f, d1_hi2 = 0.0f, d1_hi3 = 0.0f;
-    float d1_lo0 = 0.0f, d1_lo1 = 0.0f, d1_lo2 = 0.0f, d1_lo3 = 0.0f;
+    unsigned int sc_half = tid >> 6;
+    unsigned int sc_idx = tid & 63u;
+    bool sc_b_active = sc_idx < active_n;
+    bool sc_b_live = sc_idx < count;
+    const unsigned char* as_ptr = (sc_half == 0u) ? (ds_base + (size_t)sc_idx * scale_row_stride) : nullptr;
+    const unsigned char* bs_ptr =
+        gated_scales + (size_t)sc_half * piece_scale_stride + (size_t)s_slots[sc_idx] * scale_row_stride;
+
+    const unsigned char* bs2_ptr =
+        (sc_half == 0u) ? (gated_scales + 2u * piece_scale_stride + (size_t)s_slots[sc_idx] * scale_row_stride)
+                        : nullptr;
+
+    auto load_stage = [&](unsigned int st_idx, unsigned int kt) {
+        size_t coff = (size_t)kt * 32u;
+        size_t soff = (size_t)kt * 4u;
+        nvfp4_cp_async_16(&smem.st[st_idx].a_codes[ar][ah * 4u], a_row_ptr + coff, true);
+        if (b_in_active) {
+            nvfp4_cp_async_16(&smem.st[st_idx].b_codes[0][bn_ld][bh * 4u], b0_row_ptr + coff, b_live);
+            nvfp4_cp_async_16(&smem.st[st_idx].b_codes[1][bn_ld][bh * 4u], b0_row_ptr + piece_code_stride + coff,
+                              b_live);
+            nvfp4_cp_async_16(&smem.st[st_idx].b_codes[2][bn_ld][bh * 4u], b0_row_ptr + 2u * piece_code_stride + coff,
+                              b_live);
+        }
+        if (sc_half == 0u) {
+            nvfp4_cp_async_4(&smem.st[st_idx].a_scales[sc_idx], as_ptr + soff, true);
+            if (sc_b_active) {
+                nvfp4_cp_async_4(&smem.st[st_idx].b_scales[2][sc_idx], bs2_ptr + soff, sc_b_live);
+            }
+        }
+        if (sc_b_active) {
+            nvfp4_cp_async_4(&smem.st[st_idx].b_scales[sc_half][sc_idx], bs_ptr + soff, sc_b_live);
+        }
+        nvfp4_cp_async_commit();
+    };
+
+    float d_hi[8][4];
+    float d_lo[8][4];
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        d_hi[nt][0] = 0.0f; d_hi[nt][1] = 0.0f; d_hi[nt][2] = 0.0f; d_hi[nt][3] = 0.0f;
+        d_lo[nt][0] = 0.0f; d_lo[nt][1] = 0.0f; d_lo[nt][2] = 0.0f; d_lo[nt][3] = 0.0f;
+    }
 
     unsigned int k_tiles = cols >> 6;
-    for (unsigned int kt = 0; kt < k_tiles; ++kt) {
-        size_t coff = (size_t)kt * 32 + t * 4;
-        size_t soff = (size_t)kt * 4;
-        unsigned int a0 = *reinterpret_cast<const unsigned int*>(dc0 + coff);
-        unsigned int a1 = *reinterpret_cast<const unsigned int*>(dc1 + coff);
-        unsigned int a2 = *reinterpret_cast<const unsigned int*>(dc0 + coff + 16);
-        unsigned int a3 = *reinterpret_cast<const unsigned int*>(dc1 + coff + 16);
-        unsigned int sa = (t == 0) ? *reinterpret_cast<const unsigned int*>(ds0 + soff)
-                        : ((t == 1) ? *reinterpret_cast<const unsigned int*>(ds1 + soff) : 0u);
+    load_stage(0u, 0u);
 
-        {
-            unsigned int b0 = has_b0 ? *reinterpret_cast<const unsigned int*>(gc0 + coff) : 0u;
-            unsigned int b1 = has_b0 ? *reinterpret_cast<const unsigned int*>(gc0 + coff + 16) : 0u;
-            unsigned int sb = (t == 0 && has_b0) ? *reinterpret_cast<const unsigned int*>(gs0 + soff) : 0u;
-            mma_nvfp4_m16n8k64(d0_hi0, d0_hi1, d0_hi2, d0_hi3, a0, a1, a2, a3, b0, b1, sa, sb);
-            if (has_tile1) {
-                unsigned int b1_0 = has_b1 ? *reinterpret_cast<const unsigned int*>(gc1 + coff) : 0u;
-                unsigned int b1_1 = has_b1 ? *reinterpret_cast<const unsigned int*>(gc1 + coff + 16) : 0u;
-                unsigned int sb1 = (t == 0 && has_b1) ? *reinterpret_cast<const unsigned int*>(gs1 + soff) : 0u;
-                mma_nvfp4_m16n8k64(d1_hi0, d1_hi1, d1_hi2, d1_hi3, a0, a1, a2, a3, b1_0, b1_1, sa, sb1);
-            }
+    unsigned int r0_smem = warp * 16u + g;
+    unsigned int r1_smem = r0_smem + 8u;
+
+    for (unsigned int kt = 0u; kt < k_tiles; ++kt) {
+        unsigned int cur = kt & 1u;
+        if (kt + 1u < k_tiles) {
+            load_stage(cur ^ 1u, kt + 1u);
+            nvfp4_cp_async_wait<1>();
+        } else {
+            nvfp4_cp_async_wait<0>();
         }
+        __syncthreads();
+
+        unsigned int a0 = smem.st[cur].a_codes[r0_smem][t];
+        unsigned int a1 = smem.st[cur].a_codes[r1_smem][t];
+        unsigned int a2 = smem.st[cur].a_codes[r0_smem][4u + t];
+        unsigned int a3 = smem.st[cur].a_codes[r1_smem][4u + t];
+        unsigned int sa = (t == 0u) ? smem.st[cur].a_scales[r0_smem]
+                        : ((t == 1u) ? smem.st[cur].a_scales[r1_smem] : 0u);
+
 #pragma unroll
-        for (int p = 1; p < NVFP4_ACT_PIECES; ++p) {
-            size_t pc = (size_t)p * piece_code_stride;
-            size_t ps = (size_t)p * piece_scale_stride;
-            unsigned int b0 = has_b0 ? *reinterpret_cast<const unsigned int*>(gc0 + pc + coff) : 0u;
-            unsigned int b1 = has_b0 ? *reinterpret_cast<const unsigned int*>(gc0 + pc + coff + 16) : 0u;
-            unsigned int sb = (t == 0 && has_b0) ? *reinterpret_cast<const unsigned int*>(gs0 + ps + soff) : 0u;
-            mma_nvfp4_m16n8k64(d0_lo0, d0_lo1, d0_lo2, d0_lo3, a0, a1, a2, a3, b0, b1, sa, sb);
-            if (has_tile1) {
-                unsigned int b1_0 = has_b1 ? *reinterpret_cast<const unsigned int*>(gc1 + pc + coff) : 0u;
-                unsigned int b1_1 = has_b1 ? *reinterpret_cast<const unsigned int*>(gc1 + pc + coff + 16) : 0u;
-                unsigned int sb1 = (t == 0 && has_b1) ? *reinterpret_cast<const unsigned int*>(gs1 + ps + soff) : 0u;
-                mma_nvfp4_m16n8k64(d1_lo0, d1_lo1, d1_lo2, d1_lo3, a0, a1, a2, a3, b1_0, b1_1, sa, sb1);
+        for (unsigned int nt = 0u; nt < 8u; ++nt) {
+            if (nt < n_tiles) {
+                unsigned int bn = nt * 8u + g;
+                unsigned int b0 = smem.st[cur].b_codes[0][bn][t];
+                unsigned int b1 = smem.st[cur].b_codes[0][bn][4u + t];
+                unsigned int sb = (t == 0u) ? smem.st[cur].b_scales[0][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_hi[nt][0], d_hi[nt][1], d_hi[nt][2], d_hi[nt][3], a0, a1, a2, a3, b0, b1, sa, sb);
+
+                unsigned int b0_1 = smem.st[cur].b_codes[1][bn][t];
+                unsigned int b1_1 = smem.st[cur].b_codes[1][bn][4u + t];
+                unsigned int sb_1 = (t == 0u) ? smem.st[cur].b_scales[1][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_lo[nt][0], d_lo[nt][1], d_lo[nt][2], d_lo[nt][3], a0, a1, a2, a3, b0_1, b1_1, sa,
+                                   sb_1);
+
+                unsigned int b0_2 = smem.st[cur].b_codes[2][bn][t];
+                unsigned int b1_2 = smem.st[cur].b_codes[2][bn][4u + t];
+                unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn] : 0u;
+                mma_nvfp4_m16n8k64(d_lo[nt][0], d_lo[nt][1], d_lo[nt][2], d_lo[nt][3], a0, a1, a2, a3, b0_2, b1_2, sa,
+                                   sb_2);
             }
         }
+        __syncthreads();
     }
 
     float ds2 = down_scale2[e];
-    unsigned int c0 = t * 2;
-    unsigned int c1 = c0 + 1;
-    if (c0 < count) {
-        size_t slot = rec[2 + NVFP4_MMA_VECTORS + c0];
-        float g0 = gated_gscales[2 * slot], g1 = gated_gscales[2 * slot + 1];
-        down_out[slot * rows + row0] = (d0_hi0 * g0 + d0_lo0 * g1) * ds2;
-        down_out[slot * rows + row1] = (d0_hi2 * g0 + d0_lo2 * g1) * ds2;
-    }
-    if (c1 < count) {
-        size_t slot = rec[2 + NVFP4_MMA_VECTORS + c1];
-        float g0 = gated_gscales[2 * slot], g1 = gated_gscales[2 * slot + 1];
-        down_out[slot * rows + row0] = (d0_hi1 * g0 + d0_lo1 * g1) * ds2;
-        down_out[slot * rows + row1] = (d0_hi3 * g0 + d0_lo3 * g1) * ds2;
-    }
-    if (has_tile1) {
-        unsigned int c2 = 8 + c0;
-        unsigned int c3 = 8 + c1;
-        if (c2 < count) {
-            size_t slot = rec[2 + NVFP4_MMA_VECTORS + c2];
-            float g0 = gated_gscales[2 * slot], g1 = gated_gscales[2 * slot + 1];
-            down_out[slot * rows + row0] = (d1_hi0 * g0 + d1_lo0 * g1) * ds2;
-            down_out[slot * rows + row1] = (d1_hi2 * g0 + d1_lo2 * g1) * ds2;
+    unsigned int c0_base = t * 2u;
+    unsigned int c1_base = c0_base + 1u;
+#pragma unroll
+    for (unsigned int nt = 0u; nt < 8u; ++nt) {
+        if (nt < n_tiles) {
+            unsigned int col0 = nt * 8u + c0_base;
+            unsigned int col1 = nt * 8u + c1_base;
+            if (col0 < count) {
+                float g0 = s_g0[col0], g1 = s_g1[col0];
+                smem.epi[col0][r0_smem] = (d_hi[nt][0] * g0 + d_lo[nt][0] * g1) * ds2;
+                smem.epi[col0][r1_smem] = (d_hi[nt][2] * g0 + d_lo[nt][2] * g1) * ds2;
+            }
+            if (col1 < count) {
+                float g0 = s_g0[col1], g1 = s_g1[col1];
+                smem.epi[col1][r0_smem] = (d_hi[nt][1] * g0 + d_lo[nt][1] * g1) * ds2;
+                smem.epi[col1][r1_smem] = (d_hi[nt][3] * g0 + d_lo[nt][3] * g1) * ds2;
+            }
         }
-        if (c3 < count) {
-            size_t slot = rec[2 + NVFP4_MMA_VECTORS + c3];
-            float g0 = gated_gscales[2 * slot], g1 = gated_gscales[2 * slot + 1];
-            down_out[slot * rows + row0] = (d1_hi1 * g0 + d1_lo1 * g1) * ds2;
-            down_out[slot * rows + row1] = (d1_hi3 * g0 + d1_lo3 * g1) * ds2;
-        }
+    }
+    __syncthreads();
+
+    unsigned int r_vec = (tid & 15u) * 4u;
+    unsigned int row_base = m_tile * 64u + r_vec;
+    for (unsigned int n = tid >> 4; n < count; n += 8u) {
+        size_t sl = s_slots[n];
+        float4 v = *reinterpret_cast<const float4*>(&smem.epi[n][r_vec]);
+        *reinterpret_cast<float4*>(down_out + sl * rows + row_base) = v;
     }
 }
 
@@ -1318,63 +1687,63 @@ __device__ __forceinline__ void moe_nvfp4_down_verify_c(const unsigned char* dow
     }
 }
 
-// Builds grouped sm_121a FP4 MMA prefill jobs (up to 16 tokens per job, `NVFP4_MMA_JOB_WORDS = 34`
-// u32s per job) entirely on the device with zero host syncs.
+// Builds grouped sm_121a FP4 MMA prefill jobs (up to 64 tokens per job, `NVFP4_MMA_JOB_WORDS = 130`
+// u32s per job) entirely on the device with zero host syncs using parallel shared-memory histogram
+// and scatter.
 // Requires `num_experts <= 256` and `batch * top_k <= 8192`.
 // Grid: `(1, 1, 1)`, block: `(256, 1, 1)`.
 extern "C" __global__ void moe_nvfp4_build_mma_jobs(const unsigned int* expert_ids, unsigned int* jobs,
                                                     unsigned int* d_num_jobs, unsigned int batch, unsigned int top_k,
                                                     unsigned int num_experts) {
-    __shared__ unsigned int s_ids[8192];
+    __shared__ unsigned char s_ids[8192];
     __shared__ unsigned int s_cnt[256];
-    __shared__ unsigned int s_off[256];
+    __shared__ unsigned int s_joff[256];
+    __shared__ unsigned int s_pos[256];
 
+    unsigned int tid = threadIdx.x;
     unsigned int total = batch * top_k;
-    for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) s_ids[i] = expert_ids[i];
+    s_cnt[tid] = 0u;
+    s_pos[tid] = 0u;
     __syncthreads();
 
-    unsigned int e = threadIdx.x;
-    unsigned int my_count = 0u;
-    if (e < num_experts) {
-        for (unsigned int slot = 0u; slot < total; ++slot) {
-            if (s_ids[slot] == e) ++my_count;
-        }
-        s_cnt[e] = (my_count + NVFP4_MMA_VECTORS - 1u) / NVFP4_MMA_VECTORS;
+    for (unsigned int slot = tid; slot < total; slot += blockDim.x) {
+        unsigned int e = expert_ids[slot];
+        s_ids[slot] = (unsigned char)e;
+        atomicAdd(&s_cnt[e], 1u);
     }
     __syncthreads();
 
-    if (e == 0u) {
+    if (tid == 0u) {
         unsigned int acc = 0u;
         for (unsigned int i = 0u; i < num_experts; ++i) {
-            s_off[i] = acc;
-            acc += s_cnt[i];
+            s_joff[i] = acc;
+            acc += (s_cnt[i] + NVFP4_MMA_VECTORS - 1u) / NVFP4_MMA_VECTORS;
         }
         *d_num_jobs = acc;
     }
     __syncthreads();
 
-    if (e < num_experts && my_count > 0u) {
-        unsigned int job_idx = s_off[e];
-        unsigned int in_job = 0u;
-        unsigned int* rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
-        for (unsigned int slot = 0u; slot < total; ++slot) {
-            if (s_ids[slot] != e) continue;
-            if (in_job == 0u) {
-                rec = jobs + (size_t)job_idx * NVFP4_MMA_JOB_WORDS;
-                rec[0] = e;
-            }
-            rec[2u + in_job] = slot / top_k;
-            rec[2u + NVFP4_MMA_VECTORS + in_job] = slot;
-            ++in_job;
-            if (in_job == NVFP4_MMA_VECTORS) {
-                rec[1] = NVFP4_MMA_VECTORS;
-                ++job_idx;
-                in_job = 0u;
-            }
+    if (tid < num_experts) {
+        unsigned int rem = s_cnt[tid];
+        unsigned int j = s_joff[tid];
+        while (rem > 0u) {
+            unsigned int take = rem < NVFP4_MMA_VECTORS ? rem : NVFP4_MMA_VECTORS;
+            unsigned int* rec = jobs + (size_t)j * NVFP4_MMA_JOB_WORDS;
+            rec[0] = tid;
+            rec[1] = take;
+            rem -= take;
+            ++j;
         }
-        if (in_job > 0u) {
-            rec[1] = in_job;
-        }
+    }
+
+    for (unsigned int slot = tid; slot < total; slot += blockDim.x) {
+        unsigned int e = s_ids[slot];
+        unsigned int pos = atomicAdd(&s_pos[e], 1u);
+        unsigned int j = s_joff[e] + (pos / NVFP4_MMA_VECTORS);
+        unsigned int in_job = pos % NVFP4_MMA_VECTORS;
+        unsigned int* rec = jobs + (size_t)j * NVFP4_MMA_JOB_WORDS;
+        rec[2u + in_job] = slot / top_k;
+        rec[2u + NVFP4_MMA_VECTORS + in_job] = slot;
     }
 }
 

@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda nvfp4_mma_prefill_matches_decode_across_shapes_and_counts
 # needs: gpu
-# Bug: moe_nvfp4_down_mma drops the residual g1 pieces when combining accumulators.
+# Bug: moe_nvfp4_down_mma drops the residual g1 piece when combining accumulators.
 --- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
 +++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
-@@ -825,7 +825,7 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
-     if (c0 < count) {
-         size_t slot = rec[2 + NVFP4_MMA_VECTORS + c0];
-         float g0 = gated_gscales[2 * slot], g1 = gated_gscales[2 * slot + 1];
--        down_out[slot * rows + row0] = (d0_hi0 * g0 + d0_lo0 * g1) * ds2;
-+        down_out[slot * rows + row0] = (d0_hi0 * g0) * ds2;
-         down_out[slot * rows + row1] = (d0_hi2 * g0 + d0_lo2 * g1) * ds2;
-     }
-     if (c1 < count) {
+@@ -1257,7 +1257,7 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
+             unsigned int col1 = nt * 8u + c1_base;
+             if (col0 < count) {
+                 float g0 = s_g0[col0], g1 = s_g1[col0];
+-                smem.epi[col0][r0_smem] = (d_hi[nt][0] * g0 + d_lo[nt][0] * g1) * ds2;
++                smem.epi[col0][r0_smem] = (d_hi[nt][0] * g0) * ds2;
+                 smem.epi[col0][r1_smem] = (d_hi[nt][2] * g0 + d_lo[nt][2] * g1) * ds2;
+             }
+             if (col1 < count) {

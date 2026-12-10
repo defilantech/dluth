@@ -3,12 +3,12 @@
 # Bug: moe_nvfp4_down_mma drops the per-expert tensor-level scale2 factor.
 --- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
 +++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
-@@ -819,7 +819,7 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
-         }
+@@ -1247,7 +1247,7 @@ extern "C" __global__ void moe_nvfp4_down_mma(const unsigned char* down_codes, c
+         __syncthreads();
      }
  
 -    float ds2 = down_scale2[e];
 +    float ds2 = 1.0f;
-     unsigned int c0 = t * 2;
-     unsigned int c1 = c0 + 1;
-     if (c0 < count) {
+     unsigned int c0_base = t * 2u;
+     unsigned int c1_base = c0_base + 1u;
+ #pragma unroll

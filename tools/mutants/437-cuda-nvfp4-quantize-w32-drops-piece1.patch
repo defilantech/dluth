@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda nvfp4_mma_prefill_matches_decode_across_shapes_and_counts
+# needs: gpu
+# Bug: moe_nvfp4_quantize_acts_w32 drops the residual piece-1 global scale.
+--- a/crates/dluth-cuda/kernels/moe_nvfp4.cu
++++ b/crates/dluth-cuda/kernels/moe_nvfp4.cu
+@@ -658,7 +658,7 @@ extern "C" __global__ void moe_nvfp4_quantize_acts_w32(const float* x, unsigned
+         if (other > m1) m1 = other;
+     }
+     float g1 = (m1 > 0.0f) ? (m1 / (6.0f * 448.0f)) : 1.0f;
+-    if (b == 0u) global_scales[2 * (size_t)v + 1] = g1;
++    if (b == 0u) global_scales[2 * (size_t)v + 1] = 0.0f;
+ 
+     if (live) {
+         unsigned long long* code1 =

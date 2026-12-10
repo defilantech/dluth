@@ -19,8 +19,9 @@ use std::ffi::c_void;
 const SEGS: u32 = 16;
 const GROUP_VECTORS: usize = 8;
 const JOB_WORDS: usize = 2 + 2 * GROUP_VECTORS;
-const MMA_VECTORS: usize = 16;
+const MMA_VECTORS: usize = 64;
 const MMA_JOB_WORDS: usize = 2 + 2 * MMA_VECTORS;
+const ACT_PIECES: usize = 3;
 
 /// Limits of `router_softmax_topk`'s shared memory tables.
 pub const MAX_ROUTER_EXPERTS: usize = 1024;
@@ -115,9 +116,11 @@ pub struct MoeNvfp4<'m> {
     gate_up_verify_jobs: Kernel<'m>,
     down_verify_jobs: Kernel<'m>,
     quantize_acts: Kernel<'m>,
+    quantize_acts_w32: Kernel<'m>,
     gate_up_mma: Kernel<'m>,
     down_mma: Kernel<'m>,
     weighted_reduce: Kernel<'m>,
+    weighted_reduce_vec4: Kernel<'m>,
     /// The 256 values of an E4M3 byte, as floats.
     e4m3: Buffer,
     /// For each possible byte of 4-bit codes, the values of its two codes, earlier weight first.
@@ -137,9 +140,11 @@ impl<'m> MoeNvfp4<'m> {
         let gate_up_verify_jobs = module.kernel("moe_nvfp4_gate_up_verify_jobs")?;
         let down_verify_jobs = module.kernel("moe_nvfp4_down_verify_jobs")?;
         let quantize_acts = module.kernel("moe_nvfp4_quantize_acts")?;
+        let quantize_acts_w32 = module.kernel("moe_nvfp4_quantize_acts_w32")?;
         let gate_up_mma = module.kernel("moe_nvfp4_gate_up_mma")?;
         let down_mma = module.kernel("moe_nvfp4_down_mma")?;
         let weighted_reduce = module.kernel("moe_nvfp4_weighted_reduce")?;
+        let weighted_reduce_vec4 = module.kernel("moe_nvfp4_weighted_reduce_vec4")?;
         let store = |floats: Vec<f32>| -> Result<Buffer, CudaError> {
             let bytes: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
             let buf = dev.alloc(bytes.len()).map_err(|e| CudaError::Device(e.to_string()))?;
@@ -170,9 +175,11 @@ impl<'m> MoeNvfp4<'m> {
             gate_up_verify_jobs,
             down_verify_jobs,
             quantize_acts,
+            quantize_acts_w32,
             gate_up_mma,
             down_mma,
             weighted_reduce,
+            weighted_reduce_vec4,
             e4m3,
             pairs,
             prefill_scratch: RefCell::new(PrefillScratch::default()),
@@ -514,14 +521,75 @@ impl<'m> MoeNvfp4<'m> {
             self.down_verify_jobs.launch((down_blocks, total_slots as u32, 1), (down_threads, 1, 1), &mut dn_args)?
         };
 
-        let (mut pdown, mut pw, mut pout) = (down_out.handle, expert_weights.handle, out.address());
-        let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
-        let mut red_args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
-        // SAFETY: arguments match moe_nvfp4_weighted_reduce(const float*, const float*, float*,
-        // unsigned, unsigned). `down_out` holds `batch * top_k * hidden`, `expert_weights` holds
-        // `batch * top_k`, and `out` holds `batch * hidden`, all checked above.
-        unsafe {
-            self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut red_args)
+        self.launch_weighted_reduce(down_out, expert_weights, out, d.hidden, top_k, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_quantize_acts(
+        &self,
+        x_addr: u64,
+        codes_addr: u64,
+        scales_addr: u64,
+        gscales_addr: u64,
+        n_vecs: usize,
+        cols: usize,
+    ) -> Result<(), CudaError> {
+        if cols <= 512 {
+            let (mut px, mut pc, mut ps, mut pg) = (x_addr, codes_addr, scales_addr, gscales_addr);
+            let (mut nv, mut cols_u) = (n_vecs as u32, cols as u32);
+            let mut args = [ptr(&mut px), ptr(&mut pc), ptr(&mut ps), ptr(&mut pg), num(&mut nv), num(&mut cols_u)];
+            // SAFETY: arguments match moe_nvfp4_quantize_acts_w32(...). Caller verified `x` holds
+            // `n_vecs * cols` 16-byte-aligned floats (`cols % 64 == 0`, `cols <= 512`) and output
+            // buffers hold `ACT_PIECES` pieces plus `2 * n_vecs` global scales.
+            unsafe { self.quantize_acts_w32.launch(((n_vecs as u32).div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
+        } else {
+            let (mut px, mut pe4, mut pc, mut ps, mut pg) =
+                (x_addr, self.e4m3.handle, codes_addr, scales_addr, gscales_addr);
+            let (mut nv, mut cols_u) = (n_vecs as u32, cols as u32);
+            let mut args =
+                [ptr(&mut px), ptr(&mut pe4), ptr(&mut pc), ptr(&mut ps), ptr(&mut pg), num(&mut nv), num(&mut cols_u)];
+            let threads = ((cols / 16).next_multiple_of(32).min(256)) as u32;
+            // SAFETY: arguments match moe_nvfp4_quantize_acts(...). Caller verified `x` holds
+            // `n_vecs * cols` 16-byte-aligned floats (`cols % 64 == 0`) and output buffers hold
+            // `ACT_PIECES` pieces plus `2 * n_vecs` global scales.
+            unsafe { self.quantize_acts.launch((n_vecs as u32, 1, 1), (threads, 1, 1), &mut args) }
+        }
+    }
+
+    fn launch_weighted_reduce(
+        &self,
+        down_out: &Buffer,
+        weights: &Buffer,
+        out: Floats,
+        rows: usize,
+        top_k: usize,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let (mut pdown, mut pw, mut pout) = (down_out.handle, weights.handle, out.address());
+        let (mut rows_u, mut k_u) = (rows as u32, top_k as u32);
+        let mut args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows_u), num(&mut k_u)];
+        if rows.is_multiple_of(4)
+            && top_k <= MAX_ROUTER_TOPK
+            && down_out.handle.is_multiple_of(16)
+            && out.address().is_multiple_of(16)
+        {
+            // SAFETY: arguments match moe_nvfp4_weighted_reduce_vec4(const float*, const float*,
+            // float*, unsigned, unsigned). Extents, `rows % 4 == 0`, `top_k <= MAX_ROUTER_TOPK`,
+            // and 16-byte alignment of `down_out` and `out` were checked above.
+            unsafe {
+                self.weighted_reduce_vec4.launch(
+                    (((rows / 4) as u32).div_ceil(256), batch as u32, 1),
+                    (256, 1, 1),
+                    &mut args,
+                )
+            }
+        } else {
+            // SAFETY: arguments match moe_nvfp4_weighted_reduce(const float*, const float*, float*,
+            // unsigned, unsigned). `down_out` holds `batch * top_k * rows`, `weights` holds
+            // `batch * top_k`, and `out` holds `batch * rows`, all checked by the caller.
+            unsafe {
+                self.weighted_reduce.launch(((rows as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut args)
+            }
         }
     }
 
@@ -637,7 +705,6 @@ impl<'m> MoeNvfp4<'m> {
                 }
             }
             let jobs_bytes: Vec<u8> = jobs_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            const ACT_PIECES: usize = 3;
             let sizes = [
                 jobs_bytes.len(),
                 weights_bytes.len(),
@@ -668,23 +735,16 @@ impl<'m> MoeNvfp4<'m> {
                 self.dev.upload(&weights_buf, &weights_bytes).map_err(|e| CudaError::Device(e.to_string()))?;
 
                 // 1. Dynamically quantize input activations `x` (`[batch, hidden]`) into 3-piece NVFP4.
-                let (mut px, mut pe4, mut pac, mut pas, mut pag) =
-                    (x.address(), self.e4m3.handle, act_codes.handle, act_scales.handle, act_gscales.handle);
-                let (mut nv, mut cols) = (batch as u32, d.hidden as u32);
-                let mut args = [
-                    ptr(&mut px),
-                    ptr(&mut pe4),
-                    ptr(&mut pac),
-                    ptr(&mut pas),
-                    ptr(&mut pag),
-                    num(&mut nv),
-                    num(&mut cols),
-                ];
-                // SAFETY: the arguments match moe_nvfp4_quantize_acts(...). `x` holds `batch * hidden`
-                // 16-byte-aligned floats and `act_*` buffers hold 3 residual pieces for `batch` vectors.
-                unsafe { self.quantize_acts.launch((batch as u32, 1, 1), (256, 1, 1), &mut args)? };
+                self.launch_quantize_acts(
+                    x.address(),
+                    act_codes.handle,
+                    act_scales.handle,
+                    act_gscales.handle,
+                    batch,
+                    d.hidden,
+                )?;
 
-                // 2. Native sm_121a FP4 block-scaled MMA for gate + up + SwiGLU.
+                // 2. Native sm_121a FP4 block-scaled CTA-tiled MMA for gate + up + SwiGLU.
                 let (mut pgc, mut pgs, mut pgs2) =
                     (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
                 let (mut puc, mut pus, mut pus2) =
@@ -712,30 +772,23 @@ impl<'m> MoeNvfp4<'m> {
                     num(&mut nj),
                     ptr(&mut null_dnj),
                 ];
-                let gu_warps = n_jobs as u64 * (d.intermediate / 16) as u64;
-                // SAFETY: the arguments match moe_nvfp4_gate_up_mma(...). `intermediate % 16 == 0`,
+                let gu_blocks = (n_jobs * (d.intermediate / 64)) as u32;
+                // SAFETY: the arguments match moe_nvfp4_gate_up_mma(...). `intermediate % 64 == 0`,
                 // `hidden % 64 == 0`, and all weight, quantized activation, job, and gated buffers
                 // were checked or allocated above.
-                unsafe { self.gate_up_mma.launch((gu_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut args)? };
+                unsafe { self.gate_up_mma.launch((gu_blocks, 1, 1), (256, 1, 1), &mut args)? };
 
                 // 3. Dynamically quantize `gated` (`[total_slots, intermediate]`) into 3-piece NVFP4.
-                let (mut pg, mut pe4, mut pgc2, mut pgs2b, mut pgg) =
-                    (gated_buf.handle, self.e4m3.handle, gated_codes.handle, gated_scales.handle, gated_gscales.handle);
-                let (mut nv2, mut cols2) = (total_slots as u32, d.intermediate as u32);
-                let mut args = [
-                    ptr(&mut pg),
-                    ptr(&mut pe4),
-                    ptr(&mut pgc2),
-                    ptr(&mut pgs2b),
-                    ptr(&mut pgg),
-                    num(&mut nv2),
-                    num(&mut cols2),
-                ];
-                // SAFETY: the arguments match moe_nvfp4_quantize_acts(...). `gated_buf` holds
-                // `total_slots * intermediate` 16-byte-aligned floats and `gated_*` buffers hold 3 pieces.
-                unsafe { self.quantize_acts.launch((total_slots as u32, 1, 1), (256, 1, 1), &mut args)? };
+                self.launch_quantize_acts(
+                    gated_buf.handle,
+                    gated_codes.handle,
+                    gated_scales.handle,
+                    gated_gscales.handle,
+                    total_slots,
+                    d.intermediate,
+                )?;
 
-                // 4. Native sm_121a FP4 block-scaled MMA for down projection.
+                // 4. Native sm_121a FP4 block-scaled CTA-tiled MMA for down projection.
                 let (mut pdc, mut pds, mut pds2) =
                     (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
                 let (mut pgc2, mut pgs2b, mut pgg) = (gated_codes.handle, gated_scales.handle, gated_gscales.handle);
@@ -758,24 +811,13 @@ impl<'m> MoeNvfp4<'m> {
                     num(&mut nj),
                     ptr(&mut null_dnj),
                 ];
-                let dn_warps = n_jobs as u64 * (d.hidden / 16) as u64;
-                // SAFETY: the arguments match moe_nvfp4_down_mma(...). `hidden % 16 == 0`,
+                let dn_blocks = (n_jobs * (d.hidden / 64)) as u32;
+                // SAFETY: the arguments match moe_nvfp4_down_mma(...). `hidden % 64 == 0`,
                 // `intermediate % 64 == 0`, and every buffer extent was checked or allocated above.
-                unsafe { self.down_mma.launch((dn_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut args)? };
+                unsafe { self.down_mma.launch((dn_blocks, 1, 1), (128, 1, 1), &mut args)? };
 
                 // 5. Deterministic ascending weighted sum across each token's `top_k` slots.
-                let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
-                let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
-                let mut args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
-                // SAFETY: the arguments match moe_nvfp4_weighted_reduce(const float*, const float*,
-                // float*, unsigned, unsigned). Extents were checked or allocated above.
-                unsafe {
-                    self.weighted_reduce.launch(
-                        ((d.hidden as u32).div_ceil(256), batch as u32, 1),
-                        (256, 1, 1),
-                        &mut args,
-                    )
-                }
+                self.launch_weighted_reduce(&down_buf, &weights_buf, out, d.hidden, top_k, batch)
             })();
             let _ = self.dev.synchronize();
             for buf in bufs {
@@ -868,15 +910,7 @@ impl<'m> MoeNvfp4<'m> {
             // and down_out buffer extent and alignment was checked or allocated above.
             unsafe { self.down_jobs.launch((blocks(d.hidden * n_jobs), 1, 1), (256, 1, 1), &mut args)? };
 
-            let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
-            let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
-            let mut args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
-            // SAFETY: the arguments match moe_nvfp4_weighted_reduce(const float*, const float*,
-            // float*, unsigned, unsigned). `down_buf` holds `batch * top_k * hidden`, `weights_buf`
-            // holds `batch * top_k`, and `out` holds `batch * hidden`, all checked above.
-            unsafe {
-                self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut args)
-            }
+            self.launch_weighted_reduce(&down_buf, &weights_buf, out, d.hidden, top_k, batch)
         })();
         let _ = self.dev.synchronize();
         for buf in bufs {
@@ -947,7 +981,6 @@ impl<'m> MoeNvfp4<'m> {
         check_buf("down_scale2", &layer.down_scale2, scale2_bytes)?;
 
         let max_jobs = total_slots.min(d.experts + total_slots / MMA_VECTORS);
-        const ACT_PIECES: usize = 3;
         let act_gs_bytes = (batch * 8).next_multiple_of(16);
         let gated_gs_bytes = total_slots * 8;
         let (
@@ -984,7 +1017,7 @@ impl<'m> MoeNvfp4<'m> {
         // 1. Device-side router softmax + top-k.
         self.route_topk_batch(router_logits, &toks_buf, &ids_buf, &weights_buf, d.experts, top_k, batch)?;
 
-        // 2. Device-side grouped 16-token MMA job builder.
+        // 2. Device-side grouped 64-token MMA job builder.
         let (mut pids, mut pjobs, mut pnj) = (ids_buf.handle, jobs_buf.handle, dnj_buf.handle);
         let (mut b_u, mut k_u, mut e_u) = (batch as u32, top_k as u32, d.experts as u32);
         let mut build_args =
@@ -994,15 +1027,16 @@ impl<'m> MoeNvfp4<'m> {
         unsafe { self.build_mma_jobs.launch((1, 1, 1), (256, 1, 1), &mut build_args)? };
 
         // 3. Dynamically quantize input activations `x` (`[batch, hidden]`) into 3-piece NVFP4.
-        let (mut px, mut pe4, mut pac, mut pas, mut pag) =
-            (x.address(), self.e4m3.handle, act_codes.handle, act_scales.handle, act_gscales.handle);
-        let (mut nv, mut cols) = (batch as u32, d.hidden as u32);
-        let mut q1_args =
-            [ptr(&mut px), ptr(&mut pe4), ptr(&mut pac), ptr(&mut pas), ptr(&mut pag), num(&mut nv), num(&mut cols)];
-        // SAFETY: arguments match moe_nvfp4_quantize_acts(...); buffers ensured above.
-        unsafe { self.quantize_acts.launch((batch as u32, 1, 1), (256, 1, 1), &mut q1_args)? };
+        self.launch_quantize_acts(
+            x.address(),
+            act_codes.handle,
+            act_scales.handle,
+            act_gscales.handle,
+            batch,
+            d.hidden,
+        )?;
 
-        // 4. Native sm_121a FP4 block-scaled MMA for gate + up + SwiGLU (reads `*d_num_jobs`).
+        // 4. Native sm_121a FP4 block-scaled CTA-tiled MMA for gate + up + SwiGLU (reads `*d_num_jobs`).
         let (mut pgc, mut pgs, mut pgs2) =
             (layer.gate_codes.handle, layer.gate_scales.handle, layer.gate_scale2.handle);
         let (mut puc, mut pus, mut pus2) = (layer.up_codes.handle, layer.up_scales.handle, layer.up_scale2.handle);
@@ -1028,27 +1062,21 @@ impl<'m> MoeNvfp4<'m> {
             num(&mut nj),
             ptr(&mut pdnj),
         ];
-        let gu_warps = max_jobs as u64 * (d.intermediate / 16) as u64;
+        let gu_blocks = (max_jobs * (d.intermediate / 64)) as u32;
         // SAFETY: arguments match moe_nvfp4_gate_up_mma(...); `d_num_jobs` bounds active jobs.
-        unsafe { self.gate_up_mma.launch((gu_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut gu_args)? };
+        unsafe { self.gate_up_mma.launch((gu_blocks, 1, 1), (256, 1, 1), &mut gu_args)? };
 
         // 5. Dynamically quantize `gated` (`[total_slots, intermediate]`) into 3-piece NVFP4.
-        let (mut pg, mut pe4, mut pgc2, mut pgs2b, mut pgg) =
-            (gated_buf.handle, self.e4m3.handle, gated_codes.handle, gated_scales.handle, gated_gscales_addr);
-        let (mut nv2, mut cols2) = (total_slots as u32, d.intermediate as u32);
-        let mut q2_args = [
-            ptr(&mut pg),
-            ptr(&mut pe4),
-            ptr(&mut pgc2),
-            ptr(&mut pgs2b),
-            ptr(&mut pgg),
-            num(&mut nv2),
-            num(&mut cols2),
-        ];
-        // SAFETY: arguments match moe_nvfp4_quantize_acts(...); buffers ensured above.
-        unsafe { self.quantize_acts.launch((total_slots as u32, 1, 1), (256, 1, 1), &mut q2_args)? };
+        self.launch_quantize_acts(
+            gated_buf.handle,
+            gated_codes.handle,
+            gated_scales.handle,
+            gated_gscales_addr,
+            total_slots,
+            d.intermediate,
+        )?;
 
-        // 6. Native sm_121a FP4 block-scaled MMA for down projection (reads `*d_num_jobs`).
+        // 6. Native sm_121a FP4 block-scaled CTA-tiled MMA for down projection (reads `*d_num_jobs`).
         let (mut pdc, mut pds, mut pds2) =
             (layer.down_codes.handle, layer.down_scales.handle, layer.down_scale2.handle);
         let (mut pgc2, mut pgs2b, mut pgg) = (gated_codes.handle, gated_scales.handle, gated_gscales_addr);
@@ -1070,18 +1098,12 @@ impl<'m> MoeNvfp4<'m> {
             num(&mut nj),
             ptr(&mut pdnj),
         ];
-        let dn_warps = max_jobs as u64 * (d.hidden / 16) as u64;
+        let dn_blocks = (max_jobs * (d.hidden / 64)) as u32;
         // SAFETY: arguments match moe_nvfp4_down_mma(...); `d_num_jobs` bounds active jobs.
-        unsafe { self.down_mma.launch((dn_warps.div_ceil(4) as u32, 1, 1), (128, 1, 1), &mut dn_args)? };
+        unsafe { self.down_mma.launch((dn_blocks, 1, 1), (128, 1, 1), &mut dn_args)? };
 
         // 7. Deterministic ascending weighted sum across each token's `top_k` slots.
-        let (mut pdown, mut pw, mut pout) = (down_buf.handle, weights_buf.handle, out.address());
-        let (mut rows, mut k) = (d.hidden as u32, top_k as u32);
-        let mut red_args = [ptr(&mut pdown), ptr(&mut pw), ptr(&mut pout), num(&mut rows), num(&mut k)];
-        // SAFETY: arguments match moe_nvfp4_weighted_reduce(...); buffers ensured above.
-        unsafe {
-            self.weighted_reduce.launch(((d.hidden as u32).div_ceil(256), batch as u32, 1), (256, 1, 1), &mut red_args)
-        }
+        self.launch_weighted_reduce(&down_buf, &weights_buf, out, d.hidden, top_k, batch)
     }
 }
 
