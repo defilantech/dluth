@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test matmat_bf16 matches_the_cpu_reference
+# needs: gpu
+# Bug: matmat_bf16_r2_body drops the odd-row output write.
+--- a/crates/dluth-cuda/kernels/matmat_bf16.cu
++++ b/crates/dluth-cuda/kernels/matmat_bf16.cu
+@@ -257,7 +257,7 @@ __device__ __forceinline__ void matmat_bf16_r2_body(const unsigned short* w, con
+         }
+         if (v1) {
+ #pragma unroll
+-            for (int b = 0; b < B; ++b) y[(size_t)b * rows + row0 + 1u] = acc1[b];
++            for (int b = 0; b < B; ++b) y[(size_t)b * rows + row0 + 1u] = 0.0f;
+         }
+     }
+ }

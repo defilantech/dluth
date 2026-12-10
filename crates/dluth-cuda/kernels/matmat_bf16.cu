@@ -202,3 +202,70 @@ __device__ __forceinline__ void matmat_bf16_r4_body(const unsigned short* w, con
     }
 
 MATMAT_BF16_R4(4) MATMAT_BF16_R4(5) MATMAT_BF16_R4(6) MATMAT_BF16_R4(7) MATMAT_BF16_R4(8)
+
+// Two-rows-per-warp BF16 matrix-batch product for wide matrices (`rows >= 4096`, `batch` 4..=8).
+// Uses ~70 registers vs 96 in `r4`, increasing occupancy while preserving the exact per-lane
+// FP32 summation order.
+template <int B>
+__device__ __forceinline__ void matmat_bf16_r2_body(const unsigned short* w, const float* x, float* y,
+                                                    unsigned int rows, unsigned int cols) {
+    unsigned int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row0 = warp * 2u;
+    float acc0[B], acc1[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        acc0[b] = 0.0f;
+        acc1[b] = 0.0f;
+    }
+    bool v0 = row0 < rows;
+    bool v1 = row0 + 1u < rows;
+    const unsigned short* wr0 = v0 ? (w + (size_t)row0 * cols) : nullptr;
+    const unsigned short* wr1 = v1 ? (w + (size_t)(row0 + 1u) * cols) : nullptr;
+    if (v0) {
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        for (unsigned int c = lane * 8u; c < cols; c += 256u) {
+            uint4 w0 = *reinterpret_cast<const uint4*>(wr0 + c);
+            uint4 w1 = v1 ? *reinterpret_cast<const uint4*>(wr1 + c) : z;
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)b * cols + c);
+                float4 lo = xb[0], hi = xb[1];
+                acc0[b] += __uint_as_float(w0.x << 16) * lo.x + __uint_as_float(w0.x & 0xffff0000u) * lo.y
+                         + __uint_as_float(w0.y << 16) * lo.z + __uint_as_float(w0.y & 0xffff0000u) * lo.w
+                         + __uint_as_float(w0.z << 16) * hi.x + __uint_as_float(w0.z & 0xffff0000u) * hi.y
+                         + __uint_as_float(w0.w << 16) * hi.z + __uint_as_float(w0.w & 0xffff0000u) * hi.w;
+                acc1[b] += __uint_as_float(w1.x << 16) * lo.x + __uint_as_float(w1.x & 0xffff0000u) * lo.y
+                         + __uint_as_float(w1.y << 16) * lo.z + __uint_as_float(w1.y & 0xffff0000u) * lo.w
+                         + __uint_as_float(w1.z << 16) * hi.x + __uint_as_float(w1.z & 0xffff0000u) * hi.y
+                         + __uint_as_float(w1.w << 16) * hi.z + __uint_as_float(w1.w & 0xffff0000u) * hi.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int b = 0; b < B; ++b) {
+            acc0[b] += __shfl_xor_sync(0xffffffffu, acc0[b], offset);
+            acc1[b] += __shfl_xor_sync(0xffffffffu, acc1[b], offset);
+        }
+    }
+    if (lane == 0u) {
+        if (v0) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) y[(size_t)b * rows + row0] = acc0[b];
+        }
+        if (v1) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) y[(size_t)b * rows + row0 + 1u] = acc1[b];
+        }
+    }
+}
+
+#define MATMAT_BF16_R2(B)                                                                             \
+    extern "C" __global__ void matmat_bf16_r2_b##B(const unsigned short* w, const float* x, float* y, \
+                                                   unsigned int rows, unsigned int cols) {            \
+        matmat_bf16_r2_body<B>(w, x, y, rows, cols);                                                  \
+    }
+
+MATMAT_BF16_R2(4) MATMAT_BF16_R2(5) MATMAT_BF16_R2(6) MATMAT_BF16_R2(7) MATMAT_BF16_R2(8)

@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn mix_matches_the_cpu
+# needs: gpu
+# Bug: hc_group_norm float4 fast path scales by weight instead of (1 + weight).
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -51,7 +51,7 @@ extern "C" __global__ void hc_group_norm(const float* x, const float* w, float*
+             float4 g0 = w4[threadIdx.x];
+             float4 g1 = w4[threadIdx.x + 256u];
+             o4[threadIdx.x] = make_float4(a0.x * scale * (1.0f + g0.x), a0.y * scale * (1.0f + g0.y),
+-                                          a0.z * scale * (1.0f + g0.z), a0.w * scale * (1.0f + g0.w));
++                                          a0.z * scale * g0.z, a0.w * scale * (1.0f + g0.w));
+             o4[threadIdx.x + 256u] = make_float4(a1.x * scale * (1.0f + g1.x), a1.y * scale * (1.0f + g1.y),
+                                                  a1.z * scale * (1.0f + g1.z), a1.w * scale * (1.0f + g1.w));
+             return;

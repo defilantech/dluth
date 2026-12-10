@@ -1,14 +1,14 @@
 # test: cargo test --release -p dluth-cuda --test hyperconn fused_bf16_down_block_and_up_sigmoid_mean_match_cpu
 # needs: gpu
-# Bug: hc_up_4_256_s8_nb drops the fourth hyper-connection stream from the weighted mean.
+# Bug: hc_up_4_256_2x2_nb drops the second stream of each pair from the weighted mean.
 --- a/crates/dluth-cuda/kernels/hyperconn.cu
 +++ b/crates/dluth-cuda/kernels/hyperconn.cu
-@@ -430,7 +430,7 @@
-                 float sum = (1.0f / (1.0f + expf(-acc0[v]))) * nbase[0]
-                           + (1.0f / (1.0f + expf(-acc1[v]))) * nbase[hidden]
-                           + (1.0f / (1.0f + expf(-acc2[v]))) * nbase[2u * hidden]
--                          + (1.0f / (1.0f + expf(-acc3[v]))) * nbase[3u * hidden];
-+                          + 0.0f;
-                 out[(size_t)(b0 + (unsigned int)v) * hidden + col_i] = sum * 0.25f;
+@@ -1021,7 +1021,7 @@ __device__ __forceinline__ void hc_up_4_256_2x2_nb(
+                 if (v < (int)nb) {
+                     const float* nbase = normed + (size_t)(b0 + (unsigned int)v) * 4u * hidden + col_i;
+                     out_sum[v] += (1.0f / (1.0f + expf(-acc0[v]))) * nbase[(pair * 2u) * hidden]
+-                                + (1.0f / (1.0f + expf(-acc1[v]))) * nbase[(pair * 2u + 1u) * hidden];
++                                + 0.0f;
+                 }
              }
          }

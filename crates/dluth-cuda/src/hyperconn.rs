@@ -46,9 +46,10 @@ pub struct Hyper<'m> {
     act_inplace: Kernel<'m>,
     mtp_add: Kernel<'m>,
     down_block_silu_bf16: Kernel<'m>,
-    down_block_silu_bf16_r4: Kernel<'m>,
+    down_block_silu_bf16_r2: Kernel<'m>,
     split_down_block_silu: Kernel<'m>,
     up_sigmoid_mean_bf16: Kernel<'m>,
+    up_sigmoid_mean_bf16_4_256: Kernel<'m>,
     mean: Kernel<'m>,
     inject: Kernel<'m>,
     scratch: RefCell<Scratch>,
@@ -76,9 +77,10 @@ impl<'m> Hyper<'m> {
             act_inplace: module.kernel("hc_act_inplace")?,
             mtp_add: module.kernel("mtp_add_embed")?,
             down_block_silu_bf16: module.kernel("hc_down_block_silu_bf16")?,
-            down_block_silu_bf16_r4: module.kernel("hc_down_block_silu_bf16_r4")?,
+            down_block_silu_bf16_r2: module.kernel("hc_down_block_silu_bf16_r2")?,
             split_down_block_silu: module.kernel("hc_split_down_block_silu")?,
             up_sigmoid_mean_bf16: module.kernel("hc_up_sigmoid_mean_bf16")?,
+            up_sigmoid_mean_bf16_4_256: module.kernel("hc_up_sigmoid_mean_bf16_4_256")?,
             mean: module.kernel("hc_mean")?,
             inject: module.kernel("hc_inject")?,
             scratch: RefCell::new(Scratch::default()),
@@ -480,10 +482,10 @@ impl<'m> Hyper<'m> {
         ];
         let grid_y = (batch as u32).div_ceil(8);
         if batch > 1 && total_rows >= 64 {
-            let grid_x = (total_rows as u32).div_ceil(4);
-            // SAFETY: arguments match hc_down_block_silu_bf16_r4(...); every buffer extent was
+            let grid_x = (total_rows as u32).div_ceil(2);
+            // SAFETY: arguments match hc_down_block_silu_bf16_r2(...); every buffer extent was
             // checked above and the kernel bounds-checks `row0 + r < total_rows`.
-            return unsafe { self.down_block_silu_bf16_r4.launch((grid_x, grid_y, 1), (128, 1, 1), &mut args) };
+            return unsafe { self.down_block_silu_bf16_r2.launch((grid_x, grid_y, 1), (256, 1, 1), &mut args) };
         }
         // SAFETY: arguments match hc_down_block_silu_bf16(...); every buffer extent was checked above.
         unsafe { self.down_block_silu_bf16.launch((total_rows as u32, grid_y, 1), (128, 1, 1), &mut args) }
@@ -514,6 +516,17 @@ impl<'m> Hyper<'m> {
         low.check(self.dev, what, batch * lowrank)?;
         normed.check(self.dev, what, batch * hc * hidden)?;
         out.check(self.dev, what, batch * hidden)?;
+        let (mut pu, mut pl, mut pn, mut po) = (up.handle, low.address(), normed.address(), out.address());
+        let grid_y = (batch as u32).div_ceil(8);
+        if batch > 1 && hc == 4 && lowrank == 256 && pu.is_multiple_of(16) && pl.is_multiple_of(16) {
+            let grid_x = ((hidden as u64 * 16).div_ceil(128)) as u32;
+            let (mut h, mut b) = (hidden as u32, batch as u32);
+            let mut args = [ptr(&mut pu), ptr(&mut pl), ptr(&mut pn), ptr(&mut po), num(&mut h), num(&mut b)];
+            // SAFETY: arguments match hc_up_sigmoid_mean_bf16_4_256(const unsigned short*, const
+            // float*, const float*, float*, unsigned, unsigned). `hc == 4`, `lowrank == 256`,
+            // 16-byte alignment on `up` and `low`, and all buffer extents were verified above.
+            return unsafe { self.up_sigmoid_mean_bf16_4_256.launch((grid_x, grid_y, 1), (128, 1, 1), &mut args) };
+        }
         let segs: u32 = if batch > 1 && hc == 4 && lowrank == 256 {
             8
         } else if lowrank >= 256 {
@@ -524,8 +537,6 @@ impl<'m> Hyper<'m> {
             8
         };
         let grid_x = ((hidden as u64 * segs as u64).div_ceil(256)) as u32;
-        let grid_y = (batch as u32).div_ceil(8);
-        let (mut pu, mut pl, mut pn, mut po) = (up.handle, low.address(), normed.address(), out.address());
         let (mut s, mut h, mut lr, mut b, mut sg) = (hc as u32, hidden as u32, lowrank as u32, batch as u32, segs);
         let mut args = [
             ptr(&mut pu),
