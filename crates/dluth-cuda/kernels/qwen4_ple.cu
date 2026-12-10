@@ -61,6 +61,9 @@ extern "C" __global__ void ple_conv_step(const float* x, float* state, const flo
 }
 
 // Batched version of `ple_conv_step` over `batch` consecutive tokens, one thread per channel.
+// For the Qwen4 shape (`kernel == 4`, `dilation == 3`, `taps == 9`), keeps the 4 weights and 9
+// tap-history floats in registers across the entire sweep and writes `state` once at the end,
+// eliminating per-token global state reads/shifts with bit-identical addition order.
 extern "C" __global__ void ple_conv_batch(const float* x, float* state, const float* weight, float* out,
                                           unsigned int channels, unsigned int kernel, unsigned int dilation,
                                           unsigned int batch) {
@@ -69,6 +72,37 @@ extern "C" __global__ void ple_conv_batch(const float* x, float* state, const fl
     unsigned int taps = (kernel - 1) * dilation;
     const float* w = weight + (size_t)c * kernel;
     float* s = state + (size_t)c * taps;
+    if (kernel == 4u && dilation == 3u) {
+        float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+        float r0 = s[0], r1 = s[1], r2 = s[2], r3 = s[3], r4 = s[4], r5 = s[5], r6 = s[6], r7 = s[7], r8 = s[8];
+        for (unsigned int b = 0; b < batch; ++b) {
+            float xb = x[(size_t)b * channels + c];
+            float sum = w3 * xb;
+            sum += w0 * r0;
+            sum += w1 * r3;
+            sum += w2 * r6;
+            out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = r6;
+            r6 = r7;
+            r7 = r8;
+            r8 = xb;
+        }
+        s[0] = r0;
+        s[1] = r1;
+        s[2] = r2;
+        s[3] = r3;
+        s[4] = r4;
+        s[5] = r5;
+        s[6] = r6;
+        s[7] = r7;
+        s[8] = r8;
+        return;
+    }
     for (unsigned int b = 0; b < batch; ++b) {
         float xb = x[(size_t)b * channels + c];
         float sum = w[kernel - 1] * xb;

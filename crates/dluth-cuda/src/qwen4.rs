@@ -1820,9 +1820,15 @@ impl<'m> CudaQwen4Ops<'m> {
                 low
             }
         };
+        let out = self.vec(batch * hidden)?;
+        if hidden.is_multiple_of(16) && lowrank.is_multiple_of(16) && up.handle.is_multiple_of(16) {
+            self.hyper
+                .up_sigmoid_mean_bf16_wide(&up, low.floats(), normed.floats(), out.floats(), hc, hidden, lowrank, batch)
+                .map_err(failed)?;
+            return Ok(out);
+        }
         let weights = self.product_batch(up, hc_hidden, lowrank, &low, batch)?;
         self.hyper.apply_act_inplace(weights.floats(), 1.0, 2).map_err(failed)?;
-        let out = self.vec(batch * hidden)?;
         self.hyper.mean(weights.floats(), normed.floats(), out.floats(), hc, hidden, batch).map_err(failed)?;
         Ok(out)
     }

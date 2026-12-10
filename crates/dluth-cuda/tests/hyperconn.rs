@@ -487,3 +487,83 @@ fn split_down_block_silu_matches_cpu() {
     }
     assert_eq!(dev.live_buffers(), 0);
 }
+
+#[test]
+fn up_sigmoid_mean_bf16_wide_matches_cpu() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16};
+
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let hyper = Hyper::new(&dev, &module).unwrap();
+
+    // Cover non-multiple-of-32 lowrank (16, 48), non-multiple-of-64 hidden (16, 48),
+    // non-power-of-two/varied hc (2, 4), unaligned batches (17, 65, 130), and real Qwen4 shape.
+    let shapes: [(usize, usize, usize, usize); 4] =
+        [(2, 16, 16, 17), (4, 48, 48, 65), (4, 128, 32, 130), (4, 2048, 256, 70)];
+
+    for (idx, (hc, hidden, lowrank, batch)) in shapes.into_iter().enumerate() {
+        let mut rng = Lcg(2026 + idx as u64);
+        let hc_hidden = hc * hidden;
+        let low = rng.vec(batch * lowrank, 1.5);
+        let normed = rng.vec(batch * hc_hidden, 1.0);
+        let up_f = rng.vec(hc_hidden * lowrank, 0.2);
+        let up_q: Vec<f32> = up_f.iter().map(|&x| bf16_to_f32(f32_to_bf16(x))).collect();
+        let up_raw: Vec<u8> = up_q.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
+
+        let d_up = dev.alloc(up_raw.len()).unwrap();
+        dev.upload(&d_up, &up_raw).unwrap();
+        let d_low = upload(&dev, &low);
+        let d_normed = upload(&dev, &normed);
+        let d_out = sentinel(&dev, batch * hidden);
+
+        dev.time_kernels(true);
+        hyper
+            .up_sigmoid_mean_bf16_wide(
+                &d_up,
+                Floats::first(&d_low, batch * lowrank),
+                Floats::first(&d_normed, batch * hc_hidden),
+                Floats::first(&d_out, batch * hidden),
+                hc,
+                hidden,
+                lowrank,
+                batch,
+            )
+            .unwrap();
+        let times = dev.kernel_times();
+        dev.time_kernels(false);
+        assert!(
+            times.keys().any(|(k, _)| k == "hc_up_sigmoid_mean_bf16_wide"),
+            "expected hc_up_sigmoid_mean_bf16_wide to launch"
+        );
+
+        let got = download(&dev, &d_out, batch * hidden);
+        tail_is_intact(&dev, &d_out, batch * hidden, "hc_up_sigmoid_mean_bf16_wide");
+
+        let mut want = vec![0.0f32; batch * hidden];
+        for b in 0..batch {
+            let lb = &low[b * lowrank..(b + 1) * lowrank];
+            let nb = &normed[b * hc_hidden..(b + 1) * hc_hidden];
+            for i in 0..hidden {
+                let mut acc = 0.0f32;
+                for g in 0..hc {
+                    let row = g * hidden + i;
+                    let dot: f32 = (0..lowrank).map(|k| up_q[row * lowrank + k] * lb[k]).sum();
+                    let w = 1.0 / (1.0 + (-dot).exp());
+                    acc += w * nb[row];
+                }
+                want[b * hidden + i] = acc / hc as f32;
+            }
+        }
+        close(
+            &got,
+            &want,
+            1e-4,
+            &format!("hc_up_sigmoid_mean_bf16_wide hc={hc} hidden={hidden} lowrank={lowrank} batch={batch}"),
+        );
+
+        for b in [d_up, d_low, d_normed, d_out] {
+            dev.free(b).unwrap();
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0);
+}

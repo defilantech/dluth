@@ -1236,3 +1236,175 @@ extern "C" __global__ void hc_split_down_block_silu(const float* fused, float* l
         logits[(size_t)t * block_rows + (r - lowrank)] = val;
     }
 }
+
+#include "common.cuh"
+
+// Fused tensor-core BF16 `up` projection + `sigmoid` + weighted stream mean directly into
+// `out[batch, hidden]` for wide prefill batches (`batch > 16`, `hidden % 16 == 0`,
+// `lowrank % 16 == 0`, 16-byte aligned `up`). Eliminates materializing the `[batch, hc * hidden]`
+// weights tensor (~32 MB per mixer at batch 1,024) and the separate `hc_act_inplace` and
+// `hc_mean` launches.
+//
+// Each 256-thread CTA computes a 64-hidden-col by 64-token tile across all `hc` streams:
+//   - Outer loop over streams `g = 0..hc`, inner loop over `lowrank` in steps of `HCU_BK = 32`.
+//   - `low` is split into two BF16 pieces (`bf16_two`, ~17 significant bits) and multiplied
+//     against BF16 `up` via `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`.
+//   - After each stream finishes, `sigmoid(dot) * normed[t, g, i]` is accumulated directly in
+//     registers into `mean_acc`, and divided by `hc` on writeout to `out[t, i]`.
+// Static shared memory: 15,360 B (15 KB).
+// Grid: (ceil(hidden / 64), ceil(batch / 64), 1), block: (256, 1, 1).
+#define HCU_BM 64
+#define HCU_BN 64
+#define HCU_BK 32
+#define HCU_STRIDE 40
+
+__device__ __forceinline__ void hc_mma_m16n8k16_bf16(float& d0, float& d1, float& d2, float& d3, unsigned int a0,
+                                                     unsigned int a1, unsigned int a2, unsigned int a3,
+                                                     unsigned int b0, unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ void hc_up_sigmoid_mean_bf16_wide(const unsigned short* up, const float* low,
+                                                        const float* normed, float* out, unsigned int hc,
+                                                        unsigned int hidden, unsigned int lowrank,
+                                                        unsigned int batch) {
+    __shared__ __align__(16) unsigned short w_sh[HCU_BM][HCU_STRIDE];
+    __shared__ __align__(16) unsigned short l_hi[HCU_BN][HCU_STRIDE];
+    __shared__ __align__(16) unsigned short l_lo[HCU_BN][HCU_STRIDE];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int i0 = blockIdx.x * HCU_BM;
+    unsigned int t0 = blockIdx.y * HCU_BN;
+    if (i0 >= hidden || t0 >= batch) return;
+
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_m = warp >> 1;  // 0..3 -> 16 hidden cols per warp
+    unsigned int warp_n = warp & 1u;  // 0..1 -> 32 tokens per warp
+    unsigned int group = lane >> 2;   // 0..7
+    unsigned int tin = lane & 3u;     // 0..3
+    unsigned int m_base = warp_m * 16u;
+    unsigned int n_base = warp_n * 32u;
+    unsigned int i_row0 = i0 + m_base + group;
+    unsigned int i_row1 = i_row0 + 8u;
+
+    float mean_acc[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        mean_acc[nt][0] = 0.0f;
+        mean_acc[nt][1] = 0.0f;
+        mean_acc[nt][2] = 0.0f;
+        mean_acc[nt][3] = 0.0f;
+    }
+
+    for (unsigned int g = 0u; g < hc; ++g) {
+        float dot[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            dot[nt][0] = 0.0f;
+            dot[nt][1] = 0.0f;
+            dot[nt][2] = 0.0f;
+            dot[nt][3] = 0.0f;
+        }
+
+        const unsigned short* up_g = up + (size_t)g * hidden * lowrank;
+        for (unsigned int k0 = 0u; k0 < lowrank; k0 += HCU_BK) {
+            unsigned int k_tile = (lowrank - k0 < HCU_BK) ? (lowrank - k0) : HCU_BK;
+            // 64 rows x 32 halfs = 256 16-byte loads -> 1 uint4 load per thread.
+            {
+                unsigned int mr = tid >> 2;
+                unsigned int seg = tid & 3u;
+                unsigned int kc = seg * 8u;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (i0 + mr < hidden && kc < k_tile) {
+                    v = *reinterpret_cast<const uint4*>(up_g + (size_t)(i0 + mr) * lowrank + k0 + kc);
+                }
+                *reinterpret_cast<uint4*>(&w_sh[mr][kc]) = v;
+            }
+            // 64 tokens x 32 floats -> 8 floats per thread, split into two BF16 pieces.
+            for (unsigned int idx = tid; idx < HCU_BN * HCU_BK; idx += 256u) {
+                unsigned int tr = idx >> 5;
+                unsigned int kc = idx & 31u;
+                unsigned int t = t0 + tr;
+                if (t < batch && kc < k_tile) {
+                    unsigned short hi, lo;
+                    bf16_two(low[(size_t)t * lowrank + k0 + kc], &hi, &lo);
+                    l_hi[tr][kc] = hi;
+                    l_lo[tr][kc] = lo;
+                } else {
+                    l_hi[tr][kc] = 0u;
+                    l_lo[tr][kc] = 0u;
+                }
+            }
+            __syncthreads();
+
+            for (unsigned int ks = 0u; ks < k_tile; ks += 16u) {
+                unsigned int a0 = *reinterpret_cast<const unsigned int*>(&w_sh[m_base + group][ks + tin * 2u]);
+                unsigned int a1 = *reinterpret_cast<const unsigned int*>(&w_sh[m_base + group + 8u][ks + tin * 2u]);
+                unsigned int a2 = *reinterpret_cast<const unsigned int*>(&w_sh[m_base + group][ks + tin * 2u + 8u]);
+                unsigned int a3 =
+                    *reinterpret_cast<const unsigned int*>(&w_sh[m_base + group + 8u][ks + tin * 2u + 8u]);
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    unsigned int nb = n_base + (unsigned int)nt * 8u + group;
+                    unsigned int b_hi0 = *reinterpret_cast<const unsigned int*>(&l_hi[nb][ks + tin * 2u]);
+                    unsigned int b_hi1 = *reinterpret_cast<const unsigned int*>(&l_hi[nb][ks + tin * 2u + 8u]);
+                    unsigned int b_lo0 = *reinterpret_cast<const unsigned int*>(&l_lo[nb][ks + tin * 2u]);
+                    unsigned int b_lo1 = *reinterpret_cast<const unsigned int*>(&l_lo[nb][ks + tin * 2u + 8u]);
+                    hc_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a0, a1, a2, a3, b_hi0, b_hi1);
+                    hc_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a0, a1, a2, a3, b_lo0, b_lo1);
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            unsigned int t_col0 = t0 + n_base + (unsigned int)nt * 8u + tin * 2u;
+            unsigned int t_col1 = t_col0 + 1u;
+            if (t_col0 < batch) {
+                size_t nbase0 = ((size_t)t_col0 * hc + g) * hidden;
+                if (i_row0 < hidden) {
+                    float w0 = 1.0f / (1.0f + expf(-dot[nt][0]));
+                    mean_acc[nt][0] += w0 * normed[nbase0 + i_row0];
+                }
+                if (i_row1 < hidden) {
+                    float w2 = 1.0f / (1.0f + expf(-dot[nt][2]));
+                    mean_acc[nt][2] += w2 * normed[nbase0 + i_row1];
+                }
+            }
+            if (t_col1 < batch) {
+                size_t nbase1 = ((size_t)t_col1 * hc + g) * hidden;
+                if (i_row0 < hidden) {
+                    float w1 = 1.0f / (1.0f + expf(-dot[nt][1]));
+                    mean_acc[nt][1] += w1 * normed[nbase1 + i_row0];
+                }
+                if (i_row1 < hidden) {
+                    float w3 = 1.0f / (1.0f + expf(-dot[nt][3]));
+                    mean_acc[nt][3] += w3 * normed[nbase1 + i_row1];
+                }
+            }
+        }
+    }
+
+    float denom = (float)hc;
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        unsigned int t_col0 = t0 + n_base + (unsigned int)nt * 8u + tin * 2u;
+        unsigned int t_col1 = t_col0 + 1u;
+        if (t_col0 < batch) {
+            size_t obase0 = (size_t)t_col0 * hidden;
+            if (i_row0 < hidden) out[obase0 + i_row0] = mean_acc[nt][0] / denom;
+            if (i_row1 < hidden) out[obase0 + i_row1] = mean_acc[nt][2] / denom;
+        }
+        if (t_col1 < batch) {
+            size_t obase1 = (size_t)t_col1 * hidden;
+            if (i_row0 < hidden) out[obase1 + i_row0] = mean_acc[nt][1] / denom;
+            if (i_row1 < hidden) out[obase1 + i_row1] = mean_acc[nt][3] / denom;
+        }
+    }
+}

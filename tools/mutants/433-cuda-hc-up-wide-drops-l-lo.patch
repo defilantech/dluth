@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test hyperconn up_sigmoid_mean_bf16_wide_matches_cpu
+# needs: gpu
+# Bug: hc_up_sigmoid_mean_bf16_wide drops the second BF16 low-rank residual piece, exceeding 1e-4 accuracy.
+--- a/crates/dluth-cuda/kernels/hyperconn.cu
++++ b/crates/dluth-cuda/kernels/hyperconn.cu
+@@ -1356,7 +1356,6 @@ extern "C" __global__ void hc_up_sigmoid_mean_bf16_wide(const unsigned short* up
+                     unsigned int b_lo0 = *reinterpret_cast<const unsigned int*>(&l_lo[nb][ks + tin * 2u]);
+                     unsigned int b_lo1 = *reinterpret_cast<const unsigned int*>(&l_lo[nb][ks + tin * 2u + 8u]);
+                     hc_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a0, a1, a2, a3, b_hi0, b_hi1);
+-                    hc_mma_m16n8k16_bf16(dot[nt][0], dot[nt][1], dot[nt][2], dot[nt][3], a0, a1, a2, a3, b_lo0, b_lo1);
+                 }
+             }
+             __syncthreads();
