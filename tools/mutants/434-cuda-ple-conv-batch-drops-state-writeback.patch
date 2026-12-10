@@ -1,0 +1,21 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda tiny_qwen4_batched_feed_matches_token_by_token
+# needs: gpu
+# Bug: ple_conv_batch drops the tap-history state writeback in the register-ring fast path.
+--- a/crates/dluth-cuda/kernels/qwen4_ple.cu
++++ b/crates/dluth-cuda/kernels/qwen4_ple.cu
+@@ -92,15 +92,6 @@ extern "C" __global__ void ple_conv_batch(const float* x, float* state, const fl
+             r7 = r8;
+             r8 = xb;
+         }
+-        s[0] = r0;
+-        s[1] = r1;
+-        s[2] = r2;
+-        s[3] = r3;
+-        s[4] = r4;
+-        s[5] = r5;
+-        s[6] = r6;
+-        s[7] = r7;
+-        s[8] = r8;
+         return;
+     }
+     for (unsigned int b = 0; b < batch; ++b) {
