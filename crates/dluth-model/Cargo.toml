@@ -13,9 +13,9 @@ workspace = true
 
 [dependencies]
 # The shared element types (DType) that tensor headers are decoded into.
-dluth-core = { version = "0.1.4", path = "../dluth-core" }
+dluth-core = { version = "0.1.5", path = "../dluth-core" }
 # The CPU reference operations the forward pass is built from.
-dluth-kernels = { version = "0.1.4", path = "../dluth-kernels" }
+dluth-kernels = { version = "0.1.5", path = "../dluth-kernels" }
 # Regular expressions with lookahead, which the pre-tokenizer pattern in Qwen tokenizer files uses.
 fancy-regex = "0.20.2"
 # Pure-Rust decoding of PNG, JPEG, WebP, GIF and BMP images into RGB8.
