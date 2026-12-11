@@ -9,8 +9,10 @@ use crate::error::ModelError;
 use crate::inkling::sample::{PresencePenalty, Sampler};
 use crate::qwen4::config::{ngram_shard_shapes, read_scalar_f32, validate_weights, Qwen4Config, Qwen4WeightFormat};
 use crate::qwen4::dflash2::Qwen4DFlash;
+use crate::qwen4::vision::compute_rope_index;
 use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
+use dluth_kernels::vision::GridThw;
 use dluth_kernels::{cpu, gdn, hyperconn, moe, ple, qsa};
 
 /// Maximum draft tokens verified in one speculative sweep (`verify_batch` takes at most
@@ -417,6 +419,32 @@ pub trait Qwen4Ops {
         self.hc_inject(cfg, &w.layer.mlp_mixer, &s, &y)
     }
 
+    /// Like `mtp_step_one`, rotating the MTP full-attention layer with 3D mRoPE coordinates
+    /// `pos_thw[0..=pos]`.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_step_one_mrope(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &Self::Streams,
+        token: u32,
+        pos: usize,
+        pos_thw: &[[u32; 3]],
+    ) -> Result<Self::Streams, ModelError> {
+        let mut s = self.mtp_fuse(cfg, embed, w, streams, token)?;
+        let x = self.hc_mix(cfg, &w.layer.attn_mixer, &s)?;
+        let y = match &w.layer.attention {
+            Attention::Full(qsa) => self.full_attention_step_mrope(cfg, qsa, pass, &x, pos, pos_thw)?,
+            Attention::Linear(_) => return Err(ModelError::Unsupported("MTP layer must use full attention".into())),
+        };
+        s = self.hc_inject(cfg, &w.layer.attn_mixer, &s, &y)?;
+        let x = self.hc_mix(cfg, &w.layer.mlp_mixer, &s)?;
+        let y = self.moe_step(cfg, &w.layer.moe, &x)?;
+        self.hc_inject(cfg, &w.layer.mlp_mixer, &s, &y)
+    }
+
     /// Advances the MTP KV cache over `tokens.len()` `(streams[i], tokens[i])` pairs starting
     /// at `pos` and returns the post-layer streams of the final token (without running `lm_head`).
     #[allow(clippy::too_many_arguments)]
@@ -459,6 +487,12 @@ pub trait Qwen4Ops {
 
     /// The token's embedding row, copied into every stream.
     fn embed(&mut self, table: &[u8], token: u32, cfg: &Qwen4Config) -> Result<Self::Streams, ModelError>;
+    /// Broadcasts an already-computed `[hidden_size]` embedding vector (such as a vision
+    /// encoder output) into every stream.
+    fn embed_vector(&mut self, embedding: &[f32], cfg: &Qwen4Config) -> Result<Self::Streams, ModelError> {
+        let _ = (embedding, cfg);
+        Err(ModelError::Unsupported("this backend does not implement multimodal embedding injection".into()))
+    }
     /// Adds the PLE layer's contribution to the streams. `window` ends at the current token.
     fn ple_step(
         &mut self,
@@ -495,6 +529,21 @@ pub trait Qwen4Ops {
         x: &Self::V,
         pos: usize,
     ) -> Result<Self::V, ModelError>;
+    /// One full-attention layer, one token at `pos`, using 3D interleaved mRoPE coordinates
+    /// `pos_thw[0..=pos]`.
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention_step_mrope(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &QsaWeights,
+        pass: &mut Self::Pass,
+        x: &Self::V,
+        pos: usize,
+        pos_thw: &[[u32; 3]],
+    ) -> Result<Self::V, ModelError> {
+        let _ = (cfg, w, pass, x, pos, pos_thw);
+        Err(ModelError::Unsupported("this backend does not implement 3D mRoPE full attention".into()))
+    }
     /// The router, the chosen experts and the gated shared expert.
     fn moe_step(&mut self, cfg: &Qwen4Config, w: &Moe, x: &Self::V) -> Result<Self::V, ModelError>;
     /// Collapses the streams with the final mixer.
@@ -845,6 +894,21 @@ impl Qwen4Ops for CpuQwen4Ops {
         Ok(out)
     }
 
+    fn embed_vector(&mut self, embedding: &[f32], cfg: &Qwen4Config) -> Result<Vec1, ModelError> {
+        let h = cfg.hidden_size;
+        if embedding.len() != h {
+            return Err(ModelError::Format(format!(
+                "multimodal embedding vector has {} values, expected hidden_size {h}",
+                embedding.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(cfg.hc_count * h);
+        for _ in 0..cfg.hc_count {
+            out.extend_from_slice(embedding);
+        }
+        Ok(out)
+    }
+
     fn ple_step(
         &mut self,
         cfg: &Qwen4Config,
@@ -983,6 +1047,34 @@ impl Qwen4Ops for CpuQwen4Ops {
         Ok(out)
     }
 
+    fn full_attention_step_mrope(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &QsaWeights,
+        pass: &mut Pass,
+        x: &Vec1,
+        pos: usize,
+        pos_thw: &[[u32; 3]],
+    ) -> Result<Vec1, ModelError> {
+        let Some(state) = pass.qsa.as_mut() else {
+            return Err(ModelError::Device("a full layer has no key cache".into()));
+        };
+        let weights = qsa::Weights {
+            q_proj: &w.q_proj,
+            k_proj: &w.k_proj,
+            v_proj: &w.v_proj,
+            o_proj: &w.o_proj,
+            q_norm: &w.q_norm,
+            k_norm: &w.k_norm,
+            index_qk_proj: &w.index_qk_proj,
+            index_q_norm: &w.index_q_norm,
+            index_k_norm: &w.index_k_norm,
+        };
+        let mut out = vec![0.0f32; cfg.hidden_size];
+        qsa::decode_step_mrope(state, x, pos, pos_thw, cfg.mrope_section_array(), &qsa_config(cfg), &weights, &mut out);
+        Ok(out)
+    }
+
     fn moe_step(&mut self, cfg: &Qwen4Config, w: &Moe, x: &Vec1) -> Result<Vec1, ModelError> {
         let dims = moe::Dims {
             hidden: cfg.hidden_size,
@@ -1061,6 +1153,8 @@ pub struct Qwen4Snapshot<O: Qwen4Ops> {
     last_streams: Option<Vec<f32>>,
     dflash: Option<Vec<u8>>,
     history: Vec<u32>,
+    pos_thw: Vec<[u32; 3]>,
+    rope_delta: i64,
     cached: usize,
 }
 
@@ -1083,6 +1177,7 @@ impl<O: Qwen4Ops> Qwen4Snapshot<O> {
             bytes += df.len();
         }
         bytes += self.history.len() * 4;
+        bytes += self.pos_thw.len() * std::mem::size_of::<[u32; 3]>();
         bytes
     }
 }
@@ -1102,6 +1197,12 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     dflash: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>,
     /// The last `ngram_size - 1` tokens fed, which start the next token's window.
     history: Vec<u32>,
+    /// 3D `[t, h, w]` mRoPE coordinates for every cached token when the sequence contains
+    /// multimodal inputs. Empty for pure-text sequences.
+    pos_thw: Vec<[u32; 3]>,
+    /// Offset added to scalar sequence position `pos` during text continuation after
+    /// multimodal inputs (`rope_pos = pos + rope_delta`).
+    rope_delta: i64,
     last: Option<O::V>,
     last_streams: Option<O::Streams>,
     cached: usize,
@@ -1325,6 +1426,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             mtp_cached: 0,
             dflash: None,
             history,
+            pos_thw: Vec::new(),
+            rope_delta: 0,
             last: None,
             last_streams: None,
             cached: 0,
@@ -1404,6 +1507,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             dflash.reset()?;
         }
         self.history.clear();
+        self.pos_thw.clear();
+        self.rope_delta = 0;
         self.cached = 0;
         self.mtp_cached = 0;
         self.last = None;
@@ -1438,13 +1543,18 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             last_streams,
             dflash,
             history: self.history.clone(),
+            pos_thw: self.pos_thw.clone(),
+            rope_delta: self.rope_delta,
             cached: self.cached,
         })
     }
 
     /// Restores the model to a previously saved turn-boundary snapshot.
     pub fn restore(&mut self, snapshot: &Qwen4Snapshot<O>) -> Result<(), ModelError> {
-        if snapshot.passes.len() != self.passes.len() || snapshot.cached > self.max_seq {
+        if snapshot.passes.len() != self.passes.len()
+            || snapshot.cached > self.max_seq
+            || (!snapshot.pos_thw.is_empty() && snapshot.pos_thw.len() != snapshot.cached)
+        {
             return Err(ModelError::Capacity("snapshot does not match this model".into()));
         }
         if self.mtp_active && snapshot.mtp_pass.is_none() {
@@ -1478,11 +1588,22 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             return result;
         }
         self.history = snapshot.history.clone();
+        self.pos_thw = snapshot.pos_thw.clone();
+        self.rope_delta = snapshot.rope_delta;
         self.cached = snapshot.cached;
         self.mtp_cached = snapshot.mtp_cached;
         self.last_streams = restored_streams;
         self.last = restored_last;
         Ok(())
+    }
+
+    /// Effective scalar RoPE coordinate for a text token at sequence position `pos`.
+    fn effective_text_pos(&self, pos: usize) -> Result<u32, ModelError> {
+        let eff = (pos as i64)
+            .checked_add(self.rope_delta)
+            .ok_or_else(|| ModelError::Capacity("effective mRoPE position overflows i64".into()))?;
+        u32::try_from(eff)
+            .map_err(|_| ModelError::Capacity(format!("effective mRoPE position {eff} is outside u32 range")))
     }
 
     /// Runs one token at `pos` through every layer. Position 0 starts a new sequence.
@@ -1507,6 +1628,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 self.cached
             )));
         }
+        let use_mrope = !self.pos_thw.is_empty();
+        let next_coord = if use_mrope { Some([self.effective_text_pos(pos)?; 3]) } else { None };
         let result = (|| -> Result<(), ModelError> {
             let cfg = &self.cfg;
             let embed = self.embed;
@@ -1514,13 +1637,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let layers = &self.layers;
             let passes = &mut self.passes;
             let history = &mut self.history;
+            let pos_thw = &mut self.pos_thw;
             let ops = &mut self.ops;
 
+            if let Some(coord) = next_coord {
+                pos_thw.push(coord);
+            }
             history.push(token);
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
-            let (last, streams, tapped) = if let Some(res) =
+            let fast = if use_mrope {
+                None
+            } else {
                 ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos, &tap_layers)
-            {
+            };
+            let (last, streams, tapped) = if let Some(res) = fast {
                 res?
             } else {
                 let mut streams = ops.embed(embed, token, cfg)?;
@@ -1534,6 +1664,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
                     let y = match &layer.attention {
                         Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+                        Attention::Full(w) if use_mrope => {
+                            ops.full_attention_step_mrope(cfg, w, pass, &x, pos, pos_thw)?
+                        }
                         Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
                     };
                     for (slot, &target_l) in tap_layers.iter().enumerate() {
@@ -1562,7 +1695,11 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
                     (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
                 {
-                    let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
+                    if use_mrope {
+                        let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, pos_thw)?;
+                    } else {
+                        let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
+                    }
                     self.mtp_cached = pos;
                 }
             }
@@ -1586,6 +1723,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// position must not be reused, and a half-finished pass must not be extended.
     fn forget(&mut self) {
         self.history.clear();
+        self.pos_thw.clear();
+        self.rope_delta = 0;
         self.cached = 0;
         self.mtp_cached = 0;
         self.last = None;
@@ -1671,42 +1810,47 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if pos == 0 {
                 self.reset()?;
             }
-            let mtp_arg = if self.mtp_active {
-                match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                    (Some(weights), Some(pass)) => {
-                        Some(MtpFeed { weights, pass, prev_streams: self.last_streams.as_ref(), pos: self.mtp_cached })
+            if self.pos_thw.is_empty() {
+                let mtp_arg = if self.mtp_active {
+                    match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
+                        (Some(weights), Some(pass)) => Some(MtpFeed {
+                            weights,
+                            pass,
+                            prev_streams: self.last_streams.as_ref(),
+                            pos: self.mtp_cached,
+                        }),
+                        _ => None,
                     }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(res) = self.ops.feed_batch(
-                &self.cfg,
-                self.embed,
-                &self.layers,
-                &self.final_mixer,
-                &mut self.passes,
-                &self.history,
-                tokens,
-                pos,
-                mtp_arg,
-                self.dflash.as_deref_mut(),
-            ) {
-                match res {
-                    Ok((last, last_streams)) => {
-                        Self::push_history(&mut self.history, tokens, self.cfg.ngram_size.saturating_sub(1));
-                        self.last = Some(last);
-                        self.last_streams = Some(last_streams);
-                        self.cached = pos + tokens.len();
-                        if self.mtp_active {
-                            self.mtp_cached = self.cached.saturating_sub(1);
+                } else {
+                    None
+                };
+                if let Some(res) = self.ops.feed_batch(
+                    &self.cfg,
+                    self.embed,
+                    &self.layers,
+                    &self.final_mixer,
+                    &mut self.passes,
+                    &self.history,
+                    tokens,
+                    pos,
+                    mtp_arg,
+                    self.dflash.as_deref_mut(),
+                ) {
+                    match res {
+                        Ok((last, last_streams)) => {
+                            Self::push_history(&mut self.history, tokens, self.cfg.ngram_size.saturating_sub(1));
+                            self.last = Some(last);
+                            self.last_streams = Some(last_streams);
+                            self.cached = pos + tokens.len();
+                            if self.mtp_active {
+                                self.mtp_cached = self.cached.saturating_sub(1);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        self.forget();
-                        return Err(e);
+                        Err(e) => {
+                            self.forget();
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -1715,6 +1859,180 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             self.advance(token, pos + i)?;
         }
         Ok(())
+    }
+
+    /// Feeds a batch of consecutive tokens containing image and/or video placeholder tokens
+    /// starting at `pos`.
+    ///
+    /// Placeholder tokens (`image_token_id` and `video_token_id`) have their initial
+    /// embeddings replaced by rows from `image_embeds` and `video_embeds`, while PLE n-gram
+    /// hashing keeps reading the raw token IDs. Full-attention layers and QSA block indexers
+    /// rotate with 3D interleaved mRoPE coordinates derived from `image_grids` and
+    /// `video_grids`, and `rope_delta` is updated so subsequent text tokens continue from
+    /// `max_pos + 1`.
+    pub fn feed_multimodal(
+        &mut self,
+        tokens: &[u32],
+        pos: usize,
+        image_embeds: &[f32],
+        image_grids: &[GridThw],
+        video_embeds: &[f32],
+        video_grids: &[GridThw],
+    ) -> Result<(), ModelError> {
+        let Some(vis) = self.cfg.vision else {
+            return Err(ModelError::Unsupported("this model has no vision configuration".into()));
+        };
+        if tokens.is_empty() {
+            return Err(ModelError::Capacity("an empty batch of tokens".into()));
+        }
+        if pos >= self.max_seq || tokens.len() > self.max_seq - pos {
+            return Err(ModelError::Capacity(format!(
+                "position {} is outside the history of {} positions",
+                pos + tokens.len() - 1,
+                self.max_seq
+            )));
+        }
+        if pos != 0 && pos != self.cached {
+            return Err(ModelError::Capacity(format!(
+                "position {pos} is out of order: the next position is {}, and only position 0 starts over",
+                self.cached
+            )));
+        }
+        for &token in tokens {
+            if token as usize >= self.cfg.vocab_size {
+                return Err(ModelError::Capacity(format!(
+                    "token id {token} is outside the vocabulary of {}",
+                    self.cfg.vocab_size
+                )));
+            }
+        }
+        let start_rope_pos = if pos == 0 { 0 } else { self.effective_text_pos(pos)? };
+        let rope_index = compute_rope_index(tokens, &vis, image_grids, video_grids, start_rope_pos)?;
+        let hidden = self.cfg.hidden_size;
+        let expected_img = rope_index
+            .image_tokens
+            .checked_mul(hidden)
+            .ok_or_else(|| ModelError::Format("image embedding length overflows".into()))?;
+        if image_embeds.len() != expected_img {
+            return Err(ModelError::Format(format!(
+                "image_embeds has {} floats, expected {expected_img} ({} image tokens x {hidden})",
+                image_embeds.len(),
+                rope_index.image_tokens
+            )));
+        }
+        let expected_vid = rope_index
+            .video_tokens
+            .checked_mul(hidden)
+            .ok_or_else(|| ModelError::Format("video embedding length overflows".into()))?;
+        if video_embeds.len() != expected_vid {
+            return Err(ModelError::Format(format!(
+                "video_embeds has {} floats, expected {expected_vid} ({} video tokens x {hidden})",
+                video_embeds.len(),
+                rope_index.video_tokens
+            )));
+        }
+        if pos == 0 {
+            self.reset()?;
+        }
+        let result = (|| -> Result<(), ModelError> {
+            let cfg = &self.cfg;
+            let embed = self.embed;
+            let final_mixer = &self.final_mixer;
+            let layers = &self.layers;
+            let passes = &mut self.passes;
+            let history = &mut self.history;
+            let pos_thw = &mut self.pos_thw;
+            let ops = &mut self.ops;
+
+            if pos_thw.len() < pos {
+                pos_thw.try_reserve(pos - pos_thw.len() + tokens.len()).map_err(|_| {
+                    ModelError::Capacity(format!("out of memory allocating {} mRoPE positions", pos + tokens.len()))
+                })?;
+                for p in pos_thw.len()..pos {
+                    pos_thw.push([p as u32; 3]);
+                }
+            } else {
+                pos_thw.try_reserve(tokens.len()).map_err(|_| {
+                    ModelError::Capacity(format!("out of memory reserving {} mRoPE positions", tokens.len()))
+                })?;
+            }
+
+            let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
+            let keep = cfg.ngram_size.saturating_sub(1);
+            let mut img_cursor = 0usize;
+            let mut vid_cursor = 0usize;
+
+            for (i, &token) in tokens.iter().enumerate() {
+                let cur_pos = pos + i;
+                pos_thw.push(rope_index.positions[i]);
+                history.push(token);
+
+                let mut streams = if token == vis.image_token_id {
+                    let row = &image_embeds[img_cursor * hidden..(img_cursor + 1) * hidden];
+                    img_cursor += 1;
+                    ops.embed_vector(row, cfg)?
+                } else if token == vis.video_token_id {
+                    let row = &video_embeds[vid_cursor * hidden..(vid_cursor + 1) * hidden];
+                    vid_cursor += 1;
+                    ops.embed_vector(row, cfg)?
+                } else {
+                    ops.embed(embed, token, cfg)?
+                };
+
+                let mut captured: Vec<Option<O::V>> = vec![None; tap_layers.len()];
+                for l in 0..layers.len() {
+                    let layer = &layers[l];
+                    let pass = &mut passes[l];
+                    if let Some(ple) = &layer.ple {
+                        ops.ple_step(cfg, ple, pass, history, &mut streams)?;
+                    }
+                    let x = ops.hc_mix(cfg, &layer.attn_mixer, &streams)?;
+                    let y = match &layer.attention {
+                        Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
+                        Attention::Full(w) => ops.full_attention_step_mrope(cfg, w, pass, &x, cur_pos, pos_thw)?,
+                    };
+                    for (slot, &target_l) in tap_layers.iter().enumerate() {
+                        if target_l == l {
+                            captured[slot] = Some(x.clone());
+                        }
+                    }
+                    streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
+                    let x = ops.hc_mix(cfg, &layer.mlp_mixer, &streams)?;
+                    let y = ops.moe_step(cfg, &layer.moe, &x)?;
+                    streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
+                }
+                if let Some(df) = self.dflash.as_deref_mut() {
+                    let ordered: Vec<O::V> = captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
+                    let tapped = ops.pack_tapped(&ordered)?;
+                    df.ingest_context(&tapped, cur_pos, 1)?;
+                }
+                if self.mtp_active {
+                    if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
+                        (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
+                    {
+                        let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, cur_pos - 1, pos_thw)?;
+                        self.mtp_cached = cur_pos;
+                    }
+                }
+                if history.len() > keep {
+                    let drop = history.len() - keep;
+                    history.drain(..drop);
+                }
+                if i + 1 == tokens.len() {
+                    self.last = Some(ops.final_mix(cfg, final_mixer, &streams)?);
+                } else {
+                    self.last = None;
+                }
+                self.last_streams = Some(streams);
+                self.cached = cur_pos + 1;
+            }
+            self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
+            Ok(())
+        })();
+        if result.is_err() {
+            self.forget();
+        }
+        result
     }
 
     fn push_history(history: &mut Vec<u32>, tokens: &[u32], keep: usize) {
@@ -1747,6 +2065,17 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         let Some(prev_streams) = self.last_streams.clone() else {
             return Err(ModelError::Capacity("MTP drafting requires a fed token".into()));
         };
+        let use_mrope = !self.pos_thw.is_empty();
+        let mtp_pos = if use_mrope {
+            let mut v = self.pos_thw.clone();
+            for j in 0..k {
+                let eff = self.effective_text_pos(pos + j)?;
+                v.push([eff; 3]);
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) else {
             return Err(ModelError::Unsupported("this model has no MTP head".into()));
         };
@@ -1754,14 +2083,44 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let mut drafts = Vec::with_capacity(k);
             // Step 0 uses true main-model streams[pos-1] and the already-accepted `next`:
             // this slot in `mtp_pass` stays valid even if every draft is rejected.
-            let mut cur_streams = match deferred_catchup {
-                Some((mut c_streams, mut c_tokens, c_pos)) if !c_tokens.is_empty() => {
-                    c_streams.push(prev_streams);
-                    c_tokens.push(next);
-                    self.ops
-                        .mtp_catchup_and_step(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?
+            let mut cur_streams = if use_mrope {
+                let mut cur = None;
+                if let Some((c_streams, c_tokens, c_pos)) = deferred_catchup {
+                    for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
+                        cur = Some(self.ops.mtp_step_one_mrope(
+                            &self.cfg,
+                            self.embed,
+                            mtp_w,
+                            mtp_pass,
+                            s,
+                            tok,
+                            c_pos + i,
+                            &mtp_pos,
+                        )?);
+                    }
                 }
-                _ => self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &prev_streams, next, pos - 1)?,
+                let _ = cur;
+                self.ops.mtp_step_one_mrope(
+                    &self.cfg,
+                    self.embed,
+                    mtp_w,
+                    mtp_pass,
+                    &prev_streams,
+                    next,
+                    pos - 1,
+                    &mtp_pos,
+                )?
+            } else {
+                match deferred_catchup {
+                    Some((mut c_streams, mut c_tokens, c_pos)) if !c_tokens.is_empty() => {
+                        c_streams.push(prev_streams);
+                        c_tokens.push(next);
+                        self.ops.mtp_catchup_and_step(
+                            &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos,
+                        )?
+                    }
+                    _ => self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &prev_streams, next, pos - 1)?,
+                }
             };
             self.mtp_cached = pos;
             let snap = if k > 1 { Some(self.ops.snapshot_pass(&self.cfg, mtp_pass)?) } else { None };
@@ -1769,8 +2128,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let mut d = self.ops.lm_head_argmax(&self.cfg, self.unembed, &h0)?;
             drafts.push(d);
             for j in 1..k {
-                cur_streams =
-                    self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &cur_streams, d, pos - 1 + j)?;
+                cur_streams = if use_mrope {
+                    self.ops.mtp_step_one_mrope(
+                        &self.cfg,
+                        self.embed,
+                        mtp_w,
+                        mtp_pass,
+                        &cur_streams,
+                        d,
+                        pos - 1 + j,
+                        &mtp_pos,
+                    )?
+                } else {
+                    self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &cur_streams, d, pos - 1 + j)?
+                };
                 let hj = self.ops.final_mix(&self.cfg, &mtp_w.final_mixer, &cur_streams)?;
                 d = self.ops.lm_head_argmax(&self.cfg, self.unembed, &hj)?;
                 drafts.push(d);
@@ -1802,24 +2173,38 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         decide: impl FnOnce(&mut TokenPicker<'_>, &VerifyLogits) -> usize,
     ) -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
         debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
+        let use_mrope = !self.pos_thw.is_empty();
+        let batch_coords = if use_mrope {
+            let mut v = Vec::with_capacity(batch.len());
+            for i in 0..batch.len() {
+                v.push([self.effective_text_pos(pos + i)?; 3]);
+            }
+            v
+        } else {
+            Vec::new()
+        };
         let result = (|| -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
             let keep_len = self.cfg.ngram_size.saturating_sub(1);
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
             let presence = picker.presence();
-            let maybe = self.ops.verify_batch(
-                &self.cfg,
-                self.embed,
-                self.unembed,
-                &self.layers,
-                &self.final_mixer,
-                &mut self.passes,
-                &self.history,
-                batch,
-                pos,
-                &tap_layers,
-                top_k,
-                presence,
-            );
+            let maybe = if use_mrope {
+                None
+            } else {
+                self.ops.verify_batch(
+                    &self.cfg,
+                    self.embed,
+                    self.unembed,
+                    &self.layers,
+                    &self.final_mixer,
+                    &mut self.passes,
+                    &self.history,
+                    batch,
+                    pos,
+                    &tap_layers,
+                    top_k,
+                    presence,
+                )
+            };
             let (keep, streams, tapped) = match maybe {
                 Some(res) => {
                     let verified = res?;
@@ -1839,6 +2224,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     let mut snaps: Vec<Vec<O::Snapshot>> = Vec::with_capacity(batch.len() - 1);
                     let mut cur_history = self.history.clone();
                     for (i, &tok) in batch.iter().enumerate() {
+                        if use_mrope {
+                            self.pos_thw.push(batch_coords[i]);
+                        }
                         cur_history.push(tok);
                         let mut s = self.ops.embed(self.embed, tok, &self.cfg)?;
                         let mut captured: Vec<Option<O::V>> = vec![None; tap_layers.len()];
@@ -1849,6 +2237,14 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                             let x = self.ops.hc_mix(&self.cfg, &layer.attn_mixer, &s)?;
                             let y = match &layer.attention {
                                 Attention::Linear(w) => self.ops.linear_attention_step(&self.cfg, w, pass, &x)?,
+                                Attention::Full(w) if use_mrope => self.ops.full_attention_step_mrope(
+                                    &self.cfg,
+                                    w,
+                                    pass,
+                                    &x,
+                                    pos + i,
+                                    &self.pos_thw,
+                                )?,
                                 Attention::Full(w) => self.ops.full_attention_step(&self.cfg, w, pass, &x, pos + i)?,
                             };
                             for (slot, &target_l) in tap_layers.iter().enumerate() {
@@ -1889,6 +2285,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     if keep < batch.len() {
                         for (pass, saved) in self.passes.iter_mut().zip(&snaps[keep - 1]) {
                             self.ops.restore_pass(&self.cfg, pass, saved)?;
+                        }
+                        if use_mrope {
+                            self.pos_thw.truncate(pos + keep);
                         }
                     }
                     let tapped =
@@ -2034,8 +2433,24 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if guessed == 0 {
                 if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
                     if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                        self.ops
-                            .mtp_catchup_batch(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?;
+                        if self.pos_thw.is_empty() {
+                            self.ops.mtp_catchup_batch(
+                                &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos,
+                            )?;
+                        } else {
+                            for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
+                                let _ = self.ops.mtp_step_one_mrope(
+                                    &self.cfg,
+                                    self.embed,
+                                    mtp_w,
+                                    mtp_pass,
+                                    s,
+                                    tok,
+                                    c_pos + i,
+                                    &self.pos_thw,
+                                )?;
+                            }
+                        }
                         self.mtp_cached = c_pos + c_tokens.len();
                     }
                 }
@@ -2072,7 +2487,22 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         // (including before `snapshot()`).
         if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
             if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                self.ops.mtp_catchup_batch(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?;
+                if self.pos_thw.is_empty() {
+                    self.ops.mtp_catchup_batch(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?;
+                } else {
+                    for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
+                        let _ = self.ops.mtp_step_one_mrope(
+                            &self.cfg,
+                            self.embed,
+                            mtp_w,
+                            mtp_pass,
+                            s,
+                            tok,
+                            c_pos + i,
+                            &self.pos_thw,
+                        )?;
+                    }
+                }
                 self.mtp_cached = c_pos + c_tokens.len();
             }
         }
@@ -2129,6 +2559,17 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// The position the next token fed must have.
     pub fn next_position(&self) -> usize {
         self.cached
+    }
+
+    /// Current mRoPE offset added to scalar positions during text continuation (`0` for text-only).
+    pub fn rope_delta(&self) -> i64 {
+        self.rope_delta
+    }
+
+    /// 3D `[t, h, w]` mRoPE coordinates for every cached token when multimodal mode is active
+    /// (empty for pure-text sequences).
+    pub fn pos_thw(&self) -> &[[u32; 3]] {
+        &self.pos_thw
     }
 
     /// How many positions a sequence can have.

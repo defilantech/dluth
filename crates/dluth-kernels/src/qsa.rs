@@ -54,6 +54,55 @@ pub fn partial_rope_inplace(x: &mut [f32], heads: usize, head_dim: usize, rotary
     }
 }
 
+/// Applies 3D interleaved partial mRoPE (`mrope_interleaved = true`) using coordinate
+/// `pos_thw = [t, h, w]` and `mrope_section = [sec_t, sec_h, sec_w]`.
+///
+/// Matches `Qwen4MoeTextRotaryEmbedding::recomposition_frequencies`: frequency index `i` in
+/// `0..rotary_dim/2` picks `h` when `i % 3 == 1 && i < sec_h * 3`, `w` when
+/// `i % 3 == 2 && i < sec_w * 3`, and `t` otherwise. Reduces bit-for-bit to
+/// `partial_rope_inplace` when `pos_thw = [p, p, p]`.
+pub fn partial_mrope_inplace(
+    x: &mut [f32],
+    heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    pos_thw: [u32; 3],
+    mrope_section: [usize; 3],
+    theta: f32,
+) {
+    let half = rotary_dim / 2;
+    assert!(
+        heads > 0
+            && head_dim > 0
+            && rotary_dim <= head_dim
+            && rotary_dim.is_multiple_of(2)
+            && mrope_section[0] + mrope_section[1] + mrope_section[2] == half
+            && x.len() == heads * head_dim,
+        "qsa::partial_mrope: {} values for {heads} heads of {head_dim}, rotary {rotary_dim}, section {mrope_section:?}",
+        x.len()
+    );
+    let h_limit = mrope_section[1] * 3;
+    let w_limit = mrope_section[2] * 3;
+    for h in 0..heads {
+        let v = &mut x[h * head_dim..h * head_dim + rotary_dim];
+        for i in 0..half {
+            let coord = if i % 3 == 1 && i < h_limit {
+                pos_thw[1]
+            } else if i % 3 == 2 && i < w_limit {
+                pos_thw[2]
+            } else {
+                pos_thw[0]
+            };
+            let frequency = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+            let (s, c) = (coord as f32 * frequency).sin_cos();
+            let a = v[i];
+            let b = v[i + half];
+            v[i] = a * c - b * s;
+            v[i + half] = a * s + b * c;
+        }
+    }
+}
+
 /// Selects the tokens one query attends to.
 ///
 /// `scores` is `[blocks]`, where block `b` covers tokens `b*ratio..(b+1)*ratio`. The query at
@@ -396,6 +445,38 @@ pub struct Decode {
 /// This is the decode form of `attention`: the same projections, norms, rotation, block
 /// keys and selection, with the earlier tokens taken from `state` instead of the batch.
 pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &Weights, out: &mut [f32]) {
+    decode_step_inner(state, x, pos, None, [0, 0, 0], c, w, out);
+}
+
+/// Like `decode_step`, rotating queries, keys, and QSA indexer block keys with 3D interleaved
+/// mRoPE coordinates `pos_thw[0..=pos]` (`block b` uses `pos_thw[b * compress_ratio]`, matching
+/// `Qwen4MoeTextQSAIndexer`'s group-start M-RoPE retention).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_step_mrope(
+    state: &mut Decode,
+    x: &[f32],
+    pos: usize,
+    pos_thw: &[[u32; 3]],
+    mrope_section: [usize; 3],
+    c: &Config,
+    w: &Weights,
+    out: &mut [f32],
+) {
+    assert!(pos_thw.len() > pos, "qsa::decode_step_mrope: {} position entries for position {pos}", pos_thw.len());
+    decode_step_inner(state, x, pos, Some(pos_thw), mrope_section, c, w, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_step_inner(
+    state: &mut Decode,
+    x: &[f32],
+    pos: usize,
+    pos_thw: Option<&[[u32; 3]]>,
+    mrope_section: [usize; 3],
+    c: &Config,
+    w: &Weights,
+    out: &mut [f32],
+) {
     let hd = c.head_dim;
     assert!(c.kv_heads > 0 && hd > 0, "qsa::decode_step: {} key heads of width {hd}", c.kv_heads);
     let q_width = c.heads * hd;
@@ -435,6 +516,11 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
         c.heads
     );
 
+    let rotate = |buf: &mut [f32], heads: usize, dim: usize, p: usize| match pos_thw {
+        Some(coords) => partial_mrope_inplace(buf, heads, dim, c.rotary_dim, coords[p], mrope_section, c.theta),
+        None => partial_rope_inplace(buf, heads, dim, c.rotary_dim, p, c.theta),
+    };
+
     let mut qg = vec![0.0f32; 2 * q_width];
     matvec(w.q_proj, 2 * q_width, c.hidden, x, &mut qg);
     let mut q = vec![0.0f32; q_width];
@@ -444,14 +530,14 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
         gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd + hd..(h + 1) * 2 * hd]);
     }
     per_head_norm(&mut q, w.q_norm, c.heads, hd, c.eps);
-    partial_rope_inplace(&mut q, c.heads, hd, c.rotary_dim, pos, c.theta);
+    rotate(&mut q, c.heads, hd, pos);
 
     let mut k = vec![0.0f32; kv_width];
     let mut v = vec![0.0f32; kv_width];
     matvec(w.k_proj, kv_width, c.hidden, x, &mut k);
     matvec(w.v_proj, kv_width, c.hidden, x, &mut v);
     per_head_norm(&mut k, w.k_norm, c.kv_heads, hd, c.eps);
-    partial_rope_inplace(&mut k, c.kv_heads, hd, c.rotary_dim, pos, c.theta);
+    rotate(&mut k, c.kv_heads, hd, pos);
     state.k[pos * kv_width..(pos + 1) * kv_width].copy_from_slice(&k);
     state.v[pos * kv_width..(pos + 1) * kv_width].copy_from_slice(&v);
 
@@ -460,7 +546,7 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
     let mut q_idx = qk_idx[..idx_q_width].to_vec();
     let k_idx = &qk_idx[idx_q_width..];
     per_head_norm(&mut q_idx, w.index_q_norm, c.indexer_heads, idx_dim, c.eps);
-    partial_rope_inplace(&mut q_idx, c.indexer_heads, idx_dim, c.rotary_dim, pos, c.theta);
+    rotate(&mut q_idx, c.indexer_heads, idx_dim, pos);
     state.idx_k[pos * idx_dim..(pos + 1) * idx_dim].copy_from_slice(k_idx);
 
     let selected: Vec<usize> = if pos < c.budget {
@@ -480,7 +566,7 @@ pub fn decode_step(state: &mut Decode, x: &[f32], pos: usize, c: &Config, w: &We
                 *k /= c.compress_ratio as f32;
             }
             per_head_norm(&mut block_key, w.index_k_norm, 1, idx_dim, c.eps);
-            partial_rope_inplace(&mut block_key, 1, idx_dim, c.rotary_dim, b * c.compress_ratio, c.theta);
+            rotate(&mut block_key, 1, idx_dim, b * c.compress_ratio);
             let mut sum = 0.0f32;
             for h in 0..c.indexer_heads {
                 let value = dot(&q_idx[h * idx_dim..(h + 1) * idx_dim], &block_key);
@@ -751,5 +837,127 @@ mod tests {
             }
             assert_eq!(state.len, seq);
         }
+    }
+
+    #[test]
+    fn mrope_matches_partial_rope_on_diagonal_positions() {
+        let head_dim = 256;
+        let rotary_dim = 64;
+        let section = [11, 11, 10];
+        let mut a: Vec<f32> = (0..2 * head_dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut b = a.clone();
+        partial_rope_inplace(&mut a, 2, head_dim, rotary_dim, 37, 10_000_000.0);
+        partial_mrope_inplace(&mut b, 2, head_dim, rotary_dim, [37, 37, 37], section, 10_000_000.0);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn mrope_interleaves_t_h_w_sections_and_preserves_tail() {
+        // rotary_dim = 8 -> half = 4, section = [2, 1, 1]:
+        // i=0 -> T, i=1 -> H (1 % 3 == 1 && 1 < 3), i=2 -> W (2 % 3 == 2 && 2 < 3), i=3 -> T.
+        let mut x = vec![0.0f32; 16];
+        for v in &mut x[..4] {
+            *v = 1.0;
+        }
+        x[12] = 7.5;
+        let pos = [3u32, 5, 9];
+        let theta = 10_000.0f32;
+        partial_mrope_inplace(&mut x, 1, 16, 8, pos, [2, 1, 1], theta);
+        let expected_coords = [3.0f32, 5.0, 9.0, 3.0];
+        for (i, &coord) in expected_coords.iter().enumerate() {
+            let freq = 1.0 / theta.powf((2 * i) as f32 / 8.0);
+            let (s, c) = (coord * freq).sin_cos();
+            assert!((x[i] - c).abs() < 1e-6, "cos[{i}]: got {}, want {c}", x[i]);
+            assert!((x[i + 4] - s).abs() < 1e-6, "sin[{i}]: got {}, want {s}", x[i + 4]);
+        }
+        assert_eq!(&x[8..12], &[0.0; 4]);
+        assert_eq!(x[12], 7.5);
+        assert_eq!(&x[13..16], &[0.0; 3]);
+    }
+
+    #[test]
+    fn mrope_real_qwen4_section_layout_counts() {
+        // Real Qwen4-35B-A3B: rotary_dim = 64 (half = 32), mrope_section = [11, 11, 10].
+        // Verify exact axis assignment count: 11 T, 11 H, 10 W.
+        // Pick distinct angles by setting only one axis nonzero at a time.
+        let mut t_only = vec![0.0f32; 64];
+        let mut h_only = vec![0.0f32; 64];
+        let mut w_only = vec![0.0f32; 64];
+        for i in 0..32 {
+            t_only[i] = 1.0;
+            h_only[i] = 1.0;
+            w_only[i] = 1.0;
+        }
+        partial_mrope_inplace(&mut t_only, 1, 64, 64, [1, 0, 0], [11, 11, 10], 10_000.0);
+        partial_mrope_inplace(&mut h_only, 1, 64, 64, [0, 1, 0], [11, 11, 10], 10_000.0);
+        partial_mrope_inplace(&mut w_only, 1, 64, 64, [0, 0, 1], [11, 11, 10], 10_000.0);
+        let moved = |v: &[f32]| (0..32).filter(|&i| v[i + 32].abs() > 1e-9).count();
+        assert_eq!(moved(&t_only), 11);
+        assert_eq!(moved(&h_only), 11);
+        assert_eq!(moved(&w_only), 10);
+        for i in 0..32 {
+            let count = usize::from(t_only[i + 32].abs() > 1e-9)
+                + usize::from(h_only[i + 32].abs() > 1e-9)
+                + usize::from(w_only[i + 32].abs() > 1e-9);
+            assert_eq!(count, 1, "frequency index {i} must belong to exactly one axis");
+        }
+    }
+
+    #[test]
+    fn decode_step_mrope_matches_decode_step_on_diagonal_and_differs_on_3d() {
+        let g = &golden::doc()["qsa"];
+        let (q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, index_qk_proj, index_q_norm, index_k_norm) = weights(g);
+        let w = Weights {
+            q_proj: &q_proj,
+            k_proj: &k_proj,
+            v_proj: &v_proj,
+            o_proj: &o_proj,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            index_qk_proj: &index_qk_proj,
+            index_q_norm: &index_q_norm,
+            index_k_norm: &index_k_norm,
+        };
+        let case =
+            g["cases"].as_array().expect("cases").iter().find(|c| c["seq"].as_u64() == Some(20)).expect("seq 20");
+        let seq = 20usize;
+        let input = golden::f32s(&case["input"]);
+        let kv_width = C.kv_heads * C.head_dim;
+        let mut s_plain = Decode {
+            k: vec![0.0f32; seq * kv_width],
+            v: vec![0.0f32; seq * kv_width],
+            idx_k: vec![0.0f32; seq * C.indexer_head_dim],
+            len: 0,
+        };
+        let mut s_diag = Decode {
+            k: vec![0.0f32; seq * kv_width],
+            v: vec![0.0f32; seq * kv_width],
+            idx_k: vec![0.0f32; seq * C.indexer_head_dim],
+            len: 0,
+        };
+        let mut s_3d = Decode {
+            k: vec![0.0f32; seq * kv_width],
+            v: vec![0.0f32; seq * kv_width],
+            idx_k: vec![0.0f32; seq * C.indexer_head_dim],
+            len: 0,
+        };
+        let diag: Vec<[u32; 3]> = (0..seq).map(|p| [p as u32; 3]).collect();
+        // Shift H by 100 per step so the slower i=1 rotary pair (freq 1/100) rotates by 1 rad/step.
+        let non_diag: Vec<[u32; 3]> = (0..seq).map(|p| [p as u32, (p * 100) as u32, 0]).collect();
+        let mut out_plain = vec![0.0f32; C.hidden];
+        let mut out_diag = vec![0.0f32; C.hidden];
+        let mut out_3d = vec![0.0f32; C.hidden];
+        let mut max_diff_3d = 0.0f32;
+        for t in 0..seq {
+            let x = &input[t * C.hidden..(t + 1) * C.hidden];
+            decode_step(&mut s_plain, x, t, &C, &w, &mut out_plain);
+            decode_step_mrope(&mut s_diag, x, t, &diag, [1, 1, 0], &C, &w, &mut out_diag);
+            decode_step_mrope(&mut s_3d, x, t, &non_diag, [1, 1, 0], &C, &w, &mut out_3d);
+            assert_eq!(out_plain, out_diag, "diagonal mRoPE must be bit-identical to text RoPE at pos {t}");
+            for (a, b) in out_plain.iter().zip(&out_3d) {
+                max_diff_3d = max_diff_3d.max((a - b).abs());
+            }
+        }
+        assert!(max_diff_3d > 1e-3, "3D non-diagonal mRoPE should materially change outputs (diff {max_diff_3d})");
     }
 }

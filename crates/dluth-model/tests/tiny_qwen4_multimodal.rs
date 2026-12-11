@@ -1,0 +1,271 @@
+//! End-to-end multimodal Qwen4 CPU parity tests (vision encoder + 3D interleaved mRoPE +
+//! QSA block-start mRoPE + PLE raw-token preservation + `rope_delta` decode continuation)
+//! against HuggingFace `Qwen4MoeForConditionalGeneration` (`tests/fixtures/tiny-qwen4-multimodal/`).
+
+use dluth_kernels::vision::GridThw;
+use dluth_model::qwen4::{compute_rope_index, load_config, Qwen4Cpu, Qwen4Vision};
+use dluth_model::weights::Weights;
+use dluth_model::ModelError;
+use serde_json::Value;
+use std::path::PathBuf;
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4-multimodal")
+}
+
+fn parse_grids(val: &Value) -> Vec<GridThw> {
+    val.as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let a = g.as_array().unwrap();
+            GridThw {
+                t: a[0].as_u64().unwrap() as usize,
+                h: a[1].as_u64().unwrap() as usize,
+                w: a[2].as_u64().unwrap() as usize,
+            }
+        })
+        .collect()
+}
+
+fn parse_f32s(val: &Value) -> Vec<f32> {
+    val.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect()
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f32 = logits.iter().map(|&x| (x - max).exp()).sum();
+    let log_sum = max + sum_exp.ln();
+    logits.iter().map(|&x| x - log_sum).collect()
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap()
+}
+
+#[test]
+fn tiny_qwen4_multimodal_matches_pytorch_reference() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).expect("load tiny-qwen4-multimodal config");
+    let vcfg = cfg.vision.expect("vision_config must be present");
+    let weights = Weights::open_dir(&dir).expect("open weights");
+    let vision = Qwen4Vision::load(vcfg, &weights).expect("load vision encoder");
+    let mut model = Qwen4Cpu::new(cfg.clone(), &weights, 64).expect("create Qwen4Cpu");
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+    let want_positions: Vec<[u32; 3]> = golden["position_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let a = p.as_array().unwrap();
+            [a[0].as_u64().unwrap() as u32, a[1].as_u64().unwrap() as u32, a[2].as_u64().unwrap() as u32]
+        })
+        .collect();
+    let want_delta = golden["rope_delta"].as_i64().unwrap();
+    let want_generated: Vec<u32> =
+        golden["generated_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let want_top5 = golden["top5"].as_array().unwrap();
+
+    // 1. Verify prompt exercises sparse QSA indexing (prompt length > indexer_budget).
+    assert!(prompt_ids.len() > cfg.indexer_budget);
+
+    // 2. Verify compute_rope_index matches HuggingFace get_rope_index bit-for-bit.
+    let rope_idx = compute_rope_index(&prompt_ids, &vcfg, &image_grids, &video_grids, 0).expect("compute_rope_index");
+    assert_eq!(rope_idx.positions, want_positions, "3D position_ids mismatch");
+    let got_delta = rope_idx.max_pos as i64 + 1 - prompt_ids.len() as i64;
+    assert_eq!(got_delta, want_delta, "rope_delta mismatch");
+
+    // 3. Encode image and video patches through CPU ViT and feed into Qwen4Cpu.
+    let image_embeds = vision.encode(&image_patches, &image_grids).expect("encode image");
+    let video_embeds = vision.encode(&video_patches, &video_grids).expect("encode video");
+    model
+        .feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids)
+        .expect("feed_multimodal");
+    assert_eq!(model.rope_delta(), want_delta);
+    assert_eq!(model.pos_thw(), want_positions.as_slice());
+
+    // 4. Verify 4 greedy decode steps match HuggingFace top-1 tokens and top-5 logprobs.
+    // Measured max top-5 logprob error is 1.57e-5; 1e-4 leaves comfortable margin.
+    let tol = 1e-4f32;
+    let mut max_err = 0.0f32;
+    let mut logits = model.next_scores().expect("prompt logits");
+    for (step, (&want_tok, top_entry)) in want_generated.iter().zip(want_top5).enumerate() {
+        let got_tok = argmax(&logits);
+        assert_eq!(got_tok, want_tok, "step {step}: top-1 token mismatch (got {got_tok}, want {want_tok})");
+        let lps = log_softmax(&logits);
+        let ids: Vec<usize> =
+            top_entry["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let ref_lps: Vec<f32> =
+            top_entry["logprobs"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+        for (rank, (&id, &want_lp)) in ids.iter().zip(&ref_lps).enumerate() {
+            let err = (lps[id] - want_lp).abs();
+            max_err = max_err.max(err);
+            assert!(
+                err <= tol,
+                "step {step} rank {rank} token {id}: logprob {} vs {want_lp} (err {err}, tol {tol})",
+                lps[id]
+            );
+        }
+        if step + 1 < want_generated.len() {
+            let pos = prompt_ids.len() + step;
+            logits = model.forward_token(want_tok, pos).expect("decode step");
+            let expected_coord = (pos as i64 + want_delta) as u32;
+            assert_eq!(model.pos_thw()[pos], [expected_coord; 3]);
+        }
+    }
+    eprintln!("tiny_qwen4_multimodal max top-5 logprob err: {max_err:.3e}");
+}
+
+#[test]
+fn multimodal_snapshot_restore_and_multi_turn_match_single_pass() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let vision = Qwen4Vision::load(vcfg, &weights).unwrap();
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_embeds = vision.encode(&parse_f32s(&golden["image_patches"]), &image_grids).unwrap();
+    let video_embeds = vision.encode(&parse_f32s(&golden["video_patches"]), &video_grids).unwrap();
+
+    // Whole prompt in one call.
+    let mut single = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    single.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let want_prompt_logits = single.next_scores().unwrap();
+    let next_tok = argmax(&want_prompt_logits);
+    let want_next_logits = single.forward_token(next_tok, prompt_ids.len()).unwrap();
+
+    // Split between the image segment (first 11 tokens: [3, 5, vs, im*6, ve, 7]) and the video tail,
+    // snapshotting at the boundary, clobbering live state with text, restoring, and continuing.
+    let cut = 11usize;
+    let mut multi = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    multi.feed_multimodal(&prompt_ids[..cut], 0, &image_embeds, &image_grids, &[], &[]).unwrap();
+    let snap = multi.snapshot().unwrap();
+    assert_eq!(snap.position(), cut);
+    assert!(snap.byte_size() >= cut * 12);
+
+    // Clobber live caches with an unrelated pure-text sequence.
+    multi.feed(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 0).unwrap();
+    assert_eq!(multi.rope_delta(), 0);
+    assert!(multi.pos_thw().is_empty());
+
+    // Restore snapshot and feed turn 2 (the video + trailing text).
+    multi.restore(&snap).unwrap();
+    assert_eq!(multi.next_position(), cut);
+    assert_eq!(multi.rope_delta(), -3);
+    multi.feed_multimodal(&prompt_ids[cut..], cut, &[], &[], &video_embeds, &video_grids).unwrap();
+    assert_eq!(multi.rope_delta(), -7);
+    assert_eq!(multi.next_scores().unwrap(), want_prompt_logits);
+    assert_eq!(multi.forward_token(next_tok, prompt_ids.len()).unwrap(), want_next_logits);
+    assert_eq!(multi.pos_thw(), single.pos_thw());
+}
+
+#[test]
+fn multimodal_speculative_verify_matches_single_step_decode() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let vision = Qwen4Vision::load(vcfg, &weights).unwrap();
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_embeds = vision.encode(&parse_f32s(&golden["image_patches"]), &image_grids).unwrap();
+    let video_embeds = vision.encode(&parse_f32s(&golden["video_patches"]), &video_grids).unwrap();
+
+    let mut plain = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    plain.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let mut plain_seq = prompt_ids.clone();
+    let mut logits = plain.next_scores().unwrap();
+    for step in 0..4 {
+        let tok = argmax(&logits);
+        plain_seq.push(tok);
+        if step + 1 < 4 {
+            logits = plain.forward_token(tok, prompt_ids.len() + step).unwrap();
+        }
+    }
+
+    let mut drafted = Qwen4Cpu::new(cfg, &weights, 64).unwrap();
+    drafted.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let mut drafted_seq = prompt_ids.clone();
+    let mut proposal_step = 0usize;
+    let stats = drafted
+        .continue_with_proposer(
+            &mut drafted_seq,
+            4,
+            u32::MAX,
+            2,
+            &mut |_, room| {
+                proposal_step += 1;
+                // First sweep: propose one right token and one wrong token to force partial rollback.
+                if proposal_step == 1 {
+                    vec![plain_seq[prompt_ids.len() + 1], 0].into_iter().take(room).collect()
+                } else {
+                    vec![0; room]
+                }
+            },
+            &mut argmax,
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(drafted_seq, plain_seq);
+    assert_eq!(stats.accepted, 1);
+    assert_eq!(drafted.pos_thw(), plain.pos_thw());
+    assert_eq!(drafted.next_scores().unwrap(), plain.next_scores().unwrap());
+}
+
+#[test]
+fn multimodal_refuses_invalid_inputs_and_text_only_model() {
+    // Text-only fixture refuses feed_multimodal.
+    let text_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4");
+    let text_cfg = load_config(&text_dir).unwrap();
+    let text_weights = Weights::open_dir(&text_dir).unwrap();
+    let mut text_model = Qwen4Cpu::new(text_cfg, &text_weights, 32).unwrap();
+    let err = text_model.feed_multimodal(&[3, 4], 0, &[], &[], &[], &[]).unwrap_err();
+    assert!(matches!(err, ModelError::Unsupported(_)), "{err:?}");
+
+    // Multimodal fixture refuses wrong image/video embedding lengths.
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let mut model = Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap();
+    let im = vcfg.image_token_id;
+    let vd = vcfg.video_token_id;
+    let err = model
+        .feed_multimodal(&[3, im, im, im, im, 4], 0, &[0.0; 10], &[GridThw { t: 1, h: 4, w: 4 }], &[], &[])
+        .unwrap_err();
+    assert!(matches!(err, ModelError::Format(_)), "{err:?}");
+    let err = model
+        .feed_multimodal(&[3, vd, vd, vd, vd, 4], 0, &[], &[], &[0.0; 10], &[GridThw { t: 1, h: 4, w: 4 }])
+        .unwrap_err();
+    assert!(matches!(err, ModelError::Format(_)), "{err:?}");
+
+    // Multimodal config with mismatched mrope_section sum is refused.
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    doc["text_config"]["rope_parameters"]["mrope_section"] = serde_json::json!([1, 1, 1]);
+    let tmp = std::env::temp_dir().join(format!("dluth-qwen4-mm-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("config.json"), doc.to_string()).unwrap();
+    let err = load_config(&tmp).unwrap_err();
+    assert!(matches!(err, ModelError::Unsupported(_)), "{err:?}");
+    assert!(err.to_string().contains("mrope_section"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
