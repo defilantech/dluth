@@ -7,13 +7,19 @@
 //! else starts the sequence from its first token.
 
 use crate::api::{ChatRequest, Usage};
-use crate::cache::PrefixCache;
+use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
-use dluth_model::qwen4::prompt::{encode_chat_with_tools, encode_more_turns_after, Qwen4Effort};
-use dluth_model::qwen4::{Qwen4, Qwen4Ops, Qwen4Snapshot};
+use dluth_model::qwen4::prompt::{
+    encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
+    encode_more_turns_after_multimodal, Qwen4Effort,
+};
+use dluth_model::qwen4::{
+    preprocess_image_bytes, GridThw, PreprocessedImage, Qwen4, Qwen4ImagePreprocessorConfig, Qwen4Ops, Qwen4Snapshot,
+    VisionEncoder,
+};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::ModelError;
 use std::time::Instant;
@@ -253,6 +259,9 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         on_progress: &mut dyn FnMut() -> bool,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
+        if request.messages.iter().any(Message::has_media) {
+            return Err(EngineError::Refused("this model does not support image inputs".into()));
+        }
         if !request.tools.is_empty()
             || request.messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
         {
@@ -398,6 +407,8 @@ struct Qwen4Served {
     effort: Qwen4Effort,
     /// The prompt's tokens and the reply's, ending with `<|im_end|>`.
     text: Vec<u32>,
+    /// Content-addressed media spans already embedded inside `text`.
+    media: Vec<MediaKey>,
     /// The reply's content as the client was given it.
     content: String,
     /// The reply's reasoning as the client was given it.
@@ -411,7 +422,16 @@ struct Qwen4Served {
 /// restore copies; switching to another conversation flushes it into the host LRU cache first.
 struct Qwen4Live {
     tokens: Vec<u32>,
+    media: Vec<MediaKey>,
     served: Option<Qwen4Served>,
+}
+
+/// Prepared prompt tokens together with content-addressed media keys and any preprocessed
+/// images not yet covered by a reused prefix.
+struct PreparedPrompt {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    images: Vec<(MediaKey, PreprocessedImage)>,
 }
 
 /// One cached Qwen4 prefix state: either a committed turn boundary (`served: Some(...)`)
@@ -431,6 +451,8 @@ struct Qwen4Cached<O: Qwen4Ops> {
 /// recurrent state never leaks into the next request.
 pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     model: Qwen4<'w, O>,
+    vision: Option<Box<dyn VisionEncoder + 't>>,
+    image_prep: Option<Qwen4ImagePreprocessorConfig>,
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     options: Options,
@@ -446,7 +468,29 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             let _ = model.set_mtp_active(true);
         }
         let cache = PrefixCache::new(options.cache_bytes);
-        Qwen4Engine { model, tokenizer, markers, options, live: None, cache, requests: 0 }
+        Qwen4Engine {
+            model,
+            vision: None,
+            image_prep: None,
+            tokenizer,
+            markers,
+            options,
+            live: None,
+            cache,
+            requests: 0,
+        }
+    }
+
+    /// Attaches a vision encoder and image preprocessor so the engine accepts inline
+    /// `image_url` parts in chat requests.
+    pub fn with_vision(
+        mut self,
+        vision: Box<dyn VisionEncoder + 't>,
+        image_prep: Qwen4ImagePreprocessorConfig,
+    ) -> Self {
+        self.vision = Some(vision);
+        self.image_prep = Some(image_prep);
+        self
     }
 
     /// The next sequence position the underlying model expects (0 when reset).
@@ -481,7 +525,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     fn flush_live(&mut self) {
         if let Some(live) = self.live.take() {
             if self.model.next_position() == live.tokens.len() {
-                let _ = self.save_snapshot(live.tokens, live.served);
+                let _ = self.save_snapshot(live.tokens, live.media, live.served);
             }
         }
     }
@@ -504,24 +548,29 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
 
     /// Saves the model's current state into the bounded LRU prefix cache when a cache budget
     /// is configured. Returns `false` if snapshotting failed.
-    fn save_snapshot(&mut self, held: Vec<u32>, served: Option<Qwen4Served>) -> bool {
+    fn save_snapshot(&mut self, held: Vec<u32>, media: Vec<MediaKey>, served: Option<Qwen4Served>) -> bool {
         if self.cache.budget_bytes() == 0 {
             return true;
         }
         match self.model.snapshot() {
             Ok(snap) => {
                 let bytes = snap.byte_size() + held.len() * 4;
-                self.cache.insert(held, Qwen4Cached { snapshot: snap, served }, bytes);
+                self.cache.insert_with_media(held, media, Qwen4Cached { snapshot: snap, served }, bytes);
                 true
             }
             Err(_) => false,
         }
     }
 
-    /// The prompt's tokens. If the request strictly continues the live or any cached
-    /// conversation, they begin with that conversation's exact tokens, the model's own reply
-    /// included.
-    fn prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<Vec<u32>, EngineError> {
+    /// Builds the prompt's tokens and content-addressed media spans. If the request strictly
+    /// continues the live or any cached conversation, the prompt starts with that conversation's
+    /// exact tokens and media keys, and only images introduced in the new turns are decoded.
+    fn prepare_prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<PreparedPrompt, EngineError> {
+        let has_media = request.messages.iter().any(Message::has_media);
+        if has_media && (self.vision.is_none() || self.image_prep.is_none()) {
+            return Err(EngineError::Refused("this Qwen4 model has no vision encoder".into()));
+        }
+
         let live_served =
             self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, effort));
         let cache_served = self
@@ -537,24 +586,94 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             (None, Some(c)) => Some(c),
             (None, None) => None,
         };
+
         if let Some(served) = matched {
             let n = served.messages.len();
-            let more = encode_more_turns_after(self.tokenizer, &request.messages[n + 1..], &served.tool_calls, effort)
-                .map_err(refused)?;
+            let tail_msgs = &request.messages[n + 1..];
+            let tail_has_media = tail_msgs.iter().any(Message::has_media);
+            if !tail_has_media {
+                let more =
+                    encode_more_turns_after(self.tokenizer, tail_msgs, &served.tool_calls, effort).map_err(refused)?;
+                let mut tokens = served.text.clone();
+                tokens.extend(more);
+                return Ok(PreparedPrompt { tokens, media: served.media.clone(), images: Vec::new() });
+            }
+            let vis = self.vision.as_ref().expect("checked vision above").config();
+            let prep_cfg = self.image_prep.as_ref().expect("checked image_prep above");
+            let mut decoded: Vec<PreprocessedImage> = Vec::new();
+            let encoded = encode_more_turns_after_multimodal(
+                self.tokenizer,
+                &vis,
+                tail_msgs,
+                &served.tool_calls,
+                effort,
+                served.text.len(),
+                |bytes, _sha| {
+                    let prep = preprocess_image_bytes(bytes, prep_cfg)?;
+                    let n_tok = prep.num_tokens;
+                    decoded.push(prep);
+                    Ok(n_tok)
+                },
+            )
+            .map_err(|e| EngineError::Refused(e.to_string()))?;
             let mut tokens = served.text.clone();
-            tokens.extend(more);
-            return Ok(tokens);
+            tokens.extend(encoded.tokens);
+            let mut media = served.media.clone();
+            let mut images = Vec::with_capacity(decoded.len());
+            for (span, prep) in encoded.image_spans.into_iter().zip(decoded) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                images.push((key, prep));
+            }
+            return Ok(PreparedPrompt { tokens, media, images });
         }
-        encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
+
+        if !has_media {
+            let tokens =
+                encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)?;
+            return Ok(PreparedPrompt { tokens, media: Vec::new(), images: Vec::new() });
+        }
+
+        let vis = self.vision.as_ref().expect("checked vision above").config();
+        let prep_cfg = self.image_prep.as_ref().expect("checked image_prep above");
+        let mut decoded: Vec<PreprocessedImage> = Vec::new();
+        let encoded = encode_chat_with_tools_multimodal(
+            self.tokenizer,
+            &vis,
+            &request.messages,
+            &request.tools,
+            effort,
+            |bytes, _sha| {
+                let prep = preprocess_image_bytes(bytes, prep_cfg)?;
+                let n_tok = prep.num_tokens;
+                decoded.push(prep);
+                Ok(n_tok)
+            },
+        )
+        .map_err(|e| EngineError::Refused(e.to_string()))?;
+        let mut media = Vec::with_capacity(encoded.image_spans.len());
+        let mut images = Vec::with_capacity(decoded.len());
+        for (span, prep) in encoded.image_spans.into_iter().zip(decoded) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            images.push((key, prep));
+        }
+        Ok(PreparedPrompt { tokens: encoded.tokens, media, images })
     }
 
-    /// Feeds `tokens`, continuing the live model state in place when it is the longest matching
-    /// prefix, otherwise flushing the live state to the host LRU cache and restoring the longest
-    /// matching cached snapshot (or resetting from 0). Stops early if `on_progress` returns `false`.
-    fn feed(&mut self, tokens: &[u32], on_progress: &mut dyn FnMut() -> bool) -> Result<FeedResult, ModelError> {
+    /// Feeds `prompt`, continuing the live model state in place when it is the longest matching
+    /// prefix (both tokens and media SHA-256 spans), otherwise flushing the live state to the
+    /// host LRU cache and restoring the longest matching cached snapshot (or resetting from 0).
+    /// Images already covered by the reused prefix skip the vision encoder completely.
+    fn feed(
+        &mut self,
+        prompt: &PreparedPrompt,
+        on_progress: &mut dyn FnMut() -> bool,
+    ) -> Result<FeedResult, ModelError> {
         if !on_progress() {
             return Ok(FeedResult { reused: 0, fed: 0, cancelled: true });
         }
+        let tokens = &prompt.tokens;
         let live_len = self
             .live
             .as_ref()
@@ -562,6 +681,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 !l.tokens.is_empty()
                     && tokens.len() >= l.tokens.len()
                     && tokens.starts_with(&l.tokens)
+                    && media_prefix_matches(l.tokens.len(), &l.media, &prompt.media)
                     && self.model.next_position() == l.tokens.len()
             })
             .map_or(0, |l| l.tokens.len());
@@ -569,6 +689,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             !entry.tokens.is_empty()
                 && tokens.len() >= entry.tokens.len()
                 && tokens.starts_with(&entry.tokens)
+                && media_prefix_matches(entry.tokens.len(), &entry.media, &prompt.media)
                 && entry.state.snapshot.position() == entry.tokens.len()
         });
         let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
@@ -586,7 +707,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 return Err(e);
             }
             if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
-                self.cache.insert(entry.tokens, entry.state, entry.bytes);
+                self.cache.insert_with_media(entry.tokens, entry.media, entry.state, entry.bytes);
             }
             reused
         } else {
@@ -594,13 +715,52 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             self.model.reset()?;
             0
         };
+
+        let batch_limit = self.options.prompt_batch.max(1);
+        let is_multimodal_seq = !prompt.media.is_empty() || self.model.rope_delta() != 0;
         let mut pos = start;
-        for batch in tokens[start..].chunks(self.options.prompt_batch.max(1)) {
-            if let Err(e) = self.model.feed(batch, pos) {
+        while pos < tokens.len() {
+            let mut chunk_end = (pos + batch_limit).min(tokens.len());
+            // Never split a chunk inside an image span so `feed_multimodal` sees complete
+            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-image.
+            if let Some((span, _)) = prompt.images.iter().find(|(m, _)| m.start < chunk_end && m.end > chunk_end) {
+                if span.start > pos {
+                    chunk_end = span.start;
+                } else {
+                    chunk_end = span.end;
+                }
+            }
+            let chunk = &tokens[pos..chunk_end];
+            let chunk_images: Vec<&PreprocessedImage> = prompt
+                .images
+                .iter()
+                .filter(|(m, _)| m.start >= pos && m.end <= chunk_end)
+                .map(|(_, prep)| prep)
+                .collect();
+
+            let feed_res = if !chunk_images.is_empty() {
+                let vision = self
+                    .vision
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Unsupported("this Qwen4 model has no vision encoder".into()))?;
+                let mut patches = Vec::new();
+                let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_images.len());
+                for img in &chunk_images {
+                    patches.extend_from_slice(&img.patches);
+                    grids.push(img.grid);
+                }
+                let embeds = vision.encode(&patches, &grids)?;
+                self.model.feed_multimodal(chunk, pos, &embeds, &grids, &[], &[])
+            } else if is_multimodal_seq {
+                self.model.feed_multimodal(chunk, pos, &[], &[], &[], &[])
+            } else {
+                self.model.feed(chunk, pos)
+            };
+            if let Err(e) = feed_res {
                 let _ = self.model.reset();
                 return Err(e);
             }
-            pos += batch.len();
+            pos = chunk_end;
             if !on_progress() {
                 return Ok(FeedResult { reused: start, fed: pos, cancelled: true });
             }
@@ -630,7 +790,8 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
     ) -> Result<(Finish, Usage), EngineError> {
         self.requests += 1;
         let effort = qwen4_effort(request.effort.unwrap_or(self.options.effort));
-        let tokens = self.prompt(request, effort)?;
+        let prepared = self.prepare_prompt(request, effort)?;
+        let tokens = &prepared.tokens;
         let capacity = self.model.capacity();
         if tokens.len() >= capacity {
             return Err(EngineError::Refused(format!(
@@ -645,11 +806,12 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         }
 
         let started = Instant::now();
-        let feed = self.feed(&tokens, on_progress).map_err(refused)?;
+        let feed = self.feed(&prepared, on_progress).map_err(refused)?;
         let prompt_seconds = started.elapsed().as_secs_f64();
         if feed.cancelled {
             if feed.fed > feed.reused {
-                let _ = self.save_snapshot(tokens[..feed.fed].to_vec(), None);
+                let fed_media: Vec<MediaKey> = prepared.media.iter().copied().filter(|m| m.end <= feed.fed).collect();
+                let _ = self.save_snapshot(tokens[..feed.fed].to_vec(), fed_media, None);
             }
             if feed.fed > 0 || feed.reused > 0 {
                 self.reset_live();
@@ -876,11 +1038,12 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     tools: request.tools.clone(),
                     effort,
                     text,
+                    media: prepared.media.clone(),
                     content,
                     reasoning,
                     tool_calls,
                 };
-                self.live = Some(Qwen4Live { tokens: held, served: Some(served) });
+                self.live = Some(Qwen4Live { tokens: held, media: prepared.media, served: Some(served) });
             } else {
                 self.reset_live();
             }
@@ -903,6 +1066,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     tools: request.tools.clone(),
                     effort,
                     text: closed,
+                    media: prepared.media.clone(),
                     content,
                     reasoning,
                     tool_calls,
@@ -910,12 +1074,12 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             } else {
                 None
             };
-            self.live = Some(Qwen4Live { tokens: held, served });
+            self.live = Some(Qwen4Live { tokens: held, media: prepared.media, served });
         } else {
             // If the client disconnected before any generated token was fed back into the
             // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.
             if disconnected && fed_len == tokens.len() && tokens.len() > reused {
-                let _ = self.save_snapshot(tokens.clone(), None);
+                let _ = self.save_snapshot(tokens.clone(), prepared.media, None);
             }
             self.reset_live();
         }

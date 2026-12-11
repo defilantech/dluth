@@ -5,9 +5,40 @@
 //! first until it fits. An entry larger than the entire budget is not cached and does not
 //! evict smaller entries already held.
 
+/// Content-addressed key for one media span inside a cached token prefix.
+///
+/// Two different images of the same resolution expand to identical `<|image_pad|>` token
+/// sequences; pairing every span with its raw-byte SHA-256 prevents prefix-cache collisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaKey {
+    /// Token index of `<|vision_start|>`.
+    pub start: usize,
+    /// Exclusive token index right after `<|vision_end|>`.
+    pub end: usize,
+    /// SHA-256 digest of the raw encoded media bytes.
+    pub sha256: [u8; 32],
+}
+
+/// Returns whether `prefix_media` matches every media span inside `tokens[..prefix_len]`
+/// of a candidate prompt whose spans are `prompt_media`. Returns `false` if any prompt span
+/// straddles `prefix_len` or has a different range or digest.
+pub fn media_prefix_matches(prefix_len: usize, prefix_media: &[MediaKey], prompt_media: &[MediaKey]) -> bool {
+    if prompt_media.iter().any(|m| m.start < prefix_len && m.end > prefix_len) {
+        return false;
+    }
+    let mut in_prefix = prompt_media.iter().filter(|m| m.end <= prefix_len);
+    for want in prefix_media {
+        if in_prefix.next() != Some(want) {
+            return false;
+        }
+    }
+    in_prefix.next().is_none()
+}
+
 /// One cached prefix and its associated backend state.
 pub struct CacheEntry<S> {
     pub tokens: Vec<u32>,
+    pub media: Vec<MediaKey>,
     pub state: S,
     pub bytes: usize,
 }
@@ -92,20 +123,27 @@ impl<S> PrefixCache<S> {
         removed
     }
 
-    /// Inserts `(tokens, state)` occupying `bytes`, evicting the oldest entries first when
+    /// Inserts `(tokens, state)` with no media spans, evicting the oldest entries first when
     /// needed to stay within `budget`. Returns `true` if the entry was stored.
     pub fn insert(&mut self, tokens: Vec<u32>, state: S, bytes: usize) -> bool {
+        self.insert_with_media(tokens, Vec::new(), state, bytes)
+    }
+
+    /// Inserts `(tokens, media, state)` occupying `bytes`, evicting the oldest entries first
+    /// when needed to stay within `budget`. Entries with identical tokens but different media
+    /// digests are kept distinct.
+    pub fn insert_with_media(&mut self, tokens: Vec<u32>, media: Vec<MediaKey>, state: S, bytes: usize) -> bool {
         if self.budget == 0 || bytes > self.budget {
             return false;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
+        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens && e.media == media) {
             self.remove(pos);
         }
         while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
             self.remove(0);
         }
         self.used += bytes;
-        self.entries.push(CacheEntry { tokens, state, bytes });
+        self.entries.push(CacheEntry { tokens, media, state, bytes });
         true
     }
 }
@@ -167,5 +205,26 @@ mod tests {
         let mut disabled = PrefixCache::new(0);
         assert!(!disabled.insert(vec![1], "x", 10));
         assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn media_keys_prevent_same_token_collisions_and_straddling_hits() {
+        let cat = MediaKey { start: 2, end: 6, sha256: [1u8; 32] };
+        let dog = MediaKey { start: 2, end: 6, sha256: [2u8; 32] };
+        let second = MediaKey { start: 8, end: 12, sha256: [3u8; 32] };
+
+        // Same tokens, different image digest -> must not match.
+        assert!(!media_prefix_matches(7, &[cat], &[dog]));
+        // Same image digest in prefix, plus a later image in the suffix -> matches.
+        assert!(media_prefix_matches(7, &[cat], &[cat, second]));
+        // Prefix boundary straddling an image span -> must not match.
+        assert!(!media_prefix_matches(4, &[], &[cat]));
+
+        let mut cache = PrefixCache::new(300);
+        assert!(cache.insert_with_media(vec![1, 2, 3, 4, 5, 6, 7], vec![cat], "cat", 100));
+        assert!(cache.insert_with_media(vec![1, 2, 3, 4, 5, 6, 7], vec![dog], "dog", 100));
+        assert_eq!(cache.len(), 2, "identical tokens with distinct image hashes must coexist");
+        let hit = cache.find_best(|e| media_prefix_matches(e.tokens.len(), &e.media, &[dog])).expect("dog entry");
+        assert_eq!(cache.get(hit).unwrap().state, "dog");
     }
 }

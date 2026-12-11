@@ -1,14 +1,17 @@
 //! The chat-completions request and its responses, as JSON.
 //!
-//! What is read from a request: `messages` (text, assistant `tool_calls`, and `tool` results),
-//! `tools` (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens`
-//! or `max_tokens`, `temperature`, `top_p`, `top_k`, `presence_penalty`, `thinking_budget`,
-//! `seed`, `stop`, `stream`, `stream_options.include_usage`, `reasoning_effort`. What is
-//! refused, because answering without it would not be what was asked for: non-function tools,
-//! forced `tool_choice`, more than one choice, content that is not text. Everything else is
+//! What is read from a request: `messages` (text, inline `image_url` data URIs, assistant
+//! `tool_calls`, and `tool` results), `tools` (function definitions), `tool_choice` (`auto`
+//! or `none`), `max_completion_tokens` or `max_tokens`, `temperature`, `top_p`, `top_k`,
+//! `presence_penalty`, `thinking_budget`, `seed`, `stop`, `stream`,
+//! `stream_options.include_usage`, `reasoning_effort`. What is refused, because answering
+//! without it would not be what was asked for: non-function tools, forced `tool_choice`,
+//! more than one choice, remote image URLs, unsupported content types. Everything else is
 //! ignored.
 
-use dluth_model::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
+use crate::media::parse_image_data_uri;
+use dluth_model::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall};
+use dluth_model::qwen4::MAX_ENCODED_IMAGE_BYTES;
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,22 +33,55 @@ pub struct ChatRequest {
     pub effort: Option<Effort>,
 }
 
-fn text_of(content: &Value, role: &str) -> Result<String, String> {
+fn parse_content(content: &Value, role: Role, role_name: &str) -> Result<(String, Vec<ContentPart>), String> {
     match content {
-        Value::String(text) => Ok(text.clone()),
-        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok((text.clone(), Vec::new())),
+        Value::Null => Ok((String::new(), Vec::new())),
         Value::Array(parts) => {
-            let mut out = String::new();
+            let mut text_out = String::new();
+            let mut parsed = Vec::with_capacity(parts.len());
+            let mut has_media = false;
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
-                match (kind, part.get("text").and_then(Value::as_str)) {
-                    ("text" | "input_text", Some(text)) => out.push_str(text),
-                    _ => return Err(format!("a {role} message has content of type {kind:?}; only text is supported")),
+                match kind {
+                    "text" | "input_text" => {
+                        let Some(text) = part.get("text").and_then(Value::as_str) else {
+                            return Err(format!("a {role_name} message has a {kind:?} part without a string `text`"));
+                        };
+                        text_out.push_str(text);
+                        parsed.push(ContentPart::Text(text.to_string()));
+                    }
+                    "image_url" | "input_image" => {
+                        if !matches!(role, Role::User | Role::Tool) {
+                            return Err(format!(
+                                "a {role_name} message has an `{kind}` part; image content is only supported in user and tool messages"
+                            ));
+                        }
+                        let url = match part.get("image_url") {
+                            Some(Value::String(s)) => s.as_str(),
+                            Some(Value::Object(obj)) => obj
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| format!("an `{kind}` part is missing its string `url`"))?,
+                            _ => return Err(format!("an `{kind}` part is missing its `image_url` field")),
+                        };
+                        let (bytes, sha256) = parse_image_data_uri(url, MAX_ENCODED_IMAGE_BYTES)?;
+                        parsed.push(ContentPart::Image { bytes, sha256 });
+                        has_media = true;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "a {role_name} message has content of type {kind:?}; only text and image_url are supported"
+                        ))
+                    }
                 }
             }
-            Ok(out)
+            if !has_media {
+                parsed.clear();
+            }
+            Ok((text_out, parsed))
         }
-        _ => Err(format!("the content of a {role} message is neither text nor a list of parts")),
+        _ => Err(format!("the content of a {role_name} message is neither text nor a list of parts")),
     }
 }
 
@@ -166,13 +202,13 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
             Some(Value::String(id)) => Some(id.clone()),
             Some(_) => return Err("`tool_call_id` must be a string".into()),
         };
-        let content = text_of(entry.get("content").unwrap_or(&Value::Null), name)?;
+        let (content, parts) = parse_content(entry.get("content").unwrap_or(&Value::Null), role, name)?;
         let reasoning = entry
             .get("reasoning_content")
             .or_else(|| entry.get("reasoning"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        messages.push(Message { role, content, reasoning, tool_calls, tool_call_id });
+        messages.push(Message { role, content, parts, reasoning, tool_calls, tool_call_id });
     }
     let mut tools = parse_tools(&root)?;
     match root.get("tool_choice") {
@@ -429,6 +465,51 @@ mod tests {
         )
         .unwrap();
         assert!(none.tools.is_empty());
+    }
+
+    #[test]
+    fn image_url_and_input_image_parts_are_parsed_and_remote_urls_refused() {
+        let r = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"text","text":"before "},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,Zm9v","detail":"high"}},
+                {"type":"text","text":" middle "},
+                {"type":"input_image","image_url":"data:image/jpeg;base64,YmFy"}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.messages.len(), 1);
+        assert_eq!(r.messages[0].content, "before  middle ");
+        assert!(r.messages[0].has_media());
+        assert_eq!(r.messages[0].parts.len(), 4);
+        assert_eq!(r.messages[0].parts[0], ContentPart::Text("before ".into()));
+        assert_eq!(
+            r.messages[0].parts[1],
+            ContentPart::Image { bytes: b"foo".to_vec(), sha256: crate::media::sha256(b"foo") }
+        );
+        assert_eq!(r.messages[0].parts[2], ContentPart::Text(" middle ".into()));
+        assert_eq!(
+            r.messages[0].parts[3],
+            ContentPart::Image { bytes: b"bar".to_vec(), sha256: crate::media::sha256(b"bar") }
+        );
+
+        // Remote URLs must be refused (server makes no outgoing connections).
+        let remote = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://example.com/cat.png"}}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(remote.contains("remote image URLs"), "{remote}");
+
+        // System and assistant messages cannot carry images.
+        let sys = parse(
+            r#"{"messages":[{"role":"system","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,Zm9v"}}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(sys.contains("user and tool"), "{sys}");
     }
 
     #[test]

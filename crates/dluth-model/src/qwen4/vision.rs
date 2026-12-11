@@ -180,6 +180,24 @@ impl Qwen4Vision {
     }
 }
 
+/// Vision encoder backend used by serving engines (`Qwen4Vision` on CPU, `CudaQwen4Vision` on CUDA).
+pub trait VisionEncoder {
+    /// Returns the vision model configuration.
+    fn config(&self) -> Qwen4VisionConfig;
+    /// Encodes packed visual patches into merged `[total_tokens, out_hidden_size]` embeddings.
+    fn encode(&self, patches: &[f32], grids: &[GridThw]) -> Result<Vec<f32>, ModelError>;
+}
+
+impl VisionEncoder for Qwen4Vision {
+    fn config(&self) -> Qwen4VisionConfig {
+        Qwen4Vision::config(self)
+    }
+
+    fn encode(&self, patches: &[f32], grids: &[GridThw]) -> Result<Vec<f32>, ModelError> {
+        Qwen4Vision::encode(self, patches, grids)
+    }
+}
+
 /// 3D mRoPE coordinates for a token slice, matching `Qwen4MoeModel::get_rope_index`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RopeIndex {

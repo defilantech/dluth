@@ -80,6 +80,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
+| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
 
@@ -104,6 +105,11 @@ What to know before relying on it:
   Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, `reasoning_effort: "off"` emits
   only `content`, and a positive `thinking_budget` (or `--thinking-budget`) forces `</think>` once the cap is
   reached so the model continues with its answer.
+- Vision-capable Qwen4 checkpoints accept inline OpenAI `image_url` (`data:image/<type>;base64,...`) and
+  `input_image` parts in `user` and `tool` messages. Remote `http://` and `https://` image URLs are refused
+  because the server makes no outgoing connections. Prefix cache entries key each image span by its raw-byte
+  SHA-256 digest so different images of the same resolution never collide, and follow-up turns reuse earlier
+  image states without re-running the vision encoder.
 - For Inkling, the server keeps the conversation it answered last. For Qwen4, the active conversation stays
   live on the device so consecutive turns reuse its state in place with zero host copies, including after a
   length cutoff (`finish_reason: "length"`); switching to another conversation flushes it as a self-contained

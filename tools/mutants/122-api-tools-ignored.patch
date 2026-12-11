@@ -3,9 +3,9 @@
 diff --git a/crates/dluth-serve/src/api.rs b/crates/dluth-serve/src/api.rs
 --- a/crates/dluth-serve/src/api.rs
 +++ b/crates/dluth-serve/src/api.rs
-@@ -170,7 +170,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
+@@ -208,7 +208,7 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
              .map(str::to_string);
-         messages.push(Message { role, content, reasoning, tool_calls, tool_call_id });
+         messages.push(Message { role, content, parts, reasoning, tool_calls, tool_call_id });
      }
 -    let mut tools = parse_tools(&root)?;
 +    let mut tools = Vec::new();

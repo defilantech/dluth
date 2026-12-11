@@ -6,7 +6,7 @@
 //! reasoning effort, then a generation prompt.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{Message, Role, Tool, ToolCall};
+use crate::inkling::prompt::{ContentPart, Message, Role, Tool, ToolCall};
 use crate::qwen4::config::Qwen4VisionConfig;
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
@@ -388,6 +388,135 @@ pub fn encode_more_turns(
     effort: Qwen4Effort,
 ) -> Result<Vec<u32>, ModelError> {
     encode_segments(tokenizer, &more_turns_segments(messages, effort))
+}
+
+/// Token range and content digest of one encoded image inside a rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSpan {
+    /// Token index of `<|vision_start|>`.
+    pub start: usize,
+    /// Exclusive token index right after `<|vision_end|>`.
+    pub end: usize,
+    /// SHA-256 digest of the raw encoded image bytes.
+    pub sha256: [u8; 32],
+    /// Order index of this image in the rendered prompt.
+    pub image_index: usize,
+}
+
+/// Tokenized multimodal prompt together with the exact token ranges of its images.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedMultimodal {
+    pub tokens: Vec<u32>,
+    pub image_spans: Vec<ImageSpan>,
+}
+
+fn push_segments_into(tokenizer: &Tokenizer, segs: &[Segment], out: &mut Vec<u32>) -> Result<(), ModelError> {
+    for segment in segs {
+        if segment.allow_special {
+            out.extend(tokenizer.encode(&segment.text)?);
+        } else {
+            out.extend(tokenizer.encode_plain(&segment.text)?);
+        }
+    }
+    Ok(())
+}
+
+fn encode_turn_multimodal(
+    tokenizer: &Tokenizer,
+    vis: &Qwen4VisionConfig,
+    message: &Message,
+    out: &mut Vec<u32>,
+    spans: &mut Vec<ImageSpan>,
+    token_count_for: &mut impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<(), ModelError> {
+    if !message.has_media() {
+        let mut segs = Vec::new();
+        push_turn(&mut segs, message);
+        return push_segments_into(tokenizer, &segs, out);
+    }
+    let (open, close) = match message.role {
+        Role::User => ("<|im_start|>user\n", "<|im_end|>\n"),
+        Role::Tool => ("<|im_start|>tool\n", "\n<|im_end|>\n"),
+        Role::System | Role::Assistant => {
+            return Err(ModelError::Unsupported("image content is only supported in user and tool messages".into()));
+        }
+    };
+    out.extend(tokenizer.encode(open)?);
+    for part in &message.parts {
+        match part {
+            ContentPart::Text(text) => {
+                if !text.is_empty() {
+                    out.extend(tokenizer.encode_plain(text)?);
+                }
+            }
+            ContentPart::Image { bytes, sha256 } => {
+                let count = token_count_for(bytes, *sha256)?;
+                let start = out.len();
+                out.push(vis.vision_start_token_id);
+                out.extend(std::iter::repeat_n(vis.image_token_id, count));
+                out.push(vis.vision_end_token_id);
+                let image_index = spans.len();
+                spans.push(ImageSpan { start, end: out.len(), sha256: *sha256, image_index });
+            }
+        }
+    }
+    out.extend(tokenizer.encode(close)?);
+    Ok(())
+}
+
+/// Renders a multi-turn multimodal conversation with optional function `tools` and `effort`.
+/// `token_count_for` is called once per image in rendered message order and returns how many
+/// `<|image_pad|>` tokens that image expands to.
+pub fn encode_chat_with_tools_multimodal(
+    tokenizer: &Tokenizer,
+    vis: &Qwen4VisionConfig,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Qwen4Effort,
+    mut token_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<EncodedMultimodal, ModelError> {
+    let mut header = vec![Segment::special("<|im_start|>system\n"), Segment::data(&effort.line())];
+    if !tools.is_empty() {
+        header.push(Segment::special("\n\n"));
+        render_tools_block(&mut header, tools);
+    }
+    header.push(Segment::special("<|im_end|>\n"));
+    let mut tokens = Vec::new();
+    let mut image_spans = Vec::new();
+    push_segments_into(tokenizer, &header, &mut tokens)?;
+    for message in reorder_tool_results(messages, &[]) {
+        encode_turn_multimodal(tokenizer, vis, message, &mut tokens, &mut image_spans, &mut token_count_for)?;
+    }
+    let mut tail = Vec::new();
+    push_generation_prompt(&mut tail, effort);
+    push_segments_into(tokenizer, &tail, &mut tokens)?;
+    Ok(EncodedMultimodal { tokens, image_spans })
+}
+
+/// Renders continuation turns after a generated `<|im_end|>` token with optional images,
+/// shifting recorded `ImageSpan` positions by `base_offset`.
+pub fn encode_more_turns_after_multimodal(
+    tokenizer: &Tokenizer,
+    vis: &Qwen4VisionConfig,
+    messages: &[Message],
+    preceding_tool_calls: &[ToolCall],
+    effort: Qwen4Effort,
+    base_offset: usize,
+    mut token_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<EncodedMultimodal, ModelError> {
+    let mut tokens = tokenizer.encode("\n")?;
+    let mut image_spans = Vec::new();
+    for message in reorder_tool_results(messages, preceding_tool_calls) {
+        encode_turn_multimodal(tokenizer, vis, message, &mut tokens, &mut image_spans, &mut token_count_for)?;
+    }
+    let mut tail = Vec::new();
+    push_generation_prompt(&mut tail, effort);
+    push_segments_into(tokenizer, &tail, &mut tokens)?;
+    for span in &mut image_spans {
+        span.start += base_offset;
+        span.end += base_offset;
+    }
+    Ok(EncodedMultimodal { tokens, image_spans })
 }
 
 /// Renders continuation turns after a generated `<|im_end|>` token with `preceding_tool_calls`.

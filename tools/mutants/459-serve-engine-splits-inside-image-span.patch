@@ -1,0 +1,20 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_multimodal_chunking_does_not_split_image_when_prompt_batch_is_small
+# Bug: Qwen4Engine::feed splits prompt chunks inside an image span instead of keeping complete vision blocks together.
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -717,15 +717,6 @@
+         let mut pos = start;
+         while pos < tokens.len() {
+             let mut chunk_end = (pos + batch_limit).min(tokens.len());
+-            // Never split a chunk inside an image span so `feed_multimodal` sees complete
+-            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-image.
+-            if let Some((span, _)) = prompt.images.iter().find(|(m, _)| m.start < chunk_end && m.end > chunk_end) {
+-                if span.start > pos {
+-                    chunk_end = span.start;
+-                } else {
+-                    chunk_end = span.end;
+-                }
+-            }
+             let chunk = &tokens[pos..chunk_end];
+             let chunk_images: Vec<&PreprocessedImage> = prompt
+                 .images

@@ -652,6 +652,16 @@ impl<'m> CudaQwen4Vision<'m> {
     }
 }
 
+impl dluth_model::qwen4::VisionEncoder for CudaQwen4Vision<'_> {
+    fn config(&self) -> Qwen4VisionConfig {
+        CudaQwen4Vision::config(self)
+    }
+
+    fn encode(&self, patches: &[f32], grids: &[GridThw]) -> Result<Vec<f32>, ModelError> {
+        CudaQwen4Vision::encode(self, patches, grids)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
