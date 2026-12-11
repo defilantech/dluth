@@ -32,4 +32,4 @@ libc = "0.2.191"
 [build-dependencies]
 # Generates Rust declarations for the CUDA driver API from NVIDIA's own header at build time,
 # so the bindings are ours and always match the installed toolkit.
-bindgen = "0.72"
+bindgen = "0.73"
