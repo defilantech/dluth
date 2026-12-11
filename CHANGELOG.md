@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.5](https://github.com/defilantech/dluth/compare/v0.1.4...v0.1.5) (2026-12-11)
+
+
+### Features
+
+* **cuda:** implement batched multi-slot Qwen4 decode in step_batch_slots ([#166](https://github.com/defilantech/dluth/issues/166)) ([c5f3ba0](https://github.com/defilantech/dluth/commit/c5f3ba02779d4d4a5ce917c2e7a97763a0b50a6b))
+* **model:** add multi-slot Qwen4 state, shared PLE tables, and CPU batched decode oracle ([#163](https://github.com/defilantech/dluth/issues/163)) ([dfbbef8](https://github.com/defilantech/dluth/commit/dfbbef8d1934976e45f4f40548b96c9465de2cbc))
+* **serve:** add stepped multi-slot Qwen4 engine and concurrent HTTP scheduler ([#165](https://github.com/defilantech/dluth/issues/165)) ([a04ba81](https://github.com/defilantech/dluth/commit/a04ba8105a061624755ec038a16e32ee7f1420c7))
+* **serve:** tune prefill/decode interleaving, idle-slot affinity, and multimodal batching ([#168](https://github.com/defilantech/dluth/issues/168)) ([a1409e3](https://github.com/defilantech/dluth/commit/a1409e3a6b6e8f0d274fddb0ffc9e2dcf8942658))
+
+
+### Performance Improvements
+
+* **cuda:** batch lm_head, fuse GDN/PLE, and capture multi-slot graphs ([#167](https://github.com/defilantech/dluth/issues/167)) ([56a0627](https://github.com/defilantech/dluth/commit/56a062704e6917f94aa8fed943d59a8519ae2ccd))
+
+
+### Documentation
+
+* **batching:** add GB10 continuous-batching benchmarks, docs, and manifest updates ([#169](https://github.com/defilantech/dluth/issues/169)) ([5f1e151](https://github.com/defilantech/dluth/commit/5f1e15129b5c48ea4349dd9cd006e68881277dd2))
+
 ## [0.1.4](https://github.com/defilantech/dluth/compare/v0.1.3...v0.1.4) (2026-12-11)
 
 
