@@ -1,5 +1,5 @@
-//! Pure-Rust base64 decoding, FIPS 180-4 SHA-256 hashing, and `data:image/...;base64,...`
-//! URI validation for multimodal chat requests.
+//! Pure-Rust base64 decoding, FIPS 180-4 SHA-256 hashing, and inline media
+//! `data:image/...` / `data:video/...` URI validation for multimodal chat requests.
 //!
 //! The server makes no outgoing connections, so remote `http://` and `https://` URLs are
 //! always refused with a client-facing error.
@@ -121,7 +121,7 @@ pub fn decode_base64(input: &str, max_decoded: usize) -> Result<Vec<u8>, String>
                 3
             };
             if out.len() + add > max_decoded {
-                return Err(format!("decoded image exceeds maximum size of {max_decoded} bytes"));
+                return Err(format!("decoded payload exceeds maximum size of {max_decoded} bytes"));
             }
             out.push((v0 << 2) | (v1 >> 4));
             if add >= 2 {
@@ -165,6 +165,63 @@ pub fn parse_image_data_uri(url: &str, max_bytes: usize) -> Result<(Vec<u8>, [u8
     }
     let digest = sha256(&bytes);
     Ok((bytes, digest))
+}
+
+/// Validates and decodes an inline `data:video/<subtype>;base64,<payload>` URI, refusing
+/// remote URLs and unsupported video MIME types. Returns `(bytes, container_extension, sha256)`.
+pub fn parse_video_data_uri(url: &str, max_bytes: usize) -> Result<(Vec<u8>, String, [u8; 32]), String> {
+    let trimmed = url.trim();
+    let lower_prefix: String = trimmed.chars().take(16).map(|c| c.to_ascii_lowercase()).collect();
+    if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
+        return Err("remote video URLs are not supported; pass a base64 data:video/... URI or frame array".into());
+    }
+    let Some((meta, payload)) = trimmed.split_once(',') else {
+        return Err("video URL must be a base64 data:video/... URI".into());
+    };
+    let meta_lower = meta.to_ascii_lowercase();
+    if !meta_lower.starts_with("data:video/") {
+        return Err("video URL must use the data:video/... scheme".into());
+    }
+    if !meta_lower.ends_with(";base64") {
+        return Err("video data URI must be base64-encoded (`;base64,`)".into());
+    }
+    let subtype_part = &meta_lower["data:video/".len()..meta_lower.len() - ";base64".len()];
+    let subtype = subtype_part.split(';').next().unwrap_or("").trim();
+    let extension = match subtype {
+        "mp4" | "m4v" => "mp4",
+        "webm" => "webm",
+        "quicktime" | "mov" => "mov",
+        "x-matroska" | "matroska" | "mkv" => "mkv",
+        other => {
+            return Err(format!("unsupported video MIME subtype `video/{other}`; use mp4, webm, quicktime or matroska"))
+        }
+    };
+    let bytes = decode_base64(payload, max_bytes)?;
+    if bytes.is_empty() {
+        return Err("video data URI has an empty payload".into());
+    }
+    let digest = sha256(&bytes);
+    Ok((bytes, extension.to_string(), digest))
+}
+
+/// Computes a content-addressed SHA-256 digest over an ordered video frame array and its
+/// optional `fps` metadata so distinct clips or frame rates never collide in the prefix cache.
+pub fn hash_video_frames(frames: &[Vec<u8>], fps_bits: Option<u64>) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(40 + frames.len() * 40);
+    buf.extend_from_slice(b"dluth-video-frames-v1\0");
+    match fps_bits {
+        Some(bits) => {
+            buf.push(1);
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&(frames.len() as u64).to_le_bytes());
+    for frame in frames {
+        buf.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&sha256(frame));
+    }
+    sha256(&buf)
 }
 
 #[cfg(test)]
@@ -214,5 +271,40 @@ mod tests {
         assert!(parse_image_data_uri("data:text/plain;base64,Zm9v", 1024).is_err());
         assert!(parse_image_data_uri("data:image/png,raw", 1024).is_err());
         assert!(parse_image_data_uri("data:image/png;base64,", 1024).is_err());
+    }
+
+    #[test]
+    fn parse_video_data_uri_accepts_base64_and_refuses_remote_urls() {
+        let (bytes, ext, digest) = parse_video_data_uri("data:video/mp4;base64,Zm9v", 1024).unwrap();
+        assert_eq!((bytes.as_slice(), ext.as_str(), digest), (&b"foo"[..], "mp4", sha256(b"foo")));
+
+        let (_, ext_qt, _) = parse_video_data_uri("data:video/quicktime;codecs=avc1;base64,Zm9v", 1024).unwrap();
+        assert_eq!(ext_qt, "mov");
+        let (_, ext_webm, _) = parse_video_data_uri("data:video/webm;base64,Zm9v", 1024).unwrap();
+        assert_eq!(ext_webm, "webm");
+        let (_, ext_mkv, _) = parse_video_data_uri("data:video/x-matroska;base64,Zm9v", 1024).unwrap();
+        assert_eq!(ext_mkv, "mkv");
+
+        let err = parse_video_data_uri("https://example.com/clip.mp4", 1024).unwrap_err();
+        assert!(err.contains("remote video URLs"), "{err}");
+        let err = parse_video_data_uri("http://127.0.0.1/clip.mp4", 1024).unwrap_err();
+        assert!(err.contains("remote video URLs"), "{err}");
+        assert!(parse_video_data_uri("file:///etc/passwd", 1024).is_err());
+        assert!(parse_video_data_uri("data:image/png;base64,Zm9v", 1024).is_err());
+        assert!(parse_video_data_uri("data:video/avi;base64,Zm9v", 1024).is_err());
+        assert!(parse_video_data_uri("data:video/mp4,raw", 1024).is_err());
+        assert!(parse_video_data_uri("data:video/mp4;base64,", 1024).is_err());
+    }
+
+    #[test]
+    fn hash_video_frames_distinguishes_order_content_and_fps() {
+        let a = vec![b"frame1".to_vec(), b"frame2".to_vec()];
+        let b = vec![b"frame2".to_vec(), b"frame1".to_vec()];
+        let c = vec![b"frame1".to_vec(), b"frame3".to_vec()];
+        assert_ne!(hash_video_frames(&a, None), hash_video_frames(&b, None));
+        assert_ne!(hash_video_frames(&a, None), hash_video_frames(&c, None));
+        assert_ne!(hash_video_frames(&a, None), hash_video_frames(&a, Some(2.0_f64.to_bits())));
+        assert_ne!(hash_video_frames(&a, Some(2.0_f64.to_bits())), hash_video_frames(&a, Some(4.0_f64.to_bits())));
+        assert_eq!(hash_video_frames(&a, Some(2.0_f64.to_bits())), hash_video_frames(&a, Some(2.0_f64.to_bits())));
     }
 }

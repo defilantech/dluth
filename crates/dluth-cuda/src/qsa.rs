@@ -619,7 +619,8 @@ impl<'m> Qsa<'m> {
         touch(7, batch * kv_width * 4)?;
         touch(8, batch * kv_width * 4)?;
         touch(9, batch * idx_width * 4)?;
-        touch(10, batch * score_blocks_cap.max(1) * 4)?;
+        let score_blocks = if end > c.budget { score_blocks_cap.max(end / c.compress_ratio) } else { 0 };
+        touch(10, batch * score_blocks.max(1) * 4)?;
         touch(11, batch * list_len * 4)?;
         touch(12, batch * q_width * 4)?;
         if batch > 1 {
@@ -1247,9 +1248,14 @@ impl<'m> Qsa<'m> {
         let kv_width = kv * hd;
         let idx_width = idx_heads * idx_dim;
         let qk_width = (idx_heads + 1) * idx_dim;
-        let blocks = match score_blocks_cap {
-            Some(cap) => cap.max(end / ratio),
-            None => end / ratio,
+        let sparse = end > c.budget;
+        let blocks = if sparse {
+            match score_blocks_cap {
+                Some(cap) => cap.max(end / ratio),
+                None => end / ratio,
+            }
+        } else {
+            0
         };
         let list_len = tokens_per_query(c);
 
@@ -1425,7 +1431,6 @@ impl<'m> Qsa<'m> {
             self.index_compress(qk_f, index_k_norm, cache, c, pos, batch, dpos_addr)?;
         }
 
-        let sparse = end > c.budget;
         if sparse {
             let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
             if let Some(m) = mrope {

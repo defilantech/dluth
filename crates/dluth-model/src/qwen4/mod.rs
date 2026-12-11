@@ -5,6 +5,7 @@ pub mod dflash2;
 pub mod image;
 pub mod model;
 pub mod prompt;
+pub mod video;
 pub mod vision;
 
 pub use config::{
@@ -25,7 +26,14 @@ pub use model::{
 pub use prompt::{
     chat_segments, chat_segments_with_tools, encode_chat, encode_chat_with_tools, encode_chat_with_tools_multimodal,
     encode_more_turns, encode_more_turns_after, encode_more_turns_after_multimodal, encode_segments, encode_tokens,
-    encode_user_with_images, more_turns_segments, more_turns_segments_after, segments, EncodedMultimodal, ImageSpan,
-    Qwen4Effort, Segment,
+    encode_user_with_images, encode_user_with_media, more_turns_segments, more_turns_segments_after, segments,
+    EncodedMultimodal, ImageSpan, Qwen4Effort, Segment, VideoPromptLayout, VideoSpan,
+};
+pub use video::{
+    calculate_timestamps, load_video_preprocessor_config, patchify_video_rgb, preprocess_sampled_rgb_frames,
+    preprocess_video_container_bytes, preprocess_video_file, preprocess_video_frame_bytes, sample_frame_indices,
+    smart_resize_video, PreprocessedVideo, Qwen4VideoPreprocessorConfig, DEFAULT_FALLBACK_SOURCE_FPS,
+    DEFAULT_MAX_VIDEO_FRAMES, DEFAULT_MAX_VIDEO_PIXELS, DEFAULT_MIN_VIDEO_FRAMES, DEFAULT_VIDEO_FPS,
+    MAX_ENCODED_VIDEO_BYTES,
 };
 pub use vision::{compute_rope_index, Qwen4Vision, RopeIndex, VisionEncoder};

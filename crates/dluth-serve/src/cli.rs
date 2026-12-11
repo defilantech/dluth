@@ -17,7 +17,8 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] \
-[--head on|off] [--draft <directory>] [--cache-mb <MiB>] [--max-image-pixels <pixels>]";
+[--head on|off] [--draft <directory>] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
+[--max-video-frames <frames>]";
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -60,6 +61,10 @@ pub struct ServeArgs {
     pub max_image_pixels: usize,
     /// Whether `--max-image-pixels` was explicitly passed on the command line.
     pub max_image_pixels_given: bool,
+    /// Maximum sampled frames allowed per input video.
+    pub max_video_frames: usize,
+    /// Whether `--max-video-frames` was explicitly passed on the command line.
+    pub max_video_frames_given: bool,
 }
 
 /// Reads the arguments after `serve`. The error is a sentence for the person who typed them.
@@ -80,6 +85,8 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         draft: None,
         max_image_pixels: dluth_model::qwen4::DEFAULT_MAX_IMAGE_PIXELS,
         max_image_pixels_given: false,
+        max_video_frames: dluth_model::qwen4::DEFAULT_MAX_VIDEO_FRAMES,
+        max_video_frames_given: false,
     };
     let mut name = None;
     let mut it = args.iter();
@@ -156,6 +163,10 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
             "--max-image-pixels" => {
                 out.max_image_pixels = count(1)?;
                 out.max_image_pixels_given = true;
+            }
+            "--max-video-frames" => {
+                out.max_video_frames = count(1)?;
+                out.max_video_frames_given = true;
             }
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
@@ -286,6 +297,12 @@ mod tests {
         let custom_px = parse(&args("--model m --max-image-pixels 1048576")).unwrap();
         assert_eq!(custom_px.max_image_pixels, 1_048_576);
         assert!(custom_px.max_image_pixels_given);
+
+        assert_eq!(default_px.max_video_frames, dluth_model::qwen4::DEFAULT_MAX_VIDEO_FRAMES);
+        assert!(!default_px.max_video_frames_given);
+        let custom_frames = parse(&args("--model m --max-video-frames 32")).unwrap();
+        assert_eq!(custom_frames.max_video_frames, 32);
+        assert!(custom_frames.max_video_frames_given);
     }
 
     #[test]
@@ -306,6 +323,7 @@ mod tests {
             ("--model m --effort extreme", "extreme"),
             ("--model m --cache-mb -5", "--cache-mb -5"),
             ("--model m --max-image-pixels 0", "at least 1"),
+            ("--model m --max-video-frames 0", "at least 1"),
             ("--model m --port 80", "unknown argument --port"),
             ("--model m --head maybe", "on or off"),
         ] {

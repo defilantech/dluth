@@ -9,15 +9,16 @@
 use crate::api::{ChatRequest, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
-use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall};
+use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
 use dluth_model::qwen4::prompt::{
     encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
-    encode_more_turns_after_multimodal, Qwen4Effort,
+    encode_more_turns_after_multimodal, Qwen4Effort, VideoPromptLayout,
 };
 use dluth_model::qwen4::{
-    preprocess_image_bytes, GridThw, PreprocessedImage, Qwen4, Qwen4ImagePreprocessorConfig, Qwen4Ops, Qwen4Snapshot,
+    preprocess_image_bytes, preprocess_video_container_bytes, preprocess_video_frame_bytes, GridThw, PreprocessedImage,
+    PreprocessedVideo, Qwen4, Qwen4ImagePreprocessorConfig, Qwen4Ops, Qwen4Snapshot, Qwen4VideoPreprocessorConfig,
     VisionEncoder,
 };
 use dluth_model::tokenizer::Tokenizer;
@@ -260,7 +261,7 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
         if request.messages.iter().any(Message::has_media) {
-            return Err(EngineError::Refused("this model does not support image inputs".into()));
+            return Err(EngineError::Refused("this model does not support image or video inputs".into()));
         }
         if !request.tools.is_empty()
             || request.messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())
@@ -427,11 +428,12 @@ struct Qwen4Live {
 }
 
 /// Prepared prompt tokens together with content-addressed media keys and any preprocessed
-/// images not yet covered by a reused prefix.
+/// images and videos not yet covered by a reused prefix.
 struct PreparedPrompt {
     tokens: Vec<u32>,
     media: Vec<MediaKey>,
     images: Vec<(MediaKey, PreprocessedImage)>,
+    videos: Vec<(MediaKey, PreprocessedVideo)>,
 }
 
 /// One cached Qwen4 prefix state: either a committed turn boundary (`served: Some(...)`)
@@ -453,6 +455,7 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     model: Qwen4<'w, O>,
     vision: Option<Box<dyn VisionEncoder + 't>>,
     image_prep: Option<Qwen4ImagePreprocessorConfig>,
+    video_prep: Option<Qwen4VideoPreprocessorConfig>,
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     options: Options,
@@ -472,6 +475,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             model,
             vision: None,
             image_prep: None,
+            video_prep: None,
             tokenizer,
             markers,
             options,
@@ -482,14 +486,25 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     }
 
     /// Attaches a vision encoder and image preprocessor so the engine accepts inline
-    /// `image_url` parts in chat requests.
+    /// `image_url`, `video_url` and `video` parts in chat requests.
     pub fn with_vision(
         mut self,
         vision: Box<dyn VisionEncoder + 't>,
         image_prep: Qwen4ImagePreprocessorConfig,
     ) -> Self {
+        let vis_cfg = vision.config();
         self.vision = Some(vision);
         self.image_prep = Some(image_prep);
+        if self.video_prep.is_none() {
+            self.video_prep = Some(Qwen4VideoPreprocessorConfig::default_for(&vis_cfg));
+        }
+        self
+    }
+
+    /// Overrides the video preprocessor configuration (e.g. from `video_preprocessor_config.json`
+    /// and `--max-video-frames`).
+    pub fn with_video_prep(mut self, video_prep: Qwen4VideoPreprocessorConfig) -> Self {
+        self.video_prep = Some(video_prep);
         self
     }
 
@@ -596,11 +611,18 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                     encode_more_turns_after(self.tokenizer, tail_msgs, &served.tool_calls, effort).map_err(refused)?;
                 let mut tokens = served.text.clone();
                 tokens.extend(more);
-                return Ok(PreparedPrompt { tokens, media: served.media.clone(), images: Vec::new() });
+                return Ok(PreparedPrompt {
+                    tokens,
+                    media: served.media.clone(),
+                    images: Vec::new(),
+                    videos: Vec::new(),
+                });
             }
             let vis = self.vision.as_ref().expect("checked vision above").config();
             let prep_cfg = self.image_prep.as_ref().expect("checked image_prep above");
-            let mut decoded: Vec<PreprocessedImage> = Vec::new();
+            let video_cfg = self.video_prep.as_ref().expect("video_prep initialized with vision");
+            let mut decoded_images: Vec<PreprocessedImage> = Vec::new();
+            let mut decoded_videos: Vec<PreprocessedVideo> = Vec::new();
             let encoded = encode_more_turns_after_multimodal(
                 self.tokenizer,
                 &vis,
@@ -611,32 +633,59 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 |bytes, _sha| {
                     let prep = preprocess_image_bytes(bytes, prep_cfg)?;
                     let n_tok = prep.num_tokens;
-                    decoded.push(prep);
+                    decoded_images.push(prep);
                     Ok(n_tok)
+                },
+                |source, _sha| {
+                    let prep = match source {
+                        VideoSource::Container { bytes, extension } => {
+                            preprocess_video_container_bytes(bytes, extension, video_cfg)?
+                        }
+                        VideoSource::Frames { frames, fps_bits } => {
+                            let fps = fps_bits.map(f64::from_bits);
+                            let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                            preprocess_video_frame_bytes(&slices, fps, video_cfg)?
+                        }
+                    };
+                    let layout = VideoPromptLayout {
+                        tokens_per_group: prep.tokens_per_group,
+                        timestamps: prep.timestamps.clone(),
+                    };
+                    decoded_videos.push(prep);
+                    Ok(layout)
                 },
             )
             .map_err(|e| EngineError::Refused(e.to_string()))?;
             let mut tokens = served.text.clone();
             tokens.extend(encoded.tokens);
             let mut media = served.media.clone();
-            let mut images = Vec::with_capacity(decoded.len());
-            for (span, prep) in encoded.image_spans.into_iter().zip(decoded) {
+            let mut images = Vec::with_capacity(decoded_images.len());
+            for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
                 let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
                 media.push(key);
                 images.push((key, prep));
             }
-            return Ok(PreparedPrompt { tokens, media, images });
+            let mut videos = Vec::with_capacity(decoded_videos.len());
+            for (span, prep) in encoded.video_spans.into_iter().zip(decoded_videos) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                videos.push((key, prep));
+            }
+            media.sort_by_key(|k| k.start);
+            return Ok(PreparedPrompt { tokens, media, images, videos });
         }
 
         if !has_media {
             let tokens =
                 encode_chat_with_tools(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)?;
-            return Ok(PreparedPrompt { tokens, media: Vec::new(), images: Vec::new() });
+            return Ok(PreparedPrompt { tokens, media: Vec::new(), images: Vec::new(), videos: Vec::new() });
         }
 
         let vis = self.vision.as_ref().expect("checked vision above").config();
         let prep_cfg = self.image_prep.as_ref().expect("checked image_prep above");
-        let mut decoded: Vec<PreprocessedImage> = Vec::new();
+        let video_cfg = self.video_prep.as_ref().expect("video_prep initialized with vision");
+        let mut decoded_images: Vec<PreprocessedImage> = Vec::new();
+        let mut decoded_videos: Vec<PreprocessedVideo> = Vec::new();
         let encoded = encode_chat_with_tools_multimodal(
             self.tokenizer,
             &vis,
@@ -646,19 +695,42 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             |bytes, _sha| {
                 let prep = preprocess_image_bytes(bytes, prep_cfg)?;
                 let n_tok = prep.num_tokens;
-                decoded.push(prep);
+                decoded_images.push(prep);
                 Ok(n_tok)
+            },
+            |source, _sha| {
+                let prep = match source {
+                    VideoSource::Container { bytes, extension } => {
+                        preprocess_video_container_bytes(bytes, extension, video_cfg)?
+                    }
+                    VideoSource::Frames { frames, fps_bits } => {
+                        let fps = fps_bits.map(f64::from_bits);
+                        let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                        preprocess_video_frame_bytes(&slices, fps, video_cfg)?
+                    }
+                };
+                let layout =
+                    VideoPromptLayout { tokens_per_group: prep.tokens_per_group, timestamps: prep.timestamps.clone() };
+                decoded_videos.push(prep);
+                Ok(layout)
             },
         )
         .map_err(|e| EngineError::Refused(e.to_string()))?;
-        let mut media = Vec::with_capacity(encoded.image_spans.len());
-        let mut images = Vec::with_capacity(decoded.len());
-        for (span, prep) in encoded.image_spans.into_iter().zip(decoded) {
+        let mut media = Vec::with_capacity(encoded.image_spans.len() + encoded.video_spans.len());
+        let mut images = Vec::with_capacity(decoded_images.len());
+        for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
             let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
             media.push(key);
             images.push((key, prep));
         }
-        Ok(PreparedPrompt { tokens: encoded.tokens, media, images })
+        let mut videos = Vec::with_capacity(decoded_videos.len());
+        for (span, prep) in encoded.video_spans.into_iter().zip(decoded_videos) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            videos.push((key, prep));
+        }
+        media.sort_by_key(|k| k.start);
+        Ok(PreparedPrompt { tokens: encoded.tokens, media, images, videos })
     }
 
     /// Feeds `prompt`, continuing the live model state in place when it is the longest matching
@@ -721,9 +793,15 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         let mut pos = start;
         while pos < tokens.len() {
             let mut chunk_end = (pos + batch_limit).min(tokens.len());
-            // Never split a chunk inside an image span so `feed_multimodal` sees complete
-            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-image.
-            if let Some((span, _)) = prompt.images.iter().find(|(m, _)| m.start < chunk_end && m.end > chunk_end) {
+            // Never split a chunk inside an image or video span so `feed_multimodal` sees complete
+            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-media.
+            if let Some(span) = prompt
+                .images
+                .iter()
+                .map(|(m, _)| *m)
+                .chain(prompt.videos.iter().map(|(m, _)| *m))
+                .find(|m| m.start < chunk_end && m.end > chunk_end)
+            {
                 if span.start > pos {
                     chunk_end = span.start;
                 } else {
@@ -737,20 +815,43 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 .filter(|(m, _)| m.start >= pos && m.end <= chunk_end)
                 .map(|(_, prep)| prep)
                 .collect();
+            let chunk_videos: Vec<&PreprocessedVideo> = prompt
+                .videos
+                .iter()
+                .filter(|(m, _)| m.start >= pos && m.end <= chunk_end)
+                .map(|(_, prep)| prep)
+                .collect();
 
-            let feed_res = if !chunk_images.is_empty() {
+            let feed_res = if !chunk_images.is_empty() || !chunk_videos.is_empty() {
                 let vision = self
                     .vision
                     .as_ref()
                     .ok_or_else(|| ModelError::Unsupported("this Qwen4 model has no vision encoder".into()))?;
-                let mut patches = Vec::new();
-                let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_images.len());
-                for img in &chunk_images {
-                    patches.extend_from_slice(&img.patches);
-                    grids.push(img.grid);
-                }
-                let embeds = vision.encode(&patches, &grids)?;
-                self.model.feed_multimodal(chunk, pos, &embeds, &grids, &[], &[])
+                let (img_embeds, img_grids) = if !chunk_images.is_empty() {
+                    let mut patches = Vec::new();
+                    let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_images.len());
+                    for img in &chunk_images {
+                        patches.extend_from_slice(&img.patches);
+                        grids.push(img.grid);
+                    }
+                    let embeds = vision.encode(&patches, &grids)?;
+                    (embeds, grids)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let (vid_embeds, vid_grids) = if !chunk_videos.is_empty() {
+                    let mut patches = Vec::new();
+                    let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_videos.len());
+                    for vid in &chunk_videos {
+                        patches.extend_from_slice(&vid.patches);
+                        grids.push(vid.grid);
+                    }
+                    let embeds = vision.encode(&patches, &grids)?;
+                    (embeds, grids)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                self.model.feed_multimodal(chunk, pos, &img_embeds, &img_grids, &vid_embeds, &vid_grids)
             } else if is_multimodal_seq {
                 self.model.feed_multimodal(chunk, pos, &[], &[], &[], &[])
             } else {

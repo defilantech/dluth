@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib media::tests::parse_video_data_uri_accepts_base64_and_refuses_remote_urls
+# Bug: parse_video_data_uri skips the explicit remote http/https video URL refusal check.
+--- a/crates/dluth-serve/src/media.rs
++++ b/crates/dluth-serve/src/media.rs
+@@ -172,9 +172,6 @@
+ pub fn parse_video_data_uri(url: &str, max_bytes: usize) -> Result<(Vec<u8>, String, [u8; 32]), String> {
+     let trimmed = url.trim();
+     let lower_prefix: String = trimmed.chars().take(16).map(|c| c.to_ascii_lowercase()).collect();
+-    if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
+-        return Err("remote video URLs are not supported; pass a base64 data:video/... URI or frame array".into());
+-    }
+     let Some((meta, payload)) = trimmed.split_once(',') else {
+         return Err("video URL must be a base64 data:video/... URI".into());
+     };

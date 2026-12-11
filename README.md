@@ -81,6 +81,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
+| `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
 
@@ -105,11 +106,14 @@ What to know before relying on it:
   Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, `reasoning_effort: "off"` emits
   only `content`, and a positive `thinking_budget` (or `--thinking-budget`) forces `</think>` once the cap is
   reached so the model continues with its answer.
-- Vision-capable Qwen4 checkpoints accept inline OpenAI `image_url` (`data:image/<type>;base64,...`) and
-  `input_image` parts in `user` and `tool` messages. Remote `http://` and `https://` image URLs are refused
-  because the server makes no outgoing connections. Prefix cache entries key each image span by its raw-byte
-  SHA-256 digest so different images of the same resolution never collide, and follow-up turns reuse earlier
-  image states without re-running the vision encoder.
+- Vision-capable Qwen4 checkpoints accept inline OpenAI `image_url` (`data:image/<type>;base64,...`),
+  `input_image`, `video_url` (`data:video/<type>;base64,...`), and `video` (inline container URI or array of
+  `data:image/<type>;base64,...` frame URIs with optional `fps`) parts in `user` and `tool` messages. Local
+  `dluth generate` also accepts repeatable `--image <path>` and `--video <path>` (a frame directory in pure
+  Rust, or an `.mp4`/`.webm`/`.mov`/`.mkv` container when `ffmpeg` and `ffprobe` are on `PATH`). Remote
+  `http://` and `https://` media URLs are refused because the server makes no outgoing connections. Prefix
+  cache entries key each image and video span by its SHA-256 digest so different media of the same dimensions
+  never collide, and follow-up turns reuse earlier media states without re-running the vision encoder.
 - For Inkling, the server keeps the conversation it answered last. For Qwen4, the active conversation stays
   live on the device so consecutive turns reuse its state in place with zero host copies, including after a
   length cutoff (`finish_reason: "length"`); switching to another conversation flushes it as a self-contained

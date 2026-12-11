@@ -744,6 +744,111 @@ def tiny_multimodal(fixtures: Path) -> None:
         },
     )
 
+    # Record video_preprocessor_config.json and video preprocessing golden (matching Qwen3VLVideoProcessor).
+    write(
+        out_dir / "video_preprocessor_config.json",
+        {
+            "size": {"shortest_edge": 128, "longest_edge": 4096},
+            "patch_size": vis_cfg.patch_size,
+            "temporal_patch_size": vis_cfg.temporal_patch_size,
+            "merge_size": vis_cfg.spatial_merge_size,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "processor_class": "Qwen4VLProcessor",
+            "video_processor_type": "Qwen3VLVideoProcessor",
+        },
+    )
+
+    def py_smart_resize_video(num_frames: int, h: int, w: int, tf: int, factor: int, min_px: int, max_px: int):
+        if h < factor or w < factor:
+            scale = max(factor / h, factor / w)
+            h = int(h * scale)
+            w = int(w * scale)
+        h_bar = round(h / factor) * factor
+        w_bar = round(w / factor) * factor
+        t_bar = math.ceil(num_frames / tf) * tf
+        if t_bar * h_bar * w_bar > max_px:
+            beta = math.sqrt((t_bar * h * w) / max_px)
+            h_bar = max(factor, math.floor(h / beta / factor) * factor)
+            w_bar = max(factor, math.floor(w / beta / factor) * factor)
+        elif t_bar * h_bar * w_bar < min_px:
+            beta = math.sqrt(min_px / (t_bar * h * w))
+            h_bar = math.ceil(h * beta / factor) * factor
+            w_bar = math.ceil(w * beta / factor) * factor
+        return h_bar, w_bar
+
+    def py_preprocess_video(
+        frames_thwc_u8: torch.Tensor,
+        frame_indices: list[int],
+        source_fps: float,
+        patch_size: int,
+        merge_size: int,
+        tp: int,
+        min_px: int,
+        max_px: int,
+    ):
+        t, h, w, _ = frames_thwc_u8.shape
+        rh, rw = py_smart_resize_video(t, h, w, tp, patch_size * merge_size, min_px, max_px)
+        tchw = frames_thwc_u8.permute(0, 3, 1, 2)
+        resized = F.interpolate(tchw, size=(rh, rw), mode="bicubic", align_corners=False, antialias=True)
+        norm = (resized.float() / 255.0 - 0.5) / 0.5
+        pad = (-t) % tp
+        if pad:
+            norm = torch.cat((norm, norm[-1:].expand(pad, -1, -1, -1)), dim=0)
+        padded_t = norm.shape[0]
+        gt = padded_t // tp
+        gh, gw = rh // patch_size, rw // patch_size
+        patches = norm.reshape(gt, tp, 3, gh // merge_size, merge_size, patch_size, gw // merge_size, merge_size, patch_size)
+        patches = patches.permute(0, 3, 6, 4, 7, 2, 1, 5, 8)
+        flat_patches = patches.reshape(gt * gh * gw, 3 * tp * patch_size * patch_size)
+        padded_idx = list(frame_indices)
+        if len(padded_idx) % tp != 0:
+            padded_idx.extend([padded_idx[-1]] * (tp - len(padded_idx) % tp))
+        timestamps = [
+            (padded_idx[i] / source_fps + padded_idx[i + tp - 1] / source_fps) / 2.0
+            for i in range(0, len(padded_idx), tp)
+        ]
+        return {
+            "num_frames": t,
+            "width": w,
+            "height": h,
+            "frame_indices": frame_indices,
+            "source_fps": source_fps,
+            "min_pixels": min_px,
+            "max_pixels": max_px,
+            "resized_height": rh,
+            "resized_width": rw,
+            "grid_thw": [gt, gh, gw],
+            "timestamps": timestamps,
+            "frames_rgb": [[int(x) for x in frames_thwc_u8[i].reshape(-1).tolist()] for i in range(t)],
+            "resized_frames_rgb": [[int(x) for x in resized[i].permute(1, 2, 0).reshape(-1).tolist()] for i in range(t)],
+            "patches": flat(flat_patches),
+        }
+
+    vg = torch.Generator().manual_seed(SEED + 53)
+    # Case 1: 4 frames of 19x27 downscaled under tight spatiotemporal max_pixels (4*16*24=1536 > 1024 -> 8x16).
+    # Case 2: 3 odd frames of 7x11 padded to 4 frames (grid_t=2) and upscaled to >= min_pixels.
+    vid_down = torch.randint(0, 256, (4, 19, 27, 3), generator=vg, dtype=torch.uint8)
+    vid_odd = torch.randint(0, 256, (3, 7, 11, 3), generator=vg, dtype=torch.uint8)
+    write(
+        out_dir / "video_preprocess_golden.json",
+        {
+            "patch_size": vis_cfg.patch_size,
+            "temporal_patch_size": vis_cfg.temporal_patch_size,
+            "merge_size": vis_cfg.spatial_merge_size,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "cases": [
+                py_preprocess_video(
+                    vid_down, [0, 16, 31, 47], 24.0, vis_cfg.patch_size, vis_cfg.spatial_merge_size, vis_cfg.temporal_patch_size, 128, 1024
+                ),
+                py_preprocess_video(
+                    vid_odd, [0, 12, 24], 12.0, vis_cfg.patch_size, vis_cfg.spatial_merge_size, vis_cfg.temporal_patch_size, 1024, 4096
+                ),
+            ],
+        },
+    )
+
     cfg_doc = config_json(text_cfg)
     cfg_doc["language_model_only"] = False
     cfg_doc["vision_start_token_id"] = vs

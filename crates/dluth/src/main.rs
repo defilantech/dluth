@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: dluth generate --model <dir> --prompt <text> [--image <path>]... [--max-image-pixels <n>] [--max-new <n>] [--max-seq <n>] [--effort <level>]\n       dluth serve --model <dir> [--listen <address:port>] [--context <tokens>] (see the README for the rest)\n       dluth measure --url <http://host:port> --model <name> --prompt <text> (times any chat-completions server)";
+const USAGE: &str = "usage: dluth generate --model <dir> --prompt <text> [--image <path>]... [--video <path>]... [--max-image-pixels <n>] [--max-video-frames <n>] [--max-new <n>] [--max-seq <n>] [--effort <level>]\n       dluth serve --model <dir> [--listen <address:port>] [--context <tokens>] (see the README for the rest)\n       dluth measure --url <http://host:port> --model <name> --prompt <text> (times any chat-completions server)";
 
 /// Why a run ended without doing its job. The two kinds map to different exit statuses.
 enum Failure {
@@ -34,8 +34,12 @@ struct GenerateArgs {
     effort: Option<String>,
     /// Optional image files to attach to a Qwen4 multimodal prompt.
     images: Vec<PathBuf>,
+    /// Optional video files or frame directories to attach to a Qwen4 multimodal prompt.
+    videos: Vec<PathBuf>,
     /// Optional upper bound on resized pixels per image.
     max_image_pixels: Option<usize>,
+    /// Optional upper bound on sampled frames per video.
+    max_video_frames: Option<usize>,
 }
 
 /// What the program needs from a model, whichever one it is.
@@ -89,6 +93,8 @@ struct Qwen4Multimodal<'w> {
     model: Qwen4Cpu<'w>,
     image_embeds: Vec<f32>,
     image_grids: Vec<qwen4::GridThw>,
+    video_embeds: Vec<f32>,
+    video_grids: Vec<qwen4::GridThw>,
 }
 
 impl Generator for Qwen4Multimodal<'_> {
@@ -103,8 +109,8 @@ impl Generator for Qwen4Multimodal<'_> {
             prompt,
             &self.image_embeds,
             &self.image_grids,
-            &[],
-            &[],
+            &self.video_embeds,
+            &self.video_grids,
             max_new,
             eos,
             on_token,
@@ -116,7 +122,9 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
     let (mut model, mut prompt, mut max_new, mut max_seq) = (None, None, 64usize, 4096usize);
     let mut effort = None;
     let mut images = Vec::new();
+    let mut videos = Vec::new();
     let mut max_image_pixels = None;
+    let mut max_video_frames = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -129,7 +137,9 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
             "--max-seq" => max_seq = count(value()?)?,
             "--effort" => effort = Some(value()?.clone()),
             "--image" => images.push(PathBuf::from(value()?)),
+            "--video" => videos.push(PathBuf::from(value()?)),
             "--max-image-pixels" => max_image_pixels = Some(count(value()?)?),
+            "--max-video-frames" => max_video_frames = Some(count(value()?)?),
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
@@ -140,7 +150,9 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
         max_seq,
         effort,
         images,
+        videos,
         max_image_pixels,
+        max_video_frames,
     })
 }
 
@@ -166,6 +178,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             if !args.images.is_empty() || args.max_image_pixels.is_some() {
                 return Err(Failure::Refused("--image is only supported with Qwen4 vision models".into()));
             }
+            if !args.videos.is_empty() || args.max_video_frames.is_some() {
+                return Err(Failure::Refused("--video is only supported with Qwen4 vision models".into()));
+            }
             let cfg = load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos_token_id;
             let ids = tokenizer.encode(&qwen3_chat_prompt(&args.prompt)).map_err(refused)?;
@@ -175,6 +190,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
         ModelKind::Inkling2Loop => {
             if !args.images.is_empty() || args.max_image_pixels.is_some() {
                 return Err(Failure::Refused("--image is only supported with Qwen4 vision models".into()));
+            }
+            if !args.videos.is_empty() || args.max_video_frames.is_some() {
+                return Err(Failure::Refused("--video is only supported with Qwen4 vision models".into()));
             }
             let effort = Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
@@ -193,36 +211,85 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             if end != eos {
                 stops.push(end);
             }
-            if args.images.is_empty() {
+            if args.images.is_empty() && args.videos.is_empty() {
                 if args.max_image_pixels.is_some() {
                     return Err(Failure::Refused("--max-image-pixels requires --image".into()));
+                }
+                if args.max_video_frames.is_some() {
+                    return Err(Failure::Refused("--max-video-frames requires --video".into()));
                 }
                 let ids = qwen4::prompt::encode_tokens(&tokenizer, &args.prompt, effort).map_err(refused)?;
                 let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
                 (Box::new(model), eos, ids, stops)
             } else {
+                if args.images.is_empty() && args.max_image_pixels.is_some() {
+                    return Err(Failure::Refused("--max-image-pixels requires --image".into()));
+                }
+                if args.videos.is_empty() && args.max_video_frames.is_some() {
+                    return Err(Failure::Refused("--max-video-frames requires --video".into()));
+                }
                 let Some(vis_cfg) = cfg.vision else {
                     return Err(Failure::Refused("this Qwen4 model has no vision encoder".into()));
                 };
-                let mut prep_cfg = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
-                if let Some(cap) = args.max_image_pixels {
-                    prep_cfg = prep_cfg.with_max_pixels(cap).map_err(refused)?;
-                }
-                let mut all_patches = Vec::new();
-                let mut image_grids = Vec::with_capacity(args.images.len());
-                let mut token_counts = Vec::with_capacity(args.images.len());
-                for path in &args.images {
-                    let prep = qwen4::preprocess_image_file(path, &prep_cfg).map_err(refused)?;
-                    all_patches.extend_from_slice(&prep.patches);
-                    image_grids.push(prep.grid);
-                    token_counts.push(prep.num_tokens);
-                }
                 let vision = qwen4::Qwen4Vision::load(vis_cfg, &weights).map_err(refused)?;
-                let image_embeds = vision.encode(&all_patches, &image_grids).map_err(refused)?;
-                let ids = qwen4::encode_user_with_images(&tokenizer, &vis_cfg, &args.prompt, &token_counts, effort)
-                    .map_err(refused)?;
+                let (image_embeds, image_grids, image_token_counts) = if !args.images.is_empty() {
+                    let mut prep_cfg = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
+                    if let Some(cap) = args.max_image_pixels {
+                        prep_cfg = prep_cfg.with_max_pixels(cap).map_err(refused)?;
+                    }
+                    let mut all_patches = Vec::new();
+                    let mut image_grids = Vec::with_capacity(args.images.len());
+                    let mut token_counts = Vec::with_capacity(args.images.len());
+                    for path in &args.images {
+                        let prep = qwen4::preprocess_image_file(path, &prep_cfg).map_err(refused)?;
+                        all_patches.extend_from_slice(&prep.patches);
+                        image_grids.push(prep.grid);
+                        token_counts.push(prep.num_tokens);
+                    }
+                    let embeds = vision.encode(&all_patches, &image_grids).map_err(refused)?;
+                    (embeds, image_grids, token_counts)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
+                let (video_embeds, video_grids, video_layouts) = if !args.videos.is_empty() {
+                    let mut vprep_cfg =
+                        qwen4::load_video_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
+                    if let Some(cap) = args.max_video_frames {
+                        vprep_cfg = vprep_cfg.with_max_frames(cap).map_err(refused)?;
+                    }
+                    let mut all_patches = Vec::new();
+                    let mut video_grids = Vec::with_capacity(args.videos.len());
+                    let mut layouts = Vec::with_capacity(args.videos.len());
+                    for path in &args.videos {
+                        let prep = qwen4::preprocess_video_file(path, &vprep_cfg).map_err(refused)?;
+                        all_patches.extend_from_slice(&prep.patches);
+                        video_grids.push(prep.grid);
+                        layouts.push(qwen4::VideoPromptLayout {
+                            tokens_per_group: prep.tokens_per_group,
+                            timestamps: prep.timestamps,
+                        });
+                    }
+                    let embeds = vision.encode(&all_patches, &video_grids).map_err(refused)?;
+                    (embeds, video_grids, layouts)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
+                let ids = qwen4::encode_user_with_media(
+                    &tokenizer,
+                    &vis_cfg,
+                    &args.prompt,
+                    &image_token_counts,
+                    &video_layouts,
+                    effort,
+                )
+                .map_err(refused)?;
                 let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
-                (Box::new(Qwen4Multimodal { model, image_embeds, image_grids }), eos, ids, stops)
+                (
+                    Box::new(Qwen4Multimodal { model, image_embeds, image_grids, video_embeds, video_grids }),
+                    eos,
+                    ids,
+                    stops,
+                )
             }
         }
     };
@@ -282,6 +349,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.max_image_pixels_given {
                 return Err(Failure::Refused("--max-image-pixels is only supported with Qwen4 vision models".into()));
             }
+            if args.max_video_frames_given {
+                return Err(Failure::Refused("--max-video-frames is only supported with Qwen4 vision models".into()));
+            }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
@@ -336,11 +406,16 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             let vision = if let Some(vis_cfg) = cfg.vision {
                 let mut prep = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
                 prep = prep.with_max_pixels(args.max_image_pixels).map_err(refused)?;
+                let mut vprep = qwen4::load_video_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
+                vprep = vprep.with_max_frames(args.max_video_frames).map_err(refused)?;
                 let enc = qwen4::Qwen4Vision::load(vis_cfg, &weights).map_err(refused)?;
-                Some((enc, prep))
+                Some((enc, prep, vprep))
             } else {
                 if args.max_image_pixels_given {
                     return Err(Failure::Refused("--max-image-pixels requires a vision-capable Qwen4 model".into()));
+                }
+                if args.max_video_frames_given {
+                    return Err(Failure::Refused("--max-video-frames requires a vision-capable Qwen4 model".into()));
                 }
                 None
             };
@@ -369,8 +444,8 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 summary.push_str(", vision enabled");
             }
             let mut engine = dluth_serve::engine::Qwen4Engine::new(model, &tokenizer, args.options.clone());
-            if let Some((enc, prep)) = vision {
-                engine = engine.with_vision(Box::new(enc), prep);
+            if let Some((enc, prep, vprep)) = vision {
+                engine = engine.with_vision(Box::new(enc), prep).with_video_prep(vprep);
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }

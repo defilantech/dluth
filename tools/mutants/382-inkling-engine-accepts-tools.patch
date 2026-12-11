@@ -5,7 +5,7 @@ diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
 @@ -262,11 +262,6 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
          if request.messages.iter().any(Message::has_media) {
-             return Err(EngineError::Refused("this model does not support image inputs".into()));
+             return Err(EngineError::Refused("this model does not support image or video inputs".into()));
          }
 -        if !request.tools.is_empty()
 -            || request.messages.iter().any(|m| m.role == Role::Tool || !m.tool_calls.is_empty())

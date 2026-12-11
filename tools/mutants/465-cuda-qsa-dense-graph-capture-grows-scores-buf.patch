@@ -1,0 +1,23 @@
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_graph_dense_verify_capture_across_compress_ratio_boundary
+# needs: gpu
+# Bug: Qsa::step_with_dpos sizes scores_buf by end/ratio even on the dense path, causing cuMemAlloc inside CUDA graph capture when end/ratio increments between warm and capture steps.
+--- a/crates/dluth-cuda/src/qsa.rs
++++ b/crates/dluth-cuda/src/qsa.rs
+@@ -1249,14 +1249,10 @@
+         let idx_width = idx_heads * idx_dim;
+         let qk_width = (idx_heads + 1) * idx_dim;
+         let sparse = end > c.budget;
+-        let blocks = if sparse {
+-            match score_blocks_cap {
+-                Some(cap) => cap.max(end / ratio),
+-                None => end / ratio,
+-            }
+-        } else {
+-            0
++        let blocks = match score_blocks_cap {
++            Some(cap) => cap.max(end / ratio),
++            None => end / ratio,
+         };
+         let list_len = tokens_per_query(c);
+ 
+         let qg_buf = cache.scratch.ensure(self.dev, 1, batch * 2 * q_width * 4)?;

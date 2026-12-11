@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal video_preprocess_matches_pytorch_reference
+# Bug: patchify_video_rgb repeats the first frame of each temporal group instead of reading frame gt * tp + t_off.
+--- a/crates/dluth-model/src/qwen4/video.rs
++++ b/crates/dluth-model/src/qwen4/video.rs
+@@ -420,7 +420,7 @@
+                             let inv_std = 1.0 / cfg.image_std[c];
+                             let scale = cfg.rescale_factor;
+                             for t_off in 0..tp {
+-                                let frame_idx = (gt * tp + t_off).min(frames.len() - 1);
++                                let frame_idx = (gt * tp).min(frames.len() - 1);
+                                 let rgb = frames[frame_idx];
+                                 for py in 0..p {
+                                     let row = (y0 + py) * width;

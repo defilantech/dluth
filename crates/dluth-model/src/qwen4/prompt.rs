@@ -6,7 +6,7 @@
 //! reasoning effort, then a generation prompt.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{ContentPart, Message, Role, Tool, ToolCall};
+use crate::inkling::prompt::{ContentPart, Message, Role, Tool, ToolCall, VideoSource};
 use crate::qwen4::config::Qwen4VisionConfig;
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
@@ -94,15 +94,23 @@ pub fn encode_tokens(tokenizer: &Tokenizer, user: &str, effort: Qwen4Effort) -> 
     encode_segments(tokenizer, &segments(user, effort))
 }
 
-/// Renders one multimodal user turn with `image_token_counts.len()` images preceding `user`
-/// text, followed by the generation prompt. Matches `encoding_qwen4.py` + `processing_qwen4.py`:
-/// each image emits `<|vision_start|>`, `count` copies of `<|image_pad|>`, and `<|vision_end|>`
-/// using the token IDs from `vis`.
-pub fn encode_user_with_images(
+/// Per-video prompt layout needed to expand `<{t:.1} seconds><|vision_start|><|video_pad|>...<|vision_end|>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoPromptLayout {
+    pub tokens_per_group: usize,
+    pub timestamps: Vec<f64>,
+}
+
+/// Renders one multimodal user turn with images and/or videos preceding `user` text,
+/// followed by the generation prompt. Matches `processing_qwen4.py`: each image emits
+/// `<|vision_start|><|image_pad|>...<|vision_end|>`, and each video temporal group emits
+/// `<{t:.1} seconds><|vision_start|><|video_pad|>...<|vision_end|>`.
+pub fn encode_user_with_media(
     tokenizer: &Tokenizer,
     vis: &Qwen4VisionConfig,
     user: &str,
     image_token_counts: &[usize],
+    videos: &[VideoPromptLayout],
     effort: Qwen4Effort,
 ) -> Result<Vec<u32>, ModelError> {
     let prefix = [
@@ -117,6 +125,15 @@ pub fn encode_user_with_images(
         ids.extend(std::iter::repeat_n(vis.image_token_id, count));
         ids.push(vis.vision_end_token_id);
     }
+    for vid in videos {
+        for &sec in &vid.timestamps {
+            let marker = format!("<{sec:.1} seconds>");
+            ids.extend(tokenizer.encode_plain(&marker)?);
+            ids.push(vis.vision_start_token_id);
+            ids.extend(std::iter::repeat_n(vis.video_token_id, vid.tokens_per_group));
+            ids.push(vis.vision_end_token_id);
+        }
+    }
     let mut suffix = Vec::new();
     if !user.is_empty() {
         suffix.push(Segment::data(user));
@@ -129,6 +146,18 @@ pub fn encode_user_with_images(
     }
     ids.extend(encode_segments(tokenizer, &suffix)?);
     Ok(ids)
+}
+
+/// Renders one multimodal user turn with `image_token_counts.len()` images preceding `user`
+/// text, followed by the generation prompt.
+pub fn encode_user_with_images(
+    tokenizer: &Tokenizer,
+    vis: &Qwen4VisionConfig,
+    user: &str,
+    image_token_counts: &[usize],
+    effort: Qwen4Effort,
+) -> Result<Vec<u32>, ModelError> {
+    encode_user_with_media(tokenizer, vis, user, image_token_counts, &[], effort)
 }
 
 /// Renders a list of segments into token ids, honoring each segment's `allow_special` flag.
@@ -403,11 +432,26 @@ pub struct ImageSpan {
     pub image_index: usize,
 }
 
-/// Tokenized multimodal prompt together with the exact token ranges of its images.
+/// Token range and content digest of one encoded video (across all of its timestamped
+/// temporal groups) inside a rendered prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoSpan {
+    /// Token index of the first `<{t:.1} seconds>` marker of this video.
+    pub start: usize,
+    /// Exclusive token index right after the final `<|vision_end|>` of this video.
+    pub end: usize,
+    /// SHA-256 digest of the encoded video payload or frame list.
+    pub sha256: [u8; 32],
+    /// Order index of this video in the rendered prompt.
+    pub video_index: usize,
+}
+
+/// Tokenized multimodal prompt together with the exact token ranges of its images and videos.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncodedMultimodal {
     pub tokens: Vec<u32>,
     pub image_spans: Vec<ImageSpan>,
+    pub video_spans: Vec<VideoSpan>,
 }
 
 fn push_segments_into(tokenizer: &Tokenizer, segs: &[Segment], out: &mut Vec<u32>) -> Result<(), ModelError> {
@@ -421,13 +465,16 @@ fn push_segments_into(tokenizer: &Tokenizer, segs: &[Segment], out: &mut Vec<u32
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_turn_multimodal(
     tokenizer: &Tokenizer,
     vis: &Qwen4VisionConfig,
     message: &Message,
     out: &mut Vec<u32>,
-    spans: &mut Vec<ImageSpan>,
-    token_count_for: &mut impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    image_spans: &mut Vec<ImageSpan>,
+    video_spans: &mut Vec<VideoSpan>,
+    image_count_for: &mut impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    video_layout_for: &mut impl FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
 ) -> Result<(), ModelError> {
     if !message.has_media() {
         let mut segs = Vec::new();
@@ -438,7 +485,7 @@ fn encode_turn_multimodal(
         Role::User => ("<|im_start|>user\n", "<|im_end|>\n"),
         Role::Tool => ("<|im_start|>tool\n", "\n<|im_end|>\n"),
         Role::System | Role::Assistant => {
-            return Err(ModelError::Unsupported("image content is only supported in user and tool messages".into()));
+            return Err(ModelError::Unsupported("media content is only supported in user and tool messages".into()));
         }
     };
     out.extend(tokenizer.encode(open)?);
@@ -450,13 +497,26 @@ fn encode_turn_multimodal(
                 }
             }
             ContentPart::Image { bytes, sha256 } => {
-                let count = token_count_for(bytes, *sha256)?;
+                let count = image_count_for(bytes, *sha256)?;
                 let start = out.len();
                 out.push(vis.vision_start_token_id);
                 out.extend(std::iter::repeat_n(vis.image_token_id, count));
                 out.push(vis.vision_end_token_id);
-                let image_index = spans.len();
-                spans.push(ImageSpan { start, end: out.len(), sha256: *sha256, image_index });
+                let image_index = image_spans.len();
+                image_spans.push(ImageSpan { start, end: out.len(), sha256: *sha256, image_index });
+            }
+            ContentPart::Video { source, sha256 } => {
+                let layout = video_layout_for(source, *sha256)?;
+                let start = out.len();
+                for &sec in &layout.timestamps {
+                    let marker = format!("<{sec:.1} seconds>");
+                    out.extend(tokenizer.encode_plain(&marker)?);
+                    out.push(vis.vision_start_token_id);
+                    out.extend(std::iter::repeat_n(vis.video_token_id, layout.tokens_per_group));
+                    out.push(vis.vision_end_token_id);
+                }
+                let video_index = video_spans.len();
+                video_spans.push(VideoSpan { start, end: out.len(), sha256: *sha256, video_index });
             }
         }
     }
@@ -464,16 +524,17 @@ fn encode_turn_multimodal(
     Ok(())
 }
 
-/// Renders a multi-turn multimodal conversation with optional function `tools` and `effort`.
-/// `token_count_for` is called once per image in rendered message order and returns how many
-/// `<|image_pad|>` tokens that image expands to.
+/// Renders a multi-turn multimodal conversation with optional function `tools`, images,
+/// videos, and `effort`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_chat_with_tools_multimodal(
     tokenizer: &Tokenizer,
     vis: &Qwen4VisionConfig,
     messages: &[Message],
     tools: &[Tool],
     effort: Qwen4Effort,
-    mut token_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut video_layout_for: impl FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
 ) -> Result<EncodedMultimodal, ModelError> {
     let mut header = vec![Segment::special("<|im_start|>system\n"), Segment::data(&effort.line())];
     if !tools.is_empty() {
@@ -483,18 +544,29 @@ pub fn encode_chat_with_tools_multimodal(
     header.push(Segment::special("<|im_end|>\n"));
     let mut tokens = Vec::new();
     let mut image_spans = Vec::new();
+    let mut video_spans = Vec::new();
     push_segments_into(tokenizer, &header, &mut tokens)?;
     for message in reorder_tool_results(messages, &[]) {
-        encode_turn_multimodal(tokenizer, vis, message, &mut tokens, &mut image_spans, &mut token_count_for)?;
+        encode_turn_multimodal(
+            tokenizer,
+            vis,
+            message,
+            &mut tokens,
+            &mut image_spans,
+            &mut video_spans,
+            &mut image_count_for,
+            &mut video_layout_for,
+        )?;
     }
     let mut tail = Vec::new();
     push_generation_prompt(&mut tail, effort);
     push_segments_into(tokenizer, &tail, &mut tokens)?;
-    Ok(EncodedMultimodal { tokens, image_spans })
+    Ok(EncodedMultimodal { tokens, image_spans, video_spans })
 }
 
-/// Renders continuation turns after a generated `<|im_end|>` token with optional images,
-/// shifting recorded `ImageSpan` positions by `base_offset`.
+/// Renders continuation turns after a generated `<|im_end|>` token with optional images and
+/// videos, shifting recorded span positions by `base_offset`.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_more_turns_after_multimodal(
     tokenizer: &Tokenizer,
     vis: &Qwen4VisionConfig,
@@ -502,12 +574,23 @@ pub fn encode_more_turns_after_multimodal(
     preceding_tool_calls: &[ToolCall],
     effort: Qwen4Effort,
     base_offset: usize,
-    mut token_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut video_layout_for: impl FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
 ) -> Result<EncodedMultimodal, ModelError> {
     let mut tokens = tokenizer.encode("\n")?;
     let mut image_spans = Vec::new();
+    let mut video_spans = Vec::new();
     for message in reorder_tool_results(messages, preceding_tool_calls) {
-        encode_turn_multimodal(tokenizer, vis, message, &mut tokens, &mut image_spans, &mut token_count_for)?;
+        encode_turn_multimodal(
+            tokenizer,
+            vis,
+            message,
+            &mut tokens,
+            &mut image_spans,
+            &mut video_spans,
+            &mut image_count_for,
+            &mut video_layout_for,
+        )?;
     }
     let mut tail = Vec::new();
     push_generation_prompt(&mut tail, effort);
@@ -516,7 +599,11 @@ pub fn encode_more_turns_after_multimodal(
         span.start += base_offset;
         span.end += base_offset;
     }
-    Ok(EncodedMultimodal { tokens, image_spans })
+    for span in &mut video_spans {
+        span.start += base_offset;
+        span.end += base_offset;
+    }
+    Ok(EncodedMultimodal { tokens, image_spans, video_spans })
 }
 
 /// Renders continuation turns after a generated `<|im_end|>` token with `preceding_tool_calls`.

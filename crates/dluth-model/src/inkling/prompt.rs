@@ -89,6 +89,32 @@ pub struct Tool {
     pub definition: serde_json::Value,
 }
 
+/// Encoded source payload for a video content part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoSource {
+    /// Raw video container bytes (for example MP4, WebM, MOV) and sanitized file extension.
+    Container { bytes: Vec<u8>, extension: String },
+    /// Pre-extracted encoded image frames (PNG/JPEG/WebP/GIF/BMP) and optional positive finite
+    /// source FPS stored as IEEE-754 `f64::to_bits` so `Message` remains `Eq`.
+    Frames { frames: Vec<Vec<u8>>, fps_bits: Option<u64> },
+}
+
+impl VideoSource {
+    /// Constructs a `VideoSource::Frames` from encoded frames and an optional positive finite FPS.
+    pub fn frames(frames: Vec<Vec<u8>>, fps: Option<f64>) -> Self {
+        let fps_bits = fps.filter(|f| f.is_finite() && *f > 0.0).map(f64::to_bits);
+        VideoSource::Frames { frames, fps_bits }
+    }
+
+    /// Returns the optional source FPS when `self` is `VideoSource::Frames`.
+    pub fn fps(&self) -> Option<f64> {
+        match self {
+            VideoSource::Frames { fps_bits, .. } => fps_bits.map(f64::from_bits),
+            VideoSource::Container { .. } => None,
+        }
+    }
+}
+
 /// One content part in a multimodal message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentPart {
@@ -96,6 +122,11 @@ pub enum ContentPart {
     /// Decoded raw image bytes (PNG/JPEG/WebP/GIF/BMP) and their SHA-256 digest.
     Image {
         bytes: Vec<u8>,
+        sha256: [u8; 32],
+    },
+    /// Video container or pre-extracted frame array and its SHA-256 digest.
+    Video {
+        source: VideoSource,
         sha256: [u8; 32],
     },
 }
