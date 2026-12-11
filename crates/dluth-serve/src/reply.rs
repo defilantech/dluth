@@ -8,6 +8,7 @@
 use dluth_model::inkling::prompt::{Tool, ToolCall};
 use dluth_model::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// A piece of a reply, in the order the model produced it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,7 +374,7 @@ pub struct Qwen4ReplyReader<'t> {
     markers: Qwen4Markers,
     channel: Qwen4Channel,
     pending: Vec<u32>,
-    tools: &'t [Tool],
+    tools: Cow<'t, [Tool]>,
     call_id_prefix: String,
     tool_tokens: Vec<u32>,
     next_tool_index: usize,
@@ -388,7 +389,7 @@ impl<'t> Qwen4ReplyReader<'t> {
             markers,
             channel,
             pending: Vec::new(),
-            tools: &[],
+            tools: Cow::Borrowed(&[]),
             call_id_prefix: "call".into(),
             tool_tokens: Vec::new(),
             next_tool_index: 0,
@@ -414,7 +415,20 @@ impl<'t> Qwen4ReplyReader<'t> {
         call_id_prefix: impl Into<String>,
     ) -> Self {
         let mut reader = Self::new(tokenizer, markers, thinking);
-        reader.tools = tools;
+        reader.tools = Cow::Borrowed(tools);
+        reader.call_id_prefix = call_id_prefix.into();
+        reader
+    }
+
+    pub fn with_owned_tools(
+        tokenizer: &'t Tokenizer,
+        markers: Qwen4Markers,
+        thinking: bool,
+        tools: Vec<Tool>,
+        call_id_prefix: impl Into<String>,
+    ) -> Self {
+        let mut reader = Self::new(tokenizer, markers, thinking);
+        reader.tools = Cow::Owned(tools);
         reader.call_id_prefix = call_id_prefix.into();
         reader
     }
@@ -459,7 +473,7 @@ impl<'t> Qwen4ReplyReader<'t> {
                 let body = self.tokenizer.decode(&self.tool_tokens);
                 self.tool_tokens.clear();
                 self.channel = Qwen4Channel::Text;
-                return Some(match parse_qwen4_tool_call(&body, self.tools) {
+                return Some(match parse_qwen4_tool_call(&body, self.tools.as_ref()) {
                     Some((name, arguments)) => {
                         let index = self.next_tool_index;
                         self.next_tool_index += 1;

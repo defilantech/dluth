@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server batched_server_runs_concurrent_clients_tracks_idle_and_isolates_dropped_peer
+# Bug: server::serve ignores engine.max_batch() > 1 and runs requests serially instead of concurrently.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -869,7 +869,7 @@ pub fn serve(
+             // Dropping the last sender here ends the loop below once the readers are done.
+         })?
+     };
+-    if engine.max_batch() > 1 {
++    if false && engine.max_batch() > 1 {
+         serve_batched(engine, queue, &config, log);
+         let _ = acceptor.join();
+         return Ok(());

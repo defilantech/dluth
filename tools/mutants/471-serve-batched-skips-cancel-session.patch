@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server batched_server_runs_concurrent_clients_tracks_idle_and_isolates_dropped_peer
+# Bug: finish_cancelled_conn drops a disconnected peer without cancelling its engine slot.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -556,7 +556,7 @@ impl ActiveConn {
+ }
+ 
+ fn finish_cancelled_conn(engine: &mut dyn Engine, conn: ActiveConn, metrics: &Metrics, log: &mut dyn FnMut(&str)) {
+-    let usage = engine.cancel_session(conn.id).unwrap_or_default();
++    let usage = { let _ = engine; Usage::default() };
+     if let Some(first) = conn.first_token {
+         metrics.request(Outcome::Success);
+         metrics.reply(&usage, Some(first.saturating_duration_since(conn.picked_up)));

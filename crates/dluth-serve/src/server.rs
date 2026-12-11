@@ -12,7 +12,7 @@
 //! returns.
 
 use crate::api::{self, ChatRequest, Envelope, Usage};
-use crate::engine::{Engine, EngineError};
+use crate::engine::{Engine, EngineError, Finish, SessionEvent, SessionId};
 use crate::http::{self, Request};
 use crate::metrics::{Metrics, Outcome};
 use crate::reply::Delta;
@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -438,6 +438,390 @@ fn log_line(number: u64, u: &Usage, finish: &str, delivered: bool) -> String {
     )
 }
 
+/// Maximum queued unsent output bytes per client connection before dropping a stalled peer
+/// in continuous-batching mode.
+const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlushState {
+    Empty,
+    Pending,
+    Dead,
+}
+
+fn flush_nonblocking_buf(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    off: &mut usize,
+    stalled_since: &mut Option<Instant>,
+    patience: Duration,
+) -> FlushState {
+    while *off < buf.len() {
+        match stream.write(&buf[*off..]) {
+            Ok(0) => return FlushState::Dead,
+            Ok(n) => {
+                *off += n;
+                *stalled_since = None;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let since = *stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= patience || buf.len() - *off > MAX_PENDING_BYTES {
+                    return FlushState::Dead;
+                }
+                return FlushState::Pending;
+            }
+            Err(_) => return FlushState::Dead,
+        }
+    }
+    buf.clear();
+    *off = 0;
+    *stalled_since = None;
+    FlushState::Empty
+}
+
+fn peer_closed_nonblocking(stream: &TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.peek(&mut byte) {
+            Ok(0) => return true,
+            Ok(_) => return false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// A finished connection whose final bytes hit `WouldBlock` and are drained asynchronously
+/// so active GPU slots never block on a slow reader.
+struct DrainingConn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    off: usize,
+    stalled_since: Option<Instant>,
+}
+
+impl DrainingConn {
+    fn flush(&mut self, patience: Duration) -> FlushState {
+        flush_nonblocking_buf(&mut self.stream, &mut self.buf, &mut self.off, &mut self.stalled_since, patience)
+    }
+}
+
+struct ActiveConn {
+    id: SessionId,
+    number: u64,
+    request: ChatRequest,
+    envelope: Envelope,
+    stream: TcpStream,
+    out_buf: Vec<u8>,
+    out_off: usize,
+    stalled_since: Option<Instant>,
+    picked_up: Instant,
+    first_token: Option<Instant>,
+    started: bool,
+    role_sent: bool,
+    last_ping: Instant,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<dluth_model::inkling::prompt::ToolCall>,
+}
+
+impl ActiveConn {
+    fn start_stream(&mut self) {
+        if !self.started {
+            self.started = true;
+            let _ = http::start_events(&mut self.out_buf);
+        }
+    }
+
+    fn ensure_role(&mut self) {
+        self.start_stream();
+        if !self.role_sent {
+            self.role_sent = true;
+            let _ = http::write_event(
+                &mut self.out_buf,
+                &api::chunk(&self.envelope, json!({"role": "assistant", "content": ""}), None),
+            );
+        }
+    }
+
+    fn flush(&mut self, patience: Duration) -> FlushState {
+        flush_nonblocking_buf(&mut self.stream, &mut self.out_buf, &mut self.out_off, &mut self.stalled_since, patience)
+    }
+
+    fn into_draining(self) -> DrainingConn {
+        DrainingConn { stream: self.stream, buf: self.out_buf, off: self.out_off, stalled_since: self.stalled_since }
+    }
+}
+
+fn finish_cancelled_conn(engine: &mut dyn Engine, conn: ActiveConn, metrics: &Metrics, log: &mut dyn FnMut(&str)) {
+    let usage = engine.cancel_session(conn.id).unwrap_or_default();
+    if let Some(first) = conn.first_token {
+        metrics.request(Outcome::Success);
+        metrics.reply(&usage, Some(first.saturating_duration_since(conn.picked_up)));
+    }
+    log(&log_line(conn.number, &usage, Finish::Stop.name(), false));
+    metrics.answered();
+}
+
+fn admit_batched_job(
+    engine: &mut dyn Engine,
+    job: Job,
+    number: &mut u64,
+    config: &Config,
+    active: &mut Vec<ActiveConn>,
+    draining: &mut Vec<DrainingConn>,
+    log: &mut dyn FnMut(&str),
+) {
+    *number += 1;
+    let req_number = *number;
+    // answering() runs before dequeued() so /idle never observes idle mid-handoff.
+    config.metrics.answering();
+    config.metrics.dequeued();
+    let Job { request, stream } = job;
+    let envelope = Envelope {
+        id: format!("chatcmpl-{:x}-{req_number}", now()),
+        model: request.model.clone().unwrap_or_else(|| engine.name().to_string()),
+        created: now(),
+    };
+    let picked_up = Instant::now();
+    let _ = stream.set_nonblocking(true);
+    match engine.admit(request.clone()) {
+        Ok(id) => {
+            active.push(ActiveConn {
+                id,
+                number: req_number,
+                request,
+                envelope,
+                stream,
+                out_buf: Vec::new(),
+                out_off: 0,
+                stalled_since: None,
+                picked_up,
+                first_token: None,
+                started: false,
+                role_sent: false,
+                last_ping: Instant::now(),
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+            });
+        }
+        Err(e) => {
+            config.metrics.request(match &e {
+                EngineError::Refused(_) => Outcome::Refused,
+                EngineError::Failed(_) => Outcome::Failed,
+            });
+            let (status, message) = match &e {
+                EngineError::Refused(m) => (400, m.as_str()),
+                EngineError::Failed(m) => (500, m.as_str()),
+            };
+            let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
+            let mut buf = Vec::new();
+            let _ = http::write_json(&mut buf, status, &api::error(message, kind));
+            let mut d = DrainingConn { stream, buf, off: 0, stalled_since: None };
+            if d.flush(config.patience) == FlushState::Pending {
+                draining.push(d);
+            }
+            log(&format!("chat {req_number}: {status}: {message}"));
+            config.metrics.answered();
+        }
+    }
+}
+
+/// Continuous-batching scheduler loop used when `engine.max_batch() > 1`.
+///
+/// Admits queued jobs up to `engine.max_batch()`, advances all active sessions one step at a
+/// time via `engine.step_batch()`, and flushes per-client TCP buffers non-blockingly so a
+/// slow, stalled, or disconnected peer never stalls other active slots.
+fn serve_batched(engine: &mut dyn Engine, queue: Receiver<Job>, config: &Config, log: &mut dyn FnMut(&str)) {
+    let max_batch = engine.max_batch().max(1);
+    let mut active: Vec<ActiveConn> = Vec::with_capacity(max_batch);
+    let mut draining: Vec<DrainingConn> = Vec::new();
+    let mut number = 0u64;
+    let mut channel_closed = false;
+
+    loop {
+        // 1. Drain newly arrived jobs up to `max_batch`. When idle, block on `queue`.
+        if active.is_empty() {
+            if channel_closed {
+                break;
+            }
+            if draining.is_empty() {
+                match queue.recv() {
+                    Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
+                    Err(_) => break,
+                }
+            } else {
+                match queue.recv_timeout(Duration::from_millis(5)) {
+                    Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
+                    Err(RecvTimeoutError::Timeout) => {
+                        draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        }
+        while active.len() < max_batch && !channel_closed {
+            match queue.try_recv() {
+                Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    channel_closed = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. Check active peers for disconnect, SSE prefill keepalive, and non-blocking flush.
+        let mut idx = 0;
+        while idx < active.len() {
+            let mut drop_conn = peer_closed_nonblocking(&active[idx].stream);
+            if !drop_conn
+                && active[idx].request.stream
+                && active[idx].first_token.is_none()
+                && !config.keepalive.is_zero()
+                && active[idx].last_ping.elapsed() >= config.keepalive
+            {
+                active[idx].last_ping = Instant::now();
+                active[idx].start_stream();
+                let _ = http::write_comment(&mut active[idx].out_buf, "keepalive");
+            }
+            if !drop_conn && active[idx].flush(config.patience) == FlushState::Dead {
+                drop_conn = true;
+            }
+            if drop_conn {
+                let conn = active.remove(idx);
+                finish_cancelled_conn(engine, conn, &config.metrics, log);
+            } else {
+                idx += 1;
+            }
+        }
+
+        draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
+
+        if active.is_empty() {
+            continue;
+        }
+
+        // 3. Advance all active sessions by one scheduler step.
+        let events = engine.step_batch();
+        for event in events {
+            match event {
+                SessionEvent::Delta { id, delta } => {
+                    let Some(pos) = active.iter().position(|c| c.id == id) else {
+                        continue;
+                    };
+                    let conn = &mut active[pos];
+                    if conn.first_token.is_none() {
+                        conn.first_token = Some(Instant::now());
+                    }
+                    if !conn.request.stream {
+                        match delta {
+                            Delta::Content(text) => conn.content.push_str(&text),
+                            Delta::Reasoning(text) => conn.reasoning.push_str(&text),
+                            Delta::ToolCall { call, .. } => conn.tool_calls.push(call),
+                        }
+                    } else {
+                        let piece = match delta {
+                            Delta::Content(text) => json!({"content": text}),
+                            Delta::Reasoning(text) => json!({"reasoning_content": text}),
+                            Delta::ToolCall { index, call } => api::tool_call_delta(index, &call),
+                        };
+                        conn.ensure_role();
+                        let _ = http::write_event(&mut conn.out_buf, &api::chunk(&conn.envelope, piece, None));
+                        if conn.flush(config.patience) == FlushState::Dead {
+                            let conn = active.remove(pos);
+                            finish_cancelled_conn(engine, conn, &config.metrics, log);
+                        }
+                    }
+                }
+                SessionEvent::Finished { id, finish, usage } => {
+                    let Some(pos) = active.iter().position(|c| c.id == id) else {
+                        continue;
+                    };
+                    let mut conn = active.remove(pos);
+                    config.metrics.request(Outcome::Success);
+                    config
+                        .metrics
+                        .reply(&usage, conn.first_token.map(|first| first.saturating_duration_since(conn.picked_up)));
+                    if conn.request.stream {
+                        conn.ensure_role();
+                        let _ = http::write_event(
+                            &mut conn.out_buf,
+                            &api::chunk(&conn.envelope, json!({}), Some(finish.name())),
+                        );
+                        if conn.request.include_usage {
+                            let _ = http::write_event(&mut conn.out_buf, &api::usage_chunk(&conn.envelope, &usage));
+                        }
+                        conn.out_buf.extend_from_slice(b"data: [DONE]\n\n");
+                    } else {
+                        let _ = http::write_json(
+                            &mut conn.out_buf,
+                            200,
+                            &api::completion(
+                                &conn.envelope,
+                                &conn.content,
+                                &conn.reasoning,
+                                &conn.tool_calls,
+                                finish.name(),
+                                &usage,
+                            ),
+                        );
+                    }
+                    let req_number = conn.number;
+                    let flush_state = conn.flush(config.patience);
+                    let delivered = flush_state != FlushState::Dead;
+                    if flush_state == FlushState::Pending {
+                        draining.push(conn.into_draining());
+                    }
+                    log(&log_line(req_number, &usage, finish.name(), delivered));
+                    config.metrics.answered();
+                }
+                SessionEvent::Failed { id, error } => {
+                    let Some(pos) = active.iter().position(|c| c.id == id) else {
+                        continue;
+                    };
+                    let mut conn = active.remove(pos);
+                    let req_number = conn.number;
+                    if let Some(first) = conn.first_token {
+                        config.metrics.time_to_first_token(first.saturating_duration_since(conn.picked_up));
+                    }
+                    config.metrics.request(match &error {
+                        EngineError::Refused(_) => Outcome::Refused,
+                        EngineError::Failed(_) => Outcome::Failed,
+                    });
+                    let (status, message) = match &error {
+                        EngineError::Refused(m) => (400, m.as_str()),
+                        EngineError::Failed(m) => (500, m.as_str()),
+                    };
+                    let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
+                    if conn.started {
+                        let _ = http::write_event(&mut conn.out_buf, &api::error(message, kind));
+                    } else {
+                        let _ = http::write_json(&mut conn.out_buf, status, &api::error(message, kind));
+                    }
+                    if conn.flush(config.patience) == FlushState::Pending {
+                        draining.push(conn.into_draining());
+                    }
+                    log(&format!("chat {req_number}: {status}: {message}"));
+                    config.metrics.answered();
+                }
+            }
+        }
+    }
+
+    // Drain any buffered final responses before exiting on shutdown.
+    while !draining.is_empty() {
+        draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
+        if !draining.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// Serves `engine` on `listener` until `stop_flag` is set (see `stop`). Each finished
 /// request is reported to `log` in one line that says nothing of what was asked or
 /// answered.
@@ -485,6 +869,11 @@ pub fn serve(
             // Dropping the last sender here ends the loop below once the readers are done.
         })?
     };
+    if engine.max_batch() > 1 {
+        serve_batched(engine, queue, &config, log);
+        let _ = acceptor.join();
+        return Ok(());
+    }
     let mut number = 0;
     while let Ok(job) = queue.recv() {
         number += 1;

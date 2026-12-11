@@ -3,11 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -675,7 +675,6 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
-             .filter(|l| {
-                 !l.tokens.is_empty()
+@@ -953,7 +953,6 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
+         let live_len = match &self.slots[0] {
+             SlotState::Idle(l)
+                 if !l.tokens.is_empty()
                      && tokens.len() >= l.tokens.len()
 -                    && tokens.starts_with(&l.tokens)
                      && media_prefix_matches(l.tokens.len(), &l.media, &prompt.media)
-                     && self.model.next_position() == l.tokens.len()
-             })
+                     && self.model.next_position() == l.tokens.len() =>
+             {

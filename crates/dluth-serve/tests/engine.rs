@@ -11,7 +11,9 @@ use dluth_model::qwen4::{self, Qwen4Cpu};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::api::ChatRequest;
-use dluth_serve::engine::{qwen4_effort, Engine, EngineError, Finish, InklingEngine, Options, Qwen4Engine};
+use dluth_serve::engine::{
+    qwen4_effort, Engine, EngineError, Finish, InklingEngine, Options, Qwen4Engine, SessionEvent, SessionId,
+};
 use dluth_serve::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader};
 use std::path::{Path, PathBuf};
 
@@ -1809,4 +1811,305 @@ fn engines_refuse_images_without_vision_and_refuse_corrupt_image_bytes() {
     let bad_req = request(vec![user_with_image("hi", b"not a valid image".to_vec())], 4, 0.0, 0);
     let err = with_vis.chat(&bad_req, &mut |_| true).unwrap_err();
     assert!(matches!(err, EngineError::Refused(_)), "corrupt client image must be EngineError::Refused, got {err:?}");
+}
+
+#[test]
+fn qwen4_engine_continuous_batching_matches_solo_across_sampling_multimodal_and_spec() {
+    use std::collections::HashMap;
+
+    let qdir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&qdir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let img_prep = qwen4::load_image_preprocessor_config(&qdir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&qdir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&qdir).unwrap();
+
+    // Four distinct requests: greedy text, sampled thinking + presence_penalty + thinking_budget,
+    // sampled text with a stop string, and multimodal image input.
+    let req0 = request(vec![user("alpha")], 10, 0.0, 0);
+    let mut req1 = request(vec![user("bravo thinking prompt")], 12, 0.9, 42);
+    req1.effort = Some(Effort::High);
+    req1.top_p = Some(0.85);
+    req1.top_k = Some(16);
+    req1.presence_penalty = Some(0.7);
+    req1.thinking_budget = Some(4);
+    let mut req2 = request(vec![user("charlie")], 10, 0.8, 99);
+    req2.top_k = Some(12);
+    let img = make_bmp(8, 8, |x, y| [((x * 31) % 256) as u8, ((y * 17) % 256) as u8, 64]);
+    let req3 = request(vec![user_with_image("delta image", img)], 10, 0.0, 0);
+
+    let run_solo = |req: &ChatRequest| -> (String, String, Finish) {
+        let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+        let opts = Options { prompt_batch: 4, guesses: 0, ..Options::default() };
+        let mut solo = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, opts)
+            .with_vision(Box::new(vis), img_prep);
+        let (r, c, f, _) = ask_split(&mut solo, req);
+        (r, c, f)
+    };
+
+    let want0 = run_solo(&req0);
+    let want1 = run_solo(&req1);
+    let want2_full = run_solo(&req2);
+    // Attach a stop string from req2's solo content when non-empty so StopFilter is exercised per slot.
+    if let Some(ch) = want2_full.1.chars().nth(1) {
+        req2.stop = vec![ch.to_string()];
+    }
+    let want2 = run_solo(&req2);
+    let want3 = run_solo(&req3);
+    let wants = [want0, want1, want2, want3];
+    let reqs = [req0.clone(), req1.clone(), req2.clone(), req3.clone()];
+
+    // Run all 4 concurrently in a 4-slot engine with small prompt_batch to interleave prefill & decode.
+    let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let opts = Options { prompt_batch: 4, guesses: 0, ..Options::default() };
+    let mut batched =
+        Qwen4Engine::new(Qwen4Cpu::new_with_slots(cfg.clone(), &weights, 128, 4).unwrap(), &tokenizer, opts)
+            .with_vision(Box::new(vis), img_prep);
+    assert_eq!(batched.max_batch(), 4);
+
+    let mut ids = Vec::new();
+    for r in &reqs {
+        ids.push(batched.admit(r.clone()).unwrap());
+    }
+    // A 5th concurrent admission while all 4 slots are busy must be refused cleanly.
+    assert!(matches!(batched.admit(req0.clone()), Err(EngineError::Refused(_))));
+
+    let mut got_r: HashMap<SessionId, String> = HashMap::new();
+    let mut got_c: HashMap<SessionId, String> = HashMap::new();
+    let mut finished: HashMap<SessionId, Finish> = HashMap::new();
+    while finished.len() < ids.len() {
+        let events = batched.step_batch();
+        for ev in events {
+            match ev {
+                SessionEvent::Delta { id, delta } => match delta {
+                    Delta::Reasoning(t) => got_r.entry(id).or_default().push_str(&t),
+                    Delta::Content(t) => got_c.entry(id).or_default().push_str(&t),
+                    Delta::ToolCall { .. } => {}
+                },
+                SessionEvent::Finished { id, finish, .. } => {
+                    finished.insert(id, finish);
+                }
+                SessionEvent::Failed { id, error } => panic!("session {id:?} failed unexpectedly: {error:?}"),
+            }
+        }
+    }
+    for (idx, id) in ids.iter().enumerate() {
+        let got =
+            (got_r.remove(id).unwrap_or_default(), got_c.remove(id).unwrap_or_default(), *finished.get(id).unwrap());
+        assert_eq!(got, wants[idx], "concurrent slot {idx} diverged from solo run");
+    }
+
+    // Cancelling one active session mid-flight must free its slot and leave the other session exact.
+    let id_keep = batched.admit(req1.clone()).unwrap();
+    let id_drop = batched.admit(req0.clone()).unwrap();
+    let mut keep_r = String::new();
+    let mut keep_c = String::new();
+    let mut keep_fin = None;
+    let mut cancelled = false;
+    while keep_fin.is_none() {
+        for ev in batched.step_batch() {
+            match ev {
+                SessionEvent::Delta { id, delta } if id == id_keep => match delta {
+                    Delta::Reasoning(t) => keep_r.push_str(&t),
+                    Delta::Content(t) => keep_c.push_str(&t),
+                    Delta::ToolCall { .. } => {}
+                },
+                SessionEvent::Finished { id, finish, .. } if id == id_keep => keep_fin = Some(finish),
+                SessionEvent::Failed { id, error } if id == id_keep => panic!("kept session failed: {error:?}"),
+                _ => {}
+            }
+        }
+        if !cancelled {
+            assert!(batched.cancel_session(id_drop).is_some());
+            cancelled = true;
+        }
+    }
+    assert_eq!((keep_r, keep_c, keep_fin.unwrap()), wants[1], "cancelled sibling must not affect kept session");
+
+    // Multi-slot engine with MTP uses speculative drafting when solo, and cleanly transitions
+    // slot 0 off MTP when a second concurrent session arrives mid-generation.
+    let mtp_tmp = std::env::temp_dir().join(format!("dluth-serve-batch-mtp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mtp_tmp);
+    std::fs::create_dir_all(&mtp_tmp).unwrap();
+    let base_dir = tiny_qwen4();
+    let mut raw_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(base_dir.join("config.json")).unwrap()).unwrap();
+    raw_cfg["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(1);
+    std::fs::write(mtp_tmp.join("config.json"), serde_json::to_string_pretty(&raw_cfg).unwrap()).unwrap();
+    std::fs::copy(base_dir.join("tokenizer.json"), mtp_tmp.join("tokenizer.json")).unwrap();
+    let mtp_cfg = qwen4::load_config(&mtp_tmp).unwrap();
+    let base_w = Weights::open_dir(&base_dir).unwrap();
+    let h = mtp_cfg.hidden_size;
+    let hc = mtp_cfg.hc_count * h;
+    let bf16_exact =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect() };
+    let mut all: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = base_w
+        .names()
+        .map(|name| {
+            let info = base_w.info(name).unwrap();
+            let dt = match format!("{:?}", info.dtype).as_str() {
+                "F8E4M3" => "F8_E4M3",
+                "BF16" => "BF16",
+                "I64" => "I64",
+                "F32" => "F32",
+                "U8" => "U8",
+                "F16" => "F16",
+                "I32" => "I32",
+                other => panic!("unexpected dtype {other}"),
+            };
+            (name.to_string(), dt, info.shape.clone(), base_w.bytes(name).unwrap().to_vec())
+        })
+        .collect();
+    let zeros_h = vec![0.0f32; h];
+    let zeros_hc = vec![0.0f32; hc];
+    let mut eye = vec![0.0f32; h * h];
+    for i in 0..h {
+        eye[i * h + i] = 0.5;
+    }
+    all.push(("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![h], bf16_exact(&zeros_h)));
+    all.push(("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![hc], bf16_exact(&zeros_hc)));
+    all.push(("mtp.fc_embedding.weight".into(), "BF16", vec![h, h], bf16_exact(&eye)));
+    all.push(("mtp.fc_hidden.weight".into(), "BF16", vec![h, h], bf16_exact(&eye)));
+    let full_layer = (0..mtp_cfg.num_hidden_layers).find(|&i| mtp_cfg.is_full(i)).unwrap();
+    let src_p = format!("model.language_model.layers.{full_layer}");
+    for suf in [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.q_layernorm.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "mlp.gate.weight",
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+        "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",
+        "mlp.shared_expert.down_proj.weight",
+        "mlp.shared_expert_gate.weight",
+    ] {
+        let sname = format!("{src_p}.{suf}");
+        all.push((
+            format!("mtp.layers.0.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    for suf in ["hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"] {
+        let sname = format!("model.language_model.hyper_connection_mixer.{suf}");
+        all.push((
+            format!("mtp.hyper_connection_mixer.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, dt, shape, bytes) in &all {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(
+            name.clone(),
+            serde_json::json!({ "dtype": dt, "shape": shape, "data_offsets": [start, data.len()] }),
+        );
+    }
+    let hb = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+    let mut raw = Vec::with_capacity(8 + hb.len() + data.len());
+    raw.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&hb);
+    raw.extend_from_slice(&data);
+    std::fs::write(mtp_tmp.join("model.safetensors"), raw).unwrap();
+
+    let mtp_w = Weights::open_dir(&mtp_tmp).unwrap();
+    let mtp_tok = Tokenizer::from_dir(&mtp_tmp).unwrap();
+    let mut mreq_a = request(vec![user("hello")], 12, 0.0, 0);
+    mreq_a.effort = Some(Effort::High);
+    let mreq_b = request(vec![user("world")], 10, 0.0, 0);
+
+    let mut plain_ref = Qwen4Engine::new(
+        Qwen4Cpu::new(mtp_cfg.clone(), &mtp_w, 128).unwrap(),
+        &mtp_tok,
+        Options { guesses: 0, ..Options::default() },
+    );
+    let (want_ma_r, want_ma_c, want_ma_f, _) = ask_split(&mut plain_ref, &mreq_a);
+    let (want_mb_r, want_mb_c, want_mb_f, _) = ask_split(&mut plain_ref, &mreq_b);
+
+    let mut multi_mtp = Qwen4Engine::new(
+        Qwen4Cpu::new_with_slots(mtp_cfg, &mtp_w, 128, 2).unwrap(),
+        &mtp_tok,
+        Options { guesses: 2, prompt_batch: 64, ..Options::default() },
+    );
+    // 1. Solo stepped run through admit/step_batch uses MTP drafting.
+    let solo_id = multi_mtp.admit(mreq_a.clone()).unwrap();
+    let mut solo_r = String::new();
+    let mut solo_c = String::new();
+    let mut solo_res = None;
+    while solo_res.is_none() {
+        for ev in multi_mtp.step_batch() {
+            match ev {
+                SessionEvent::Delta { id, delta } if id == solo_id => match delta {
+                    Delta::Reasoning(t) => solo_r.push_str(&t),
+                    Delta::Content(t) => solo_c.push_str(&t),
+                    Delta::ToolCall { .. } => {}
+                },
+                SessionEvent::Finished { id, finish, usage } if id == solo_id => solo_res = Some((finish, usage)),
+                SessionEvent::Failed { error, .. } => panic!("solo MTP failed: {error:?}"),
+                _ => {}
+            }
+        }
+    }
+    let (solo_fin, solo_usage) = solo_res.unwrap();
+    assert_eq!((solo_r, solo_c, solo_fin), (want_ma_r.clone(), want_ma_c.clone(), want_ma_f));
+    assert!(solo_usage.guessed > 0, "solo stepped run on multi-slot engine must propose MTP drafts");
+
+    // 2. Start solo on slot 0 (with MTP active), run 2 ticks, then admit a second concurrent
+    // session mid-generation; slot 0 must seamlessly leave MTP and match solo output.
+    let id_a = multi_mtp.admit(mreq_a).unwrap();
+    let mut a_r = String::new();
+    let mut a_c = String::new();
+    let mut b_r = String::new();
+    let mut b_c = String::new();
+    let mut fin_a = None;
+    let mut fin_b = None;
+    let mut id_b = None;
+    let mut ticks = 0usize;
+    while fin_a.is_none() || fin_b.is_none() {
+        if ticks == 2 && id_b.is_none() {
+            id_b = Some(multi_mtp.admit(mreq_b.clone()).unwrap());
+        }
+        ticks += 1;
+        for ev in multi_mtp.step_batch() {
+            match ev {
+                SessionEvent::Delta { id, delta } if id == id_a => match delta {
+                    Delta::Reasoning(t) => a_r.push_str(&t),
+                    Delta::Content(t) => a_c.push_str(&t),
+                    Delta::ToolCall { .. } => {}
+                },
+                SessionEvent::Delta { id, delta } if Some(id) == id_b => match delta {
+                    Delta::Reasoning(t) => b_r.push_str(&t),
+                    Delta::Content(t) => b_c.push_str(&t),
+                    Delta::ToolCall { .. } => {}
+                },
+                SessionEvent::Finished { id, finish, .. } if id == id_a => fin_a = Some(finish),
+                SessionEvent::Finished { id, finish, .. } if Some(id) == id_b => fin_b = Some(finish),
+                SessionEvent::Failed { id, error } => panic!("mid-flight MTP transition failed for {id:?}: {error:?}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!((a_r, a_c, fin_a.unwrap()), (want_ma_r, want_ma_c, want_ma_f));
+    assert_eq!((b_r, b_c, fin_b.unwrap()), (want_mb_r, want_mb_c, want_mb_f));
+    let _ = std::fs::remove_dir_all(&mtp_tmp);
 }

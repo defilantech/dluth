@@ -1,26 +1,25 @@
 # test: cargo test -p dluth-serve --test engine qwen4_engine_multimodal_chunking_does_not_split_image_when_prompt_batch_is_small
-# Bug: Qwen4Engine::feed splits prompt chunks inside an image or video span instead of keeping complete vision blocks together.
+# Bug: Qwen4Engine::feed_prompt_chunk splits prompt chunks inside an image or video span instead of keeping complete vision blocks together.
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -793,21 +793,6 @@
-         let mut pos = start;
-         while pos < tokens.len() {
-             let mut chunk_end = (pos + batch_limit).min(tokens.len());
--            // Never split a chunk inside an image or video span so `feed_multimodal` sees complete
--            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-media.
--            if let Some(span) = prompt
--                .images
--                .iter()
--                .map(|(m, _)| *m)
--                .chain(prompt.videos.iter().map(|(m, _)| *m))
--                .find(|m| m.start < chunk_end && m.end > chunk_end)
--            {
--                if span.start > pos {
--                    chunk_end = span.start;
--                } else {
--                    chunk_end = span.end;
--                }
+@@ -880,20 +880,5 @@
+         let is_multimodal_seq = !prompt.media.is_empty() || model.slot_rope_delta(slot)? != 0;
+         let mut chunk_end = (pos + batch_limit).min(tokens.len());
+-        // Never split a chunk inside an image or video span so `feed_multimodal` sees complete
+-        // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-media.
+-        if let Some(span) = prompt
+-            .images
+-            .iter()
+-            .map(|(m, _)| *m)
+-            .chain(prompt.videos.iter().map(|(m, _)| *m))
+-            .find(|m| m.start < chunk_end && m.end > chunk_end)
+-        {
+-            if span.start > pos {
+-                chunk_end = span.start;
+-            } else {
+-                chunk_end = span.end;
 -            }
-             let chunk = &tokens[pos..chunk_end];
-             let chunk_images: Vec<&PreprocessedImage> = prompt
-                 .images
+-        }
+         let chunk = &tokens[pos..chunk_end];
+         let chunk_images: Vec<&PreprocessedImage> =
+             prompt.images.iter().filter(|(m, _)| m.start >= pos && m.end <= chunk_end).map(|(_, prep)| prep).collect();

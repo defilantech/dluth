@@ -54,6 +54,21 @@ pub enum EngineError {
     Failed(String),
 }
 
+/// Identifier for an active chat session inside a batched `Engine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(pub u64);
+
+/// One update emitted by `Engine::step_batch` for an admitted chat session.
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// A piece of content, reasoning, or tool call output for the session.
+    Delta { id: SessionId, delta: Delta },
+    /// The session completed normally.
+    Finished { id: SessionId, finish: Finish, usage: Usage },
+    /// The session failed mid-flight.
+    Failed { id: SessionId, error: EngineError },
+}
+
 /// Something that answers chat requests.
 pub trait Engine {
     /// The name the model is listed under.
@@ -79,6 +94,30 @@ pub trait Engine {
             return Ok((Finish::Stop, Usage::default()));
         }
         self.chat(request, sink)
+    }
+
+    /// Maximum concurrent chat sessions this engine can advance together. Defaults to `1`,
+    /// which uses `chat_with_progress` one request at a time.
+    fn max_batch(&self) -> usize {
+        1
+    }
+
+    /// Admits a new chat request into a free batch slot, validating the request and
+    /// preparing its prompt (including decoding inline media).
+    fn admit(&mut self, _request: ChatRequest) -> Result<SessionId, EngineError> {
+        Err(EngineError::Failed("this engine does not support batched execution".into()))
+    }
+
+    /// Advances all active sessions by one scheduler step (a prefill chunk or a decode sweep)
+    /// and returns any deltas, completions, or errors produced.
+    fn step_batch(&mut self) -> Vec<SessionEvent> {
+        Vec::new()
+    }
+
+    /// Cancels an active session (for instance when its client disconnects or stalls),
+    /// freeing its slot and returning the usage accrued so far.
+    fn cancel_session(&mut self, _id: SessionId) -> Option<Usage> {
+        None
     }
 }
 
@@ -418,13 +457,61 @@ struct Qwen4Served {
     tool_calls: Vec<ToolCall>,
 }
 
-/// The conversation currently resident in `model`'s live state, not yet copied into host
+/// The conversation currently resident in one slot's live state, not yet copied into host
 /// memory. Consecutive turns of this conversation continue in place with zero snapshot or
 /// restore copies; switching to another conversation flushes it into the host LRU cache first.
 struct Qwen4Live {
     tokens: Vec<u32>,
     media: Vec<MediaKey>,
     served: Option<Qwen4Served>,
+    idle_seq: u64,
+    mtp_synced: bool,
+    dflash_synced: bool,
+}
+
+/// Execution phase of an active continuous-batching session.
+enum SessionPhase {
+    /// Feeding prompt tokens from `pos` up to `prepared.tokens.len()`.
+    Prefill { pos: usize },
+    /// Decoding: `pending_token` was already emitted and waits to be fed on the next sweep.
+    Decoding { pending_token: u32 },
+}
+
+/// Per-request mutable state for an in-flight continuous-batching session.
+struct ActiveSession<'t> {
+    id: SessionId,
+    request: ChatRequest,
+    effort: Qwen4Effort,
+    prepared: PreparedPrompt,
+    reused: usize,
+    max_new: usize,
+    thinking_budget: usize,
+    sampler: Sampler,
+    reader: Qwen4ReplyReader<'t>,
+    stops: StopFilter,
+    text: Vec<u32>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    stopped: bool,
+    ended_im_end: bool,
+    ended_eos: bool,
+    hit_thinking_budget: bool,
+    thinking_closed_forced: bool,
+    prompt_seconds: f64,
+    prefill_started: Instant,
+    gen_started: Option<Instant>,
+    sweeps: usize,
+    guessed: usize,
+    guessed_right: usize,
+    phase: SessionPhase,
+}
+
+/// Lifecycle state of one sequence slot inside `Qwen4Engine`.
+enum SlotState<'t> {
+    Empty,
+    Idle(Box<Qwen4Live>),
+    Active(Box<ActiveSession<'t>>),
 }
 
 /// Prepared prompt tokens together with content-addressed media keys and any preprocessed
@@ -445,12 +532,12 @@ struct Qwen4Cached<O: Qwen4Ops> {
 
 /// A Qwen4 model answering chat requests.
 ///
-/// The active conversation stays live in `model` so consecutive turns reuse its GDN, PLE,
-/// QSA KV pages/slabs, and MTP/DFlash2 state in place without host copies. When another
-/// conversation arrives, the live state is flushed into a bounded-memory host LRU prefix cache
-/// so multiple alternating conversations still reuse their prefixes without re-prefilling.
-/// After any error or client disconnect, the live model state is reset cleanly so partial
-/// recurrent state never leaks into the next request.
+/// Active conversations stay live in `model`'s sequence slots so consecutive turns reuse their
+/// GDN, PLE, QSA KV pages/slabs, and MTP/DFlash2 state in place without host copies. When
+/// another conversation needs a slot, the idle live state is flushed into a bounded-memory
+/// host LRU prefix cache so alternating conversations still reuse their prefixes without
+/// re-prefilling. When opened with more than one slot (`--max-batch > 1`), multiple active
+/// sessions advance concurrently via `admit` / `step_batch` / `cancel_session`.
 pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     model: Qwen4<'w, O>,
     vision: Option<Box<dyn VisionEncoder + 't>>,
@@ -459,9 +546,12 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     tokenizer: &'t Tokenizer,
     markers: Qwen4Markers,
     options: Options,
-    live: Option<Qwen4Live>,
+    slots: Vec<SlotState<'t>>,
     cache: PrefixCache<Qwen4Cached<O>>,
     requests: u64,
+    idle_clock: u64,
+    prefill_cursor: usize,
+    prefer_prefill_next: bool,
 }
 
 impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
@@ -470,6 +560,8 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         if options.guesses > 0 && model.has_mtp() && !model.has_dflash() {
             let _ = model.set_mtp_active(true);
         }
+        let slot_count = model.slot_count();
+        let slots = (0..slot_count).map(|_| SlotState::Empty).collect();
         let cache = PrefixCache::new(options.cache_bytes);
         Qwen4Engine {
             model,
@@ -479,9 +571,12 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             tokenizer,
             markers,
             options,
-            live: None,
+            slots,
             cache,
             requests: 0,
+            idle_clock: 0,
+            prefill_cursor: 0,
+            prefer_prefill_next: true,
         }
     }
 
@@ -508,15 +603,15 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         self
     }
 
-    /// The next sequence position the underlying model expects (0 when reset).
+    /// The next sequence position the underlying model expects in slot 0 (0 when reset).
     pub fn next_position(&self) -> usize {
         self.model.next_position()
     }
 
-    /// Whether a committed conversation prefix is currently held live in the model without
+    /// Whether a committed conversation prefix is currently held live in any model slot without
     /// having been copied to host memory.
     pub fn has_live_prefix(&self) -> bool {
-        self.live.is_some()
+        self.slots.iter().any(|s| matches!(s, SlotState::Idle(_)))
     }
 
     /// Number of conversation prefixes currently held in the host LRU cache.
@@ -529,20 +624,45 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         self.cache.used_bytes()
     }
 
-    /// Resets live GDN, PLE and QSA state without discarding committed snapshots in the cache.
-    fn reset_live(&mut self) {
-        self.live = None;
-        let _ = self.model.reset();
+    /// Resets `slot`'s live GDN, PLE and QSA state without discarding snapshots in the cache.
+    fn reset_slot_live(&mut self, slot: usize) {
+        self.slots[slot] = SlotState::Empty;
+        let _ = self.model.reset_slot(slot);
     }
 
-    /// Moves the currently live conversation into the host LRU cache before `model` is
+    /// Resets slot 0's live GDN, PLE and QSA state without discarding snapshots in the cache.
+    fn reset_live(&mut self) {
+        self.reset_slot_live(0);
+    }
+
+    /// Moves `slot`'s idle live conversation into the host LRU cache before `slot` is
     /// overwritten for another conversation.
-    fn flush_live(&mut self) {
-        if let Some(live) = self.live.take() {
-            if self.model.next_position() == live.tokens.len() {
-                let _ = self.save_snapshot(live.tokens, live.media, live.served);
+    fn flush_slot(&mut self, slot: usize) {
+        let prev = std::mem::replace(&mut self.slots[slot], SlotState::Empty);
+        if let SlotState::Idle(live) = prev {
+            if self.model.slot_next_position(slot).ok() == Some(live.tokens.len()) {
+                let _ = self.save_slot_snapshot(slot, live.tokens, live.media, live.served);
             }
         }
+    }
+
+    /// Moves slot 0's live conversation into the host LRU cache.
+    fn flush_live(&mut self) {
+        self.flush_slot(0);
+    }
+
+    fn set_slot_idle(&mut self, slot: usize, tokens: Vec<u32>, media: Vec<MediaKey>, served: Option<Qwen4Served>) {
+        self.idle_clock += 1;
+        let mtp_synced = slot == 0 && self.model.mtp_active();
+        let dflash_synced = slot == 0 && self.model.dflash_active();
+        self.slots[slot] = SlotState::Idle(Box::new(Qwen4Live {
+            tokens,
+            media,
+            served,
+            idle_seq: self.idle_clock,
+            mtp_synced,
+            dflash_synced,
+        }));
     }
 
     fn matches_served(served: &Qwen4Served, request: &ChatRequest, effort: Qwen4Effort) -> bool {
@@ -561,13 +681,19 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 .is_none_or(|r| r.trim() == served.reasoning.trim())
     }
 
-    /// Saves the model's current state into the bounded LRU prefix cache when a cache budget
+    /// Saves `slot`'s current state into the bounded LRU prefix cache when a cache budget
     /// is configured. Returns `false` if snapshotting failed.
-    fn save_snapshot(&mut self, held: Vec<u32>, media: Vec<MediaKey>, served: Option<Qwen4Served>) -> bool {
+    fn save_slot_snapshot(
+        &mut self,
+        slot: usize,
+        held: Vec<u32>,
+        media: Vec<MediaKey>,
+        served: Option<Qwen4Served>,
+    ) -> bool {
         if self.cache.budget_bytes() == 0 {
             return true;
         }
-        match self.model.snapshot() {
+        match self.model.snapshot_slot(slot) {
             Ok(snap) => {
                 let bytes = snap.byte_size() + held.len() * 4;
                 self.cache.insert_with_media(held, media, Qwen4Cached { snapshot: snap, served }, bytes);
@@ -577,17 +703,29 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         }
     }
 
+    fn save_snapshot(&mut self, held: Vec<u32>, media: Vec<MediaKey>, served: Option<Qwen4Served>) -> bool {
+        self.save_slot_snapshot(0, held, media, served)
+    }
+
     /// Builds the prompt's tokens and content-addressed media spans. If the request strictly
-    /// continues the live or any cached conversation, the prompt starts with that conversation's
-    /// exact tokens and media keys, and only images introduced in the new turns are decoded.
+    /// continues any idle live slot or cached conversation, the prompt starts with that
+    /// conversation's exact tokens and media keys, and only images introduced in new turns
+    /// are decoded.
     fn prepare_prompt(&self, request: &ChatRequest, effort: Qwen4Effort) -> Result<PreparedPrompt, EngineError> {
         let has_media = request.messages.iter().any(Message::has_media);
         if has_media && (self.vision.is_none() || self.image_prep.is_none()) {
             return Err(EngineError::Refused("this Qwen4 model has no vision encoder".into()));
         }
 
-        let live_served =
-            self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, effort));
+        let live_served = self
+            .slots
+            .iter()
+            .filter_map(|s| match s {
+                SlotState::Idle(l) => l.served.as_ref(),
+                _ => None,
+            })
+            .filter(|s| Self::matches_served(s, request, effort))
+            .max_by_key(|s| s.text.len());
         let cache_served = self
             .cache
             .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, effort)))
@@ -733,10 +871,82 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         Ok(PreparedPrompt { tokens: encoded.tokens, media, images, videos })
     }
 
-    /// Feeds `prompt`, continuing the live model state in place when it is the longest matching
-    /// prefix (both tokens and media SHA-256 spans), otherwise flushing the live state to the
-    /// host LRU cache and restoring the longest matching cached snapshot (or resetting from 0).
-    /// Images already covered by the reused prefix skip the vision encoder completely.
+    /// Feeds one prompt chunk (`pos..chunk_end`) into `slot`, keeping image and video spans
+    /// intact so `feed_slot_multimodal` sees complete `<|vision_start|>...<|vision_end|>`
+    /// blocks and snapshots never land mid-media. Returns `chunk_end`.
+    fn feed_prompt_chunk(
+        model: &mut Qwen4<'w, O>,
+        vision: Option<&(dyn VisionEncoder + 't)>,
+        slot: usize,
+        prompt: &PreparedPrompt,
+        pos: usize,
+        batch_limit: usize,
+    ) -> Result<usize, ModelError> {
+        let tokens = &prompt.tokens;
+        let is_multimodal_seq = !prompt.media.is_empty() || model.slot_rope_delta(slot)? != 0;
+        let mut chunk_end = (pos + batch_limit).min(tokens.len());
+        // Never split a chunk inside an image or video span so `feed_multimodal` sees complete
+        // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-media.
+        if let Some(span) = prompt
+            .images
+            .iter()
+            .map(|(m, _)| *m)
+            .chain(prompt.videos.iter().map(|(m, _)| *m))
+            .find(|m| m.start < chunk_end && m.end > chunk_end)
+        {
+            if span.start > pos {
+                chunk_end = span.start;
+            } else {
+                chunk_end = span.end;
+            }
+        }
+        let chunk = &tokens[pos..chunk_end];
+        let chunk_images: Vec<&PreprocessedImage> =
+            prompt.images.iter().filter(|(m, _)| m.start >= pos && m.end <= chunk_end).map(|(_, prep)| prep).collect();
+        let chunk_videos: Vec<&PreprocessedVideo> =
+            prompt.videos.iter().filter(|(m, _)| m.start >= pos && m.end <= chunk_end).map(|(_, prep)| prep).collect();
+
+        if !chunk_images.is_empty() || !chunk_videos.is_empty() {
+            let vision =
+                vision.ok_or_else(|| ModelError::Unsupported("this Qwen4 model has no vision encoder".into()))?;
+            let (img_embeds, img_grids) = if !chunk_images.is_empty() {
+                let mut patches = Vec::new();
+                let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_images.len());
+                for img in &chunk_images {
+                    patches.extend_from_slice(&img.patches);
+                    grids.push(img.grid);
+                }
+                let embeds = vision.encode(&patches, &grids)?;
+                (embeds, grids)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (vid_embeds, vid_grids) = if !chunk_videos.is_empty() {
+                let mut patches = Vec::new();
+                let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_videos.len());
+                for vid in &chunk_videos {
+                    patches.extend_from_slice(&vid.patches);
+                    grids.push(vid.grid);
+                }
+                let embeds = vision.encode(&patches, &grids)?;
+                (embeds, grids)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            model.feed_slot_multimodal(slot, chunk, pos, &img_embeds, &img_grids, &vid_embeds, &vid_grids)?;
+        } else if is_multimodal_seq {
+            model.feed_slot_multimodal(slot, chunk, pos, &[], &[], &[], &[])?;
+        } else {
+            model.feed_slot(slot, chunk, pos)?;
+        }
+        Ok(chunk_end)
+    }
+
+    /// Feeds `prompt` on slot 0, continuing the live model state in place when it is the
+    /// longest matching prefix (both tokens and media SHA-256 spans), otherwise flushing the
+    /// live state to the host LRU cache and restoring the longest matching cached snapshot
+    /// (or resetting from 0). Images already covered by the reused prefix skip the vision
+    /// encoder completely.
     fn feed(
         &mut self,
         prompt: &PreparedPrompt,
@@ -746,17 +956,18 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             return Ok(FeedResult { reused: 0, fed: 0, cancelled: true });
         }
         let tokens = &prompt.tokens;
-        let live_len = self
-            .live
-            .as_ref()
-            .filter(|l| {
-                !l.tokens.is_empty()
+        let live_len = match &self.slots[0] {
+            SlotState::Idle(l)
+                if !l.tokens.is_empty()
                     && tokens.len() >= l.tokens.len()
                     && tokens.starts_with(&l.tokens)
                     && media_prefix_matches(l.tokens.len(), &l.media, &prompt.media)
-                    && self.model.next_position() == l.tokens.len()
-            })
-            .map_or(0, |l| l.tokens.len());
+                    && self.model.next_position() == l.tokens.len() =>
+            {
+                l.tokens.len()
+            }
+            _ => 0,
+        };
         let cache_hit = self.cache.find_best(|entry| {
             !entry.tokens.is_empty()
                 && tokens.len() >= entry.tokens.len()
@@ -767,10 +978,10 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
         let start = if live_len > 0 && live_len >= cache_len {
             // Live state is already on the device; consume the slot as we advance past it.
-            self.live = None;
+            self.slots[0] = SlotState::Empty;
             live_len
         } else if let Some(idx) = cache_hit {
-            // Pull the target entry out before flushing `self.live` so flushing cannot evict it.
+            // Pull the target entry out before flushing slot 0 so flushing cannot evict it.
             let entry = self.cache.remove(idx);
             self.flush_live();
             let reused = entry.tokens.len();
@@ -789,84 +1000,338 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         };
 
         let batch_limit = self.options.prompt_batch.max(1);
-        let is_multimodal_seq = !prompt.media.is_empty() || self.model.rope_delta() != 0;
         let mut pos = start;
         while pos < tokens.len() {
-            let mut chunk_end = (pos + batch_limit).min(tokens.len());
-            // Never split a chunk inside an image or video span so `feed_multimodal` sees complete
-            // `<|vision_start|>...<|vision_end|>` blocks and snapshots never land mid-media.
-            if let Some(span) = prompt
-                .images
-                .iter()
-                .map(|(m, _)| *m)
-                .chain(prompt.videos.iter().map(|(m, _)| *m))
-                .find(|m| m.start < chunk_end && m.end > chunk_end)
-            {
-                if span.start > pos {
-                    chunk_end = span.start;
-                } else {
-                    chunk_end = span.end;
-                }
-            }
-            let chunk = &tokens[pos..chunk_end];
-            let chunk_images: Vec<&PreprocessedImage> = prompt
-                .images
-                .iter()
-                .filter(|(m, _)| m.start >= pos && m.end <= chunk_end)
-                .map(|(_, prep)| prep)
-                .collect();
-            let chunk_videos: Vec<&PreprocessedVideo> = prompt
-                .videos
-                .iter()
-                .filter(|(m, _)| m.start >= pos && m.end <= chunk_end)
-                .map(|(_, prep)| prep)
-                .collect();
-
-            let feed_res = if !chunk_images.is_empty() || !chunk_videos.is_empty() {
-                let vision = self
-                    .vision
-                    .as_ref()
-                    .ok_or_else(|| ModelError::Unsupported("this Qwen4 model has no vision encoder".into()))?;
-                let (img_embeds, img_grids) = if !chunk_images.is_empty() {
-                    let mut patches = Vec::new();
-                    let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_images.len());
-                    for img in &chunk_images {
-                        patches.extend_from_slice(&img.patches);
-                        grids.push(img.grid);
+            let chunk_end =
+                match Self::feed_prompt_chunk(&mut self.model, self.vision.as_deref(), 0, prompt, pos, batch_limit) {
+                    Ok(end) => end,
+                    Err(e) => {
+                        let _ = self.model.reset();
+                        return Err(e);
                     }
-                    let embeds = vision.encode(&patches, &grids)?;
-                    (embeds, grids)
-                } else {
-                    (Vec::new(), Vec::new())
                 };
-                let (vid_embeds, vid_grids) = if !chunk_videos.is_empty() {
-                    let mut patches = Vec::new();
-                    let mut grids: Vec<GridThw> = Vec::with_capacity(chunk_videos.len());
-                    for vid in &chunk_videos {
-                        patches.extend_from_slice(&vid.patches);
-                        grids.push(vid.grid);
-                    }
-                    let embeds = vision.encode(&patches, &grids)?;
-                    (embeds, grids)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                self.model.feed_multimodal(chunk, pos, &img_embeds, &img_grids, &vid_embeds, &vid_grids)
-            } else if is_multimodal_seq {
-                self.model.feed_multimodal(chunk, pos, &[], &[], &[], &[])
-            } else {
-                self.model.feed(chunk, pos)
-            };
-            if let Err(e) = feed_res {
-                let _ = self.model.reset();
-                return Err(e);
-            }
             pos = chunk_end;
             if !on_progress() {
                 return Ok(FeedResult { reused: start, fed: pos, cancelled: true });
             }
         }
         Ok(FeedResult { reused: start, fed: pos, cancelled: false })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_delta(
+        id: SessionId,
+        stops: &mut StopFilter,
+        stopped: &mut bool,
+        content: &mut String,
+        reasoning: &mut String,
+        tool_calls: &mut Vec<ToolCall>,
+        delta: Delta,
+        events: &mut Vec<SessionEvent>,
+    ) {
+        match delta {
+            Delta::Content(text) => {
+                let (text, hit) = stops.push(&text);
+                *stopped |= hit;
+                content.push_str(&text);
+                if !text.is_empty() {
+                    events.push(SessionEvent::Delta { id, delta: Delta::Content(text) });
+                }
+            }
+            Delta::Reasoning(text) => {
+                reasoning.push_str(&text);
+                events.push(SessionEvent::Delta { id, delta: Delta::Reasoning(text) });
+            }
+            Delta::ToolCall { index, call } => {
+                let rest = stops.finish();
+                if !rest.is_empty() {
+                    content.push_str(&rest);
+                    events.push(SessionEvent::Delta { id, delta: Delta::Content(rest) });
+                }
+                tool_calls.push(call.clone());
+                events.push(SessionEvent::Delta { id, delta: Delta::ToolCall { index, call } });
+            }
+        }
+    }
+
+    fn emit_session_delta(session: &mut ActiveSession<'t>, delta: Delta, events: &mut Vec<SessionEvent>) {
+        Self::emit_delta(
+            session.id,
+            &mut session.stops,
+            &mut session.stopped,
+            &mut session.content,
+            &mut session.reasoning,
+            &mut session.tool_calls,
+            delta,
+            events,
+        );
+    }
+
+    /// Processes one sampled token for a session (with `sampler` disjoint so `step_drafted_sweep_slot0`
+    /// can borrow `sampler` and the token callback simultaneously). Returns `true` if generation
+    /// should continue, or `false` if this token ended the reply or tripped `thinking_budget`.
+    #[allow(clippy::too_many_arguments)]
+    fn on_token_parts(
+        id: SessionId,
+        prompt_len: usize,
+        max_new: usize,
+        thinking_budget: usize,
+        reader: &mut Qwen4ReplyReader<'t>,
+        stops: &mut StopFilter,
+        text: &mut Vec<u32>,
+        content: &mut String,
+        reasoning: &mut String,
+        tool_calls: &mut Vec<ToolCall>,
+        stopped: &mut bool,
+        ended_im_end: &mut bool,
+        ended_eos: &mut bool,
+        hit_thinking_budget: &mut bool,
+        tok: u32,
+        markers: Qwen4Markers,
+        eos_id: u32,
+        events: &mut Vec<SessionEvent>,
+    ) -> bool {
+        text.push(tok);
+        if Some(tok) == markers.im_end {
+            *ended_im_end = true;
+            return false;
+        }
+        if tok == eos_id || Some(tok) == markers.end_of_text {
+            *ended_eos = true;
+            return false;
+        }
+        if let Some(delta) = reader.push(tok) {
+            Self::emit_delta(id, stops, stopped, content, reasoning, tool_calls, delta, events);
+            if *stopped {
+                return false;
+            }
+        }
+        if thinking_budget > 0
+            && !*hit_thinking_budget
+            && reader.in_thinking()
+            && reader.reasoning_tokens() >= thinking_budget
+        {
+            *hit_thinking_budget = true;
+            return false;
+        }
+        let generated = text.len() - prompt_len;
+        generated < max_new
+    }
+
+    fn on_session_token(
+        session: &mut ActiveSession<'t>,
+        tok: u32,
+        markers: Qwen4Markers,
+        eos_id: u32,
+        events: &mut Vec<SessionEvent>,
+    ) -> bool {
+        Self::on_token_parts(
+            session.id,
+            session.prepared.tokens.len(),
+            session.max_new,
+            session.thinking_budget,
+            &mut session.reader,
+            &mut session.stops,
+            &mut session.text,
+            &mut session.content,
+            &mut session.reasoning,
+            &mut session.tool_calls,
+            &mut session.stopped,
+            &mut session.ended_im_end,
+            &mut session.ended_eos,
+            &mut session.hit_thinking_budget,
+            tok,
+            markers,
+            eos_id,
+            events,
+        )
+    }
+
+    /// If `session` just tripped `thinking_budget`, injects `</think>`, resets the presence
+    /// penalty seen set, and samples the first post-thinking token when room remains. Returns
+    /// `Ok(true)` if the session continues decoding, `Ok(false)` if it is now ready to finalize.
+    fn handle_thinking_budget(&mut self, slot: usize, events: &mut Vec<SessionEvent>) -> Result<bool, ModelError> {
+        let eos_id = self.model.config().eos_token_id;
+        let markers = self.markers;
+        let SlotState::Active(session) = &mut self.slots[slot] else {
+            return Ok(false);
+        };
+        if !session.hit_thinking_budget
+            || session.thinking_closed_forced
+            || session.stopped
+            || session.ended_im_end
+            || session.ended_eos
+        {
+            return Ok(false);
+        }
+        session.thinking_closed_forced = true;
+        let generated = session.text.len() - session.prepared.tokens.len();
+        let remaining = session.max_new.saturating_sub(generated);
+        let Some(close_id) = markers.think_close else {
+            return Ok(false);
+        };
+        if remaining == 0 {
+            return Ok(false);
+        }
+        if let Some(delta) = session.reader.push(close_id) {
+            Self::emit_session_delta(session, delta, events);
+        }
+        if session.stopped {
+            return Ok(false);
+        }
+        let last_tok = *session.text.last().expect("thinking budget fired after at least one token");
+        let fed_pos = self.model.slot_next_position(slot)?;
+        self.model.feed_slot(slot, &[last_tok, close_id], fed_pos)?;
+        session.text.push(close_id);
+        session.sampler.clear_seen();
+        if remaining == 1 {
+            return Ok(false);
+        }
+        let next_tok = self.model.sample_next_slot(slot, &mut session.sampler)?;
+        let go_on = Self::on_session_token(session, next_tok, markers, eos_id, events);
+        if go_on {
+            session.phase = SessionPhase::Decoding { pending_token: next_tok };
+        }
+        Ok(go_on)
+    }
+
+    /// Finalizes a finished active session on `slot`, retaining its live prefix when eligible
+    /// and emitting `SessionEvent::Finished`.
+    fn finalize_session(&mut self, slot: usize, events: &mut Vec<SessionEvent>) {
+        let prev = std::mem::replace(&mut self.slots[slot], SlotState::Empty);
+        let SlotState::Active(mut session) = prev else {
+            return;
+        };
+        if !session.stopped {
+            if let Some(delta) = session.reader.finish() {
+                Self::emit_session_delta(&mut session, delta, events);
+            }
+            if !session.stopped {
+                let rest = session.stops.finish();
+                if !rest.is_empty() {
+                    session.content.push_str(&rest);
+                    events.push(SessionEvent::Delta { id: session.id, delta: Delta::Content(rest) });
+                }
+            }
+        }
+        let generation_seconds = session.gen_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let generated = session.text.len() - session.prepared.tokens.len();
+        let ended = session.ended_im_end || session.ended_eos;
+        let done = ended || session.stopped || generated < session.max_new;
+        let finish = if !done {
+            Finish::Length
+        } else if !session.tool_calls.is_empty() {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        };
+        let usage = Usage {
+            prompt_tokens: session.prepared.tokens.len(),
+            completion_tokens: generated,
+            reasoning_tokens: session.reader.reasoning_tokens(),
+            reused_tokens: session.reused,
+            sweeps: session.sweeps,
+            guessed: session.guessed,
+            guessed_right: session.guessed_right,
+            prompt_seconds: session.prompt_seconds,
+            generation_seconds,
+        };
+        let id = session.id;
+        let fed_len = self.model.slot_next_position(slot).unwrap_or(0);
+        let markers = self.markers;
+        if session.ended_im_end && !session.stopped {
+            if self.cache.budget_bytes() > 0 {
+                let held = session.text[..fed_len].to_vec();
+                let served = Qwen4Served {
+                    messages: session.request.messages,
+                    tools: session.request.tools,
+                    effort: session.effort,
+                    text: session.text,
+                    media: session.prepared.media.clone(),
+                    content: session.content,
+                    reasoning: session.reasoning,
+                    tool_calls: session.tool_calls,
+                };
+                self.set_slot_idle(slot, held, session.prepared.media, Some(served));
+            } else {
+                self.reset_slot_live(slot);
+            }
+        } else if !session.ended_eos && self.cache.budget_bytes() > 0 && fed_len > 0 && fed_len <= session.text.len() {
+            let held = session.text[..fed_len].to_vec();
+            let served = if finish == Finish::Length && !session.stopped {
+                let mut closed = session.text;
+                if session.reader.in_thinking() {
+                    if let Some(close) = markers.think_close {
+                        closed.push(close);
+                    }
+                }
+                if let Some(im_end) = markers.im_end {
+                    closed.push(im_end);
+                }
+                Some(Qwen4Served {
+                    messages: session.request.messages,
+                    tools: session.request.tools,
+                    effort: session.effort,
+                    text: closed,
+                    media: session.prepared.media.clone(),
+                    content: session.content,
+                    reasoning: session.reasoning,
+                    tool_calls: session.tool_calls,
+                })
+            } else {
+                None
+            };
+            self.set_slot_idle(slot, held, session.prepared.media, served);
+        } else {
+            self.reset_slot_live(slot);
+        }
+        events.push(SessionEvent::Finished { id, finish, usage });
+    }
+
+    fn fail_session(&mut self, slot: usize, err: ModelError, events: &mut Vec<SessionEvent>) {
+        let prev = std::mem::replace(&mut self.slots[slot], SlotState::Empty);
+        let _ = self.model.reset_slot(slot);
+        if let SlotState::Active(session) = prev {
+            events.push(SessionEvent::Failed { id: session.id, error: refused(err) });
+        }
+    }
+
+    /// Samples the first generated token on `slot` immediately after prefill finishes.
+    fn finish_prefill_slot(&mut self, slot: usize, events: &mut Vec<SessionEvent>) {
+        let eos_id = self.model.config().eos_token_id;
+        let markers = self.markers;
+        let sampled = {
+            let SlotState::Active(session) = &mut self.slots[slot] else {
+                return;
+            };
+            session.prompt_seconds = session.prefill_started.elapsed().as_secs_f64();
+            session.gen_started = Some(Instant::now());
+            self.model.sample_next_slot(slot, &mut session.sampler)
+        };
+        let first_tok = match sampled {
+            Ok(tok) => tok,
+            Err(e) => {
+                self.fail_session(slot, e, events);
+                return;
+            }
+        };
+        let go_on = {
+            let SlotState::Active(session) = &mut self.slots[slot] else {
+                return;
+            };
+            let go = Self::on_session_token(session, first_tok, markers, eos_id, events);
+            if go {
+                session.phase = SessionPhase::Decoding { pending_token: first_tok };
+            }
+            go
+        };
+        if !go_on {
+            match self.handle_thinking_budget(slot, events) {
+                Ok(true) => {}
+                Ok(false) => self.finalize_session(slot, events),
+                Err(e) => self.fail_session(slot, e, events),
+            }
+        }
     }
 }
 
@@ -1010,7 +1475,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let mut hit_thinking_budget = false;
         let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
         let eos_id = self.model.config().eos_token_id;
-        let guesses = if self.model.has_dflash() || self.model.mtp_active() { self.options.guesses } else { 0 };
+        let guesses = if self.model.dflash_active() || self.model.mtp_active() { self.options.guesses } else { 0 };
         let markers = self.markers;
         let started = Instant::now();
         let mut stats =
@@ -1144,7 +1609,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     reasoning,
                     tool_calls,
                 };
-                self.live = Some(Qwen4Live { tokens: held, media: prepared.media, served: Some(served) });
+                self.set_slot_idle(0, held, prepared.media, Some(served));
             } else {
                 self.reset_live();
             }
@@ -1175,7 +1640,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             } else {
                 None
             };
-            self.live = Some(Qwen4Live { tokens: held, media: prepared.media, served });
+            self.set_slot_idle(0, held, prepared.media, served);
         } else {
             // If the client disconnected before any generated token was fed back into the
             // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.
@@ -1196,5 +1661,443 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             generation_seconds,
         };
         Ok((finish, usage))
+    }
+
+    fn max_batch(&self) -> usize {
+        self.model.slot_count()
+    }
+
+    fn admit(&mut self, request: ChatRequest) -> Result<SessionId, EngineError> {
+        self.requests += 1;
+        let id = SessionId(self.requests);
+        let effort = qwen4_effort(request.effort.unwrap_or(self.options.effort));
+        let prepared = self.prepare_prompt(&request, effort)?;
+        let capacity = self.model.capacity();
+        if prepared.tokens.len() >= capacity {
+            return Err(EngineError::Refused(format!(
+                "the conversation is {} tokens long, and the context holds {capacity}",
+                prepared.tokens.len()
+            )));
+        }
+        let room = capacity - prepared.tokens.len();
+        let max_new = request.max_tokens.unwrap_or(room).min(room);
+        if max_new == 0 {
+            return Err(EngineError::Refused("no new tokens were asked for".into()));
+        }
+        let active_count = self.slots.iter().filter(|s| matches!(s, SlotState::Active(_))).count();
+        if active_count >= self.slots.len() {
+            return Err(EngineError::Refused("all batch slots are busy".into()));
+        }
+
+        // Entering multi-session concurrency disables slot 0 speculation so slot 0 can join
+        // `decode_slots_advance` immediately without invalidating its main-model state.
+        if active_count >= 1 {
+            let _ = self.model.set_mtp_active(false);
+            let _ = self.model.set_dflash_active(false);
+        }
+
+        let tokens = &prepared.tokens;
+        let best_live = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, st)| match st {
+                SlotState::Idle(l)
+                    if !l.tokens.is_empty()
+                        && tokens.len() >= l.tokens.len()
+                        && tokens.starts_with(&l.tokens)
+                        && media_prefix_matches(l.tokens.len(), &l.media, &prepared.media)
+                        && self.model.slot_next_position(slot).ok() == Some(l.tokens.len()) =>
+                {
+                    Some((slot, l.tokens.len()))
+                }
+                _ => None,
+            })
+            .max_by_key(|&(_, len)| len);
+        let cache_hit = self.cache.find_best(|entry| {
+            !entry.tokens.is_empty()
+                && tokens.len() >= entry.tokens.len()
+                && tokens.starts_with(&entry.tokens)
+                && media_prefix_matches(entry.tokens.len(), &entry.media, &prepared.media)
+                && entry.state.snapshot.position() == entry.tokens.len()
+        });
+        let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
+
+        let want_solo_spec = active_count == 0 && self.options.guesses > 0;
+        let has_drafter = self.model.has_dflash() || self.model.has_mtp();
+
+        let (slot, reused) = if let Some((s, live_len)) = best_live.filter(|&(_, len)| len >= cache_len) {
+            let prev = std::mem::replace(&mut self.slots[s], SlotState::Empty);
+            if let SlotState::Idle(live) = prev {
+                if s == 0 {
+                    if want_solo_spec && live.dflash_synced && self.model.has_dflash() {
+                        let _ = self.model.set_dflash_active(true);
+                    } else {
+                        let _ = self.model.set_dflash_active(false);
+                    }
+                    if want_solo_spec && !self.model.dflash_active() && live.mtp_synced && self.model.has_mtp() {
+                        let _ = self.model.set_mtp_active(true);
+                    } else {
+                        let _ = self.model.set_mtp_active(false);
+                    }
+                }
+            }
+            (s, live_len)
+        } else {
+            // Choose a free slot: prefer slot 0 when running solo with a drafter so solo
+            // throughput keeps full DFlash2/MTP speed; otherwise prefer an Empty slot, then
+            // the least recently used Idle slot.
+            let s = if want_solo_spec && has_drafter && !matches!(self.slots[0], SlotState::Active(_)) {
+                0
+            } else if let Some(empty) = self.slots.iter().position(|st| matches!(st, SlotState::Empty)) {
+                empty
+            } else {
+                self.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, st)| match st {
+                        SlotState::Idle(l) => Some((i, l.idle_seq)),
+                        _ => None,
+                    })
+                    .min_by_key(|&(_, seq)| seq)
+                    .map(|(i, _)| i)
+                    .expect("checked active_count < slots.len()")
+            };
+            if let Some(idx) = cache_hit {
+                let entry = self.cache.remove(idx);
+                self.flush_slot(s);
+                let reused = entry.tokens.len();
+                if s == 0 {
+                    let _ = self.model.reset_slot(0);
+                    if want_solo_spec && self.model.has_dflash() && entry.state.snapshot.has_dflash() {
+                        let _ = self.model.set_dflash_active(true);
+                    } else if want_solo_spec
+                        && self.model.has_mtp()
+                        && !self.model.has_dflash()
+                        && entry.state.snapshot.has_mtp()
+                    {
+                        let _ = self.model.set_mtp_active(true);
+                    } else {
+                        let _ = self.model.set_dflash_active(false);
+                        let _ = self.model.set_mtp_active(false);
+                    }
+                }
+                if let Err(e) = self.model.restore_slot(s, &entry.state.snapshot) {
+                    let _ = self.model.reset_slot(s);
+                    return Err(refused(e));
+                }
+                if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
+                    self.cache.insert_with_media(entry.tokens, entry.media, entry.state, entry.bytes);
+                }
+                (s, reused)
+            } else {
+                self.flush_slot(s);
+                self.model.reset_slot(s).map_err(refused)?;
+                if s == 0 {
+                    if want_solo_spec && self.model.has_dflash() {
+                        let _ = self.model.set_dflash_active(true);
+                    } else if want_solo_spec && self.model.has_mtp() {
+                        let _ = self.model.set_mtp_active(true);
+                    } else {
+                        let _ = self.model.set_dflash_active(false);
+                        let _ = self.model.set_mtp_active(false);
+                    }
+                }
+                (s, 0)
+            }
+        };
+
+        let mut sampler = Sampler::new(Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(self.options.top_p),
+            top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        });
+        if effort != Qwen4Effort::Off {
+            sampler.reset_seen_on(self.markers.think_close);
+        }
+        let reader = Qwen4ReplyReader::with_owned_tools(
+            self.tokenizer,
+            self.markers,
+            effort != Qwen4Effort::Off,
+            request.tools.clone(),
+            format!("call_{}", id.0),
+        );
+        let stops = StopFilter::new(&request.stop);
+        let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
+        let text = prepared.tokens.clone();
+        self.slots[slot] = SlotState::Active(Box::new(ActiveSession {
+            id,
+            request,
+            effort,
+            prepared,
+            reused,
+            max_new,
+            thinking_budget,
+            sampler,
+            reader,
+            stops,
+            text,
+            content: String::new(),
+            reasoning: String::new(),
+            tool_calls: Vec::new(),
+            stopped: false,
+            ended_im_end: false,
+            ended_eos: false,
+            hit_thinking_budget: false,
+            thinking_closed_forced: false,
+            prompt_seconds: 0.0,
+            prefill_started: Instant::now(),
+            gen_started: None,
+            sweeps: 0,
+            guessed: 0,
+            guessed_right: 0,
+            phase: SessionPhase::Prefill { pos: reused },
+        }));
+        Ok(id)
+    }
+
+    fn step_batch(&mut self) -> Vec<SessionEvent> {
+        let mut events = Vec::new();
+        let n_slots = self.slots.len();
+        let mut prefill_slots = Vec::new();
+        let mut decode_slots: Vec<(usize, u32)> = Vec::new();
+        for (slot, st) in self.slots.iter().enumerate() {
+            if let SlotState::Active(s) = st {
+                match s.phase {
+                    SessionPhase::Prefill { .. } => prefill_slots.push(slot),
+                    SessionPhase::Decoding { pending_token } => decode_slots.push((slot, pending_token)),
+                }
+            }
+        }
+        if prefill_slots.is_empty() && decode_slots.is_empty() {
+            return events;
+        }
+        let do_prefill = match (!prefill_slots.is_empty(), !decode_slots.is_empty()) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => {
+                let choice = self.prefer_prefill_next;
+                self.prefer_prefill_next = !choice;
+                choice
+            }
+            (false, false) => unreachable!(),
+        };
+
+        if do_prefill {
+            // Pick the next prefilling slot round-robin starting at `prefill_cursor`.
+            let slot = (0..n_slots)
+                .map(|off| (self.prefill_cursor + off) % n_slots)
+                .find(|s| prefill_slots.contains(s))
+                .expect("prefill_slots non-empty");
+            self.prefill_cursor = (slot + 1) % n_slots;
+
+            let batch_limit = self.options.prompt_batch.max(1);
+            let done_prefill = {
+                let SlotState::Active(session) = &mut self.slots[slot] else {
+                    return events;
+                };
+                let SessionPhase::Prefill { pos } = session.phase else {
+                    return events;
+                };
+                if pos >= session.prepared.tokens.len() {
+                    Ok(true)
+                } else {
+                    match Self::feed_prompt_chunk(
+                        &mut self.model,
+                        self.vision.as_deref(),
+                        slot,
+                        &session.prepared,
+                        pos,
+                        batch_limit,
+                    ) {
+                        Ok(chunk_end) => {
+                            session.phase = SessionPhase::Prefill { pos: chunk_end };
+                            Ok(chunk_end >= session.prepared.tokens.len())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match done_prefill {
+                Ok(true) => self.finish_prefill_slot(slot, &mut events),
+                Ok(false) => {}
+                Err(e) => self.fail_session(slot, e, &mut events),
+            }
+            return events;
+        }
+
+        // Decode step. When only slot 0 is active (no other prefilling or decoding sessions)
+        // and a drafter is active, run one speculative sweep to keep full solo throughput.
+        let total_active = prefill_slots.len() + decode_slots.len();
+        let eos_id = self.model.config().eos_token_id;
+        let markers = self.markers;
+        if total_active == 1
+            && decode_slots.len() == 1
+            && decode_slots[0].0 == 0
+            && self.options.guesses > 0
+            && (self.model.dflash_active() || self.model.mtp_active())
+        {
+            let (slot, pending) = decode_slots[0];
+            let guesses = self.options.guesses;
+            let step_res = {
+                let SlotState::Active(session) = &mut self.slots[slot] else {
+                    return events;
+                };
+                let remaining = session.max_new.saturating_sub(session.text.len() - session.prepared.tokens.len());
+                if remaining == 0 {
+                    Ok(None)
+                } else {
+                    let s = &mut **session;
+                    let prompt_len = s.prepared.tokens.len();
+                    let id = s.id;
+                    let max_new = s.max_new;
+                    let thinking_budget = s.thinking_budget;
+                    let mut go_on = true;
+                    let res =
+                        self.model.step_drafted_sweep_slot0(pending, remaining, guesses, &mut s.sampler, &mut |tok| {
+                            go_on = Self::on_token_parts(
+                                id,
+                                prompt_len,
+                                max_new,
+                                thinking_budget,
+                                &mut s.reader,
+                                &mut s.stops,
+                                &mut s.text,
+                                &mut s.content,
+                                &mut s.reasoning,
+                                &mut s.tool_calls,
+                                &mut s.stopped,
+                                &mut s.ended_im_end,
+                                &mut s.ended_eos,
+                                &mut s.hit_thinking_budget,
+                                tok,
+                                markers,
+                                eos_id,
+                                &mut events,
+                            );
+                            go_on
+                        });
+                    res.map(|step| Some((step, go_on)))
+                }
+            };
+            match step_res {
+                Ok(Some((step, go_on))) => {
+                    if let SlotState::Active(session) = &mut self.slots[slot] {
+                        session.sweeps += step.stats.sweeps;
+                        session.guessed += step.stats.drafted;
+                        session.guessed_right += step.stats.accepted;
+                        if go_on {
+                            if let Some(&last_tok) = step.tokens.last() {
+                                session.phase = SessionPhase::Decoding { pending_token: last_tok };
+                            }
+                            return events;
+                        }
+                    }
+                    match self.handle_thinking_budget(slot, &mut events) {
+                        Ok(true) => {}
+                        Ok(false) => self.finalize_session(slot, &mut events),
+                        Err(e) => self.fail_session(slot, e, &mut events),
+                    }
+                }
+                Ok(None) => self.finalize_session(slot, &mut events),
+                Err(e) => self.fail_session(slot, e, &mut events),
+            }
+            return events;
+        }
+
+        // Batched non-speculative decode across all active decoding slots.
+        if decode_slots.len() > 1 {
+            let _ = self.model.set_mtp_active(false);
+            let _ = self.model.set_dflash_active(false);
+        }
+        if let Err(e) = self.model.decode_slots_advance(&decode_slots) {
+            for (slot, _) in decode_slots {
+                self.fail_session(slot, ModelError::Device(e.to_string()), &mut events);
+            }
+            return events;
+        }
+        for (slot, _) in decode_slots {
+            let sampled = {
+                let SlotState::Active(session) = &mut self.slots[slot] else {
+                    continue;
+                };
+                session.sweeps += 1;
+                self.model.sample_next_slot(slot, &mut session.sampler)
+            };
+            let next_tok = match sampled {
+                Ok(tok) => tok,
+                Err(e) => {
+                    self.fail_session(slot, e, &mut events);
+                    continue;
+                }
+            };
+            let go_on = {
+                let SlotState::Active(session) = &mut self.slots[slot] else {
+                    continue;
+                };
+                let go = Self::on_session_token(session, next_tok, markers, eos_id, &mut events);
+                if go {
+                    session.phase = SessionPhase::Decoding { pending_token: next_tok };
+                }
+                go
+            };
+            if !go_on {
+                match self.handle_thinking_budget(slot, &mut events) {
+                    Ok(true) => {}
+                    Ok(false) => self.finalize_session(slot, &mut events),
+                    Err(e) => self.fail_session(slot, e, &mut events),
+                }
+            }
+        }
+        events
+    }
+
+    fn cancel_session(&mut self, id: SessionId) -> Option<Usage> {
+        let slot = self.slots.iter().position(|st| matches!(st, SlotState::Active(s) if s.id == id))?;
+        let prev = std::mem::replace(&mut self.slots[slot], SlotState::Empty);
+        let SlotState::Active(session) = prev else {
+            return None;
+        };
+        let fed_len = self.model.slot_next_position(slot).unwrap_or(0);
+        match session.phase {
+            SessionPhase::Prefill { pos } => {
+                if pos > session.reused && fed_len == pos {
+                    let fed_media: Vec<MediaKey> =
+                        session.prepared.media.iter().copied().filter(|m| m.end <= pos).collect();
+                    let _ = self.save_slot_snapshot(slot, session.prepared.tokens[..pos].to_vec(), fed_media, None);
+                }
+            }
+            SessionPhase::Decoding { .. } => {
+                if fed_len == session.prepared.tokens.len() && session.prepared.tokens.len() > session.reused {
+                    let _ =
+                        self.save_slot_snapshot(slot, session.prepared.tokens.clone(), session.prepared.media, None);
+                }
+            }
+        }
+        let _ = self.model.reset_slot(slot);
+        let generated = session.text.len() - session.prepared.tokens.len();
+        let prompt_seconds = match session.phase {
+            SessionPhase::Prefill { .. } => session.prefill_started.elapsed().as_secs_f64(),
+            SessionPhase::Decoding { .. } => session.prompt_seconds,
+        };
+        let generation_seconds = session.gen_started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        Some(Usage {
+            prompt_tokens: session.prepared.tokens.len(),
+            completion_tokens: generated,
+            reasoning_tokens: session.reader.reasoning_tokens(),
+            reused_tokens: session.reused,
+            sweeps: session.sweeps,
+            guessed: session.guessed,
+            guessed_right: session.guessed_right,
+            prompt_seconds,
+            generation_seconds,
+        })
     }
 }
