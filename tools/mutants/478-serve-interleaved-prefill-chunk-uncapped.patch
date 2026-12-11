@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --lib interleaved_prefill_chunk_caps_when_decoders_are_active
+# Bug: effective_prefill_chunk ignores INTERLEAVED_PREFILL_CHUNK when other slots are decoding.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -541,7 +541,7 @@ const DECODE_STEPS_PER_PREFILL_CHUNK: usize = 4;
+ fn effective_prefill_chunk(prompt_batch: usize, has_decoders: bool) -> usize {
+     let base = prompt_batch.max(1);
+     if has_decoders {
+-        base.min(INTERLEAVED_PREFILL_CHUNK)
++        base
+     } else {
+         base
+     }

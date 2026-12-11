@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine qwen4_batched_idle_slot_affinity_reuses_slots_without_host_copy_and_spills_to_lru
+# Bug: Qwen4Engine::admit ignores matching warm idle device slots, forcing host cache spill/restore or cold prefill.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -1774,7 +1774,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+         });
+         let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
+ 
+-        let (slot, reused) = if let Some((s, live_len)) = best_live.filter(|&(_, len)| len >= cache_len) {
++        let (slot, reused) = if let Some((s, live_len)) = best_live.filter(|_| false) {
+             let prev = std::mem::replace(&mut self.slots[s], SlotState::Empty);
+             if let SlotState::Idle(live) = prev {
+                 if s == 0 {

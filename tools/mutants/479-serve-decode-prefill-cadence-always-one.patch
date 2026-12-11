@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine qwen4_batched_interleaving_keeps_decoders_moving_during_long_prefill
+# Bug: DECODE_STEPS_PER_PREFILL_CHUNK is reduced to 1, stalling active decoders every token during long prefill.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -536,7 +536,7 @@ const INTERLEAVED_PREFILL_CHUNK: usize = 256;
+ 
+ /// Number of batched decode sweeps run between prefill chunks whenever both prefilling
+ /// and decoding sessions are active concurrently.
+-const DECODE_STEPS_PER_PREFILL_CHUNK: usize = 4;
++const DECODE_STEPS_PER_PREFILL_CHUNK: usize = 1;
+ 
+ fn effective_prefill_chunk(prompt_batch: usize, has_decoders: bool) -> usize {
+     let base = prompt_batch.max(1);
