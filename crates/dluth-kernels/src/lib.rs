@@ -12,6 +12,7 @@ pub mod qsa;
 pub mod router;
 pub mod sconv;
 pub mod sinkattn;
+pub mod vision;
 
 /// The committed PyTorch vectors for the Qwen4 reference kernels.
 #[cfg(test)]

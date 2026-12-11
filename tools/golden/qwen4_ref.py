@@ -4,6 +4,7 @@ Test tooling only. Nothing here is part of the engine.
 
 Usage:
     python -I qwen4_ref.py <fixtures_dir>
+    python -I qwen4_ref.py vision <fixtures_dir>
     python -I qwen4_ref.py greedy <model_dir> <fixtures_dir>
 
 The first form (also spelled `tiny`) writes tests/fixtures/tiny-qwen4/:
@@ -27,7 +28,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
-from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig, Qwen4MoeVisionConfig
 from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import create_compression_mask
 import transformers.models.qwen4_moe.modeling_qwen4_moe as q4
@@ -436,6 +437,98 @@ def real_greedy(model_dir: Path, fixtures: Path) -> None:
     )
 
 
+def tiny_vision(fixtures: Path) -> None:
+    """Generate tests/fixtures/tiny-qwen4-vision/ from HuggingFace Qwen4MoeVisionModel."""
+    torch.manual_seed(SEED)
+    text_cfg = tiny_config()
+    vis_cfg = Qwen4MoeVisionConfig(
+        depth=2,
+        hidden_size=16,
+        num_heads=4,
+        intermediate_size=32,
+        in_channels=3,
+        patch_size=4,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        out_hidden_size=text_cfg.hidden_size,
+        num_position_embeddings=16,
+        hidden_act="gelu_pytorch_tanh",
+        initializer_range=0.2,
+        deepstack_visual_indexes=[],
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    vis = q4.Qwen4MoeVisionModel(vis_cfg)
+    vis.eval()
+
+    # Round every weight to BF16 once and reload as f32 so Rust and PyTorch see identical weights.
+    bf16 = {k: (v.detach().clone().to(torch.bfloat16) if v.is_floating_point() else v.detach().clone()) for k, v in vis.state_dict().items()}
+    vis.load_state_dict({k: v.to(torch.float32) if v.is_floating_point() else v for k, v in bf16.items()}, strict=True)
+
+    # Packed batch: one 4x4 image (16 patches -> 4 tokens) + one 2-step 4x6 video (48 patches -> 12 tokens).
+    grid_thw = torch.tensor([[1, 4, 4], [2, 4, 6]], dtype=torch.long)
+    total_patches = int((grid_thw[:, 0] * grid_thw[:, 1] * grid_thw[:, 2]).sum().item())
+    patch_dim = vis_cfg.in_channels * vis_cfg.temporal_patch_size * vis_cfg.patch_size * vis_cfg.patch_size
+    g = torch.Generator().manual_seed(SEED + 17)
+    patches = torch.randn((total_patches, patch_dim), generator=g, dtype=torch.float32) * 0.5
+
+    with torch.no_grad():
+        interp_idx, interp_wts = q4.get_vision_interpolation_indices_and_weights(
+            grid_thw,
+            num_grid_per_side=vis.num_grid_per_side,
+            mode=vis.interpolation_mode,
+            align_corners=vis.interpolation_align_corners,
+            spatial_merge_size=vis_cfg.spatial_merge_size,
+        )
+        pos_ids = q4.get_vision_position_ids(grid_thw, vis_cfg.spatial_merge_size)
+        cu_seqlens, _ = q4.get_vision_attention_seqlens(grid_thw, vis_cfg)
+        out = vis(patches, grid_thw=grid_thw)
+
+    out_dir = fixtures / "tiny-qwen4-vision"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg_doc = config_json(text_cfg)
+    cfg_doc["language_model_only"] = False
+    cfg_doc["vision_start_token_id"] = 250
+    cfg_doc["vision_end_token_id"] = 251
+    cfg_doc["image_token_id"] = 252
+    cfg_doc["video_token_id"] = 253
+    cfg_doc["vision_config"] = {
+        "model_type": "qwen4_moe_vision",
+        "depth": vis_cfg.depth,
+        "hidden_size": vis_cfg.hidden_size,
+        "num_heads": vis_cfg.num_heads,
+        "intermediate_size": vis_cfg.intermediate_size,
+        "in_channels": vis_cfg.in_channels,
+        "patch_size": vis_cfg.patch_size,
+        "temporal_patch_size": vis_cfg.temporal_patch_size,
+        "spatial_merge_size": vis_cfg.spatial_merge_size,
+        "out_hidden_size": vis_cfg.out_hidden_size,
+        "num_position_embeddings": vis_cfg.num_position_embeddings,
+        "hidden_act": vis_cfg.hidden_act,
+        "deepstack_visual_indexes": [],
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+    }
+    write(out_dir / "config.json", cfg_doc)
+
+    # Save weights under the checkpoint's `model.visual.*` prefix.
+    tensors = {f"model.visual.{k}": v.contiguous() for k, v in bf16.items()}
+    save_file(tensors, str(out_dir / "model.safetensors"))
+
+    write(
+        out_dir / "vision_golden.json",
+        {
+            "grid_thw": grid_thw.tolist(),
+            "patches": flat(patches),
+            "interp_indices": interp_idx.tolist(),
+            "interp_weights": [[float(x) for x in row] for row in interp_wts.tolist()],
+            "position_ids": pos_ids.tolist(),
+            "cu_seqlens": cu_seqlens.tolist(),
+            "last_hidden_state": flat(out.last_hidden_state),
+            "pooler_output": flat(out.pooler_output),
+        },
+    )
+
+
 def write(path: Path, obj) -> None:
     path.write_text(json.dumps(obj, indent=1) + "\n")
 
@@ -444,11 +537,14 @@ def main() -> None:
     args = sys.argv[1:]
     if len(args) == 1:
         tiny(Path(args[0]).resolve())
+    elif len(args) == 2 and args[0] == "vision":
+        tiny_vision(Path(args[1]).resolve())
     elif len(args) == 3 and args[0] == "greedy":
         real_greedy(Path(args[1]).resolve(), Path(args[2]).resolve())
     else:
         raise SystemExit(
             "usage: python -I qwen4_ref.py <fixtures_dir>\n"
+            "       python -I qwen4_ref.py vision <fixtures_dir>\n"
             "       python -I qwen4_ref.py greedy <model_dir> <fixtures_dir>"
         )
 
