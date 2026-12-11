@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -1346,7 +1346,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
-         let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
-         let mut saved = Vec::with_capacity(passes.len());
-         for pass in passes {
+@@ -1735,7 +1735,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+         let s = &self.slots[slot];
+         let mut saved = Vec::with_capacity(s.passes.len());
+         for pass in &s.passes {
 -            saved.push(ops.snapshot_pass_full(cfg, pass)?);
 +            saved.push(ops.snapshot_pass(cfg, pass)?);
          }
-         let mtp_pass = match (self.mtp_active, self.mtp_pass.as_ref()) {
+         let mtp_pass = match (slot == 0 && self.mtp_active, s.mtp_pass.as_ref()) {
              (true, Some(pass)) => Some(ops.snapshot_pass_full(cfg, pass)?),

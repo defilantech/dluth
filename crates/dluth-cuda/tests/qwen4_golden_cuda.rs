@@ -473,7 +473,7 @@ fn a_pass_and_a_vector_outliving_the_operations_are_still_given_back() {
     assert!(after > before, "only the vector's buffer is left");
     // Dropping the vector after the operations are gone must still give its buffer back.
     drop(held);
-    drop(pass);
+    let _ = pass;
     assert_eq!(dev.live_buffers(), before, "every buffer came back after the operations were gone");
 }
 
@@ -2446,4 +2446,47 @@ fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
         assert!(got_stats.accepted >= 5, "expected accepted drafts across reset boundary, got {got_stats:?}");
     }
     assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping top-k verify models");
+}
+
+#[test]
+fn cuda_multi_slot_shares_ple_and_matches_solo_cpu() {
+    let dir = fixture();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = load_config(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let prompts: [Vec<u32>; 3] = [vec![1, 5, 9, 13], vec![2, 6, 10, 14, 18, 22], vec![3, 7, 11, 15, 19]];
+    let greedy = |scores: &[f32]| -> u32 {
+        scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap()
+    };
+
+    {
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 64, 3, ops).unwrap();
+        let mut cpus: Vec<Qwen4Cpu<'_>> = (0..3).map(|_| Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap()).collect();
+
+        let mut next = [0u32; 3];
+        for i in 0..3 {
+            gpu.feed_slot(i, &prompts[i], 0).unwrap();
+            cpus[i].feed(&prompts[i], 0).unwrap();
+            let got = gpu.next_scores_slot(i).unwrap();
+            let want = cpus[i].next_scores().unwrap();
+            let diff = close_scores(&got, &want, &format!("multi-slot prompt slot={i}"));
+            assert!(diff <= 2e-4, "slot {i} prompt max diff {diff}");
+            next[i] = greedy(&want);
+        }
+
+        for step in 0..6 {
+            let batch = [(2, next[2]), (0, next[0]), (1, next[1])];
+            let got_all = gpu.decode_slots(&batch).unwrap();
+            for (idx, &(slot, tok)) in batch.iter().enumerate() {
+                let p = cpus[slot].next_position();
+                let want = cpus[slot].forward_token(tok, p).unwrap();
+                let diff = close_scores(&got_all[idx], &want, &format!("multi-slot step={step} slot={slot}"));
+                assert!(diff <= 2e-4, "step {step} slot {slot} max diff {diff}");
+                next[slot] = greedy(&want);
+            }
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping multi-slot GPU model");
 }

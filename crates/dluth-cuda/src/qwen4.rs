@@ -269,11 +269,12 @@ pub struct CudaPass {
     positions: usize,
 }
 
-/// A PLE layer's table, its convolution history and the shape it was opened for.
+/// A PLE layer's per-sequence convolution history and the shared table layer index.
 struct PleState {
-    io: PleIo,
-    /// The index of this layer's convolution state in the operations' own list, so that the
-    /// buffer is freed even if the pass outlives the operations.
+    /// Layer index into `CudaQwen4Ops::ple_tables` (shared across all sequence slots).
+    layer: usize,
+    /// The index of this slot's convolution state in `CudaQwen4Ops::ple_convs`, so that
+    /// the buffer is freed even if the pass outlives the operations.
     conv: usize,
     channels: usize,
     taps: usize,
@@ -357,9 +358,9 @@ pub struct CudaQwen4Ops<'m> {
     mrope_pos: Option<Buffer>,
     /// Bumped whenever a lazy weight/param/matrix/NVFP4 buffer is allocated.
     weights_gen: u64,
-    /// Preloaded PLE table readers opened in parallel during `CudaQwen4Ops::new` and claimed
-    /// by `new_pass`.
-    preloaded_ple: HashMap<usize, PleIo>,
+    /// Shared PLE table readers keyed by layer index, opened in parallel during
+    /// `CudaQwen4Ops::new` or lazily on first `new_pass`, and reused across all sequence slots.
+    ple_tables: HashMap<usize, PleIo>,
     staging: Vec<u8>,
     stats: Rc<RefCell<Stats>>,
 }
@@ -597,7 +598,7 @@ impl<'m> CudaQwen4Ops<'m> {
             penalty_meta,
             mrope_pos: None,
             weights_gen: 0,
-            preloaded_ple: HashMap::new(),
+            ple_tables: HashMap::new(),
             staging: Vec::new(),
             stats: Rc::default(),
         };
@@ -630,7 +631,7 @@ impl<'m> CudaQwen4Ops<'m> {
             ple_res
         })?;
         for (layer, io) in preloaded {
-            ops.preloaded_ple.insert(layer, io);
+            ops.ple_tables.insert(layer, io);
         }
         // The stored weights are on the device now and their pages are clean, so the page
         // cache is worth more to the device's own allocations.
@@ -1741,14 +1742,17 @@ impl<'m> CudaQwen4Ops<'m> {
         let start_id = (window.len() - batch) * heads;
         let batch_ids = &ids[start_id..];
         let mut embedding = vec![0f32; batch * cfg.ple_embed_dim];
-        match ple.io.mode() {
+        let Some(io) = self.ple_tables.get_mut(&ple.layer) else {
+            return Err(ModelError::Device(format!("missing shared PLE table for layer {}", ple.layer)));
+        };
+        match io.mode() {
             crate::ple_io::PleMode::Mapped => match w.fp8_scale {
                 None => ple::gather(&w.shards, w.rows_per_shard, width, batch_ids, &mut embedding),
                 Some(scale) => ple::gather_fp8(&w.shards, w.rows_per_shard, width, scale, batch_ids, &mut embedding),
             },
-            _ => ple.io.gather(batch_ids, &mut embedding)?,
+            _ => io.gather(batch_ids, &mut embedding)?,
         }
-        ple.io.advise_if_due()?;
+        io.advise_if_due()?;
 
         let (conv_state, channels) = (self.ple_convs[ple.conv], ple.channels);
         let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
@@ -2613,7 +2617,7 @@ impl<'m> CudaQwen4Ops<'m> {
     fn gather_ple_embedding(
         cfg: &Qwen4Config,
         w: &PleWeights<'_>,
-        ple: &mut PleState,
+        io: &mut PleIo,
         window: &[u32],
         batch: usize,
     ) -> Result<Vec<f32>, ModelError> {
@@ -2635,14 +2639,14 @@ impl<'m> CudaQwen4Ops<'m> {
         let start_id = (window.len() - batch) * heads;
         let batch_ids = &ids[start_id..];
         let mut embedding = vec![0f32; batch * cfg.ple_embed_dim];
-        match ple.io.mode() {
+        match io.mode() {
             crate::ple_io::PleMode::Mapped => match w.fp8_scale {
                 None => ple::gather(&w.shards, w.rows_per_shard, width, batch_ids, &mut embedding),
                 Some(scale) => ple::gather_fp8(&w.shards, w.rows_per_shard, width, scale, batch_ids, &mut embedding),
             },
-            _ => ple.io.gather(batch_ids, &mut embedding)?,
+            _ => io.gather(batch_ids, &mut embedding)?,
         }
-        ple.io.advise_if_due()?;
+        io.advise_if_due()?;
         Ok(embedding)
     }
 
@@ -2774,10 +2778,13 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
         streams: &mut DevVec<'m>,
     ) -> Result<(), ModelError> {
-        let Some(ple) = pass.ple.as_mut() else {
+        let Some(ple_layer) = pass.ple.as_ref().map(|p| p.layer) else {
             return Err(ModelError::Device("a PLE layer has no convolution state".into()));
         };
-        let embedding = Self::gather_ple_embedding(cfg, w, ple, window, batch)?;
+        let Some(io) = self.ple_tables.get_mut(&ple_layer) else {
+            return Err(ModelError::Device(format!("missing shared PLE table for layer {ple_layer}")));
+        };
+        let embedding = Self::gather_ple_embedding(cfg, w, io, window, batch)?;
         let uploaded = self.upload_floats(&embedding)?;
         self.ple_step_from_buf(cfg, w, pass, uploaded.buffer(), batch, true, streams)
     }
@@ -3207,10 +3214,13 @@ impl<'m> CudaQwen4Ops<'m> {
         let mut ple_idx = 0usize;
         for (layer, pass) in layers.iter().zip(passes.iter_mut()) {
             if let Some(ple_w) = &layer.ple {
-                let Some(ple_state) = pass.ple.as_mut() else {
+                let Some(ple_layer) = pass.ple.as_ref().map(|p| p.layer) else {
                     return Err(ModelError::Device("a PLE layer has no convolution state".into()));
                 };
-                let emb = Self::gather_ple_embedding(cfg, ple_w, ple_state, window, tokens.len())?;
+                let Some(io) = self.ple_tables.get_mut(&ple_layer) else {
+                    return Err(ModelError::Device(format!("missing shared PLE table for layer {ple_layer}")));
+                };
+                let emb = Self::gather_ple_embedding(cfg, ple_w, io, window, tokens.len())?;
                 self.staging.clear();
                 self.staging.extend(emb.iter().flat_map(|v| v.to_le_bytes()));
                 self.stats.borrow_mut().copies_in += 1;
@@ -3440,20 +3450,18 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             pass.state = Some((self.states.len() - 1, Self::dims(cfg)));
         }
         if cfg.ple_layer_index(layer).is_some() {
-            let io = match self.preloaded_ple.remove(&layer) {
-                Some(io) => io,
-                None => {
-                    let resident_max = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
-                        // Keep the FP8 PLE table resident when unified memory has at least 16 GiB left
-                        // after holding it, avoiding per-token pread syscalls and page-cache churn.
-                        const HEADROOM: usize = 16 << 30;
-                        self.dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    PleIo::open_with_budget(&self.dir, cfg, layer, PleOpts::default(), resident_max)?
-                }
-            };
+            if !self.ple_tables.contains_key(&layer) {
+                let resident_max = if cfg.weight_format == Qwen4WeightFormat::ModelOptNvfp4 {
+                    // Keep the FP8 PLE table resident when unified memory has at least 16 GiB left
+                    // after holding it, avoiding per-token pread syscalls and page-cache churn.
+                    const HEADROOM: usize = 16 << 30;
+                    self.dev.memory_info().ok().map(|(free, _)| free.saturating_sub(HEADROOM) as u64).unwrap_or(0)
+                } else {
+                    0
+                };
+                let io = PleIo::open_with_budget(&self.dir, cfg, layer, PleOpts::default(), resident_max)?;
+                self.ple_tables.insert(layer, io);
+            }
             let channels = cfg.hc_count * cfg.hidden_size;
             let taps = channels * cfg.ple_conv_kernel_size.saturating_sub(1) * cfg.ngram_size;
             let conv = self.dev.alloc(taps.max(1) * 4).map_err(failed)?;
@@ -3462,7 +3470,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                 return Err(failed(e));
             }
             self.ple_convs.push(conv);
-            pass.ple = Some(PleState { io, conv: self.ple_convs.len() - 1, channels, taps });
+            pass.ple = Some(PleState { layer, conv: self.ple_convs.len() - 1, channels, taps });
         }
         Ok(pass)
     }
@@ -4629,14 +4637,17 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         ple::rows(window, &n, &mut ids);
         let last = &ids[(window.len() - 1) * heads..];
         let mut embedding = vec![0f32; cfg.ple_embed_dim];
-        match ple.io.mode() {
+        let Some(io) = self.ple_tables.get_mut(&ple.layer) else {
+            return Err(ModelError::Device(format!("missing shared PLE table for layer {}", ple.layer)));
+        };
+        match io.mode() {
             crate::ple_io::PleMode::Mapped => match w.fp8_scale {
                 None => ple::gather(&w.shards, w.rows_per_shard, width, last, &mut embedding),
                 Some(scale) => ple::gather_fp8(&w.shards, w.rows_per_shard, width, scale, last, &mut embedding),
             },
-            _ => ple.io.gather(last, &mut embedding)?,
+            _ => io.gather(last, &mut embedding)?,
         }
-        ple.io.advise_if_due()?;
+        io.advise_if_due()?;
         let (conv_state, channels) = (self.ple_convs[ple.conv], ple.channels);
         let (hc, hidden, ple_dim) = (cfg.hc_count, cfg.hidden_size, cfg.ple_embed_dim);
         let (kernel, dilation) = (cfg.ple_conv_kernel_size, cfg.ngram_size);

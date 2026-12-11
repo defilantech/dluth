@@ -3,8 +3,8 @@
 diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen4/model.rs
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -1198,11 +1198,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
-                     self.mtp_cached = pos;
+@@ -1977,11 +1977,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+                     }
                  }
              }
 -            let keep = cfg.ngram_size.saturating_sub(1);
@@ -13,6 +13,6 @@ diff --git a/crates/dluth-model/src/qwen4/model.rs b/crates/dluth-model/src/qwen
 -                history.drain(..drop);
 -            }
 +            history.truncate(cfg.ngram_size.saturating_sub(1));
-             self.last = Some(last);
-             self.last_streams = Some(streams);
-             self.cached = pos + 1;
+             s.last = Some(last);
+             s.last_streams = Some(streams);
+             s.cached = pos + 1;
