@@ -46,6 +46,8 @@ spec:
     - 0.0.0.0:8080
     - --name
     - qwen4-35b-a3b
+    - --max-batch
+    - "4"
     - --cache-mb
     - "4096"
   containerPort: 8080
@@ -53,8 +55,9 @@ spec:
     port: 8080
     path: /v1/chat/completions
     type: ClusterIP
-  # The server holds one model and answers one conversation at a time, keeping recent
-  # conversation prefixes in host memory up to `--cache-mb`.
+  # One replica holds one copy of the weights and serves up to `--max-batch` concurrent
+  # conversations, keeping warm idle slots on the device and spilling older prefixes to host
+  # memory up to `--cache-mb`.
   replicas: 1
   # A roll waits for the replica to finish its reply before replacing the pod, for up
   # to five minutes (`idleTimeoutSeconds` defaults to 300); after that the roll proceeds

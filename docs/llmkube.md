@@ -81,7 +81,7 @@ and no CUDA libraries: the NVIDIA container runtime supplies the driver's librar
 Two sample manifests live under `deploy/llmkube/`:
 
 - [`deploy/llmkube/qwen4-35b-a3b.yaml`](../deploy/llmkube/qwen4-35b-a3b.yaml) serves Qwen4-35B-A3B NVFP4
-  with optional DFlash2 drafting from a pre-staged PVC and `--cache-mb 4096`.
+  with optional DFlash2 drafting, continuous batching (`--max-batch`), and `--cache-mb 4096` from a pre-staged PVC.
 - [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) stages Inkling 2 Mini from
   Hugging Face via `stageModel: true`.
 
@@ -127,9 +127,11 @@ is one reading on one node, so watch the pod's figure through a load before trus
 That field sets the request and,
 unless `resources.memoryLimit` is given, the limit too.
 
-**What sits in front.** The server answers one conversation at a time. Up to 8 requests wait (`--queue`);
-after that a request gets a 503 at once. Tell a router or gateway in front to retry on 503, or to send it
-one request at a time.
+**What sits in front.** One replica serves one model. Inkling answers one conversation at a time; Qwen4 serves up
+to `--max-batch` concurrent conversations (default 1; set `--max-batch 4` or `8` on a GB10 for multi-agent or
+multi-user traffic while keeping DFlash2 or MTP speed when only one request is active). Up to `--queue` (default 8)
+additional requests wait; beyond that a request gets a 503 at once. Tell a router or gateway in front to retry on
+503.
 
 ## Draining before a roll
 
@@ -213,5 +215,6 @@ The fields not shown (`scrape_interval` and the rest) land on Prometheus's defau
   HorizontalPodAutoscaler on the gauge `/metrics` serves.
 - **Other GPUs.** One image serves one GPU architecture. For another, the kernels have to be built for it
   (`BUILT_FOR` in `crates/dluth-cuda/build.rs`). Nobody has tried that build yet.
-- The limits of the server itself are in the README's Serve section: text only (a request with an image
-  gets a 400; tool calls are supported on Qwen4 and refused on Inkling), plain HTTP.
+- The limits of the server itself are in the README's Serve section: Qwen4 supports text, inline images, inline
+  video, tool calls, and `--max-batch` continuous batching; Inkling is text only and single-sequence; the server
+  speaks plain HTTP.

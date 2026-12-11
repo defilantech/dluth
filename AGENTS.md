@@ -218,7 +218,9 @@ default member. The GPU commands name it explicitly.
   field that is accepted and ignored.
 - Weights are validated by name and shape. Tensors the configuration does not ask
   for are ignored.
-- The server holds one model and one sequence at a time.
+- The server holds one model per process. Inkling serves one sequence at a time;
+  Qwen4 serves up to `--max-batch` concurrent sequences (default 1) sharing one
+  set of weights and PLE tables, keeping DFlash2 or MTP speculation when solo.
 - Device allocation failure returns an error. It never aborts.
 
 ## Security and untrusted input

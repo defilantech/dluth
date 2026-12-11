@@ -50,7 +50,11 @@ encoder runs a 1024x1024 image (4,096 patches, 1,024 tokens) in 441 ms and a 192
 2,040 tokens) in 1,255 ms; end-to-end multimodal prompts finish in 0.96 s for a 512x512 image, 2.09 s (DFlash2)
 or 2.61 s (MTP) for a 1024x1024 image, 4.32 s (DFlash2) or 4.60 s (MTP) for a 1920x1088 image, 2.03 s to 2.35 s
 for an 8-frame 512x512 video, and 3.24 s to 3.55 s for a 16-frame 512x512 video, with cached follow-up turns
-reusing the visual prefix in 0.12 s to 0.21 s and decoding at 38 to 54 tokens per second.
+reusing the visual prefix in 0.12 s to 0.21 s and decoding at 38 to 54 tokens per second. With continuous batching
+enabled (`--max-batch`), concurrent Qwen4-35B-A3B NVFP4 decode on the same GB10 scales from 37.0 aggregate tokens
+per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2 per slot), and 166.7 at batch 8
+(20.8 per slot) while matching solo greedy output token for token and resuming DFlash2 or MTP speculation whenever
+only one request is active.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -84,6 +88,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--thinking-budget <n>` | cap Qwen4 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
+| `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
@@ -92,9 +97,15 @@ If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must s
 
 What to know before relying on it:
 
-- One model, one conversation at a time. Requests are answered in turn; when the queue is full a request
-  gets a 503 at once. A client that stops reading its streamed reply without closing the connection holds
-  the model for up to 30 seconds before it is given up on.
+- One model per process. With the default `--max-batch 1`, requests are answered in turn; when the queue is full a
+  request gets a 503 at once, and a client that stops reading its streamed reply without closing holds the model
+  for up to 30 seconds before it is given up on. On Qwen4, setting `--max-batch <n>` above 1 enables continuous
+  batching: up to `n` concurrent conversations share one weight read and one batched `lm_head` read per decode
+  sweep, each with its own sampling parameters, stop strings, reasoning budget, and Gated DeltaNet, PLE, and paged
+  KV state. Non-blocking per-connection writes keep a slow or disconnected client from stalling other active slots.
+  When only one session is active, slot 0 keeps DFlash2 or MTP speculative drafting; arriving long prompts interleave
+  in bounded 256-token chunks with 4 decode sweeps between chunks, and returning conversations prefer their warm
+  idle device slot before falling back to the host LRU prefix cache.
 - `GET /idle` answers 200 when no reply is being written and nothing waits, and 503 when the model is busy,
   so a router or an operator can drain before a roll. On SIGTERM or SIGINT the server stops accepting new
   requests, finishes the ones it has, and exits.
