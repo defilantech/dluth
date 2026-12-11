@@ -184,6 +184,26 @@ pub struct SlotStep<'a, P> {
 /// Return type of `Qwen4Ops::step_batch_slots`: one `(last_hidden, post_layer_streams)` per slot.
 pub type StepBatchSlotsResult<V, S> = Option<Result<Vec<(V, S)>, ModelError>>;
 
+/// Per-slot output mode requested from `Qwen4Ops::lm_head_batch`.
+pub enum LmHeadReq<'a> {
+    /// Greedy argmax token id computed on device.
+    Argmax,
+    /// Deterministic top-`k` `(token_id, adjusted_score)` pairs after applying optional presence penalty.
+    TopK { k: usize, presence: Option<PresencePenalty<'a>> },
+    /// Full `[vocab_size]` vocabulary scores.
+    Full,
+}
+
+/// Per-slot output returned by `Qwen4Ops::lm_head_batch`.
+pub enum LmHeadOut {
+    Argmax(u32),
+    TopK(Vec<(u32, f32)>),
+    Full(Vec<f32>),
+}
+
+/// Return type of `Qwen4Ops::lm_head_batch`.
+pub type LmHeadBatchResult = Option<Result<Vec<LmHeadOut>, ModelError>>;
+
 type DraftProposer<'a> = &'a mut dyn FnMut(&[u32], usize) -> Vec<u32>;
 
 enum TokenPicker<'a> {
@@ -698,6 +718,19 @@ pub trait Qwen4Ops {
         _presence: Option<PresencePenalty<'_>>,
     ) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
         Ok(None)
+    }
+    /// Optional batched `lm_head` across multiple slots' final hidden states (`xs.len() >= 2`),
+    /// sharing one read of the unembedding matrix across every active slot regardless of
+    /// whether each slot requests `Argmax`, `TopK`, or `Full` vocabulary logits. Returns `None`
+    /// to fall back to per-slot `lm_head_*` calls.
+    fn lm_head_batch(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _unembed: &[u8],
+        _xs: &[&Self::V],
+        _requests: &[LmHeadReq<'_>],
+    ) -> LmHeadBatchResult {
+        None
     }
 }
 
@@ -2596,10 +2629,101 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(())
     }
 
+    /// Picks the next token on each `(slot, sampler)` pair, sharing one batched `lm_head`
+    /// read across all slots when the backend supports `Qwen4Ops::lm_head_batch`.
+    pub fn sample_slots(&mut self, targets: &mut [(usize, &mut Sampler)]) -> Result<Vec<u32>, ModelError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if targets.len() == 1 {
+            let (slot, ref mut sampler) = targets[0];
+            return Ok(vec![self.sample_next_slot(slot, sampler)?]);
+        }
+        for &(slot, _) in targets.iter() {
+            self.ensure_last_slot(slot)?;
+        }
+        let batch_out = {
+            let xs: Vec<&O::V> = targets
+                .iter()
+                .map(|&(slot, _)| self.slots[slot].last.as_ref().expect("set by ensure_last_slot"))
+                .collect();
+            let reqs: Vec<LmHeadReq<'_>> = targets
+                .iter()
+                .map(|(_, s)| {
+                    if s.is_greedy() {
+                        LmHeadReq::Argmax
+                    } else if let Some(k) = s.penalized_top_k() {
+                        LmHeadReq::TopK { k, presence: s.presence_penalty_state() }
+                    } else {
+                        LmHeadReq::Full
+                    }
+                })
+                .collect();
+            self.ops.lm_head_batch(&self.cfg, self.unembed, &xs, &reqs)
+        };
+        if let Some(res) = batch_out {
+            let outputs = res?;
+            if outputs.len() != targets.len() {
+                return Err(ModelError::Device(format!(
+                    "lm_head_batch returned {} outputs for {} slots",
+                    outputs.len(),
+                    targets.len()
+                )));
+            }
+            let mut picked = Vec::with_capacity(targets.len());
+            for ((_, sampler), out) in targets.iter_mut().zip(outputs) {
+                let tok = match out {
+                    LmHeadOut::Argmax(id) => id,
+                    LmHeadOut::TopK(pairs) => sampler.pick_from_adjusted_top(&pairs),
+                    LmHeadOut::Full(scores) => sampler.pick(&scores),
+                };
+                picked.push(tok);
+            }
+            return Ok(picked);
+        }
+        let mut picked = Vec::with_capacity(targets.len());
+        for (slot, sampler) in targets.iter_mut() {
+            picked.push(self.sample_next_slot(*slot, sampler)?);
+        }
+        Ok(picked)
+    }
+
     /// Advances each `(slot, token)` pair by one decode step and returns each slot's
     /// vocabulary logits in the same order as `steps`.
     pub fn decode_slots(&mut self, steps: &[(usize, u32)]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.decode_slots_advance(steps)?;
+        if steps.len() >= 2 {
+            for &(slot, _) in steps {
+                self.ensure_last_slot(slot)?;
+            }
+            let xs: Vec<&O::V> = steps
+                .iter()
+                .map(|&(slot, _)| self.slots[slot].last.as_ref().expect("set by ensure_last_slot"))
+                .collect();
+            let reqs: Vec<LmHeadReq<'_>> = (0..steps.len()).map(|_| LmHeadReq::Full).collect();
+            if let Some(res) = self.ops.lm_head_batch(&self.cfg, self.unembed, &xs, &reqs) {
+                let outputs = res?;
+                if outputs.len() != steps.len() {
+                    return Err(ModelError::Device(format!(
+                        "lm_head_batch returned {} outputs for {} slots",
+                        outputs.len(),
+                        steps.len()
+                    )));
+                }
+                let mut out = Vec::with_capacity(steps.len());
+                for item in outputs {
+                    match item {
+                        LmHeadOut::Full(scores) => out.push(scores),
+                        _ => {
+                            return Err(ModelError::Device(
+                                "lm_head_batch returned non-Full output for LmHeadReq::Full".into(),
+                            ));
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+        }
         let mut out = Vec::with_capacity(steps.len());
         for &(slot, _) in steps {
             out.push(self.logits_slot(slot)?);

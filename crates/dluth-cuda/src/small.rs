@@ -349,6 +349,18 @@ impl<'m> Small<'m> {
         scratch_ids: &Buffer,
         out_idx: &Buffer,
     ) -> Result<(), CudaError> {
+        self.argmax_at(x, scratch_vals, scratch_ids, out_idx, 0)
+    }
+
+    /// Writes the argmax index of `x` into `out_idx[out_slot]` (a `u32` array on device).
+    pub fn argmax_at(
+        &self,
+        x: Floats,
+        scratch_vals: &Buffer,
+        scratch_ids: &Buffer,
+        out_idx: &Buffer,
+        out_slot: usize,
+    ) -> Result<(), CudaError> {
         let what = "argmax";
         let n = x.len;
         if n == 0 || n > u32::MAX as usize / 2 {
@@ -357,8 +369,9 @@ impl<'m> Small<'m> {
         x.check(self.dev, what, n)?;
         let blocks = (n.div_ceil(256)).min(256);
         let need = blocks * 4;
+        let out_need = (out_slot + 1) * 4;
         for (name, buf, min_bytes) in
-            [("scratch_vals", scratch_vals, need), ("scratch_ids", scratch_ids, need), ("out_idx", out_idx, 4)]
+            [("scratch_vals", scratch_vals, need), ("scratch_ids", scratch_ids, need), ("out_idx", out_idx, out_need)]
         {
             let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
             if have < min_bytes {
@@ -371,10 +384,10 @@ impl<'m> Small<'m> {
         // `x` holds `n` floats and scratch buffers hold `blocks` entries, all verified above.
         unsafe { self.argmax1.launch((blocks as u32, 1, 1), (256, 1, 1), &mut args1)? };
 
-        let (mut po, mut bcount) = (out_idx.handle, blocks as u32);
+        let (mut po, mut bcount) = (out_idx.handle + (out_slot * 4) as u64, blocks as u32);
         let mut args2 = [ptr(&mut pv), ptr(&mut pi), ptr(&mut po), num(&mut bcount)];
         // SAFETY: arguments match argmax_stage2(const float*, const unsigned*, unsigned*,
-        // unsigned); `blocks <= 256` and `out_idx` holds at least 4 bytes.
+        // unsigned); `blocks <= 256` and `out_idx` holds at least `(out_slot + 1) * 4` bytes.
         unsafe { self.argmax2.launch((1, 1, 1), (256, 1, 1), &mut args2) }
     }
 }

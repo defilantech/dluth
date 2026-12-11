@@ -2023,21 +2023,33 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             }
             return events;
         }
-        for (slot, _) in decode_slots {
-            let sampled = {
-                let SlotState::Active(session) = &mut self.slots[slot] else {
-                    continue;
-                };
-                session.sweeps += 1;
-                self.model.sample_next_slot(slot, &mut session.sampler)
-            };
-            let next_tok = match sampled {
-                Ok(tok) => tok,
-                Err(e) => {
-                    self.fail_session(slot, e, &mut events);
-                    continue;
+        let sampled_tokens = {
+            let mut rest = self.slots.as_mut_slice();
+            let mut base = 0usize;
+            let mut targets: Vec<(usize, &mut Sampler)> = Vec::with_capacity(decode_slots.len());
+            for &(slot, _) in &decode_slots {
+                let rel = slot - base;
+                let (_, tail) = rest.split_at_mut(rel);
+                let (head, after) = tail.split_first_mut().expect("ascending unique slot index");
+                rest = after;
+                base = slot + 1;
+                if let SlotState::Active(session) = head {
+                    session.sweeps += 1;
+                    targets.push((slot, &mut session.sampler));
                 }
-            };
+            }
+            self.model.sample_slots(&mut targets)
+        };
+        let next_tokens = match sampled_tokens {
+            Ok(toks) => toks,
+            Err(e) => {
+                for (slot, _) in decode_slots {
+                    self.fail_session(slot, ModelError::Device(e.to_string()), &mut events);
+                }
+                return events;
+            }
+        };
+        for ((slot, _), next_tok) in decode_slots.into_iter().zip(next_tokens) {
             let go_on = {
                 let SlotState::Active(session) = &mut self.slots[slot] else {
                     continue;

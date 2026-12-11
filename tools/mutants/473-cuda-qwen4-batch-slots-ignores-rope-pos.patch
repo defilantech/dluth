@@ -1,15 +1,15 @@
 # needs: gpu
 # test: cargo test --release -p dluth-cuda --test vision cuda_multi_slot_mixed_multimodal_and_text_batched_decode_matches_cpu
-# Bug: full_attention_batch_slots passes step.pos instead of step.rope_pos for shifted multimodal slots.
+# Bug: upload_multi_graph_inputs uploads step.pos instead of step.rope_pos for shifted multimodal slots.
 diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
 --- a/crates/dluth-cuda/src/qwen4.rs
 +++ b/crates/dluth-cuda/src/qwen4.rs
-@@ -2364,7 +2364,7 @@ impl<'m> CudaQwen4Ops<'m> {
-                     &weights,
-                     slot_cfg,
-                     step.pos,
--                    step.rope_pos,
-+                    step.pos,
-                     att_row,
-                 )
-                 .map_err(failed)?;
+@@ -4136,7 +4136,7 @@ impl<'m> CudaQwen4Ops<'m> {
+         let mut rope_raw = Vec::with_capacity(steps.len() * 8);
+         for step in steps {
+             pos_raw.extend_from_slice(&(step.pos as u64).to_le_bytes());
+-            rope_raw.extend_from_slice(&(step.rope_pos as u64).to_le_bytes());
++            rope_raw.extend_from_slice(&(step.pos as u64).to_le_bytes());
+         }
+         self.dev.upload(d_pos, &pos_raw).map_err(failed)?;
+         self.dev.upload(d_rope_pos, &rope_raw).map_err(failed)?;

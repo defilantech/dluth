@@ -2597,6 +2597,132 @@ fn cuda_multi_slot_batched_decode_matches_cpu_across_nvfp4_sparse_and_widths() {
 }
 
 #[test]
+fn cuda_multi_slot_batched_lm_head_and_graph_replay_match_cpu() {
+    use dluth_model::inkling::sample::{Sampler, Sampling};
+    let dir = fixture();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let cfg = load_config(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+
+    {
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let stats = ops.stats();
+        let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 96, 4, ops).unwrap();
+        let mut cpus: Vec<Qwen4Cpu<'_>> = (0..4).map(|_| Qwen4Cpu::new(cfg.clone(), &weights, 96).unwrap()).collect();
+
+        // Start right below indexer_budget (16) so slots cross dense -> sparse on staggered steps,
+        // exercising multi-slot CUDA graph warmup, capture, replay, invalidation, and recapture.
+        let lengths = [12usize, 13, 14, 15];
+        for (slot, &len) in lengths.iter().enumerate() {
+            let prompt: Vec<u32> = (0..len).map(|j| ((slot * 17 + j * 5 + 3) % cfg.vocab_size) as u32).collect();
+            gpu.feed_slot(slot, &prompt, 0).unwrap();
+            cpus[slot].feed(&prompt, 0).unwrap();
+        }
+
+        // Heterogeneous samplers exercising every LmHeadReq variant in one batched lm_head call:
+        // slot 0: Argmax, slot 1: TopK + presence_penalty, slot 2: TopK no penalty, slot 3: Full (top_k = 0).
+        let configs = [
+            Sampling::greedy(),
+            Sampling { temperature: 0.8, top_k: 8, top_p: 0.95, seed: 11, presence_penalty: 1.5 },
+            Sampling { temperature: 0.7, top_k: 6, top_p: 0.9, seed: 22, presence_penalty: 0.0 },
+            Sampling { temperature: 0.8, top_k: 0, top_p: 0.9, seed: 33, presence_penalty: 0.0 },
+        ];
+        let mut gpu_samplers: Vec<Sampler> = configs.iter().copied().map(Sampler::new).collect();
+        let mut cpu_samplers: Vec<Sampler> = configs.iter().copied().map(Sampler::new).collect();
+
+        let sample_four = |gpu: &mut Qwen4<'_, CudaQwen4Ops<'_>>, samplers: &mut [Sampler]| -> Vec<u32> {
+            let (s0, rest) = samplers.split_at_mut(1);
+            let (s1, rest) = rest.split_at_mut(1);
+            let (s2, s3) = rest.split_at_mut(1);
+            let mut targets: Vec<(usize, &mut Sampler)> =
+                vec![(0, &mut s0[0]), (1, &mut s1[0]), (2, &mut s2[0]), (3, &mut s3[0])];
+            gpu.sample_slots(&mut targets).unwrap()
+        };
+
+        let matmat_before = stats.borrow().matmat;
+        let mut cur = sample_four(&mut gpu, &mut gpu_samplers);
+        let lm_head_matmat = stats.borrow().matmat - matmat_before;
+        assert_eq!(
+            lm_head_matmat, 1,
+            "batched sample_slots across 4 slots must run 1 unembed matmat, ran {lm_head_matmat}"
+        );
+        for slot in 0..4 {
+            let want = cpus[slot].sample_next_slot(0, &mut cpu_samplers[slot]).unwrap();
+            assert_eq!(cur[slot], want, "initial heterogeneous sample_slots mismatch on slot {slot}");
+        }
+
+        // Run 10 decode steps: includes warmup, graph capture, steady-state replay, staggered
+        // dense -> sparse transitions, and an active slot-set change ([0, 2] then back to [0..4]).
+        for step in 0..10 {
+            if step == 5 {
+                let sub = [(0, cur[0]), (2, cur[2])];
+                gpu.decode_slots_advance(&sub).unwrap();
+                let (s0, rest) = gpu_samplers.split_at_mut(1);
+                let mut targets: Vec<(usize, &mut Sampler)> = vec![(0, &mut s0[0]), (2, &mut rest[1])];
+                let picked = gpu.sample_slots(&mut targets).unwrap();
+                for (&(slot, tok), got) in sub.iter().zip(picked) {
+                    let p = cpus[slot].next_position();
+                    cpus[slot].feed(&[tok], p).unwrap();
+                    let want = cpus[slot].sample_next_slot(0, &mut cpu_samplers[slot]).unwrap();
+                    assert_eq!(got, want, "subset [0, 2] step {step} slot {slot} diverged");
+                    cur[slot] = want;
+                }
+                continue;
+            }
+            let batch: Vec<(usize, u32)> = (0..4).map(|s| (s, cur[s])).collect();
+            gpu.decode_slots_advance(&batch).unwrap();
+            let mb = stats.borrow().matmat;
+            let got = sample_four(&mut gpu, &mut gpu_samplers);
+            assert_eq!(stats.borrow().matmat - mb, 1, "step {step} sample_slots must run 1 unembed matmat");
+            for slot in 0..4 {
+                let p = cpus[slot].next_position();
+                cpus[slot].feed(&[cur[slot]], p).unwrap();
+                let want = cpus[slot].sample_next_slot(0, &mut cpu_samplers[slot]).unwrap();
+                assert_eq!(got[slot], want, "heterogeneous graph step {step} slot {slot} diverged");
+                cur[slot] = want;
+            }
+        }
+
+        // Also exercise uniform TopK (no presence penalty) fast path in lm_head_batch.
+        let mut uniform_gpu: Vec<Sampler> = (0..4)
+            .map(|i| {
+                Sampler::new(Sampling {
+                    temperature: 0.7,
+                    top_k: 8,
+                    top_p: 0.9,
+                    seed: 100 + i as u64,
+                    presence_penalty: 0.0,
+                })
+            })
+            .collect();
+        let mut uniform_cpu: Vec<Sampler> = (0..4)
+            .map(|i| {
+                Sampler::new(Sampling {
+                    temperature: 0.7,
+                    top_k: 8,
+                    top_p: 0.9,
+                    seed: 100 + i as u64,
+                    presence_penalty: 0.0,
+                })
+            })
+            .collect();
+        let batch: Vec<(usize, u32)> = (0..4).map(|s| (s, cur[s])).collect();
+        gpu.decode_slots_advance(&batch).unwrap();
+        let mb = stats.borrow().matmat;
+        let got_u = sample_four(&mut gpu, &mut uniform_gpu);
+        assert_eq!(stats.borrow().matmat - mb, 1, "uniform TopK sample_slots must run 1 unembed matmat");
+        for slot in 0..4 {
+            let p = cpus[slot].next_position();
+            cpus[slot].feed(&[cur[slot]], p).unwrap();
+            let want = cpus[slot].sample_next_slot(0, &mut uniform_cpu[slot]).unwrap();
+            assert_eq!(got_u[slot], want, "uniform TopK slot {slot} diverged");
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after multi-slot graph and lm_head_batch test");
+}
+
+#[test]
 #[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
 fn real_qwen4_nvfp4_batched_decode_matches_solo_and_benchmarks_on_gb10() {
     let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
@@ -2653,25 +2779,27 @@ fn real_qwen4_nvfp4_batched_decode_matches_solo_and_benchmarks_on_gb10() {
         assert_eq!(got_toks[slot], solo_toks[slot], "real Qwen4 NVFP4 slot {slot} diverged from solo");
     }
 
-    // 2. Benchmark aggregate decode throughput at B = 1, 2, 4, 8 (20 sweeps each after warmup).
-    let bench_prompt: Vec<u32> = (0..64).map(|i| (500 + i * 17) as u32).collect();
+    // 2. Benchmark aggregate decode throughput at B = 1, 2, 4, 8 with distinct prompts per slot (20 sweeps each after warmup).
     for width in [1usize, 2, 4, 8] {
         for slot in 0..width {
+            let bench_prompt: Vec<u32> = (0..64).map(|i| (500 + slot * 97 + i * 17) as u32).collect();
             gpu.feed_slot(slot, &bench_prompt, 0).unwrap();
         }
         let mut cur: Vec<(usize, u32)> = (0..width).map(|s| (s, (700 + s as u32))).collect();
-        // Warmup 3 sweeps (populates CUDA graph for B=1 and NVFP4 scratch for B>1).
+        // Warmup 3 sweeps (populates CUDA graph for B=1 and multi-slot CUDA graph for B>1).
+        let mut samplers: Vec<dluth_model::inkling::sample::Sampler> = (0..width)
+            .map(|_| dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy()))
+            .collect();
         for _ in 0..3 {
             if width == 1 {
                 let p = gpu.slot_next_position(0).unwrap();
-                let _ = gpu.forward_token_slot(0, cur[0].1, p).unwrap();
+                gpu.feed_slot(0, &[cur[0].1], p).unwrap();
+                let _ = gpu.sample_next_slot(0, &mut samplers[0]).unwrap();
             } else {
                 gpu.decode_slots_advance(&cur).unwrap();
-                for &(slot, _) in &cur {
-                    let mut greedy =
-                        dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
-                    let _ = gpu.sample_next_slot(slot, &mut greedy).unwrap();
-                }
+                let mut targets: Vec<(usize, &mut dluth_model::inkling::sample::Sampler)> =
+                    samplers.iter_mut().enumerate().collect();
+                let _ = gpu.sample_slots(&mut targets).unwrap();
             }
         }
         let iters = 20usize;
@@ -2679,16 +2807,15 @@ fn real_qwen4_nvfp4_batched_decode_matches_solo_and_benchmarks_on_gb10() {
         for _ in 0..iters {
             if width == 1 {
                 let p = gpu.slot_next_position(0).unwrap();
-                let mut greedy =
-                    dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
                 gpu.feed_slot(0, &[cur[0].1], p).unwrap();
-                cur[0].1 = gpu.sample_next_slot(0, &mut greedy).unwrap();
+                cur[0].1 = gpu.sample_next_slot(0, &mut samplers[0]).unwrap();
             } else {
                 gpu.decode_slots_advance(&cur).unwrap();
-                for entry in cur.iter_mut() {
-                    let mut greedy =
-                        dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
-                    entry.1 = gpu.sample_next_slot(entry.0, &mut greedy).unwrap();
+                let mut targets: Vec<(usize, &mut dluth_model::inkling::sample::Sampler)> =
+                    samplers.iter_mut().enumerate().collect();
+                let picked = gpu.sample_slots(&mut targets).unwrap();
+                for (entry, tok) in cur.iter_mut().zip(picked) {
+                    entry.1 = tok;
                 }
             }
         }
