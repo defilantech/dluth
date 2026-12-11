@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal image_preprocess_matches_pytorch_reference
+# Bug: smart_resize fails to downscale when rounded area exceeds max_pixels.
+--- a/crates/dluth-model/src/qwen4/image.rs
++++ b/crates/dluth-model/src/qwen4/image.rs
+@@ -230,7 +230,7 @@
+     let mut h_bar = ((height as f64 / f).round_ties_even() as usize) * factor;
+     let mut w_bar = ((width as f64 / f).round_ties_even() as usize) * factor;
+     let area = h_bar.saturating_mul(w_bar);
+-    if area > max_pixels {
++    if false && area > max_pixels {
+         let beta = ((height as f64 * width as f64) / max_pixels as f64).sqrt();
+         h_bar = factor.max((height as f64 / beta / f).floor() as usize * factor);
+         w_bar = factor.max((width as f64 / beta / f).floor() as usize * factor);

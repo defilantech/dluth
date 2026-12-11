@@ -2528,7 +2528,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         prompt_ids: &[u32],
         max_new: usize,
         eos: u32,
-        mut on_token: impl FnMut(u32),
+        on_token: impl FnMut(u32),
     ) -> Result<Vec<u32>, ModelError> {
         if prompt_ids.is_empty() {
             return Err(ModelError::Capacity("empty prompt: generation needs at least one token".into()));
@@ -2541,7 +2541,44 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             )));
         }
         self.feed(prompt_ids, 0)?;
-        let mut pos = prompt_ids.len();
+        self.greedy_decode_loop(prompt_ids.len(), max_new, eos, on_token)
+    }
+
+    /// Greedy generation from a multimodal prompt (images and/or videos).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_multimodal_with(
+        &mut self,
+        prompt_ids: &[u32],
+        image_embeds: &[f32],
+        image_grids: &[GridThw],
+        video_embeds: &[f32],
+        video_grids: &[GridThw],
+        max_new: usize,
+        eos: u32,
+        on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        if prompt_ids.is_empty() {
+            return Err(ModelError::Capacity("empty prompt: generation needs at least one token".into()));
+        }
+        if prompt_ids.len() > self.max_seq || max_new > self.max_seq - prompt_ids.len() {
+            return Err(ModelError::Capacity(format!(
+                "prompt of {} tokens plus {max_new} new tokens exceeds the history of {} positions",
+                prompt_ids.len(),
+                self.max_seq
+            )));
+        }
+        self.feed_multimodal(prompt_ids, 0, image_embeds, image_grids, video_embeds, video_grids)?;
+        self.greedy_decode_loop(prompt_ids.len(), max_new, eos, on_token)
+    }
+
+    fn greedy_decode_loop(
+        &mut self,
+        start_pos: usize,
+        max_new: usize,
+        eos: u32,
+        mut on_token: impl FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        let mut pos = start_pos;
         let mut generated = Vec::with_capacity(max_new);
         while generated.len() < max_new {
             let next = argmax(&self.logits()?);

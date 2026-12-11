@@ -3,7 +3,10 @@
 //! against HuggingFace `Qwen4MoeForConditionalGeneration` (`tests/fixtures/tiny-qwen4-multimodal/`).
 
 use dluth_kernels::vision::GridThw;
-use dluth_model::qwen4::{compute_rope_index, load_config, Qwen4Cpu, Qwen4Vision};
+use dluth_model::qwen4::{
+    compute_rope_index, load_config, load_image_preprocessor_config, patchify_rgb, preprocess_rgb, resize_rgb_bicubic,
+    smart_resize, Qwen4Cpu, Qwen4ImagePreprocessorConfig, Qwen4Vision,
+};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use serde_json::Value;
@@ -267,5 +270,112 @@ fn multimodal_refuses_invalid_inputs_and_text_only_model() {
     let err = load_config(&tmp).unwrap_err();
     assert!(matches!(err, ModelError::Unsupported(_)), "{err:?}");
     assert!(err.to_string().contains("mrope_section"), "{err}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn image_preprocess_matches_pytorch_reference() {
+    let dir = fixture_dir();
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("image_preprocess_golden.json")).unwrap()).unwrap();
+    let patch_size = golden["patch_size"].as_u64().unwrap() as usize;
+    let temporal_patch_size = golden["temporal_patch_size"].as_u64().unwrap() as usize;
+    let merge_size = golden["merge_size"].as_u64().unwrap() as usize;
+    let mean = parse_f32s(&golden["image_mean"]);
+    let std = parse_f32s(&golden["image_std"]);
+
+    for (idx, case) in golden["cases"].as_array().unwrap().iter().enumerate() {
+        let w = case["width"].as_u64().unwrap() as usize;
+        let h = case["height"].as_u64().unwrap() as usize;
+        let min_pixels = case["min_pixels"].as_u64().unwrap() as usize;
+        let max_pixels = case["max_pixels"].as_u64().unwrap() as usize;
+        let want_rh = case["resized_height"].as_u64().unwrap() as usize;
+        let want_rw = case["resized_width"].as_u64().unwrap() as usize;
+        let want_grid_arr = case["grid_thw"].as_array().unwrap();
+        let want_grid = GridThw {
+            t: want_grid_arr[0].as_u64().unwrap() as usize,
+            h: want_grid_arr[1].as_u64().unwrap() as usize,
+            w: want_grid_arr[2].as_u64().unwrap() as usize,
+        };
+        let rgb: Vec<u8> = case["rgb"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+        let want_resized: Vec<u8> =
+            case["resized_rgb"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect();
+        let want_patches = parse_f32s(&case["patches"]);
+
+        let cfg = Qwen4ImagePreprocessorConfig {
+            min_pixels,
+            max_pixels,
+            patch_size,
+            temporal_patch_size,
+            merge_size,
+            image_mean: [mean[0], mean[1], mean[2]],
+            image_std: [std[0], std[1], std[2]],
+            rescale_factor: 1.0 / 255.0,
+        };
+
+        // 1. smart_resize must match bit-for-bit.
+        let (rh, rw) = smart_resize(h, w, cfg.factor(), min_pixels, max_pixels).unwrap();
+        assert_eq!((rh, rw), (want_rh, want_rw), "case {idx}: smart_resize mismatch");
+
+        // 2. Separable antialiased bicubic must match PyTorch F.interpolate(uint8) within 1 LSB.
+        let got_resized = resize_rgb_bicubic(&rgb, w, h, rw, rh).unwrap();
+        let max_u8_diff =
+            got_resized.iter().zip(&want_resized).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap_or(0);
+        assert!(max_u8_diff <= 1, "case {idx}: bicubic max uint8 diff {max_u8_diff} > 1");
+
+        // 3. Patchify + normalization on the exact resized pixels must match PyTorch to < 1e-6.
+        let exact_patch = patchify_rgb(&want_resized, rw, rh, &cfg).unwrap();
+        assert_eq!(exact_patch.grid, want_grid);
+        assert_eq!(exact_patch.patches.len(), want_patches.len());
+        let max_patch_err =
+            exact_patch.patches.iter().zip(&want_patches).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_patch_err < 1e-6, "case {idx}: patchify max err {max_patch_err}");
+
+        // 4. Full preprocess_rgb (resize + normalize + patchify) stays within 1 uint8 LSB (2/255).
+        let full = preprocess_rgb(&rgb, w, h, &cfg).unwrap();
+        assert_eq!(full.grid, want_grid);
+        let max_full_err = full.patches.iter().zip(&want_patches).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let lsb_tol = (1.0 / 255.0) / std[0] + 1e-5;
+        assert!(max_full_err <= lsb_tol, "case {idx}: preprocess_rgb max err {max_full_err} > {lsb_tol}");
+        eprintln!("image preprocess case {idx} ({w}x{h} -> {rw}x{rh}): u8 diff={max_u8_diff}, patch err={max_patch_err:.3e}, full err={max_full_err:.3e}");
+    }
+}
+
+#[test]
+fn preprocessor_config_loads_qwen4_layout_and_refuses_unsupported() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let vis = cfg.vision.unwrap();
+    // Absent preprocessor_config.json returns defaults matching vision_config.
+    let def = load_image_preprocessor_config(&dir, &vis).unwrap();
+    assert_eq!((def.patch_size, def.temporal_patch_size, def.merge_size), (4, 2, 2));
+
+    let tmp = std::env::temp_dir().join(format!("dluth-qwen4-prep-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let valid = serde_json::json!({
+        "size": { "shortest_edge": 64, "longest_edge": 1024 },
+        "patch_size": 4,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5]
+    });
+    std::fs::write(tmp.join("preprocessor_config.json"), valid.to_string()).unwrap();
+    let loaded = load_image_preprocessor_config(&tmp, &vis).unwrap();
+    assert_eq!((loaded.min_pixels, loaded.max_pixels), (64, 1024));
+    let capped = loaded.with_max_pixels(256).unwrap();
+    assert_eq!(capped.max_pixels, 256);
+    assert!(matches!(loaded.with_max_pixels(32), Err(ModelError::Unsupported(_))));
+
+    // Refuses patch_size mismatch and disabled normalization.
+    let mut bad = valid.clone();
+    bad["patch_size"] = serde_json::json!(16);
+    std::fs::write(tmp.join("preprocessor_config.json"), bad.to_string()).unwrap();
+    assert!(matches!(load_image_preprocessor_config(&tmp, &vis), Err(ModelError::Unsupported(_))));
+
+    let mut bad = valid;
+    bad["do_normalize"] = serde_json::json!(false);
+    std::fs::write(tmp.join("preprocessor_config.json"), bad.to_string()).unwrap();
+    assert!(matches!(load_image_preprocessor_config(&tmp, &vis), Err(ModelError::Unsupported(_))));
     let _ = std::fs::remove_dir_all(&tmp);
 }
