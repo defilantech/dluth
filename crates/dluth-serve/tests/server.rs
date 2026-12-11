@@ -1255,3 +1255,165 @@ fn batched_qwen4_http_server_matches_solo_across_concurrent_clients() {
     stop(addr, &flag);
     server.join().unwrap();
 }
+
+fn make_test_bmp(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let row_bytes = (width * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_bytes * height;
+    let file_size = 54 + pixel_bytes;
+    let mut buf = Vec::with_capacity(file_size as usize);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(width as i32).to_le_bytes());
+    buf.extend_from_slice(&(height as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let [r, g, b] = pixel(x, y);
+            buf.extend_from_slice(&[b, g, r]);
+        }
+        buf.extend(std::iter::repeat_n(0u8, (row_bytes - width * 3) as usize));
+    }
+    buf
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[test]
+fn batched_qwen4_http_server_handles_mixed_multimodal_and_text_concurrently() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4-multimodal");
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let img_prep = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let vid_prep = qwen4::load_video_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let img_bytes = make_test_bmp(8, 8, |x, y| [(x * 31) as u8, (y * 31) as u8, 180]);
+    let vid_frames: Vec<Vec<u8>> =
+        (0..4).map(|f| make_test_bmp(8, 8, |x, y| [((x * 29 + f * 37) % 256) as u8, (y * 29) as u8, 190])).collect();
+    let img_url = format!("data:image/bmp;base64,{}", encode_base64(&img_bytes));
+    let vid_urls: Vec<String> =
+        vid_frames.iter().map(|f| format!("data:image/bmp;base64,{}", encode_base64(f))).collect();
+
+    let http_bodies = [
+        serde_json::json!({
+            "messages": [{"role": "user", "content": "plain text prompt"}],
+            "max_tokens": 5, "temperature": 0.0, "seed": 0, "reasoning_effort": "none", "stream": true
+        })
+        .to_string(),
+        serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": img_url}},
+                {"type": "text", "text": "describe image"}
+            ]}],
+            "max_tokens": 5, "temperature": 0.0, "seed": 0, "reasoning_effort": "none", "stream": false
+        })
+        .to_string(),
+        serde_json::json!({
+            "messages": [{"role": "user", "content": [
+                {"type": "video", "video": vid_urls, "fps": 2.0},
+                {"type": "text", "text": "describe clip"}
+            ]}],
+            "max_tokens": 5, "temperature": 0.0, "seed": 0, "reasoning_effort": "none", "stream": true
+        })
+        .to_string(),
+    ];
+
+    // Solo reference replies from a 1-slot vision engine.
+    let mut wants = Vec::new();
+    {
+        let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+        let mut solo = Qwen4Engine::new(
+            Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tokenizer,
+            Options { name: "tiny-qwen4-mm".into(), guesses: 0, prompt_batch: 2, ..Options::default() },
+        )
+        .with_vision(Box::new(vis), img_prep)
+        .with_video_prep(vid_prep);
+        for body in &http_bodies {
+            let req = dluth_serve::api::parse_chat(body.as_bytes()).unwrap();
+            let mut content = String::new();
+            solo.chat(&req, &mut |d| {
+                if let Delta::Content(t) = d {
+                    content.push_str(&t);
+                }
+                true
+            })
+            .unwrap();
+            wants.push(content);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = flag.clone();
+    let server = std::thread::spawn(move || {
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+        let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+        let model = Qwen4Cpu::new_with_slots(cfg, &weights, 128, 3).unwrap();
+        let mut engine = Qwen4Engine::new(
+            model,
+            &tokenizer,
+            Options { name: "tiny-qwen4-mm".into(), guesses: 0, prompt_batch: 2, ..Options::default() },
+        )
+        .with_vision(Box::new(vis), img_prep)
+        .with_video_prep(vid_prep);
+        serve(listener, &mut engine, Config { queue: 8, ..Config::default() }, stop_flag, &mut |_| {}).unwrap();
+    });
+
+    let mut handles = Vec::new();
+    for (idx, body) in http_bodies.into_iter().enumerate() {
+        let stream = idx != 1;
+        handles.push(std::thread::spawn(move || {
+            let (status, resp) = post(addr, &body, "");
+            (idx, stream, status, resp)
+        }));
+    }
+    for h in handles {
+        let (idx, stream, status, resp) = h.join().unwrap();
+        assert_eq!(status, 200, "mixed multimodal client {idx} failed: {resp}");
+        let got = if stream {
+            let events: Vec<&str> = resp.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).collect();
+            assert_eq!(*events.last().unwrap(), "[DONE]");
+            let mut out = String::new();
+            for ev in &events[..events.len() - 1] {
+                if let Some(c) = json(ev)["choices"][0]["delta"]["content"].as_str() {
+                    out.push_str(c);
+                }
+            }
+            out
+        } else {
+            json(&resp)["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+        };
+        assert_eq!(got, wants[idx], "concurrent mixed multimodal HTTP client {idx} diverged from solo");
+    }
+
+    stop(addr, &flag);
+    server.join().unwrap();
+}

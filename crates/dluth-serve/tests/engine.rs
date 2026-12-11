@@ -2113,3 +2113,319 @@ fn qwen4_engine_continuous_batching_matches_solo_across_sampling_multimodal_and_
     assert_eq!((b_r, b_c, fin_b.unwrap()), (want_mb_r, want_mb_c, want_mb_f));
     let _ = std::fs::remove_dir_all(&mtp_tmp);
 }
+
+#[test]
+fn qwen4_batched_interleaving_keeps_decoders_moving_during_long_prefill() {
+    let dir = tiny_qwen4();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let mut req_dec = request(vec![user("a")], 14, 0.0, 0);
+    req_dec.effort = Some(Effort::None);
+    let long_prompt = "0123456789abcdefghij";
+    let mut req_long = request(vec![user(long_prompt)], 6, 0.0, 0);
+    req_long.effort = Some(Effort::None);
+
+    let solo_opts = Options { prompt_batch: 4, guesses: 0, ..Options::default() };
+    let mut solo_a =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, solo_opts.clone());
+    let (_, want_dec, want_dec_f, _) = ask_split(&mut solo_a, &req_dec);
+    let mut solo_b = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, solo_opts);
+    let (_, want_long, want_long_f, _) = ask_split(&mut solo_b, &req_long);
+
+    let opts = Options { prompt_batch: 4, guesses: 0, ..Options::default() };
+    let mut engine = Qwen4Engine::new(Qwen4Cpu::new_with_slots(cfg, &weights, 128, 2).unwrap(), &tokenizer, opts);
+
+    // 1. Bring session A into active decoding (past prefill).
+    let id_dec = engine.admit(req_dec).unwrap();
+    let mut dec_out = String::new();
+    let mut dec_fin = None;
+    let mut long_out = String::new();
+    let mut long_fin = None;
+    while dec_out.is_empty() {
+        for ev in engine.step_batch() {
+            if let SessionEvent::Delta { id, delta: Delta::Content(t) } = ev {
+                assert_eq!(id, id_dec);
+                dec_out.push_str(&t);
+            }
+        }
+    }
+
+    // 2. Admit a multi-chunk prompt while session A is decoding. Track consecutive decode
+    //    sweeps between prefill chunks: tuned interleaving runs 4 decode sweeps per chunk.
+    let id_long = engine.admit(req_long).unwrap();
+    let mut consecutive_decode_ticks = 0usize;
+    let mut max_consecutive_decode_ticks = 0usize;
+    let mut prefill_ticks_while_decoding = 0usize;
+    while dec_fin.is_none() || long_fin.is_none() {
+        let pre_before = engine.prefill_steps();
+        let dec_before = engine.decode_steps();
+        let evs = engine.step_batch();
+        let ran_prefill = engine.prefill_steps() > pre_before;
+        let ran_decode = engine.decode_steps() > dec_before;
+        for ev in evs {
+            match ev {
+                SessionEvent::Delta { id, delta: Delta::Content(t) } if id == id_dec => dec_out.push_str(&t),
+                SessionEvent::Delta { id, delta: Delta::Content(t) } if id == id_long => long_out.push_str(&t),
+                SessionEvent::Finished { id, finish, .. } if id == id_dec => dec_fin = Some(finish),
+                SessionEvent::Finished { id, finish, .. } if id == id_long => long_fin = Some(finish),
+                SessionEvent::Failed { id, error } => panic!("session {id:?} failed: {error:?}"),
+                _ => {}
+            }
+        }
+        if long_out.is_empty() && dec_fin.is_none() {
+            if ran_decode {
+                consecutive_decode_ticks += 1;
+                max_consecutive_decode_ticks = max_consecutive_decode_ticks.max(consecutive_decode_ticks);
+            } else if ran_prefill {
+                prefill_ticks_while_decoding += 1;
+                consecutive_decode_ticks = 0;
+            }
+        }
+    }
+    assert!(
+        prefill_ticks_while_decoding >= 2,
+        "long prompt must take multiple prefill chunks while decoding (took {prefill_ticks_while_decoding})"
+    );
+    assert!(
+        max_consecutive_decode_ticks >= 4,
+        "active decoder must get 4 decode steps between prefill chunks, got {max_consecutive_decode_ticks}"
+    );
+    assert_eq!((dec_out, dec_fin.unwrap()), (want_dec, want_dec_f));
+    assert_eq!((long_out, long_fin.unwrap()), (want_long, want_long_f));
+}
+
+fn assistant_msg(text: &str) -> Message {
+    Message::text(Role::Assistant, text)
+}
+
+#[test]
+fn qwen4_batched_idle_slot_affinity_reuses_slots_without_host_copy_and_spills_to_lru() {
+    use dluth_serve::api::Usage;
+    let dir = tiny_qwen4();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let run_two_turn_solo = |p1: &str, p2: &str| -> (String, String) {
+        let mut solo = Qwen4Engine::new(
+            Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tokenizer,
+            Options { guesses: 0, prompt_batch: 8, ..Options::default() },
+        );
+        let mut r1 = request(vec![user(p1)], 3, 0.0, 0);
+        r1.effort = Some(Effort::None);
+        let (_, c1, _, _) = ask_split(&mut solo, &r1);
+        let mut r2 = request(vec![user(p1), assistant_msg(&c1), user(p2)], 3, 0.0, 0);
+        r2.effort = Some(Effort::None);
+        let (_, c2, _, _) = ask_split(&mut solo, &r2);
+        (c1, c2)
+    };
+
+    let convs = [("a1", "a2"), ("b1", "b2"), ("c1", "c2")];
+    let solo_replies: Vec<(String, String)> = convs.iter().map(|&(p1, p2)| run_two_turn_solo(p1, p2)).collect();
+
+    let opts = Options { guesses: 0, prompt_batch: 8, cache_bytes: 64 * 1024 * 1024, ..Options::default() };
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new_with_slots(cfg.clone(), &weights, 128, 3).unwrap(), &tokenizer, opts);
+
+    let run_batch = |eng: &mut Qwen4Engine<'_, '_, _>, reqs: Vec<ChatRequest>| -> Vec<(String, Usage)> {
+        let ids: Vec<SessionId> = reqs.into_iter().map(|r| eng.admit(r).unwrap()).collect();
+        let mut out = vec![String::new(); ids.len()];
+        let mut usages: Vec<Option<Usage>> = vec![None; ids.len()];
+        while usages.iter().any(Option::is_none) {
+            for ev in eng.step_batch() {
+                match ev {
+                    SessionEvent::Delta { id, delta: Delta::Content(t) } => {
+                        let i = ids.iter().position(|&x| x == id).unwrap();
+                        out[i].push_str(&t);
+                    }
+                    SessionEvent::Finished { id, usage, .. } => {
+                        let i = ids.iter().position(|&x| x == id).unwrap();
+                        usages[i] = Some(usage);
+                    }
+                    SessionEvent::Failed { id, error } => panic!("session {id:?} failed: {error:?}"),
+                    _ => {}
+                }
+            }
+        }
+        out.into_iter().zip(usages.into_iter().map(Option::unwrap)).collect()
+    };
+
+    // Turn 1: fill all 3 slots concurrently.
+    let turn1_reqs: Vec<ChatRequest> = convs
+        .iter()
+        .map(|&(p1, _)| {
+            let mut r = request(vec![user(p1)], 3, 0.0, 0);
+            r.effort = Some(Effort::None);
+            r
+        })
+        .collect();
+    let turn1 = run_batch(&mut engine, turn1_reqs);
+    for (i, (got, usage)) in turn1.iter().enumerate() {
+        assert_eq!(got, &solo_replies[i].0, "turn 1 conv {i} mismatch");
+        assert_eq!(usage.reused_tokens, 0);
+    }
+    assert_eq!(engine.cached_prefixes(), 0, "idle slots must stay on device with zero host snapshots");
+    assert_eq!(engine.live_slot_hits(), 0);
+    assert_eq!(engine.host_cache_restores(), 0);
+
+    // Turn 2: continue all 3 conversations in permuted order [2, 0, 1]. Every conversation must
+    // reuse its own warm idle slot in place with zero host cache restore copies.
+    let order = [2usize, 0, 1];
+    let turn2_reqs: Vec<ChatRequest> = order
+        .iter()
+        .map(|&i| {
+            let mut r = request(vec![user(convs[i].0), assistant_msg(&turn1[i].0), user(convs[i].1)], 3, 0.0, 0);
+            r.effort = Some(Effort::None);
+            r
+        })
+        .collect();
+    let turn2 = run_batch(&mut engine, turn2_reqs);
+    for (&i, (got, usage)) in order.iter().zip(&turn2) {
+        assert_eq!(got, &solo_replies[i].1, "turn 2 conv {i} mismatch");
+        assert!(usage.reused_tokens > 0, "turn 2 conv {i} must reuse its live idle slot prefix");
+    }
+    assert_eq!(engine.live_slot_hits(), 3, "all 3 continuing conversations must hit warm idle device slots");
+    assert_eq!(engine.host_cache_restores(), 0, "idle-slot affinity must avoid host restore copies");
+    assert_eq!(engine.cached_prefixes(), 0, "no host spill should occur while active conversations fit in max_batch");
+
+    // Turn 3: admit a 4th distinct conversation D -> must spill the LRU idle slot into host LRU.
+    let mut req_d = request(vec![user("d1")], 3, 0.0, 0);
+    req_d.effort = Some(Effort::None);
+    let _ = run_batch(&mut engine, vec![req_d]);
+    assert_eq!(engine.cached_prefixes(), 1, "4th distinct conversation must spill 1 LRU idle slot to host cache");
+
+    // Continue the two still-warm conversations (1, 2) and the evicted conversation (0):
+    // 1 and 2 hit warm idle device slots in place, while 0 restores from the host LRU cache.
+    let turn3_order = [1usize, 2, 0];
+    let turn3_reqs: Vec<ChatRequest> = turn3_order
+        .iter()
+        .map(|&i| {
+            let t2_idx = order.iter().position(|&x| x == i).unwrap();
+            let mut r = request(
+                vec![
+                    user(convs[i].0),
+                    assistant_msg(&turn1[i].0),
+                    user(convs[i].1),
+                    assistant_msg(&turn2[t2_idx].0),
+                    user("f"),
+                ],
+                3,
+                0.0,
+                0,
+            );
+            r.effort = Some(Effort::None);
+            r
+        })
+        .collect();
+    let turn3 = run_batch(&mut engine, turn3_reqs);
+    for (i, (_, usage)) in turn3.iter().enumerate() {
+        assert!(usage.reused_tokens > 0, "turn 3 conv {i} must reuse prefix (live or host LRU)");
+    }
+    assert_eq!(engine.host_cache_restores(), 1, "evicted conversation must restore from host LRU cache");
+    assert_eq!(engine.live_slot_hits(), 5, "two still-warm conversations must reuse idle slots in place");
+}
+
+#[test]
+fn qwen4_batched_mixed_text_image_and_video_multi_turn_matches_solo() {
+    use dluth_serve::api::Usage;
+    let dir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let img_prep = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let vid_prep = qwen4::load_video_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let img_a = make_bmp(8, 8, |x, y| [(x * 31) as u8, (y * 31) as u8, 180]);
+    let img_b = make_bmp(8, 8, |x, y| if (x + y) % 2 == 0 { [240, 20, 20] } else { [20, 220, 40] });
+    let vid_a: Vec<Vec<u8>> =
+        (0..4).map(|f| make_bmp(8, 8, |x, y| [((x * 29 + f * 37) % 256) as u8, (y * 29) as u8, 190])).collect();
+
+    let make_req = |msgs: Vec<Message>, max_toks: usize| {
+        let mut r = request(msgs, max_toks, 0.0, 0);
+        r.effort = Some(Effort::None);
+        r
+    };
+
+    // Solo references for 3 two-turn conversations:
+    //   0: text -> follow-up with new image
+    //   1: image -> text follow-up (keeps image rope_delta across turn boundary)
+    //   2: video frames -> text follow-up (keeps video rope_delta across turn boundary)
+    let run_solo_two_turn = |m1: Message, m2: Message| -> (String, String) {
+        let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+        let mut solo = Qwen4Engine::new(
+            Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tokenizer,
+            Options { prompt_batch: 2, guesses: 0, ..Options::default() },
+        )
+        .with_vision(Box::new(vis), img_prep)
+        .with_video_prep(vid_prep);
+        let r1 = make_req(vec![m1.clone()], 4);
+        let (_, c1, _, _) = ask_split(&mut solo, &r1);
+        let r2 = make_req(vec![m1, assistant_msg(&c1), m2], 4);
+        let (_, c2, _, _) = ask_split(&mut solo, &r2);
+        (c1, c2)
+    };
+
+    let conv_msgs = [
+        (user("t"), user_with_image("i", img_b)),
+        (user_with_image("a", img_a), user("b")),
+        (user_with_video_frames("v", vid_a, Some(2.0)), user("w")),
+    ];
+    let solo_wants: Vec<(String, String)> =
+        conv_msgs.iter().map(|(m1, m2)| run_solo_two_turn(m1.clone(), m2.clone())).collect();
+
+    // Run all 3 concurrently across Turn 1 and Turn 2 with prompt_batch = 2 (smaller than media spans).
+    let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut batched = Qwen4Engine::new(
+        Qwen4Cpu::new_with_slots(cfg, &weights, 128, 3).unwrap(),
+        &tokenizer,
+        Options { prompt_batch: 2, guesses: 0, ..Options::default() },
+    )
+    .with_vision(Box::new(vis), img_prep)
+    .with_video_prep(vid_prep);
+
+    let run_turn = |eng: &mut Qwen4Engine<'_, '_, _>, reqs: Vec<ChatRequest>| -> Vec<(String, Usage)> {
+        let ids: Vec<SessionId> = reqs.into_iter().map(|r| eng.admit(r).unwrap()).collect();
+        let mut out = vec![String::new(); ids.len()];
+        let mut usages: Vec<Option<Usage>> = vec![None; ids.len()];
+        while usages.iter().any(Option::is_none) {
+            for ev in eng.step_batch() {
+                match ev {
+                    SessionEvent::Delta { id, delta: Delta::Content(t) } => {
+                        let i = ids.iter().position(|&x| x == id).unwrap();
+                        out[i].push_str(&t);
+                    }
+                    SessionEvent::Finished { id, usage, .. } => {
+                        let i = ids.iter().position(|&x| x == id).unwrap();
+                        usages[i] = Some(usage);
+                    }
+                    SessionEvent::Failed { id, error } => panic!("multimodal batch session {id:?} failed: {error:?}"),
+                    _ => {}
+                }
+            }
+        }
+        out.into_iter().zip(usages.into_iter().map(Option::unwrap)).collect()
+    };
+
+    let t1 = run_turn(&mut batched, conv_msgs.iter().map(|(m1, _)| make_req(vec![m1.clone()], 4)).collect());
+    for (i, (got, _)) in t1.iter().enumerate() {
+        assert_eq!(got, &solo_wants[i].0, "mixed multimodal Turn 1 conv {i} diverged from solo");
+    }
+
+    let t2_reqs: Vec<ChatRequest> = conv_msgs
+        .iter()
+        .enumerate()
+        .map(|(i, (m1, m2))| make_req(vec![m1.clone(), assistant_msg(&t1[i].0), m2.clone()], 4))
+        .collect();
+    let t2 = run_turn(&mut batched, t2_reqs);
+    for (i, (got, usage)) in t2.iter().enumerate() {
+        assert_eq!(got, &solo_wants[i].1, "mixed multimodal Turn 2 conv {i} diverged from solo");
+        assert!(usage.reused_tokens > 0, "mixed multimodal Turn 2 conv {i} must reuse warm idle slot prefix");
+    }
+    assert_eq!(batched.live_slot_hits(), 3, "text, image, and video Turn 2 continuations must hit warm idle slots");
+    assert_eq!(batched.host_cache_restores(), 0, "all 3 mixed multimodal sessions must stay on device with zero copy");
+}

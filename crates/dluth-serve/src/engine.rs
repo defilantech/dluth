@@ -530,6 +530,23 @@ struct Qwen4Cached<O: Qwen4Ops> {
     served: Option<Qwen4Served>,
 }
 
+/// Maximum tokens fed in one prefill chunk while other slots are actively decoding,
+/// keeping active decoders' inter-token latency bounded when a 16K to 64K prompt arrives.
+const INTERLEAVED_PREFILL_CHUNK: usize = 256;
+
+/// Number of batched decode sweeps run between prefill chunks whenever both prefilling
+/// and decoding sessions are active concurrently.
+const DECODE_STEPS_PER_PREFILL_CHUNK: usize = 4;
+
+fn effective_prefill_chunk(prompt_batch: usize, has_decoders: bool) -> usize {
+    let base = prompt_batch.max(1);
+    if has_decoders {
+        base.min(INTERLEAVED_PREFILL_CHUNK)
+    } else {
+        base
+    }
+}
+
 /// A Qwen4 model answering chat requests.
 ///
 /// Active conversations stay live in `model`'s sequence slots so consecutive turns reuse their
@@ -551,7 +568,11 @@ pub struct Qwen4Engine<'w, 't, O: Qwen4Ops> {
     requests: u64,
     idle_clock: u64,
     prefill_cursor: usize,
-    prefer_prefill_next: bool,
+    decode_steps_until_prefill: usize,
+    prefill_steps: u64,
+    decode_steps: u64,
+    live_slot_hits: u64,
+    host_cache_restores: u64,
 }
 
 impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
@@ -576,7 +597,11 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
             requests: 0,
             idle_clock: 0,
             prefill_cursor: 0,
-            prefer_prefill_next: true,
+            decode_steps_until_prefill: 0,
+            prefill_steps: 0,
+            decode_steps: 0,
+            live_slot_hits: 0,
+            host_cache_restores: 0,
         }
     }
 
@@ -622,6 +647,26 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
     /// Host memory, in bytes, currently occupied by cached conversation snapshots.
     pub fn cached_bytes(&self) -> usize {
         self.cache.used_bytes()
+    }
+
+    /// Admissions that reused a warm idle device slot in place with zero host restore copy.
+    pub fn live_slot_hits(&self) -> u64 {
+        self.live_slot_hits
+    }
+
+    /// Admissions that restored a conversation prefix from the host LRU cache.
+    pub fn host_cache_restores(&self) -> u64 {
+        self.host_cache_restores
+    }
+
+    /// Number of stepped prefill chunks executed by `step_batch`.
+    pub fn prefill_steps(&self) -> u64 {
+        self.prefill_steps
+    }
+
+    /// Number of stepped decode sweeps executed by `step_batch`.
+    pub fn decode_steps(&self) -> u64 {
+        self.decode_steps
     }
 
     /// Resets `slot`'s live GDN, PLE and QSA state without discarding snapshots in the cache.
@@ -979,6 +1024,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
         let start = if live_len > 0 && live_len >= cache_len {
             // Live state is already on the device; consume the slot as we advance past it.
             self.slots[0] = SlotState::Empty;
+            self.live_slot_hits += 1;
             live_len
         } else if let Some(idx) = cache_hit {
             // Pull the target entry out before flushing slot 0 so flushing cannot evict it.
@@ -989,6 +1035,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                 let _ = self.model.reset();
                 return Err(e);
             }
+            self.host_cache_restores += 1;
             if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
                 self.cache.insert_with_media(entry.tokens, entry.media, entry.state, entry.bytes);
             }
@@ -1696,6 +1743,9 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             let _ = self.model.set_dflash_active(false);
         }
 
+        let want_solo_spec = active_count == 0 && self.options.guesses > 0;
+        let has_drafter = self.model.has_dflash() || self.model.has_mtp();
+
         let tokens = &prepared.tokens;
         let best_live = self
             .slots
@@ -1709,11 +1759,12 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                         && media_prefix_matches(l.tokens.len(), &l.media, &prepared.media)
                         && self.model.slot_next_position(slot).ok() == Some(l.tokens.len()) =>
                 {
-                    Some((slot, l.tokens.len()))
+                    Some((slot, l.tokens.len(), l.idle_seq))
                 }
                 _ => None,
             })
-            .max_by_key(|&(_, len)| len);
+            .max_by_key(|&(slot, len, seq)| (len, usize::from(want_solo_spec && has_drafter && slot == 0), seq))
+            .map(|(slot, len, _)| (slot, len));
         let cache_hit = self.cache.find_best(|entry| {
             !entry.tokens.is_empty()
                 && tokens.len() >= entry.tokens.len()
@@ -1722,9 +1773,6 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                 && entry.state.snapshot.position() == entry.tokens.len()
         });
         let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
-
-        let want_solo_spec = active_count == 0 && self.options.guesses > 0;
-        let has_drafter = self.model.has_dflash() || self.model.has_mtp();
 
         let (slot, reused) = if let Some((s, live_len)) = best_live.filter(|&(_, len)| len >= cache_len) {
             let prev = std::mem::replace(&mut self.slots[s], SlotState::Empty);
@@ -1742,6 +1790,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     }
                 }
             }
+            self.live_slot_hits += 1;
             (s, live_len)
         } else {
             // Choose a free slot: prefer slot 0 when running solo with a drafter so solo
@@ -1786,6 +1835,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     let _ = self.model.reset_slot(s);
                     return Err(refused(e));
                 }
+                self.host_cache_restores += 1;
                 if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
                     self.cache.insert_with_media(entry.tokens, entry.media, entry.state, entry.bytes);
                 }
@@ -1877,28 +1927,51 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             }
         }
         if prefill_slots.is_empty() && decode_slots.is_empty() {
+            self.decode_steps_until_prefill = 0;
             return events;
         }
-        let do_prefill = match (!prefill_slots.is_empty(), !decode_slots.is_empty()) {
+        let has_decoders = !decode_slots.is_empty();
+        // A prefill session with a 100% prefix hit needs zero prefill compute, so promote it
+        // straight into decoding without waiting for the decode-budget countdown.
+        let ready_prefill_slot = prefill_slots.iter().copied().find(|&s| {
+            matches!(
+                &self.slots[s],
+                SlotState::Active(sess)
+                    if matches!(sess.phase, SessionPhase::Prefill { pos } if pos >= sess.prepared.tokens.len())
+            )
+        });
+        let do_prefill = match (!prefill_slots.is_empty(), has_decoders) {
             (true, false) => true,
-            (false, true) => false,
+            (false, true) => {
+                self.decode_steps_until_prefill = 0;
+                false
+            }
             (true, true) => {
-                let choice = self.prefer_prefill_next;
-                self.prefer_prefill_next = !choice;
-                choice
+                if ready_prefill_slot.is_some() || self.decode_steps_until_prefill == 0 {
+                    true
+                } else {
+                    self.decode_steps_until_prefill -= 1;
+                    false
+                }
             }
             (false, false) => unreachable!(),
         };
 
         if do_prefill {
-            // Pick the next prefilling slot round-robin starting at `prefill_cursor`.
-            let slot = (0..n_slots)
-                .map(|off| (self.prefill_cursor + off) % n_slots)
-                .find(|s| prefill_slots.contains(s))
-                .expect("prefill_slots non-empty");
-            self.prefill_cursor = (slot + 1) % n_slots;
+            // Promote a 100% cache-hit slot first; otherwise pick the next prefilling slot
+            // round-robin starting at `prefill_cursor`.
+            let slot = if let Some(s) = ready_prefill_slot {
+                s
+            } else {
+                let s = (0..n_slots)
+                    .map(|off| (self.prefill_cursor + off) % n_slots)
+                    .find(|s| prefill_slots.contains(s))
+                    .expect("prefill_slots non-empty");
+                self.prefill_cursor = (s + 1) % n_slots;
+                s
+            };
 
-            let batch_limit = self.options.prompt_batch.max(1);
+            let batch_limit = effective_prefill_chunk(self.options.prompt_batch, has_decoders);
             let done_prefill = {
                 let SlotState::Active(session) = &mut self.slots[slot] else {
                     return events;
@@ -1907,7 +1980,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     return events;
                 };
                 if pos >= session.prepared.tokens.len() {
-                    Ok(true)
+                    Ok((true, false))
                 } else {
                     match Self::feed_prompt_chunk(
                         &mut self.model,
@@ -1919,19 +1992,28 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     ) {
                         Ok(chunk_end) => {
                             session.phase = SessionPhase::Prefill { pos: chunk_end };
-                            Ok(chunk_end >= session.prepared.tokens.len())
+                            Ok((chunk_end >= session.prepared.tokens.len(), chunk_end > pos))
                         }
                         Err(e) => Err(e),
                     }
                 }
             };
             match done_prefill {
-                Ok(true) => self.finish_prefill_slot(slot, &mut events),
-                Ok(false) => {}
+                Ok((done, fed_any)) => {
+                    if fed_any {
+                        self.prefill_steps += 1;
+                        self.decode_steps_until_prefill = DECODE_STEPS_PER_PREFILL_CHUNK;
+                    }
+                    if done {
+                        self.finish_prefill_slot(slot, &mut events);
+                    }
+                }
                 Err(e) => self.fail_session(slot, e, &mut events),
             }
             return events;
         }
+
+        self.decode_steps += 1;
 
         // Decode step. When only slot 0 is active (no other prefilling or decoding sessions)
         // and a drafter is active, run one speculative sweep to keep full solo throughput.
@@ -2078,22 +2160,27 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             return None;
         };
         let fed_len = self.model.slot_next_position(slot).unwrap_or(0);
-        match session.phase {
-            SessionPhase::Prefill { pos } => {
-                if pos > session.reused && fed_len == pos {
+        let mut kept_live = false;
+        if self.cache.budget_bytes() > 0 {
+            match session.phase {
+                SessionPhase::Prefill { pos } if pos > session.reused && fed_len == pos => {
                     let fed_media: Vec<MediaKey> =
                         session.prepared.media.iter().copied().filter(|m| m.end <= pos).collect();
-                    let _ = self.save_slot_snapshot(slot, session.prepared.tokens[..pos].to_vec(), fed_media, None);
+                    self.set_slot_idle(slot, session.prepared.tokens[..pos].to_vec(), fed_media, None);
+                    kept_live = true;
                 }
-            }
-            SessionPhase::Decoding { .. } => {
-                if fed_len == session.prepared.tokens.len() && session.prepared.tokens.len() > session.reused {
-                    let _ =
-                        self.save_slot_snapshot(slot, session.prepared.tokens.clone(), session.prepared.media, None);
+                SessionPhase::Decoding { .. }
+                    if fed_len == session.prepared.tokens.len() && session.prepared.tokens.len() > session.reused =>
+                {
+                    self.set_slot_idle(slot, session.prepared.tokens.clone(), session.prepared.media, None);
+                    kept_live = true;
                 }
+                _ => {}
             }
         }
-        let _ = self.model.reset_slot(slot);
+        if !kept_live {
+            let _ = self.model.reset_slot(slot);
+        }
         let generated = session.text.len() - session.prepared.tokens.len();
         let prompt_seconds = match session.phase {
             SessionPhase::Prefill { .. } => session.prefill_started.elapsed().as_secs_f64(),
@@ -2111,5 +2198,20 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             prompt_seconds,
             generation_seconds,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{effective_prefill_chunk, INTERLEAVED_PREFILL_CHUNK};
+
+    #[test]
+    fn interleaved_prefill_chunk_caps_when_decoders_are_active() {
+        assert_eq!(effective_prefill_chunk(512, false), 512);
+        assert_eq!(effective_prefill_chunk(1024, false), 1024);
+        assert_eq!(effective_prefill_chunk(512, true), INTERLEAVED_PREFILL_CHUNK);
+        assert_eq!(effective_prefill_chunk(1024, true), INTERLEAVED_PREFILL_CHUNK);
+        assert_eq!(effective_prefill_chunk(64, true), 64);
+        assert_eq!(effective_prefill_chunk(0, true), 1);
     }
 }
