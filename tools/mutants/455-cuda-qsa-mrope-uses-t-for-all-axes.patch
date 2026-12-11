@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_multimodal_matches_cpu_and_pytorch_golden
+# needs: gpu
+# Bug: qsa_mrope_coord uses the temporal coordinate for all three mRoPE axes.
+--- a/crates/dluth-cuda/kernels/qsa.cu
++++ b/crates/dluth-cuda/kernels/qsa.cu
+@@ -836,8 +836,6 @@
+ __device__ __forceinline__ unsigned long long qsa_mrope_coord(unsigned int i, unsigned int pt,
+                                                               unsigned int ph, unsigned int pw,
+                                                               unsigned int sec_h, unsigned int sec_w) {
+-    if (i % 3u == 1u && i < sec_h * 3u) return (unsigned long long)ph;
+-    if (i % 3u == 2u && i < sec_w * 3u) return (unsigned long long)pw;
+     return (unsigned long long)pt;
+ }
+ 

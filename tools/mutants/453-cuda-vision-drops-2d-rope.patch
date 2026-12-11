@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_vision_matches_cpu_oracle_on_tiny_fixture
+# needs: gpu
+# Bug: vision_qkv_bias_rope skips axial 2D RoPE rotation on Q and K by zeroing the angle.
+--- a/crates/dluth-cuda/kernels/vision.cu
++++ b/crates/dluth-cuda/kernels/vision.cu
+@@ -106,7 +106,7 @@
+         unsigned int k_idx = is_w ? (j - quarter) : j;
+         float pos = (float)(is_w ? pos_w : pos_h);
+         float freq = 1.0f / powf(theta, (float)(2 * k_idx) / spatial_dim);
+-        float angle = pos * freq;
++        float angle = 0.0f;
+         float sn = sinf(angle);
+         float cs = cosf(angle);
+ 

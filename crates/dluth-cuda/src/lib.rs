@@ -31,6 +31,7 @@ pub mod qsa;
 pub mod qwen4;
 pub mod small;
 pub mod tiles;
+pub mod vision;
 pub mod wide;
 
 /// Generated declarations for the CUDA driver API. Not part of the public interface.

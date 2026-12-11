@@ -350,6 +350,8 @@ pub struct CudaQwen4Ops<'m> {
     seen_words: Buffer,
     /// Fixed device metadata (`1 + (MAX_DRAFT + 1) * PENALTY_ROW_WORDS` `u32` words) for GPU-side `presence_penalty`.
     penalty_meta: Buffer,
+    /// Reusable device buffer holding `[seq, 3]` `u32` 3D mRoPE coordinates for multimodal runs.
+    mrope_pos: Option<Buffer>,
     /// Bumped whenever a lazy weight/param/matrix/NVFP4 buffer is allocated.
     weights_gen: u64,
     /// Preloaded PLE table readers opened in parallel during `CudaQwen4Ops::new` and claimed
@@ -503,6 +505,9 @@ pub fn estimate_device_bytes(cfg: &Qwen4Config, context: usize) -> Result<usize,
         total = add(total, kv_per_full_layer)?;
         total = add(total, mtp_moe)?;
     }
+    if let Some(vis) = cfg.vision {
+        total = add(total, crate::vision::estimate_vision_bytes(&vis)?)?;
+    }
     Ok(total)
 }
 
@@ -587,6 +592,7 @@ impl<'m> CudaQwen4Ops<'m> {
             graphs: HashMap::new(),
             seen_words,
             penalty_meta,
+            mrope_pos: None,
             weights_gen: 0,
             preloaded_ple: HashMap::new(),
             staging: Vec::new(),
@@ -1618,6 +1624,90 @@ impl<'m> CudaQwen4Ops<'m> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn embed_batch_multimodal(
+        &mut self,
+        table: &[u8],
+        tokens: &[u32],
+        cfg: &Qwen4Config,
+        image_embeds: &[f32],
+        video_embeds: &[f32],
+        img_cursor: &mut usize,
+        vid_cursor: &mut usize,
+    ) -> Result<DevVec<'m>, ModelError> {
+        let Some(vis) = cfg.vision else {
+            return Err(ModelError::Unsupported("this model has no vision configuration".into()));
+        };
+        let h = cfg.hidden_size;
+        let row_bytes =
+            h.checked_mul(2).ok_or_else(|| ModelError::Capacity(format!("a row of {h} values is too wide")))?;
+        let batch = tokens.len();
+        let mut values = Vec::with_capacity(batch * h);
+        for &token in tokens {
+            if token == vis.image_token_id {
+                let row = &image_embeds[*img_cursor * h..(*img_cursor + 1) * h];
+                *img_cursor += 1;
+                values.extend_from_slice(row);
+            } else if token == vis.video_token_id {
+                let row = &video_embeds[*vid_cursor * h..(*vid_cursor + 1) * h];
+                *vid_cursor += 1;
+                values.extend_from_slice(row);
+            } else {
+                let start = (token as usize)
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+                let end = start
+                    .checked_add(row_bytes)
+                    .ok_or_else(|| ModelError::Capacity(format!("token {token} does not fit this machine")))?;
+                let row = table.get(start..end).ok_or_else(|| {
+                    ModelError::Capacity(format!(
+                        "token {token} is outside the embedding table of {} rows",
+                        table.len() / row_bytes
+                    ))
+                })?;
+                for c in row.as_chunks::<2>().0 {
+                    values.push(bf16_to_f32(u16::from_le_bytes(*c)));
+                }
+            }
+        }
+        let emb = self.upload_floats(&values)?;
+        let out = self.vec(batch * cfg.hc_count * h)?;
+        self.hyper
+            .init_streams(Floats::first(emb.buffer(), batch * h), out.floats(), cfg.hc_count, batch)
+            .map_err(failed)?;
+        Ok(out)
+    }
+
+    fn upload_mrope_pos(&mut self, pos_thw: &[[u32; 3]]) -> Result<Buffer, ModelError> {
+        let bytes_len = pos_thw
+            .len()
+            .checked_mul(12)
+            .ok_or_else(|| ModelError::Capacity("mRoPE position buffer overflows".into()))?;
+        let alloc_len = bytes_len.max(12);
+        let buf = match self.mrope_pos {
+            Some(b) if b.bytes >= alloc_len => b,
+            old => {
+                if let Some(b) = old {
+                    self.dev.synchronize().map_err(failed)?;
+                    let _ = self.dev.free(b);
+                }
+                let cap = alloc_len.next_power_of_two().max(4096);
+                let b = self.dev.alloc(cap).map_err(|e| ModelError::Capacity(e.to_string()))?;
+                self.mrope_pos = Some(b);
+                b
+            }
+        };
+        let mut raw = Vec::with_capacity(bytes_len);
+        for &[t, h, w] in pos_thw {
+            raw.extend_from_slice(&t.to_le_bytes());
+            raw.extend_from_slice(&h.to_le_bytes());
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        self.dev.upload(&buf, &raw).map_err(failed)?;
+        self.stats.borrow_mut().copies_in += 1;
+        Ok(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn ple_step_batch(
         &mut self,
         cfg: &Qwen4Config,
@@ -1996,7 +2086,20 @@ impl<'m> CudaQwen4Ops<'m> {
         pos: usize,
         batch: usize,
     ) -> Result<DevVec<'m>, ModelError> {
-        self.full_attention_batch_inner(w, pass, x, pos, batch, None, None)
+        self.full_attention_batch_inner(w, pass, x, pos, batch, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention_batch_mrope(
+        &mut self,
+        w: &QsaWeights,
+        pass: &mut CudaPass,
+        x: &DevVec<'m>,
+        pos: usize,
+        batch: usize,
+        mrope: qsa::MropeArgs<'_>,
+    ) -> Result<DevVec<'m>, ModelError> {
+        self.full_attention_batch_inner(w, pass, x, pos, batch, None, None, Some(mrope))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2009,6 +2112,7 @@ impl<'m> CudaQwen4Ops<'m> {
         batch: usize,
         d_pos: Option<&Buffer>,
         score_blocks_cap: Option<usize>,
+        mrope: Option<qsa::MropeArgs<'_>>,
     ) -> Result<DevVec<'m>, ModelError> {
         let Some((cache, config)) = pass.cache else {
             return Err(ModelError::Device("a full layer has no key cache".into()));
@@ -2048,19 +2152,25 @@ impl<'m> CudaQwen4Ops<'m> {
                 index_q_norm: &index_q_norm,
                 index_k_norm: &index_k_norm,
             };
-            self.qsa
-                .step_with_dpos(
-                    &mut self.caches[cache],
-                    x.floats(),
-                    &weights,
-                    config,
-                    pos,
-                    batch,
-                    out.floats(),
-                    d_pos,
-                    score_blocks_cap,
-                )
-                .map_err(failed)?;
+            if let Some(m) = mrope {
+                self.qsa
+                    .step_mrope(&mut self.caches[cache], x.floats(), &weights, config, pos, batch, out.floats(), m)
+                    .map_err(failed)?;
+            } else {
+                self.qsa
+                    .step_with_dpos(
+                        &mut self.caches[cache],
+                        x.floats(),
+                        &weights,
+                        config,
+                        pos,
+                        batch,
+                        out.floats(),
+                        d_pos,
+                        score_blocks_cap,
+                    )
+                    .map_err(failed)?;
+            }
         } else {
             let q_proj = self.matrix(&w.q_proj, 2 * q_width, c.hidden)?;
             let k_proj = self.matrix(&w.k_proj, kv_width, c.hidden)?;
@@ -2077,19 +2187,25 @@ impl<'m> CudaQwen4Ops<'m> {
                 index_q_norm: &index_q_norm,
                 index_k_norm: &index_k_norm,
             };
-            self.qsa
-                .step_with_dpos(
-                    &mut self.caches[cache],
-                    x.floats(),
-                    &weights,
-                    config,
-                    pos,
-                    batch,
-                    out.floats(),
-                    d_pos,
-                    score_blocks_cap,
-                )
-                .map_err(failed)?;
+            if let Some(m) = mrope {
+                self.qsa
+                    .step_mrope(&mut self.caches[cache], x.floats(), &weights, config, pos, batch, out.floats(), m)
+                    .map_err(failed)?;
+            } else {
+                self.qsa
+                    .step_with_dpos(
+                        &mut self.caches[cache],
+                        x.floats(),
+                        &weights,
+                        config,
+                        pos,
+                        batch,
+                        out.floats(),
+                        d_pos,
+                        score_blocks_cap,
+                    )
+                    .map_err(failed)?;
+            }
         }
         Ok(out)
     }
@@ -2255,8 +2371,23 @@ impl<'m> CudaQwen4Ops<'m> {
         pos: usize,
         tap_layers: &[usize],
     ) -> Result<(DevVec<'m>, Option<DevVec<'m>>), ModelError> {
-        let batch = tokens.len();
-        let mut streams = self.embed_batch(embed, tokens, cfg)?;
+        let streams = self.embed_batch(embed, tokens, cfg)?;
+        self.run_sweep_streams(cfg, layers, passes, window, tokens.len(), pos, tap_layers, streams, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_sweep_streams(
+        &mut self,
+        cfg: &Qwen4Config,
+        layers: &[Layer<'_>],
+        passes: &mut [CudaPass],
+        window: &[u32],
+        batch: usize,
+        pos: usize,
+        tap_layers: &[usize],
+        mut streams: DevVec<'m>,
+        mrope: Option<qsa::MropeArgs<'_>>,
+    ) -> Result<(DevVec<'m>, Option<DevVec<'m>>), ModelError> {
         let tapped =
             if tap_layers.is_empty() { None } else { Some(self.vec(batch * tap_layers.len() * cfg.hidden_size)?) };
         for (layer_idx, (layer, pass)) in layers.iter().zip(passes.iter_mut()).enumerate() {
@@ -2280,7 +2411,10 @@ impl<'m> CudaQwen4Ops<'m> {
                     pass.positions += batch;
                     y
                 }
-                Attention::Full(w) => self.full_attention_batch(w, pass, &x, pos, batch)?,
+                Attention::Full(w) => match mrope {
+                    Some(m) => self.full_attention_batch_mrope(w, pass, &x, pos, batch, m)?,
+                    None => self.full_attention_batch(w, pass, &x, pos, batch)?,
+                },
             };
             streams = self.hc_inject_batch(cfg, &layer.attn_mixer, &streams, &y, batch)?;
             let x = self.hc_mix_batch(cfg, &layer.mlp_mixer, &streams, batch)?;
@@ -3073,7 +3207,7 @@ impl<'m> CudaQwen4Ops<'m> {
                     y
                 }
                 Attention::Full(w) => {
-                    self.full_attention_batch_inner(w, pass, &x, pos, 1, Some(d_pos), Some(score_blocks_cap))?
+                    self.full_attention_batch_inner(w, pass, &x, pos, 1, Some(d_pos), Some(score_blocks_cap), None)?
                 }
             };
             streams = self.hc_inject_batch(cfg, &layer.attn_mixer, &streams, &y, 1)?;
@@ -3147,7 +3281,7 @@ impl<'m> CudaQwen4Ops<'m> {
                     self.qsa.save_staging(&self.caches[cache_idx], &staging_before, config).map_err(failed)?;
                     let index_k_norm = self.param(&w.index_k_norm)?;
                     qsa_norms.push((cache_idx, config, index_k_norm));
-                    self.full_attention_batch_inner(w, pass, &x, pos, batch, Some(d_pos), Some(score_blocks_cap))?
+                    self.full_attention_batch_inner(w, pass, &x, pos, batch, Some(d_pos), Some(score_blocks_cap), None)?
                 }
             };
             streams = self.hc_inject_batch(cfg, &layer.attn_mixer, &streams, &y, batch)?;
@@ -3573,6 +3707,103 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             let final_s = if let Some(tail) = prev_tail {
                 tail
             } else if batch == 1 {
+                streams
+            } else {
+                let tail = self.vec(hc_hidden)?;
+                self.small
+                    .copy(
+                        Floats { buffer: streams.buffer(), at: (batch - 1) * hc_hidden, len: hc_hidden },
+                        tail.floats(),
+                    )
+                    .map_err(failed)?;
+                tail
+            };
+            let last = self.final_mix(cfg, final_mixer, &final_s)?;
+            Ok((last, final_s))
+        })())
+    }
+
+    fn feed_multimodal_batch<'d>(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        layers: &[Layer<'_>],
+        final_mixer: &Mixer,
+        passes: &mut [CudaPass],
+        history: &[u32],
+        tokens: &[u32],
+        pos: usize,
+        pos_thw: &[[u32; 3]],
+        image_embeds: &[f32],
+        video_embeds: &[f32],
+        mtp: Option<MtpFeed<'_, '_, CudaPass, DevVec<'m>>>,
+        mut dflash: Option<&mut (dyn Qwen4DFlash<DevVec<'m>> + 'd)>,
+    ) -> FeedBatchResult<DevVec<'m>, DevVec<'m>> {
+        if tokens.len() <= 1 || mtp.is_some() {
+            return None;
+        }
+        Some((|| -> Result<(DevVec<'m>, DevVec<'m>), ModelError> {
+            let keep = cfg.ngram_size.saturating_sub(1);
+            let hc_hidden = cfg.hc_count * cfg.hidden_size;
+            let pos_buf = self.upload_mrope_pos(pos_thw)?;
+            let mrope = qsa::MropeArgs { pos_thw: &pos_buf, section: cfg.mrope_section_array() };
+            let mut win_hist = history.to_vec();
+            let mut cur_pos = pos;
+            let mut img_cursor = 0usize;
+            let mut vid_cursor = 0usize;
+            let mut last_streams: Option<(DevVec<'m>, usize)> = None;
+            let total_end = pos + tokens.len();
+            let (df_taps, df_min_pos) = match dflash.as_deref() {
+                Some(df) => (df.tap_layers().to_vec(), total_end.saturating_sub(df.sliding_window())),
+                None => (Vec::new(), usize::MAX),
+            };
+
+            for chunk in tokens.chunks(PREFILL_SWEEP) {
+                let mut window = Vec::with_capacity(win_hist.len() + chunk.len());
+                window.extend_from_slice(&win_hist);
+                window.extend_from_slice(chunk);
+                let chunk_needs_taps = !df_taps.is_empty() && cur_pos + chunk.len() > df_min_pos;
+                let chunk_taps: &[usize] = if chunk_needs_taps { &df_taps } else { &[] };
+
+                let init_streams = self.embed_batch_multimodal(
+                    embed,
+                    chunk,
+                    cfg,
+                    image_embeds,
+                    video_embeds,
+                    &mut img_cursor,
+                    &mut vid_cursor,
+                )?;
+                let (streams, tapped) = self.run_sweep_streams(
+                    cfg,
+                    layers,
+                    passes,
+                    &window,
+                    chunk.len(),
+                    cur_pos,
+                    chunk_taps,
+                    init_streams,
+                    Some(mrope),
+                )?;
+
+                if let (Some(df), Some(t)) = (dflash.as_deref_mut(), tapped.as_ref()) {
+                    df.ingest_context(t, cur_pos, chunk.len())?;
+                }
+
+                if keep == 0 {
+                    win_hist.clear();
+                } else if window.len() >= keep {
+                    win_hist.clear();
+                    win_hist.extend_from_slice(&window[window.len() - keep..]);
+                } else {
+                    win_hist = window;
+                }
+                cur_pos += chunk.len();
+                last_streams = Some((streams, chunk.len()));
+            }
+
+            let (streams, batch) = last_streams.expect("non-empty tokens");
+            let final_s = if batch == 1 {
                 streams
             } else {
                 let tail = self.vec(hc_hidden)?;
@@ -4102,6 +4333,20 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         Ok(out)
     }
 
+    fn embed_vector(&mut self, embedding: &[f32], cfg: &Qwen4Config) -> Result<DevVec<'m>, ModelError> {
+        let h = cfg.hidden_size;
+        if embedding.len() != h {
+            return Err(ModelError::Format(format!(
+                "multimodal embedding vector has {} values, expected hidden_size {h}",
+                embedding.len()
+            )));
+        }
+        let dev_emb = self.upload_floats(embedding)?;
+        let out = self.vec(cfg.hc_count * h)?;
+        self.hyper.init_streams(Floats::first(dev_emb.buffer(), h), out.floats(), cfg.hc_count, 1).map_err(failed)?;
+        Ok(out)
+    }
+
     fn ple_step(
         &mut self,
         cfg: &Qwen4Config,
@@ -4267,6 +4512,20 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         pos: usize,
     ) -> Result<DevVec<'m>, ModelError> {
         self.full_attention_batch(w, pass, x, pos, 1)
+    }
+
+    fn full_attention_step_mrope(
+        &mut self,
+        cfg: &Qwen4Config,
+        w: &QsaWeights,
+        pass: &mut CudaPass,
+        x: &DevVec<'m>,
+        pos: usize,
+        pos_thw: &[[u32; 3]],
+    ) -> Result<DevVec<'m>, ModelError> {
+        let pos_buf = self.upload_mrope_pos(pos_thw)?;
+        let mrope = qsa::MropeArgs { pos_thw: &pos_buf, section: cfg.mrope_section_array() };
+        self.full_attention_batch_mrope(w, pass, x, pos, 1, mrope)
     }
 
     fn moe_step(&mut self, cfg: &Qwen4Config, w: &MoeWeights, x: &DevVec<'m>) -> Result<DevVec<'m>, ModelError> {
@@ -4481,6 +4740,7 @@ impl Drop for CudaQwen4Ops<'_> {
             .chain(std::mem::take(&mut self.verify_gdn).into_values().map(|r| r.buffer))
             .chain(std::mem::take(&mut self.verify_ple).into_values().flatten())
             .chain(std::mem::take(&mut self.verify_qsa).into_values())
+            .chain(self.mrope_pos.take())
             .chain([self.seen_words, self.penalty_meta])
             .collect();
         for buffer in buffers {
