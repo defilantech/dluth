@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal video_preprocess_matches_pytorch_reference
+# Bug: smart_resize_video skips scaling down when t_bar * h_bar * w_bar exceeds max_pixels.
+--- a/crates/dluth-model/src/qwen4/video.rs
++++ b/crates/dluth-model/src/qwen4/video.rs
+@@ -264,11 +264,7 @@
+     let mut w_bar = ((width as f64 / f).round_ties_even() as usize) * factor;
+     let t_bar = num_frames.div_ceil(temporal_factor) * temporal_factor;
+     let total = t_bar.saturating_mul(h_bar).saturating_mul(w_bar);
+-    if total > max_pixels {
+-        let beta = ((t_bar as f64 * height as f64 * width as f64) / max_pixels as f64).sqrt();
+-        h_bar = factor.max((height as f64 / beta / f).floor() as usize * factor);
+-        w_bar = factor.max((width as f64 / beta / f).floor() as usize * factor);
+-    } else if total < min_pixels {
++    if total < min_pixels {
+         let beta = (min_pixels as f64 / (t_bar as f64 * height as f64 * width as f64)).sqrt();
+         h_bar = (height as f64 * beta / f).ceil() as usize * factor;
+         w_bar = (width as f64 * beta / f).ceil() as usize * factor;

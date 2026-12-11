@@ -1,17 +1,17 @@
 //! The chat-completions request and its responses, as JSON.
 //!
-//! What is read from a request: `messages` (text, inline `image_url` data URIs, assistant
-//! `tool_calls`, and `tool` results), `tools` (function definitions), `tool_choice` (`auto`
-//! or `none`), `max_completion_tokens` or `max_tokens`, `temperature`, `top_p`, `top_k`,
-//! `presence_penalty`, `thinking_budget`, `seed`, `stop`, `stream`,
-//! `stream_options.include_usage`, `reasoning_effort`. What is refused, because answering
-//! without it would not be what was asked for: non-function tools, forced `tool_choice`,
-//! more than one choice, remote image URLs, unsupported content types. Everything else is
-//! ignored.
+//! What is read from a request: `messages` (text, inline `image_url`, `video_url` and
+//! `video` frame-array data URIs, assistant `tool_calls`, and `tool` results), `tools`
+//! (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
+//! `max_tokens`, `temperature`, `top_p`, `top_k`, `presence_penalty`, `thinking_budget`,
+//! `seed`, `stop`, `stream`, `stream_options.include_usage`, `reasoning_effort`. What is
+//! refused, because answering without it would not be what was asked for: non-function
+//! tools, forced `tool_choice`, more than one choice, remote media URLs, unsupported
+//! content types. Everything else is ignored.
 
-use crate::media::parse_image_data_uri;
-use dluth_model::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall};
-use dluth_model::qwen4::MAX_ENCODED_IMAGE_BYTES;
+use crate::media::{hash_video_frames, parse_image_data_uri, parse_video_data_uri};
+use dluth_model::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall, VideoSource};
+use dluth_model::qwen4::{MAX_ENCODED_IMAGE_BYTES, MAX_ENCODED_VIDEO_BYTES};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,9 +69,89 @@ fn parse_content(content: &Value, role: Role, role_name: &str) -> Result<(String
                         parsed.push(ContentPart::Image { bytes, sha256 });
                         has_media = true;
                     }
+                    "video_url" | "video" => {
+                        if !matches!(role, Role::User | Role::Tool) {
+                            return Err(format!(
+                                "a {role_name} message has a `{kind}` part; video content is only supported in user and tool messages"
+                            ));
+                        }
+                        let field = if kind == "video_url" {
+                            part.get("video_url")
+                        } else {
+                            part.get("video").or_else(|| part.get("video_url"))
+                        };
+                        let (source, sha256) = match field {
+                            Some(Value::String(s)) => {
+                                let (bytes, extension, sha256) = parse_video_data_uri(s, MAX_ENCODED_VIDEO_BYTES)?;
+                                (VideoSource::Container { bytes, extension }, sha256)
+                            }
+                            Some(Value::Object(obj)) => {
+                                let url = obj
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| format!("a `{kind}` part is missing its string `url`"))?;
+                                let (bytes, extension, sha256) = parse_video_data_uri(url, MAX_ENCODED_VIDEO_BYTES)?;
+                                (VideoSource::Container { bytes, extension }, sha256)
+                            }
+                            Some(Value::Array(items)) => {
+                                if items.is_empty() {
+                                    return Err(format!("a `{kind}` part has an empty frame list"));
+                                }
+                                let fps_bits = match part.get("fps") {
+                                    None | Some(Value::Null) => None,
+                                    Some(v) => {
+                                        let fps = v
+                                            .as_f64()
+                                            .filter(|f| f.is_finite() && *f > 0.0)
+                                            .ok_or_else(|| {
+                                                format!("a `{kind}` part has an invalid `fps`; a finite positive number is needed")
+                                            })?;
+                                        Some(fps.to_bits())
+                                    }
+                                };
+                                let mut frames = Vec::with_capacity(items.len());
+                                let mut total_bytes = 0usize;
+                                for item in items {
+                                    let url = match item {
+                                        Value::String(s) => s.as_str(),
+                                        Value::Object(obj) => obj
+                                            .get("url")
+                                            .and_then(Value::as_str)
+                                            .ok_or_else(|| {
+                                                format!("a `{kind}` frame entry is missing its string `url`")
+                                            })?,
+                                        _ => {
+                                            return Err(format!(
+                                                "a `{kind}` frame list entry must be a data:image/... URI string or object"
+                                            ))
+                                        }
+                                    };
+                                    let remaining = MAX_ENCODED_VIDEO_BYTES.saturating_sub(total_bytes);
+                                    if remaining == 0 {
+                                        return Err(format!(
+                                            "decoded video frame list exceeds maximum size of {MAX_ENCODED_VIDEO_BYTES} bytes"
+                                        ));
+                                    }
+                                    let (bytes, _) =
+                                        parse_image_data_uri(url, MAX_ENCODED_IMAGE_BYTES.min(remaining))?;
+                                    total_bytes += bytes.len();
+                                    frames.push(bytes);
+                                }
+                                let sha256 = hash_video_frames(&frames, fps_bits);
+                                (VideoSource::Frames { frames, fps_bits }, sha256)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "a `{kind}` part is missing its `{kind}` data URI or frame list"
+                                ))
+                            }
+                        };
+                        parsed.push(ContentPart::Video { source, sha256 });
+                        has_media = true;
+                    }
                     _ => {
                         return Err(format!(
-                            "a {role_name} message has content of type {kind:?}; only text and image_url are supported"
+                            "a {role_name} message has content of type {kind:?}; only text, image_url, video_url and video are supported"
                         ))
                     }
                 }
@@ -506,6 +586,75 @@ mod tests {
         let sys = parse(
             r#"{"messages":[{"role":"system","content":[
                 {"type":"image_url","image_url":{"url":"data:image/png;base64,Zm9v"}}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(sys.contains("user and tool"), "{sys}");
+    }
+
+    #[test]
+    fn video_url_and_video_frame_array_parts_are_parsed_and_remote_urls_refused() {
+        let r = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"video_url","video_url":{"url":"data:video/mp4;base64,Zm9v"}},
+                {"type":"text","text":" then "},
+                {"type":"video","video":[
+                    "data:image/png;base64,Zm9v",
+                    {"url":"data:image/png;base64,YmFy"}
+                ],"fps":2.0}
+            ]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.messages[0].content, " then ");
+        assert!(r.messages[0].has_media());
+        assert_eq!(r.messages[0].parts.len(), 3);
+        assert_eq!(
+            r.messages[0].parts[0],
+            ContentPart::Video {
+                source: VideoSource::Container { bytes: b"foo".to_vec(), extension: "mp4".into() },
+                sha256: crate::media::sha256(b"foo"),
+            }
+        );
+        let expected_frames = vec![b"foo".to_vec(), b"bar".to_vec()];
+        let expected_fps = Some(2.0_f64.to_bits());
+        assert_eq!(
+            r.messages[0].parts[2],
+            ContentPart::Video {
+                source: VideoSource::Frames { frames: expected_frames.clone(), fps_bits: expected_fps },
+                sha256: crate::media::hash_video_frames(&expected_frames, expected_fps),
+            }
+        );
+
+        let remote = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"video_url","video_url":{"url":"https://example.com/clip.mp4"}}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(remote.contains("remote video URLs"), "{remote}");
+
+        let remote_frame = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"video","video":["https://example.com/frame.png"]}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(remote_frame.contains("remote image URLs"), "{remote_frame}");
+
+        let empty = parse(r#"{"messages":[{"role":"user","content":[{"type":"video","video":[]}]}]}"#).unwrap_err();
+        assert!(empty.contains("empty frame list"), "{empty}");
+
+        let bad_fps = parse(
+            r#"{"messages":[{"role":"user","content":[
+                {"type":"video","video":["data:image/png;base64,Zm9v"],"fps":0}
+            ]}]}"#,
+        )
+        .unwrap_err();
+        assert!(bad_fps.contains("fps"), "{bad_fps}");
+
+        let sys = parse(
+            r#"{"messages":[{"role":"system","content":[
+                {"type":"video_url","video_url":{"url":"data:video/mp4;base64,Zm9v"}}
             ]}]}"#,
         )
         .unwrap_err();

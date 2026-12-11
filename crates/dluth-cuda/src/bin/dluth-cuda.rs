@@ -30,6 +30,9 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.max_image_pixels_given {
         return Err("--max-image-pixels is only supported with Qwen4 vision models".into());
     }
+    if args.max_video_frames_given {
+        return Err("--max-video-frames is only supported with Qwen4 vision models".into());
+    }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
@@ -170,12 +173,17 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     let vision = if let Some(vis_cfg) = cfg.vision {
         let mut prep = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(|e| text(&e))?;
         prep = prep.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+        let mut vprep = qwen4::load_video_preprocessor_config(&args.model, &vis_cfg).map_err(|e| text(&e))?;
+        vprep = vprep.with_max_frames(args.max_video_frames).map_err(|e| text(&e))?;
         let enc = CudaQwen4Vision::load(&dev, &module, vis_cfg, &weights).map_err(|e| text(&e))?;
         vision_weight_bytes = enc.weight_bytes();
-        Some((enc, prep))
+        Some((enc, prep, vprep))
     } else {
         if args.max_image_pixels_given {
             return Err("--max-image-pixels requires a vision-capable Qwen4 model".into());
+        }
+        if args.max_video_frames_given {
+            return Err("--max-video-frames requires a vision-capable Qwen4 model".into());
         }
         None
     };
@@ -221,8 +229,8 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
         summary.push_str(", vision enabled");
     }
     let mut engine = Qwen4Engine::new(model, &tokenizer, args.options.clone());
-    if let Some((enc, prep)) = vision {
-        engine = engine.with_vision(Box::new(enc), prep);
+    if let Some((enc, prep, vprep)) = vision {
+        engine = engine.with_vision(Box::new(enc), prep).with_video_prep(vprep);
     }
     cli::serve_engine(&mut engine, &args, &summary)
 }

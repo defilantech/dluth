@@ -2270,6 +2270,62 @@ fn cuda_graph_decode_and_verify_match_cpu_across_sparse_boundary() {
 }
 
 #[test]
+fn cuda_graph_dense_verify_capture_across_compress_ratio_boundary() {
+    // Regression test: on a fresh model below `indexer_budget` (dense mode), `prepare_step`
+    // and `step_with_dpos` must agree on the `scores_buf` scratch size (`blocks = 0`) so
+    // crossing a multiple of `indexer_compress_ratio` between the warm verify step and the
+    // CUDA-graph capture step never triggers `cuMemAlloc` inside `begin_capture`.
+    let dir = fixture();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let mut cfg = load_config(&dir).unwrap();
+    let ratio = cfg.indexer_compress_ratio.max(2);
+    cfg.indexer_budget = cfg.indexer_budget.max(ratio * 12);
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let max_seq = cfg.indexer_budget + 16;
+    let greedy = |scores: &[f32]| -> u32 {
+        scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap()
+    };
+
+    // Sweep prompt lengths across one full `compress_ratio` period on fresh models so one
+    // iteration is guaranteed to cross an `end / ratio` boundary on the exact capture step.
+    for extra in 0..ratio {
+        let prompt_len = ratio * 3 + extra;
+        let prompt: Vec<u32> = (0..prompt_len).map(|i| ((i * 5 + 1) % 17) as u32 + 1).collect();
+        let mut cpu = Qwen4::new(cfg.clone(), &weights, max_seq).unwrap();
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu = Qwen4::with_ops(cfg.clone(), &weights, max_seq, ops).unwrap();
+
+        let mut cpu_text = prompt.clone();
+        let mut gpu_text = prompt;
+        // Feed token-by-token so QSA scratch starts at single-token size, matching a live
+        // sequence whose verify batch size exceeds earlier `scores_buf` allocations.
+        for (p, &tok) in cpu_text.iter().enumerate() {
+            cpu.feed(&[tok], p).unwrap();
+            gpu.feed(&[tok], p).unwrap();
+        }
+        let steps = ratio * 2 + 2;
+        for _ in 0..steps {
+            let next = greedy(&cpu.next_scores().unwrap());
+            cpu_text.push(next);
+            cpu.feed(&[next], cpu_text.len() - 1).unwrap();
+        }
+        gpu.continue_with_proposer(
+            &mut gpu_text,
+            steps,
+            u32::MAX,
+            1,
+            &mut |cur, room| vec![cur[cur.len() - 1]; room],
+            &mut |scores| greedy(scores),
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(gpu_text, cpu_text, "dense verify capture diverged for prompt_len={prompt_len}");
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dense verify capture test");
+}
+
+#[test]
 fn qwen4_cuda_verify_topk_matches_full_vocab_sampling() {
     use dluth_model::inkling::sample::{Sampler, Sampling};
 

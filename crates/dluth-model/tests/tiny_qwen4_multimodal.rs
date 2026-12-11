@@ -4,8 +4,9 @@
 
 use dluth_kernels::vision::GridThw;
 use dluth_model::qwen4::{
-    compute_rope_index, load_config, load_image_preprocessor_config, patchify_rgb, preprocess_rgb, resize_rgb_bicubic,
-    smart_resize, Qwen4Cpu, Qwen4ImagePreprocessorConfig, Qwen4Vision,
+    compute_rope_index, load_config, load_image_preprocessor_config, load_video_preprocessor_config, patchify_rgb,
+    patchify_video_rgb, preprocess_rgb, preprocess_sampled_rgb_frames, resize_rgb_bicubic, smart_resize,
+    smart_resize_video, Qwen4Cpu, Qwen4ImagePreprocessorConfig, Qwen4VideoPreprocessorConfig, Qwen4Vision,
 };
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -378,4 +379,97 @@ fn preprocessor_config_loads_qwen4_layout_and_refuses_unsupported() {
     std::fs::write(tmp.join("preprocessor_config.json"), bad.to_string()).unwrap();
     assert!(matches!(load_image_preprocessor_config(&tmp, &vis), Err(ModelError::Unsupported(_))));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn video_preprocess_matches_pytorch_reference() {
+    let dir = fixture_dir();
+    let cfg_full = load_config(&dir).unwrap();
+    let vis = cfg_full.vision.unwrap();
+    let vprep = load_video_preprocessor_config(&dir, &vis).unwrap();
+    assert_eq!((vprep.min_pixels, vprep.max_pixels, vprep.patch_size), (128, 4096, 4));
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("video_preprocess_golden.json")).unwrap()).unwrap();
+    let patch_size = golden["patch_size"].as_u64().unwrap() as usize;
+    let temporal_patch_size = golden["temporal_patch_size"].as_u64().unwrap() as usize;
+    let merge_size = golden["merge_size"].as_u64().unwrap() as usize;
+    let mean = parse_f32s(&golden["image_mean"]);
+    let std = parse_f32s(&golden["image_std"]);
+
+    for (idx, case) in golden["cases"].as_array().unwrap().iter().enumerate() {
+        let num_frames = case["num_frames"].as_u64().unwrap() as usize;
+        let w = case["width"].as_u64().unwrap() as usize;
+        let h = case["height"].as_u64().unwrap() as usize;
+        let frame_indices: Vec<usize> =
+            case["frame_indices"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let source_fps = case["source_fps"].as_f64().unwrap();
+        let min_pixels = case["min_pixels"].as_u64().unwrap() as usize;
+        let max_pixels = case["max_pixels"].as_u64().unwrap() as usize;
+        let want_rh = case["resized_height"].as_u64().unwrap() as usize;
+        let want_rw = case["resized_width"].as_u64().unwrap() as usize;
+        let want_grid_arr = case["grid_thw"].as_array().unwrap();
+        let want_grid = GridThw {
+            t: want_grid_arr[0].as_u64().unwrap() as usize,
+            h: want_grid_arr[1].as_u64().unwrap() as usize,
+            w: want_grid_arr[2].as_u64().unwrap() as usize,
+        };
+        let want_ts: Vec<f64> = case["timestamps"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        let frames_owned: Vec<Vec<u8>> = case["frames_rgb"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fr| fr.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect())
+            .collect();
+        let frame_refs: Vec<&[u8]> = frames_owned.iter().map(Vec::as_slice).collect();
+        let resized_owned: Vec<Vec<u8>> = case["resized_frames_rgb"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|fr| fr.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u8).collect())
+            .collect();
+        let resized_refs: Vec<&[u8]> = resized_owned.iter().map(Vec::as_slice).collect();
+        let want_patches = parse_f32s(&case["patches"]);
+
+        let cfg = Qwen4VideoPreprocessorConfig {
+            min_pixels,
+            max_pixels,
+            patch_size,
+            temporal_patch_size,
+            merge_size,
+            image_mean: [mean[0], mean[1], mean[2]],
+            image_std: [std[0], std[1], std[2]],
+            rescale_factor: 1.0 / 255.0,
+            min_frames: 2,
+            max_frames: 64,
+            target_fps: 2.0,
+        };
+
+        let (rh, rw) =
+            smart_resize_video(num_frames, h, w, temporal_patch_size, cfg.factor(), min_pixels, max_pixels).unwrap();
+        assert_eq!((rh, rw), (want_rh, want_rw), "video case {idx}: smart_resize_video mismatch");
+
+        // Exact temporal patchify + odd-frame padding parity on reference resized frames.
+        let (exact_patches, exact_grid) = patchify_video_rgb(&resized_refs, rw, rh, &cfg).unwrap();
+        assert_eq!(exact_grid, want_grid, "video case {idx}: patchify grid mismatch");
+        assert_eq!(exact_patches.len(), want_patches.len());
+        let max_patch_err =
+            exact_patches.iter().zip(&want_patches).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_patch_err < 1e-6, "video case {idx}: patchify_video_rgb max err {max_patch_err}");
+
+        // Full resize + temporal patchify + midpoint timestamps parity (within 2 uint8 LSBs).
+        let got = preprocess_sampled_rgb_frames(&frame_refs, w, h, &frame_indices, source_fps, &cfg).unwrap();
+        assert_eq!(got.grid, want_grid, "video case {idx}: grid mismatch");
+        assert_eq!(got.timestamps.len(), want_ts.len());
+        for (g, w_t) in got.timestamps.iter().zip(&want_ts) {
+            assert!((g - w_t).abs() < 1e-12, "video case {idx}: timestamp {g} != {w_t}");
+        }
+        let max_err = got.patches.iter().zip(&want_patches).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let lsb2_tol = (2.0 / 255.0) / std[0] + 1e-5;
+        assert!(max_err <= lsb2_tol, "video case {idx}: video patches max err {max_err} > {lsb2_tol}");
+        eprintln!(
+            "video preprocess case {idx} ({num_frames}x{w}x{h} -> {:?}): patch_err={max_patch_err:.3e}, full_err={max_err:.3e}",
+            got.grid
+        );
+    }
 }

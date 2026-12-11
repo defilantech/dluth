@@ -312,3 +312,84 @@ fn image_flag_is_refused_for_models_without_vision() {
     );
     let _ = std::fs::remove_file(&img_path);
 }
+
+#[test]
+fn generates_from_the_tiny_qwen4_multimodal_model_with_video_frame_dir() {
+    let frame_dir = std::env::temp_dir().join(format!("dluth-cli-video-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&frame_dir);
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    for i in 0..4u8 {
+        write_test_bmp(&frame_dir.join(format!("frame_{i:03}.bmp")), 8, 8, 20 + i * 30);
+    }
+
+    let text_only = dluth(&[
+        "generate",
+        "--model",
+        &tiny_qwen4_multimodal_dir(),
+        "--prompt",
+        "hi",
+        "--max-new",
+        "4",
+        "--max-seq",
+        "128",
+    ]);
+    let with_video = || {
+        dluth(&[
+            "generate",
+            "--model",
+            &tiny_qwen4_multimodal_dir(),
+            "--video",
+            frame_dir.to_str().unwrap(),
+            "--max-video-frames",
+            "4",
+            "--prompt",
+            "hi",
+            "--max-new",
+            "4",
+            "--max-seq",
+            "128",
+        ])
+    };
+    let out = with_video();
+    let out2 = with_video();
+    let _ = std::fs::remove_dir_all(&frame_dir);
+
+    let stderr_vid = String::from_utf8_lossy(&out.stderr);
+    let stderr_txt = String::from_utf8_lossy(&text_only.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr_vid}");
+    assert_eq!(text_only.status.code(), Some(0), "stderr: {stderr_txt}");
+    assert!(stderr_vid.contains("generated: 4 tokens"), "stderr: {stderr_vid}");
+    let parse_prompt = |s: &str| {
+        s.split("prompt: ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .expect("prompt token count")
+    };
+    assert!(
+        parse_prompt(&stderr_vid) > parse_prompt(&stderr_txt),
+        "video prompt must add timestamped visual tokens: {stderr_vid} vs {stderr_txt}"
+    );
+    assert_eq!(out2.stdout, out.stdout, "video greedy generation must be repeatable");
+}
+
+#[test]
+fn video_flag_is_refused_for_models_without_vision() {
+    let frame_dir = std::env::temp_dir().join(format!("dluth-cli-vrefuse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&frame_dir);
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    write_test_bmp(&frame_dir.join("000.bmp"), 8, 8, 1);
+    let p = frame_dir.to_str().unwrap();
+
+    assert_refused(&dluth(&["generate", "--model", &tiny_model_dir(), "--video", p, "--prompt", "hi"]), "--video");
+    assert_refused(&dluth(&["generate", "--model", &tiny_inkling_dir(), "--video", p, "--prompt", "hi"]), "--video");
+    assert_refused(
+        &dluth(&["generate", "--model", &tiny_qwen4_dir(), "--video", p, "--prompt", "hi"]),
+        "vision encoder",
+    );
+    assert_refused(
+        &dluth(&["generate", "--model", &tiny_qwen4_multimodal_dir(), "--max-video-frames", "4", "--prompt", "hi"]),
+        "--max-video-frames",
+    );
+    let _ = std::fs::remove_dir_all(&frame_dir);
+}

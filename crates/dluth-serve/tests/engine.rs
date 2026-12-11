@@ -1640,6 +1640,145 @@ fn qwen4_engine_multimodal_chunking_does_not_split_image_when_prompt_batch_is_sm
     assert_eq!(got_small, got_big, "prompt_batch smaller than image span must produce identical output");
 }
 
+fn user_with_video_frames(text: &str, frames: Vec<Vec<u8>>, fps: Option<f64>) -> Message {
+    let fps_bits = fps.map(f64::to_bits);
+    let sha256 = dluth_serve::media::hash_video_frames(&frames, fps_bits);
+    Message::with_parts(
+        Role::User,
+        vec![
+            dluth_model::inkling::prompt::ContentPart::Video {
+                source: dluth_model::inkling::prompt::VideoSource::Frames { frames, fps_bits },
+                sha256,
+            },
+            dluth_model::inkling::prompt::ContentPart::Text(text.into()),
+        ],
+    )
+}
+
+#[test]
+fn qwen4_engine_multimodal_answers_video_frames_and_prevents_same_size_prefix_collision() {
+    let dir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let img_prep = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let vid_prep = qwen4::load_video_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    // Two distinct 4-frame 8x8 clips produce identical `<t seconds><|vision_start|><|video_pad|>...<|vision_end|>`
+    // prompt token IDs, so only SHA-256 media keys distinguish their KV prefixes.
+    let vid_a: Vec<Vec<u8>> =
+        (0..4).map(|f| make_bmp(8, 8, |x, y| [((x * 31 + f * 40) % 256) as u8, (y * 31) as u8, 200])).collect();
+    let vid_b: Vec<Vec<u8>> = (0..4)
+        .map(|f| make_bmp(8, 8, |x, y| if (x + y + f) % 2 == 0 { [240, 20, 10] } else { [10, 230, 30] }))
+        .collect();
+
+    let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
+            .with_vision(Box::new(vis), img_prep)
+            .with_video_prep(vid_prep);
+
+    // Turn 1 with Video A (`max_tokens = 1` leaves `live.tokens == prompt_a`).
+    let msgs_a1 = vec![user_with_video_frames("a", vid_a.clone(), Some(2.0))];
+    let mut req_a1_exact = request(msgs_a1.clone(), 1, 0.0, 0);
+    req_a1_exact.effort = Some(Effort::None);
+    let (_, _, _, u_a1_exact) = ask_split(&mut engine, &req_a1_exact);
+    assert_eq!(u_a1_exact.reused_tokens, 0);
+    assert!(engine.has_live_prefix());
+
+    // Immediately sending Video B with identical frame dimensions, fps and text must not hit Video A's prefix.
+    let msgs_b1 = vec![user_with_video_frames("a", vid_b.clone(), Some(2.0))];
+    let mut req_b1 = request(msgs_b1, 4, 0.0, 0);
+    req_b1.effort = Some(Effort::None);
+    let (_, c_b1, _, u_b1) = ask_split(&mut engine, &req_b1);
+    assert_eq!(
+        u_b1.reused_tokens, 0,
+        "same-resolution different video must never hit Video A's live or cached prefix: {u_b1:?}"
+    );
+    let vis_cold = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut cold_engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
+            .with_vision(Box::new(vis_cold), img_prep)
+            .with_video_prep(vid_prep);
+    let (_, cold_b1, _, _) = ask_split(&mut cold_engine, &req_b1);
+    assert_eq!(c_b1, cold_b1, "Video B reply must match cold multimodal run");
+
+    // Returning to Video A restores from host LRU PrefixCache and matches a direct feed_multimodal run bit-for-bit.
+    let mut req_a1 = request(msgs_a1.clone(), 4, 0.0, 0);
+    req_a1.effort = Some(Effort::None);
+    let (_, c_a1, _, u_a1) = ask_split(&mut engine, &req_a1);
+    assert!(u_a1.reused_tokens > 0, "returning to Video A must restore from LRU cache: {u_a1:?}");
+
+    let slices_a: Vec<&[u8]> = vid_a.iter().map(Vec::as_slice).collect();
+    let prep_a = qwen4::preprocess_video_frame_bytes(&slices_a, Some(2.0), &vid_prep).unwrap();
+    let direct_vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let embeds_a = direct_vis.encode(&prep_a.patches, &[prep_a.grid]).unwrap();
+    let mut direct_model = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    let layout_a =
+        qwen4::VideoPromptLayout { tokens_per_group: prep_a.tokens_per_group, timestamps: prep_a.timestamps.clone() };
+    let prompt_a =
+        qwen4::encode_user_with_media(&tokenizer, &vis_cfg, "a", &[], &[layout_a], qwen4::Qwen4Effort::Off).unwrap();
+    direct_model.feed_multimodal(&prompt_a, 0, &[], &[], &embeds_a, &[prep_a.grid]).unwrap();
+    let markers = Qwen4Markers::of(&tokenizer);
+    let mut reader = Qwen4ReplyReader::new(&tokenizer, markers, false);
+    let mut want_a1 = String::new();
+    let mut sampler = Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 0 });
+    for step in 0..4 {
+        let next = sampler.pick(&direct_model.next_scores().unwrap());
+        if Some(next) == markers.im_end || next == cfg.eos_token_id || Some(next) == markers.end_of_text {
+            break;
+        }
+        if let Some(Delta::Content(s)) = reader.push(next) {
+            want_a1.push_str(&s);
+        }
+        direct_model.feed(&[next], prompt_a.len() + step).unwrap();
+    }
+    if let Some(Delta::Content(s)) = reader.finish() {
+        want_a1.push_str(&s);
+    }
+    assert_eq!(c_a1, want_a1, "Qwen4Engine video output must match direct Qwen4::feed_multimodal");
+
+    // Turn 2 continuing Video A must reuse Turn 1's live prefix in place.
+    let msgs_a2 = vec![user_with_video_frames("a", vid_a, Some(2.0)), Message::text(Role::Assistant, c_a1), user("b")];
+    let mut req_a2 = request(msgs_a2, 4, 0.0, 0);
+    req_a2.effort = Some(Effort::None);
+    let (_, _, _, u_a2) = ask_split(&mut engine, &req_a2);
+    assert!(u_a2.reused_tokens >= prompt_a.len(), "follow-up on same video must reuse live prefix: {u_a2:?}");
+}
+
+#[test]
+fn qwen4_engine_multimodal_chunking_does_not_split_video_when_prompt_batch_is_small() {
+    let dir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let img_prep = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let vid_prep = qwen4::load_video_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let frames: Vec<Vec<u8>> =
+        (0..4).map(|f| make_bmp(8, 8, |x, y| [((x * 19 + f * 37) % 256) as u8, (y * 11) as u8, 128])).collect();
+    let mut req = request(vec![user_with_video_frames("hello", frames, Some(2.0))], 8, 0.0, 0);
+    req.effort = Some(Effort::None);
+
+    let small_opts = Options { prompt_batch: 2, ..Options::default() };
+    let vis1 = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut small_eng = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, small_opts)
+        .with_vision(Box::new(vis1), img_prep)
+        .with_video_prep(vid_prep);
+    let (_, got_small, _, _) = ask_split(&mut small_eng, &req);
+
+    let big_opts = Options { prompt_batch: 64, ..Options::default() };
+    let vis2 = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut big_eng = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 128).unwrap(), &tokenizer, big_opts)
+        .with_vision(Box::new(vis2), img_prep)
+        .with_video_prep(vid_prep);
+    let (_, got_big, _, _) = ask_split(&mut big_eng, &req);
+
+    assert_eq!(got_small, got_big, "prompt_batch smaller than video span must produce identical output");
+}
+
 #[test]
 fn engines_refuse_images_without_vision_and_refuse_corrupt_image_bytes() {
     // 1. Inkling refuses image parts cleanly.

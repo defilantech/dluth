@@ -480,12 +480,9 @@ pub fn preprocess_rgb(
     patchify_rgb(&resized, dst_w, dst_h, cfg)
 }
 
-/// Decodes encoded image bytes (PNG, JPEG, WebP, GIF, BMP) with strict resource limits and
-/// preprocesses them into Qwen4 patches.
-pub fn preprocess_image_bytes(
-    bytes: &[u8],
-    cfg: &Qwen4ImagePreprocessorConfig,
-) -> Result<PreprocessedImage, ModelError> {
+/// Decodes encoded image bytes (PNG, JPEG, WebP, GIF, BMP) into packed RGB8 pixels with
+/// strict dimension and allocation limits.
+pub(crate) fn decode_rgb_image(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), ModelError> {
     if bytes.is_empty() {
         return Err(ModelError::Format("image data is empty".into()));
     }
@@ -508,7 +505,17 @@ pub fn preprocess_image_bytes(
     reader.limits(limits);
     let img = reader.decode().map_err(|e| ModelError::Format(format!("failed to decode image: {e}")))?.into_rgb8();
     let (w, h) = (img.width() as usize, img.height() as usize);
-    preprocess_rgb(img.as_raw(), w, h, cfg)
+    Ok((img.into_raw(), w, h))
+}
+
+/// Decodes encoded image bytes (PNG, JPEG, WebP, GIF, BMP) with strict resource limits and
+/// preprocesses them into Qwen4 patches.
+pub fn preprocess_image_bytes(
+    bytes: &[u8],
+    cfg: &Qwen4ImagePreprocessorConfig,
+) -> Result<PreprocessedImage, ModelError> {
+    let (rgb, w, h) = decode_rgb_image(bytes)?;
+    preprocess_rgb(&rgb, w, h, cfg)
 }
 
 /// Reads and preprocesses an image file from disk.
