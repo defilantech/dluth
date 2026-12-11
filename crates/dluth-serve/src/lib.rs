@@ -23,6 +23,7 @@ pub mod cli;
 pub mod engine;
 pub mod http;
 pub mod measure;
+pub mod media;
 pub mod metrics;
 pub mod reply;
 pub mod server;

@@ -3,11 +3,11 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -549,7 +549,6 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
+@@ -675,7 +675,6 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
              .filter(|l| {
                  !l.tokens.is_empty()
                      && tokens.len() >= l.tokens.len()
 -                    && tokens.starts_with(&l.tokens)
+                     && media_prefix_matches(l.tokens.len(), &l.media, &prompt.media)
                      && self.model.next_position() == l.tokens.len()
              })
-             .map_or(0, |l| l.tokens.len());

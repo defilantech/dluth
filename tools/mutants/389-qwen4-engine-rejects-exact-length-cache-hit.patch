@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -555,7 +555,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
-             .map_or(0, |l| l.tokens.len());
+@@ -684,7 +684,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
          let cache_hit = self.cache.find_best(|entry| {
              !entry.tokens.is_empty()
 -                && tokens.len() >= entry.tokens.len()
 +                && tokens.len() > entry.tokens.len()
                  && tokens.starts_with(&entry.tokens)
+                 && media_prefix_matches(entry.tokens.len(), &entry.media, &prompt.media)
                  && entry.state.snapshot.position() == entry.tokens.len()
          });

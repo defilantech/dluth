@@ -17,7 +17,7 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] \
-[--head on|off] [--draft <directory>] [--cache-mb <MiB>]";
+[--head on|off] [--draft <directory>] [--cache-mb <MiB>] [--max-image-pixels <pixels>]";
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -56,6 +56,10 @@ pub struct ServeArgs {
     pub head: bool,
     /// Optional external draft model directory (e.g. a Qwen4 DFlash2 checkpoint).
     pub draft: Option<PathBuf>,
+    /// Maximum decoded pixel area (`width * height`) allowed per input image.
+    pub max_image_pixels: usize,
+    /// Whether `--max-image-pixels` was explicitly passed on the command line.
+    pub max_image_pixels_given: bool,
 }
 
 /// Reads the arguments after `serve`. The error is a sentence for the person who typed them.
@@ -74,6 +78,8 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         top_k_given: false,
         head: true,
         draft: None,
+        max_image_pixels: dluth_model::qwen4::DEFAULT_MAX_IMAGE_PIXELS,
+        max_image_pixels_given: false,
     };
     let mut name = None;
     let mut it = args.iter();
@@ -146,6 +152,10 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.options.cache_bytes = mb
                     .checked_mul(1024 * 1024)
                     .ok_or_else(|| format!("--cache-mb {value}: budget in bytes overflows"))?;
+            }
+            "--max-image-pixels" => {
+                out.max_image_pixels = count(1)?;
+                out.max_image_pixels_given = true;
             }
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
@@ -269,6 +279,13 @@ mod tests {
         assert_eq!(a.options.cache_bytes, 512 * 1024 * 1024);
         let disabled = parse(&args("--model m --cache-mb 0")).unwrap();
         assert_eq!(disabled.options.cache_bytes, 0);
+
+        let default_px = parse(&args("--model m")).unwrap();
+        assert_eq!(default_px.max_image_pixels, dluth_model::qwen4::DEFAULT_MAX_IMAGE_PIXELS);
+        assert!(!default_px.max_image_pixels_given);
+        let custom_px = parse(&args("--model m --max-image-pixels 1048576")).unwrap();
+        assert_eq!(custom_px.max_image_pixels, 1_048_576);
+        assert!(custom_px.max_image_pixels_given);
     }
 
     #[test]
@@ -288,6 +305,7 @@ mod tests {
             ("--model m --thinking-budget -1", "--thinking-budget -1"),
             ("--model m --effort extreme", "extreme"),
             ("--model m --cache-mb -5", "--cache-mb -5"),
+            ("--model m --max-image-pixels 0", "at least 1"),
             ("--model m --port 80", "unknown argument --port"),
             ("--model m --head maybe", "on or off"),
         ] {

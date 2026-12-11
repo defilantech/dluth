@@ -10,6 +10,7 @@ use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
+use dluth_cuda::vision::CudaQwen4Vision;
 use dluth_cuda::wide::{WideOps, WideVec, MAX_SWEEP};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_model::inkling::mtp::load_mtp_config;
@@ -25,6 +26,9 @@ use std::time::Instant;
 fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
         return Err("--draft is only supported with Qwen4 models".into());
+    }
+    if args.max_image_pixels_given {
+        return Err("--max-image-pixels is only supported with Qwen4 vision models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
@@ -162,6 +166,20 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     } else {
         None
     };
+    let mut vision_weight_bytes = 0usize;
+    let vision = if let Some(vis_cfg) = cfg.vision {
+        let mut prep = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(|e| text(&e))?;
+        prep = prep.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+        let enc = CudaQwen4Vision::load(&dev, &module, vis_cfg, &weights).map_err(|e| text(&e))?;
+        vision_weight_bytes = enc.weight_bytes();
+        Some((enc, prep))
+    } else {
+        if args.max_image_pixels_given {
+            return Err("--max-image-pixels requires a vision-capable Qwen4 model".into());
+        }
+        None
+    };
+    let has_vision = vision.is_some();
     let mut model = Qwen4::with_ops(cfg, &weights, context, ops).map_err(|e| text(&e))?;
     let use_dflash = dflash.is_some();
     if let Some(drafter) = dflash {
@@ -187,10 +205,10 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     model.reset().map_err(|e| text(&e))?;
     eprintln!(
         "{:.1} GB of weights on the device after {:.0} s",
-        (model.ops().weight_bytes() + dflash_weight_bytes) as f64 / 1e9,
+        (model.ops().weight_bytes() + dflash_weight_bytes + vision_weight_bytes) as f64 / 1e9,
         started.elapsed().as_secs_f64()
     );
-    let summary = if use_dflash && args.options.guesses > 0 {
+    let mut summary = if use_dflash && args.options.guesses > 0 {
         let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
         format!("context {context} tokens, {} {noun} per sweep from DFlash2", args.options.guesses)
     } else if use_mtp && args.options.guesses > 0 {
@@ -199,7 +217,13 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     } else {
         format!("context {context} tokens")
     };
+    if has_vision {
+        summary.push_str(", vision enabled");
+    }
     let mut engine = Qwen4Engine::new(model, &tokenizer, args.options.clone());
+    if let Some((enc, prep)) = vision {
+        engine = engine.with_vision(Box::new(enc), prep);
+    }
     cli::serve_engine(&mut engine, &args, &summary)
 }
 

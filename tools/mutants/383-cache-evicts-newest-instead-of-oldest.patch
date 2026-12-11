@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-serve/src/cache.rs b/crates/dluth-serve/src/cache.rs
 --- a/crates/dluth-serve/src/cache.rs
 +++ b/crates/dluth-serve/src/cache.rs
-@@ -94,7 +94,8 @@ impl<S> PrefixCache<S> {
+@@ -139,7 +139,8 @@ impl<S> PrefixCache<S> {
              self.remove(pos);
          }
          while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
@@ -12,4 +12,4 @@ diff --git a/crates/dluth-serve/src/cache.rs b/crates/dluth-serve/src/cache.rs
 +            self.remove(newest);
          }
          self.used += bytes;
-         self.entries.push(CacheEntry { tokens, state, bytes });
+         self.entries.push(CacheEntry { tokens, media, state, bytes });

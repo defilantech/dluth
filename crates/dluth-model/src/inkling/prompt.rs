@@ -89,21 +89,58 @@ pub struct Tool {
     pub definition: serde_json::Value,
 }
 
+/// One content part in a multimodal message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentPart {
+    Text(String),
+    /// Decoded raw image bytes (PNG/JPEG/WebP/GIF/BMP) and their SHA-256 digest.
+    Image {
+        bytes: Vec<u8>,
+        sha256: [u8; 32],
+    },
+}
+
 /// One message of a conversation. `reasoning` is what an assistant thought before its
-/// answer, if that is known; it is only read for assistant messages.
+/// answer, if that is known; it is only read for assistant messages. `parts` is empty for
+/// plain text messages and carries ordered text/media parts when a message contains media.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
+    pub parts: Vec<ContentPart>,
     pub reasoning: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
 }
 
 impl Message {
-    /// A plain text message with no reasoning or tool metadata.
+    /// A plain text message with no media, reasoning, or tool metadata.
     pub fn text(role: Role, content: impl Into<String>) -> Self {
-        Message { role, content: content.into(), reasoning: None, tool_calls: Vec::new(), tool_call_id: None }
+        Message {
+            role,
+            content: content.into(),
+            parts: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// A message carrying ordered multimodal content parts. `content` stores the concatenated
+    /// text parts for callers that inspect plain text.
+    pub fn with_parts(role: Role, parts: Vec<ContentPart>) -> Self {
+        let mut content = String::new();
+        for part in &parts {
+            if let ContentPart::Text(t) = part {
+                content.push_str(t);
+            }
+        }
+        Message { role, content, parts, reasoning: None, tool_calls: Vec::new(), tool_call_id: None }
+    }
+
+    /// Whether this message contains any non-text media parts.
+    pub fn has_media(&self) -> bool {
+        self.parts.iter().any(|p| !matches!(p, ContentPart::Text(_)))
     }
 }
 

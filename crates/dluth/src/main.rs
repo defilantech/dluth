@@ -279,6 +279,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.draft.is_some() {
                 return Err(Failure::Refused("--draft is only supported with Qwen4 models".into()));
             }
+            if args.max_image_pixels_given {
+                return Err(Failure::Refused("--max-image-pixels is only supported with Qwen4 vision models".into()));
+            }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
@@ -330,6 +333,18 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 }
                 _ => None,
             };
+            let vision = if let Some(vis_cfg) = cfg.vision {
+                let mut prep = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
+                prep = prep.with_max_pixels(args.max_image_pixels).map_err(refused)?;
+                let enc = qwen4::Qwen4Vision::load(vis_cfg, &weights).map_err(refused)?;
+                Some((enc, prep))
+            } else {
+                if args.max_image_pixels_given {
+                    return Err(Failure::Refused("--max-image-pixels requires a vision-capable Qwen4 model".into()));
+                }
+                None
+            };
+            let has_vision = vision.is_some();
             let mut model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
             let use_dflash = dflash.is_some();
             if let Some(drafter) = dflash {
@@ -341,7 +356,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             } else if use_mtp && !args.guesses_given {
                 args.options.guesses = 1;
             }
-            let summary = if use_dflash && args.options.guesses > 0 {
+            let mut summary = if use_dflash && args.options.guesses > 0 {
                 let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
                 format!("context {context} tokens, {} {noun} per sweep from DFlash2", args.options.guesses)
             } else if use_mtp && args.options.guesses > 0 {
@@ -350,7 +365,13 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             } else {
                 format!("context {context} tokens")
             };
+            if has_vision {
+                summary.push_str(", vision enabled");
+            }
             let mut engine = dluth_serve::engine::Qwen4Engine::new(model, &tokenizer, args.options.clone());
+            if let Some((enc, prep)) = vision {
+                engine = engine.with_vision(Box::new(enc), prep);
+            }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2 or Qwen4 model".into())),

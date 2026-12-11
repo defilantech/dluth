@@ -1317,7 +1317,7 @@ fn qwen4_engine_reuses_live_prefix_after_length_cutoff() {
     // Turn 2 continues after the truncated assistant message, reusing all fed tokens in place.
     let msgs2 = vec![
         user("think about a length cutoff"),
-        Message { role: Role::Assistant, content: c1, reasoning: Some(r1), tool_calls: Vec::new(), tool_call_id: None },
+        Message { reasoning: Some(r1), ..Message::text(Role::Assistant, c1) },
         user("continue now"),
     ];
     let mut req2 = request(msgs2.clone(), 8, 0.0, 0);
@@ -1473,4 +1473,201 @@ fn qwen4_engine_applies_presence_penalty_and_matches_direct_sampler() {
         got_after_reset, want_after_reset,
         "presence_penalty must clear when </think> closes so reasoning tokens do not penalize content"
     );
+}
+
+fn tiny_qwen4_multimodal_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4-multimodal")
+}
+
+/// Builds an uncompressed 24-bit RGB BMP image in memory.
+fn make_bmp(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+    let row_stride = (width as usize * 3).next_multiple_of(4);
+    let pixel_bytes = row_stride * height as usize;
+    let file_size = 54 + pixel_bytes;
+    let mut out = vec![0u8; file_size];
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&width.to_le_bytes());
+    out[22..26].copy_from_slice(&height.to_le_bytes());
+    out[26..28].copy_from_slice(&1u16.to_le_bytes());
+    out[28..30].copy_from_slice(&24u16.to_le_bytes());
+    out[34..38].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    for y in 0..height {
+        let dst_row = 54 + (height - 1 - y) as usize * row_stride;
+        for x in 0..width {
+            let [r, g, b] = pixel(x, y);
+            let off = dst_row + x as usize * 3;
+            out[off] = b;
+            out[off + 1] = g;
+            out[off + 2] = r;
+        }
+    }
+    out
+}
+
+fn user_with_image(text: &str, image_bytes: Vec<u8>) -> Message {
+    let sha256 = dluth_serve::media::sha256(&image_bytes);
+    Message::with_parts(
+        Role::User,
+        vec![
+            dluth_model::inkling::prompt::ContentPart::Image { bytes: image_bytes, sha256 },
+            dluth_model::inkling::prompt::ContentPart::Text(text.into()),
+        ],
+    )
+}
+
+#[test]
+fn qwen4_engine_multimodal_answers_image_and_prevents_same_size_prefix_collision() {
+    let dir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let prep_cfg = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    // Two distinct 8x8 images produce identical `<|image_pad|>` token counts and prompt
+    // token IDs, so only content-addressed SHA-256 media keys distinguish their KV prefixes.
+    let img_a = make_bmp(8, 8, |x, y| [(x * 31) as u8, (y * 31) as u8, 220]);
+    let img_b = make_bmp(8, 8, |x, y| if (x + y) % 2 == 0 { [250, 10, 10] } else { [5, 240, 20] });
+
+    let vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
+            .with_vision(Box::new(vis), prep_cfg);
+
+    // Turn 1 with Image A.
+    let msgs_a1 = vec![user_with_image("a", img_a.clone())];
+    let mut req_a1 = request(msgs_a1.clone(), 4, 0.0, 0);
+    req_a1.effort = Some(Effort::None);
+    let (_, c_a1, _, u_a1) = ask_split(&mut engine, &req_a1);
+    assert_eq!(u_a1.reused_tokens, 0);
+    assert!(engine.has_live_prefix());
+
+    // Verify Turn 1 matches a direct CPU multimodal run bit-for-bit.
+    let prep_a = qwen4::preprocess_image_bytes(&img_a, &prep_cfg).unwrap();
+    let direct_vis = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let embeds_a = direct_vis.encode(&prep_a.patches, &[prep_a.grid]).unwrap();
+    let mut direct_model = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    let prompt_a =
+        qwen4::encode_user_with_images(&tokenizer, &vis_cfg, "a", &[prep_a.num_tokens], qwen4::Qwen4Effort::Off)
+            .unwrap();
+    direct_model.feed_multimodal(&prompt_a, 0, &embeds_a, &[prep_a.grid], &[], &[]).unwrap();
+    let mut direct_ids = Vec::new();
+    let markers = Qwen4Markers::of(&tokenizer);
+    let mut reader = Qwen4ReplyReader::new(&tokenizer, markers, false);
+    let mut want_a1 = String::new();
+    let mut sampler = Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 0 });
+    for step in 0..4 {
+        let next = sampler.pick(&direct_model.next_scores().unwrap());
+        if Some(next) == markers.im_end || next == cfg.eos_token_id || Some(next) == markers.end_of_text {
+            break;
+        }
+        direct_ids.push(next);
+        if let Some(Delta::Content(s)) = reader.push(next) {
+            want_a1.push_str(&s);
+        }
+        direct_model.feed(&[next], prompt_a.len() + step).unwrap();
+    }
+    if let Some(Delta::Content(s)) = reader.finish() {
+        want_a1.push_str(&s);
+    }
+    assert_eq!(c_a1, want_a1, "Qwen4Engine multimodal output must match direct Qwen4::feed_multimodal");
+
+    // Turn 2 continuing Image A: must reuse Turn 1's live prefix in place.
+    let msgs_a2 = vec![user_with_image("a", img_a.clone()), Message::text(Role::Assistant, c_a1.clone()), user("b")];
+    let mut req_a2 = request(msgs_a2.clone(), 4, 0.0, 0);
+    req_a2.effort = Some(Effort::None);
+    let (_, c_a2, _, u_a2) = ask_split(&mut engine, &req_a2);
+    assert!(u_a2.reused_tokens >= prompt_a.len(), "follow-up on same image must reuse live prefix: {u_a2:?}");
+
+    // Fresh request with Image B (identical resolution and identical token IDs as Image A,
+    // different SHA-256): MUST NOT falsely reuse Image A's cached or live prefix!
+    let msgs_b1 = vec![user_with_image("a", img_b.clone())];
+    let mut req_b1 = request(msgs_b1, 4, 0.0, 0);
+    req_b1.effort = Some(Effort::None);
+    let (_, c_b1, _, u_b1) = ask_split(&mut engine, &req_b1);
+    assert_eq!(
+        u_b1.reused_tokens, 0,
+        "same-resolution different image must never hit Image A's prefix cache: {u_b1:?}"
+    );
+    // Verify Image B matches a cold engine with no history.
+    let vis_cold = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut cold_engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
+            .with_vision(Box::new(vis_cold), prep_cfg);
+    let (_, cold_b1, _, _) = ask_split(&mut cold_engine, &req_b1);
+    assert_eq!(c_b1, cold_b1, "Image B reply must match cold multimodal run");
+
+    // Returning to Image A's conversation must restore Image A from the host LRU PrefixCache.
+    let mut msgs_a3 = msgs_a2;
+    msgs_a3.push(Message::text(Role::Assistant, c_a2));
+    msgs_a3.push(user("c"));
+    let mut req_a3 = request(msgs_a3, 4, 0.0, 0);
+    req_a3.effort = Some(Effort::None);
+    let (_, _, _, u_a3) = ask_split(&mut engine, &req_a3);
+    assert!(u_a3.reused_tokens >= prompt_a.len(), "returning to Image A must restore from LRU cache: {u_a3:?}");
+}
+
+#[test]
+fn qwen4_engine_multimodal_chunking_does_not_split_image_when_prompt_batch_is_small() {
+    let dir = tiny_qwen4_multimodal_dir();
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let prep_cfg = qwen4::load_image_preprocessor_config(&dir, &vis_cfg).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    // 16x16 expands to 4 `<|image_pad|>` tokens (span length 6 including start/end).
+    // Setting `prompt_batch = 2` forces chunking across the image boundary.
+    let img = make_bmp(16, 16, |x, y| [(x * 13) as u8, (y * 7) as u8, 128]);
+    let mut req = request(vec![user_with_image("hello", img)], 8, 0.0, 0);
+    req.effort = Some(Effort::None);
+
+    let small_opts = Options { prompt_batch: 2, ..Options::default() };
+    let vis1 = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut small_eng = Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, small_opts)
+        .with_vision(Box::new(vis1), prep_cfg);
+    let (_, got_small, _, _) = ask_split(&mut small_eng, &req);
+
+    let big_opts = Options { prompt_batch: 64, ..Options::default() };
+    let vis2 = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut big_eng = Qwen4Engine::new(Qwen4Cpu::new(cfg, &weights, 128).unwrap(), &tokenizer, big_opts)
+        .with_vision(Box::new(vis2), prep_cfg);
+    let (_, got_big, _, _) = ask_split(&mut big_eng, &req);
+
+    assert_eq!(got_small, got_big, "prompt_batch smaller than image span must produce identical output");
+}
+
+#[test]
+fn engines_refuse_images_without_vision_and_refuse_corrupt_image_bytes() {
+    // 1. Inkling refuses image parts cleanly.
+    let idir = tiny();
+    let icfg = load_config(&idir).unwrap();
+    let iweights = Weights::open_dir(&idir).unwrap();
+    let itok = Tokenizer::from_dir(&idir).unwrap();
+    let mut inkling = InklingEngine::new(InklingCpu::new(icfg, &iweights, 128).unwrap(), &itok, Options::default());
+    let img_req = request(vec![user_with_image("hi", make_bmp(8, 8, |_, _| [1, 2, 3]))], 4, 0.0, 0);
+    let err = inkling.chat(&img_req, &mut |_| true).unwrap_err();
+    assert!(matches!(err, EngineError::Refused(ref m) if m.contains("image")), "{err:?}");
+
+    // 2. Qwen4Engine without vision refuses image parts cleanly.
+    let qdir = tiny_qwen4_multimodal_dir();
+    let qcfg = qwen4::load_config(&qdir).unwrap();
+    let vis_cfg = qcfg.vision.unwrap();
+    let prep_cfg = qwen4::load_image_preprocessor_config(&qdir, &vis_cfg).unwrap();
+    let qweights = Weights::open_dir(&qdir).unwrap();
+    let qtok = Tokenizer::from_dir(&qdir).unwrap();
+    let mut no_vis = Qwen4Engine::new(Qwen4Cpu::new(qcfg.clone(), &qweights, 128).unwrap(), &qtok, Options::default());
+    let err = no_vis.chat(&img_req, &mut |_| true).unwrap_err();
+    assert!(matches!(err, EngineError::Refused(ref m) if m.contains("vision")), "{err:?}");
+
+    // 3. Vision-enabled Qwen4Engine refuses corrupt image bytes as Refused (400), not Failed (500).
+    let vis = qwen4::Qwen4Vision::load(vis_cfg, &qweights).unwrap();
+    let mut with_vis = Qwen4Engine::new(Qwen4Cpu::new(qcfg, &qweights, 128).unwrap(), &qtok, Options::default())
+        .with_vision(Box::new(vis), prep_cfg);
+    let bad_req = request(vec![user_with_image("hi", b"not a valid image".to_vec())], 4, 0.0, 0);
+    let err = with_vis.chat(&bad_req, &mut |_| true).unwrap_err();
+    assert!(matches!(err, EngineError::Refused(_)), "corrupt client image must be EngineError::Refused, got {err:?}");
 }

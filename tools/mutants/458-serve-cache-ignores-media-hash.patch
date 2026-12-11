@@ -1,0 +1,24 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_multimodal_answers_image_and_prevents_same_size_prefix_collision
+# Bug: media_prefix_matches ignores media SHA-256 digests so different images of the same resolution collide in the prefix cache.
+--- a/crates/dluth-serve/src/cache.rs
++++ b/crates/dluth-serve/src/cache.rs
+@@ -22,17 +22,8 @@
+ /// Returns whether `prefix_media` matches every media span inside `tokens[..prefix_len]`
+ /// of a candidate prompt whose spans are `prompt_media`. Returns `false` if any prompt span
+ /// straddles `prefix_len` or has a different range or digest.
+-pub fn media_prefix_matches(prefix_len: usize, prefix_media: &[MediaKey], prompt_media: &[MediaKey]) -> bool {
+-    if prompt_media.iter().any(|m| m.start < prefix_len && m.end > prefix_len) {
+-        return false;
+-    }
+-    let mut in_prefix = prompt_media.iter().filter(|m| m.end <= prefix_len);
+-    for want in prefix_media {
+-        if in_prefix.next() != Some(want) {
+-            return false;
+-        }
+-    }
+-    in_prefix.next().is_none()
++pub fn media_prefix_matches(_prefix_len: usize, _prefix_media: &[MediaKey], _prompt_media: &[MediaKey]) -> bool {
++    true
+ }
+ 
+ /// One cached prefix and its associated backend state.
