@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.4](https://github.com/defilantech/dluth/compare/v0.1.3...v0.1.4) (2026-12-11)
+
+
+### Features
+
+* **cuda:** add Qwen4 CUDA vision encoder and 3D mRoPE attention ([#152](https://github.com/defilantech/dluth/issues/152)) ([d949fe1](https://github.com/defilantech/dluth/commit/d949fe1946842c74b6bf701c30d7ac9edeb8920e))
+* **model:** add Qwen4 vision config, weight validation, and CPU ViT reference ([#148](https://github.com/defilantech/dluth/issues/148)) ([3c3023f](https://github.com/defilantech/dluth/commit/3c3023f7d78a213a18462e66fa1edfe07a627c74))
+* **qwen4:** add 3D interleaved mRoPE and multimodal CPU feed ([#149](https://github.com/defilantech/dluth/issues/149)) ([6f9e82e](https://github.com/defilantech/dluth/commit/6f9e82e8b35a6bf7656ff491c4f1c77f4e81d159))
+* **qwen4:** add pure-Rust image preprocessing and CLI --image support ([#150](https://github.com/defilantech/dluth/issues/150)) ([b6c2dfe](https://github.com/defilantech/dluth/commit/b6c2dfe9e0c0ff38cd96d3885359e4f86c646367))
+* **qwen4:** add video preprocessing, CLI flags, and chat-completions video support ([#155](https://github.com/defilantech/dluth/issues/155)) ([1d140de](https://github.com/defilantech/dluth/commit/1d140de3389aa0a66c2b4fd50249827edfdc141b))
+* **serve:** add multimodal image_url chat completions and media-hashed prefix cache ([#153](https://github.com/defilantech/dluth/issues/153)) ([020853f](https://github.com/defilantech/dluth/commit/020853f5d599a8486ba74ac4d79ba323f8fa3720))
+
+
+### Performance Improvements
+
+* **cuda:** batch multimodal MTP prefill, add GB10 ffmpeg and multimodal docs ([#156](https://github.com/defilantech/dluth/issues/156)) ([c3d551e](https://github.com/defilantech/dluth/commit/c3d551eca40faf419828f714418e4b8a3e7180f0))
+* **cuda:** keep CUDA graphs and grouped verify active after multimodal prefill ([#154](https://github.com/defilantech/dluth/issues/154)) ([b9f6572](https://github.com/defilantech/dluth/commit/b9f6572ad356817946c0425e3b75da7e66364a02))
+
 ## [0.1.3](https://github.com/defilantech/dluth/compare/v0.1.2...v0.1.3) (2026-12-10)
 
 
