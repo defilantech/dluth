@@ -319,6 +319,176 @@ fn cuda_multimodal_cuda_graph_decode_and_verify_match_cpu_oracle() {
 }
 
 #[test]
+fn cuda_multimodal_batched_prefill_with_mtp_matches_cpu_oracle() {
+    use dluth_core::f32_to_bf16;
+    use serde_json::{json, Map};
+
+    let src = fixture_dir("tiny-qwen4-multimodal");
+    let tmp = std::env::temp_dir().join(format!("dluth-mm-mtp-{}-{}", std::process::id(), 1));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Cleanup(tmp.clone());
+
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), tmp.join(entry.file_name())).unwrap();
+        }
+    }
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(src.join("config.json")).unwrap()).unwrap();
+    let theta = doc["text_config"]["rope_parameters"]["rope_theta"].as_f64().unwrap();
+    doc["text_config"]["mtp_num_hidden_layers"] = json!(1);
+    doc["text_config"]["mtp_use_dedicated_embeddings"] = json!(false);
+    doc["text_config"]["mtp"] = json!({
+        "hybrid": true,
+        "layer_types": ["full_attention"],
+        "mtp_use_hidden_state_from_layer": null,
+        "num_hidden_layers": 1,
+        "rope_theta": theta
+    });
+    std::fs::write(tmp.join("config.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+    let cfg = load_config(&tmp).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let base_w = Weights::open_dir(&src).unwrap();
+    let full_idx = (0..cfg.num_hidden_layers).find(|&i| cfg.is_full(i)).expect("full layer");
+    let h = cfg.hidden_size;
+    let hc = cfg.hc_count * h;
+    let bf16_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect() };
+
+    let mut all: Vec<(String, &'static str, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in base_w.names() {
+        let info = base_w.info(name).unwrap();
+        let dt = match info.dtype {
+            dluth_core::DType::BF16 => "BF16",
+            dluth_core::DType::I64 => "I64",
+            dluth_core::DType::F32 => "F32",
+            dluth_core::DType::U8 => "U8",
+            dluth_core::DType::F8E4M3 => "F8_E4M3",
+            dluth_core::DType::F16 => "F16",
+            dluth_core::DType::I32 => "I32",
+        };
+        all.push((name.to_string(), dt, info.shape.clone(), base_w.bytes(name).unwrap().to_vec()));
+    }
+    let pre_emb: Vec<f32> = (0..h).map(|i| -0.25 + 0.05 * ((i % 7) as f32)).collect();
+    let pre_hid: Vec<f32> = (0..hc).map(|i| -0.15 + 0.03 * ((i % 11) as f32)).collect();
+    let mut fc_emb = vec![0.0f32; h * h];
+    let mut fc_hid = vec![0.0f32; h * h];
+    for r in 0..h {
+        for c in 0..h {
+            fc_emb[r * h + c] = if r == c { 0.4 } else { 0.02 * (((r + c) % 5) as f32 - 2.0) };
+            fc_hid[r * h + c] = if r == c { 0.7 } else { 0.01 * (((r * 3 + c) % 5) as f32 - 2.0) };
+        }
+    }
+    all.push(("mtp.pre_fc_norm_embedding.weight".into(), "BF16", vec![h], bf16_bytes(&pre_emb)));
+    all.push(("mtp.pre_fc_norm_hidden.weight".into(), "BF16", vec![hc], bf16_bytes(&pre_hid)));
+    all.push(("mtp.fc_embedding.weight".into(), "BF16", vec![h, h], bf16_bytes(&fc_emb)));
+    all.push(("mtp.fc_hidden.weight".into(), "BF16", vec![h, h], bf16_bytes(&fc_hid)));
+
+    let src_p = format!("model.language_model.layers.{full_idx}");
+    for suf in [
+        "attn_hyper_connection.hc_norm.weight",
+        "attn_hyper_connection.input_mix_weight_down.weight",
+        "attn_hyper_connection.input_mix_weight_up.weight",
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.hc_norm.weight",
+        "mlp_hyper_connection.input_mix_weight_down.weight",
+        "mlp_hyper_connection.input_mix_weight_up.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+        "self_attn.q_norm.weight",
+        "self_attn.k_norm.weight",
+        "self_attn.indexer.index_qk_proj.weight",
+        "self_attn.indexer.q_layernorm.weight",
+        "self_attn.indexer.k_layernorm.weight",
+        "mlp.gate.weight",
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+        "mlp.shared_expert.gate_proj.weight",
+        "mlp.shared_expert.up_proj.weight",
+        "mlp.shared_expert.down_proj.weight",
+        "mlp.shared_expert_gate.weight",
+    ] {
+        let sname = format!("{src_p}.{suf}");
+        all.push((
+            format!("mtp.layers.0.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    for suf in ["hc_norm.weight", "input_mix_weight_down.weight", "input_mix_weight_up.weight"] {
+        let sname = format!("model.language_model.hyper_connection_mixer.{suf}");
+        all.push((
+            format!("mtp.hyper_connection_mixer.{suf}"),
+            "BF16",
+            base_w.info(&sname).unwrap().shape.clone(),
+            base_w.bytes(&sname).unwrap().to_vec(),
+        ));
+    }
+    let mut header = Map::new();
+    let mut data = Vec::new();
+    for (name, dt, shape, bytes) in &all {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        header.insert(name.clone(), json!({ "dtype": dt, "shape": shape, "data_offsets": [start, data.len()] }));
+    }
+    let hb = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut file = Vec::with_capacity(8 + hb.len() + data.len());
+    file.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+    file.extend_from_slice(&hb);
+    file.extend_from_slice(&data);
+    std::fs::write(tmp.join("model.safetensors"), &file).unwrap();
+
+    let weights = Weights::open_dir(&tmp).unwrap();
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(src.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+
+    let cpu_vis = Qwen4Vision::load(vcfg, &weights).unwrap();
+    let cpu_img = cpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let cpu_vid = cpu_vis.encode(&video_patches, &video_grids).unwrap();
+    let mut cpu = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    cpu.set_mtp_active(true).unwrap();
+    cpu.feed_multimodal(&prompt_ids, 0, &cpu_img, &image_grids, &cpu_vid, &video_grids).unwrap();
+    let mut want = prompt_ids.clone();
+    let cpu_stats = cpu.continue_drafted(&mut want, 12, u32::MAX, 2, &mut argmax, &mut |_| true).unwrap();
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let gpu_vis = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).unwrap();
+    let gpu_img = gpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let gpu_vid = gpu_vis.encode(&video_patches, &video_grids).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &tmp).unwrap();
+    let mut gpu = Qwen4::with_ops(cfg, &weights, 128, ops).unwrap();
+    gpu.set_mtp_active(true).unwrap();
+    gpu.feed_multimodal(&prompt_ids, 0, &gpu_img, &image_grids, &gpu_vid, &video_grids).unwrap();
+    let mut got = prompt_ids.clone();
+    let gpu_stats = gpu.continue_drafted(&mut got, 12, u32::MAX, 2, &mut argmax, &mut |_| true).unwrap();
+
+    assert_eq!(got, want, "CUDA batched multimodal prefill with MTP diverged from CPU oracle");
+    assert!(gpu_stats.drafted > 0, "MTP must propose draft tokens after multimodal prefill");
+    assert_eq!(
+        gpu_stats.accepted, cpu_stats.accepted,
+        "CUDA MTP acceptance after batched multimodal prefill must match CPU oracle"
+    );
+}
+
+#[test]
 #[ignore = "requires DLUTH_QWEN4_35B_A3B checkpoint on a GB10"]
 fn real_qwen4_vision_cuda_matches_cpu_and_benchmarks() {
     let Ok(dir_str) = std::env::var("DLUTH_QWEN4_35B_A3B") else {
