@@ -190,6 +190,11 @@ impl Qwen4Config {
     pub fn ple_layer_index(&self, layer: usize) -> Option<usize> {
         self.ple_layers.binary_search(&layer).ok()
     }
+
+    /// The three `[t, h, w]` interleaved mRoPE section widths.
+    pub fn mrope_section_array(&self) -> [usize; 3] {
+        [self.mrope_section[0], self.mrope_section[1], self.mrope_section[2]]
+    }
 }
 
 /// Upper limit on any one size in the configuration. Larger values are refused because tensor
@@ -732,6 +737,20 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
             return refuse(format!(
                 "vision_config.out_hidden_size {} does not match text_config.hidden_size {}",
                 v.out_hidden_size, t.hidden_size
+            ));
+        }
+        if t.rope_parameters.mrope_section.len() != 3 {
+            return refuse(format!(
+                "rope_parameters.mrope_section has {} entries, expected 3 when vision_config is present",
+                t.rope_parameters.mrope_section.len()
+            ));
+        }
+        let section_sum: usize = t.rope_parameters.mrope_section.iter().sum();
+        if section_sum != rotary_dim / 2 {
+            return refuse(format!(
+                "rope_parameters.mrope_section {:?} sums to {section_sum}, expected {} when vision_config is present",
+                t.rope_parameters.mrope_section,
+                rotary_dim / 2
             ));
         }
         let token = |name: &str, id: Option<u32>| -> Result<u32, ModelError> {

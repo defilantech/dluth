@@ -20,4 +20,4 @@ pub use prompt::{
     encode_more_turns_after, encode_segments, encode_tokens, more_turns_segments, more_turns_segments_after, segments,
     Qwen4Effort, Segment,
 };
-pub use vision::Qwen4Vision;
+pub use vision::{compute_rope_index, Qwen4Vision, RopeIndex};

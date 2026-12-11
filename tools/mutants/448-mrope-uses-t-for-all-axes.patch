@@ -1,0 +1,20 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal tiny_qwen4_multimodal_matches_pytorch_reference
+# Bug: partial_mrope_inplace ignores H and W axes and rotates every frequency with T.
+--- a/crates/dluth-kernels/src/qsa.rs
++++ b/crates/dluth-kernels/src/qsa.rs
+@@ -86,13 +86,8 @@
+     for h in 0..heads {
+         let v = &mut x[h * head_dim..h * head_dim + rotary_dim];
+         for i in 0..half {
+-            let coord = if i % 3 == 1 && i < h_limit {
+-                pos_thw[1]
+-            } else if i % 3 == 2 && i < w_limit {
+-                pos_thw[2]
+-            } else {
+-                pos_thw[0]
+-            };
++            let _ = (h_limit, w_limit);
++            let coord = pos_thw[0];
+             let frequency = 1.0 / theta.powf((2 * i) as f32 / rotary_dim as f32);
+             let (s, c) = (coord as f32 * frequency).sin_cos();
+             let a = v[i];

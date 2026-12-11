@@ -28,7 +28,7 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import save_file
-from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig, Qwen4MoeVisionConfig
+from transformers import Qwen4MoeConfig, Qwen4MoeForCausalLM, Qwen4MoeForConditionalGeneration, Qwen4MoeTextConfig, Qwen4MoeVisionConfig
 from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import create_compression_mask
 import transformers.models.qwen4_moe.modeling_qwen4_moe as q4
@@ -529,6 +529,205 @@ def tiny_vision(fixtures: Path) -> None:
     )
 
 
+def tiny_multimodal(fixtures: Path) -> None:
+    """Generate tests/fixtures/tiny-qwen4-multimodal/ from HuggingFace Qwen4MoeForConditionalGeneration."""
+    torch.manual_seed(SEED + 23)
+    text_cfg = Qwen4MoeTextConfig(
+        vocab_size=VOCAB,
+        hidden_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        hidden_act="silu",
+        max_position_embeddings=128,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=False,
+        attention_bias=False,
+        initializer_range=0.2,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 100.0,
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+            "partial_rotary_factor": 0.5,
+        },
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        num_experts_per_tok=2,
+        num_experts=8,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        bos_token_id=EOS,
+        eos_token_id=EOS,
+        hc_count=4,
+        hc_lowrank=8,
+        ple_layer_ids=[2],
+        ple_embed_dim=16,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=4,
+        ngram_vocab_size_base=100,
+        make_ngram_vocab_size_divisible_by=8,
+        seed=SEED,
+        split_ngram_parts=SHARDS,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=8,
+        indexer_budget=12,
+        indexer_compress_ratio=RATIO,
+        output_gate_type="sigmoid",
+    )
+    vis_cfg = Qwen4MoeVisionConfig(
+        depth=2,
+        hidden_size=16,
+        num_heads=4,
+        intermediate_size=32,
+        in_channels=3,
+        patch_size=4,
+        temporal_patch_size=2,
+        spatial_merge_size=2,
+        out_hidden_size=text_cfg.hidden_size,
+        num_position_embeddings=16,
+        hidden_act="gelu_pytorch_tanh",
+        initializer_range=0.2,
+        deepstack_visual_indexes=[],
+        rope_parameters={"rope_type": "axial", "rope_theta": 10000.0},
+    )
+    vs, ve, im, vd = 250, 251, 252, 253
+    cfg = Qwen4MoeConfig(
+        text_config=text_cfg,
+        vision_config=vis_cfg,
+        image_token_id=im,
+        video_token_id=vd,
+        vision_start_token_id=vs,
+        vision_end_token_id=ve,
+    )
+    model = Qwen4MoeForConditionalGeneration(cfg).float()
+    model.eval()
+    with torch.no_grad():
+        for module in model.modules():
+            if isinstance(module, q4.Qwen4MoeTextRMSNorm):
+                module.weight.normal_(0.0, 0.2)
+            elif isinstance(module, q4.Qwen4MoeTextRMSNormGated):
+                module.weight.normal_(1.0, 0.2)
+            elif isinstance(module, q4.Qwen4MoeTextGatedDeltaNet):
+                module.dt_bias.normal_(0.0, 0.5)
+            elif isinstance(module, q4.Qwen4MoeTextPLELayer):
+                module.conv1d.weight.normal_(0.0, 0.2)
+
+    bf16 = {
+        k: (v.detach().clone().to(torch.bfloat16) if v.is_floating_point() else v.detach().clone())
+        for k, v in model.state_dict().items()
+    }
+    model.load_state_dict({k: v.to(torch.float32) if v.is_floating_point() else v for k, v in bf16.items()}, strict=True)
+
+    # Prompt of 26 tokens (exceeds indexer_budget=12) containing:
+    # - 1 image [1, 4, 6] -> 6 tokens (non-diagonal block starts at tokens 4 and 8)
+    # - 1 two-frame video [2, 4, 4] -> 2 separate 4-token runs (timestamp-separated)
+    # - text around and between them; rope_delta = -7
+    prompt = [3, 5, vs] + [im] * 6 + [ve, 7, vs] + [vd] * 4 + [ve, 8, vs] + [vd] * 4 + [ve, 9, 10]
+    mm_types = [1 if t == im else (2 if t == vd else 0) for t in prompt]
+    image_grid_thw = torch.tensor([[1, 4, 6]], dtype=torch.long)
+    video_grid_thw = torch.tensor([[2, 4, 4]], dtype=torch.long)
+    patch_dim = vis_cfg.in_channels * vis_cfg.temporal_patch_size * vis_cfg.patch_size * vis_cfg.patch_size
+    g = torch.Generator().manual_seed(SEED + 29)
+    image_patches = torch.randn((24, patch_dim), generator=g, dtype=torch.float32) * 0.5
+    video_patches = torch.randn((32, patch_dim), generator=g, dtype=torch.float32) * 0.5
+
+    input_ids = torch.tensor([prompt], dtype=torch.long)
+    mm_token_type_ids = torch.tensor([mm_types], dtype=torch.int)
+
+    with torch.no_grad():
+        pos_ids, rope_deltas = model.model.get_rope_index(
+            input_ids=input_ids,
+            mm_token_type_ids=mm_token_type_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+        )
+        cache = DynamicCache(config=text_cfg)
+        out = model(
+            input_ids=input_ids,
+            pixel_values=image_patches,
+            image_grid_thw=image_grid_thw,
+            pixel_values_videos=video_patches,
+            video_grid_thw=video_grid_thw,
+            mm_token_type_ids=mm_token_type_ids,
+            cache=cache,
+            use_cache=True,
+        )
+        logits = out.logits[0, -1].float()
+        generated, top = [], []
+        for step in range(4):
+            logprobs = torch.log_softmax(logits, -1)
+            values, indices = logprobs.topk(TOP)
+            if float(values[0] - values[1]) < 1e-4:
+                raise SystemExit(f"near-tie at multimodal step {step}: margin {float(values[0] - values[1])}")
+            top.append({"ids": indices.tolist(), "logprobs": values.tolist()})
+            nxt = int(indices[0])
+            generated.append(nxt)
+            if step + 1 < 4:
+                out = model(input_ids=torch.tensor([[nxt]], dtype=torch.long), cache=cache, use_cache=True)
+                logits = out.logits[0, -1].float()
+
+    out_dir = fixtures / "tiny-qwen4-multimodal"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg_doc = config_json(text_cfg)
+    cfg_doc["language_model_only"] = False
+    cfg_doc["vision_start_token_id"] = vs
+    cfg_doc["vision_end_token_id"] = ve
+    cfg_doc["image_token_id"] = im
+    cfg_doc["video_token_id"] = vd
+    cfg_doc["vision_config"] = {
+        "model_type": "qwen4_moe_vision",
+        "depth": vis_cfg.depth,
+        "hidden_size": vis_cfg.hidden_size,
+        "num_heads": vis_cfg.num_heads,
+        "intermediate_size": vis_cfg.intermediate_size,
+        "in_channels": vis_cfg.in_channels,
+        "patch_size": vis_cfg.patch_size,
+        "temporal_patch_size": vis_cfg.temporal_patch_size,
+        "spatial_merge_size": vis_cfg.spatial_merge_size,
+        "out_hidden_size": vis_cfg.out_hidden_size,
+        "num_position_embeddings": vis_cfg.num_position_embeddings,
+        "hidden_act": vis_cfg.hidden_act,
+        "deepstack_visual_indexes": [],
+        "rope_parameters": {"rope_type": "axial", "rope_theta": 10000.0},
+    }
+    write(out_dir / "config.json", cfg_doc)
+
+    tensors = {k: v.contiguous() for k, v in bf16.items()}
+    key = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    table = tensors.pop(key)
+    rows = table.shape[0] // SHARDS
+    for i in range(SHARDS):
+        tensors[f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"] = (
+            table[i * rows : (i + 1) * rows].contiguous()
+        )
+    save_file(tensors, str(out_dir / "model.safetensors"))
+
+    write(
+        out_dir / "multimodal_golden.json",
+        {
+            "prompt_ids": prompt,
+            "image_grid_thw": image_grid_thw.tolist(),
+            "video_grid_thw": video_grid_thw.tolist(),
+            "image_patches": flat(image_patches),
+            "video_patches": flat(video_patches),
+            "position_ids": [[int(pos_ids[0, 0, i]), int(pos_ids[1, 0, i]), int(pos_ids[2, 0, i])] for i in range(len(prompt))],
+            "rope_delta": int(rope_deltas[0, 0].item()),
+            "generated_ids": generated,
+            "top5": top,
+        },
+    )
+    print(f"wrote {out_dir}")
+
+
 def write(path: Path, obj) -> None:
     path.write_text(json.dumps(obj, indent=1) + "\n")
 
@@ -539,12 +738,15 @@ def main() -> None:
         tiny(Path(args[0]).resolve())
     elif len(args) == 2 and args[0] == "vision":
         tiny_vision(Path(args[1]).resolve())
+    elif len(args) == 2 and args[0] == "multimodal":
+        tiny_multimodal(Path(args[1]).resolve())
     elif len(args) == 3 and args[0] == "greedy":
         real_greedy(Path(args[1]).resolve(), Path(args[2]).resolve())
     else:
         raise SystemExit(
             "usage: python -I qwen4_ref.py <fixtures_dir>\n"
             "       python -I qwen4_ref.py vision <fixtures_dir>\n"
+            "       python -I qwen4_ref.py multimodal <fixtures_dir>\n"
             "       python -I qwen4_ref.py greedy <model_dir> <fixtures_dir>"
         )
 

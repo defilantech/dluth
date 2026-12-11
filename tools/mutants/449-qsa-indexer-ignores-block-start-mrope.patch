@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal tiny_qwen4_multimodal_matches_pytorch_reference
+# Bug: QSA indexer rotates compressed block keys with scalar 1D positions instead of group-start 3D mRoPE.
+--- a/crates/dluth-kernels/src/qsa.rs
++++ b/crates/dluth-kernels/src/qsa.rs
+@@ -570,7 +570,7 @@
+                 *k /= c.compress_ratio as f32;
+             }
+             per_head_norm(&mut block_key, w.index_k_norm, 1, idx_dim, c.eps);
+-            rotate(&mut block_key, 1, idx_dim, b * c.compress_ratio);
++            partial_rope_inplace(&mut block_key, 1, idx_dim, c.rotary_dim, b * c.compress_ratio, c.theta);
+             let mut sum = 0.0f32;
+             for h in 0..c.indexer_heads {
+                 let value = dot(&q_idx[h * idx_dim..(h + 1) * idx_dim], &block_key);

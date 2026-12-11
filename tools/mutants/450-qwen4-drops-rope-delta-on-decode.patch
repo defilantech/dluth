@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal tiny_qwen4_multimodal_matches_pytorch_reference
+# Bug: Qwen4::effective_text_pos drops self.rope_delta during multimodal text continuation.
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -1600,8 +1600,6 @@
+     /// Effective scalar RoPE coordinate for a text token at sequence position `pos`.
+     fn effective_text_pos(&self, pos: usize) -> Result<u32, ModelError> {
+-        let eff = (pos as i64)
+-            .checked_add(self.rope_delta)
+-            .ok_or_else(|| ModelError::Capacity("effective mRoPE position overflows i64".into()))?;
++        let eff = pos as i64;
+         u32::try_from(eff)
+             .map_err(|_| ModelError::Capacity(format!("effective mRoPE position {eff} is outside u32 range")))
+     }
