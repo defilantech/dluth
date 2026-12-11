@@ -17,7 +17,7 @@ dluth-core = { version = "0.1.5", path = "../dluth-core" }
 # The CPU reference operations the forward pass is built from.
 dluth-kernels = { version = "0.1.5", path = "../dluth-kernels" }
 # Regular expressions with lookahead, which the pre-tokenizer pattern in Qwen tokenizer files uses.
-fancy-regex = "0.20.2"
+fancy-regex = "0.21.0"
 # Pure-Rust decoding of PNG, JPEG, WebP, GIF and BMP images into RGB8.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 # Maps weight files into memory so a 16 GB model is paged in on demand instead of read up front.
