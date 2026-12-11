@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_vision vision_config_refuses_unsupported_fields_and_invalid_inputs
+# Bug: qwen4::config accepts non-empty vision_config.deepstack_visual_indexes.
+--- a/crates/dluth-model/src/qwen4/config.rs
++++ b/crates/dluth-model/src/qwen4/config.rs
+@@ -674,7 +674,7 @@
+                 v.hidden_act
+             ));
+         }
+-        if !v.deepstack_visual_indexes.is_empty() {
++        if false && !v.deepstack_visual_indexes.is_empty() {
+             return refuse(format!(
+                 "vision_config.deepstack_visual_indexes is {:?}, only empty is supported",
+                 v.deepstack_visual_indexes

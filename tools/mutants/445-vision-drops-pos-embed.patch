@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_vision tiny_qwen4_vision_matches_pytorch_reference
+# Bug: vision::encode skips adding bilinear interpolated pos_embed to patch embeddings.
+--- a/crates/dluth-kernels/src/vision.rs
++++ b/crates/dluth-kernels/src/vision.rs
+@@ -413,7 +413,7 @@
+         for tap in 0..4 {
+             let wt = weights[tap];
+             let row = &w.pos_embed[indices[tap] * h..(indices[tap] + 1) * h];
+             for d in 0..h {
+-                dst[d] += wt * row[d];
++                let _ = (wt, row[d]);
+             }
+         }
+     }

@@ -1,7 +1,8 @@
-//! The configuration of a Qwen4 mixture-of-experts model (text part), and the check that the
-//! weights on disk hold every tensor that configuration implies, with the expected shape and
-//! stored type. Extra tensors, including `visual.*`, are ignored. When `mtp_num_hidden_layers`
-//! is 1, the 31 `mtp.*` tensors are also validated.
+//! The configuration of a Qwen4 mixture-of-experts model (text and optional vision encoder),
+//! and the check that the weights on disk hold every tensor that configuration implies, with
+//! the expected shape and stored type. When `vision_config` is absent (or `language_model_only`
+//! is true), `model.visual.*` tensors are ignored. When `mtp_num_hidden_layers` is 1, the 31
+//! `mtp.*` tensors are also validated.
 //!
 //! Qwen4 alternates Gated DeltaNet layers with indexed (sparse) attention layers, uses
 //! hyper-connections instead of a plain residual stream, and adds per-layer n-gram embeddings
@@ -82,6 +83,46 @@ pub enum LayerKind {
     FullAttention,
 }
 
+/// Configuration of the Qwen4 Vision Transformer (`vision_config`), when present.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Qwen4VisionConfig {
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub num_heads: usize,
+    pub intermediate_size: usize,
+    pub in_channels: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub out_hidden_size: usize,
+    pub num_position_embeddings: usize,
+    pub rope_theta: f32,
+    pub image_token_id: u32,
+    pub video_token_id: u32,
+    pub vision_start_token_id: u32,
+    pub vision_end_token_id: u32,
+}
+
+impl Qwen4VisionConfig {
+    /// Converts this model config to the kernel-level `dluth_kernels::vision::Config`.
+    pub fn kernel_config(&self) -> dluth_kernels::vision::Config {
+        dluth_kernels::vision::Config {
+            depth: self.depth,
+            hidden_size: self.hidden_size,
+            num_heads: self.num_heads,
+            intermediate_size: self.intermediate_size,
+            in_channels: self.in_channels,
+            patch_size: self.patch_size,
+            temporal_patch_size: self.temporal_patch_size,
+            spatial_merge_size: self.spatial_merge_size,
+            out_hidden_size: self.out_hidden_size,
+            num_position_embeddings: self.num_position_embeddings,
+            rope_theta: self.rope_theta,
+            eps: 1e-6,
+        }
+    }
+}
+
 /// The numbers that fix a Qwen4 text model's shape and arithmetic.
 #[derive(Clone, Debug)]
 pub struct Qwen4Config {
@@ -134,6 +175,9 @@ pub struct Qwen4Config {
     pub weight_format: Qwen4WeightFormat,
     /// Number of built-in Multi-Token Prediction (MTP) layers (`0` or `1`).
     pub mtp_num_hidden_layers: usize,
+    /// Vision encoder configuration when the checkpoint carries `vision_config` and
+    /// `language_model_only` is not true.
+    pub vision: Option<Qwen4VisionConfig>,
 }
 
 impl Qwen4Config {
@@ -162,8 +206,57 @@ struct RawKind {
 }
 
 #[derive(Deserialize)]
+struct RawVisionRope {
+    #[serde(default = "default_axial_rope_type")]
+    rope_type: String,
+    #[serde(default = "default_vision_rope_theta")]
+    rope_theta: f32,
+}
+
+fn default_axial_rope_type() -> String {
+    "axial".into()
+}
+
+fn default_vision_rope_theta() -> f32 {
+    10_000.0
+}
+
+#[derive(Deserialize)]
+struct RawVision {
+    #[serde(default)]
+    model_type: Option<String>,
+    depth: usize,
+    hidden_size: usize,
+    num_heads: usize,
+    intermediate_size: usize,
+    in_channels: usize,
+    patch_size: usize,
+    temporal_patch_size: usize,
+    spatial_merge_size: usize,
+    out_hidden_size: usize,
+    num_position_embeddings: usize,
+    hidden_act: String,
+    #[serde(default)]
+    deepstack_visual_indexes: Vec<usize>,
+    #[serde(default)]
+    rope_parameters: Option<RawVisionRope>,
+}
+
+#[derive(Deserialize)]
 struct RawTop {
     text_config: RawText,
+    #[serde(default)]
+    vision_config: Option<RawVision>,
+    #[serde(default)]
+    language_model_only: bool,
+    #[serde(default)]
+    image_token_id: Option<u32>,
+    #[serde(default)]
+    video_token_id: Option<u32>,
+    #[serde(default)]
+    vision_start_token_id: Option<u32>,
+    #[serde(default)]
+    vision_end_token_id: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -567,6 +660,121 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
     let weight_format =
         load_weight_format(dir, t.num_hidden_layers, &ple_layers, t.hidden_size, t.moe_intermediate_size)?;
 
+    let vision = if top.language_model_only {
+        None
+    } else if let Some(v) = top.vision_config {
+        if let Some(ref mt) = v.model_type {
+            if mt != "qwen4_moe_vision" {
+                return refuse(format!("vision_config.model_type is {mt:?}, only \"qwen4_moe_vision\" is supported"));
+            }
+        }
+        if v.hidden_act != "gelu_pytorch_tanh" {
+            return refuse(format!(
+                "vision_config.hidden_act is {:?}, only \"gelu_pytorch_tanh\" is supported",
+                v.hidden_act
+            ));
+        }
+        if !v.deepstack_visual_indexes.is_empty() {
+            return refuse(format!(
+                "vision_config.deepstack_visual_indexes is {:?}, only empty is supported",
+                v.deepstack_visual_indexes
+            ));
+        }
+        let rope_theta = match v.rope_parameters {
+            Some(r) => {
+                if r.rope_type != "axial" {
+                    return refuse(format!(
+                        "vision_config.rope_parameters.rope_type is {:?}, only \"axial\" is supported",
+                        r.rope_type
+                    ));
+                }
+                if !r.rope_theta.is_finite() || r.rope_theta <= 0.0 {
+                    return refuse(format!("vision_config.rope_parameters.rope_theta is {}", r.rope_theta));
+                }
+                r.rope_theta
+            }
+            None => default_vision_rope_theta(),
+        };
+        for (name, value) in [
+            ("vision_config.depth", v.depth),
+            ("vision_config.hidden_size", v.hidden_size),
+            ("vision_config.num_heads", v.num_heads),
+            ("vision_config.intermediate_size", v.intermediate_size),
+            ("vision_config.in_channels", v.in_channels),
+            ("vision_config.patch_size", v.patch_size),
+            ("vision_config.temporal_patch_size", v.temporal_patch_size),
+            ("vision_config.spatial_merge_size", v.spatial_merge_size),
+            ("vision_config.out_hidden_size", v.out_hidden_size),
+            ("vision_config.num_position_embeddings", v.num_position_embeddings),
+        ] {
+            if value == 0 || value > MAX_SIZE {
+                return refuse(format!("{name} is {value}"));
+            }
+        }
+        if !v.hidden_size.is_multiple_of(v.num_heads) {
+            return refuse(format!(
+                "vision_config.hidden_size {} is not divisible by num_heads {}",
+                v.hidden_size, v.num_heads
+            ));
+        }
+        let v_head_dim = v.hidden_size / v.num_heads;
+        if !v_head_dim.is_multiple_of(4) {
+            return refuse(format!("vision_config head_dim {v_head_dim} must be a multiple of 4 for axial 2D RoPE"));
+        }
+        let side = v.num_position_embeddings.isqrt();
+        if side * side != v.num_position_embeddings {
+            return refuse(format!(
+                "vision_config.num_position_embeddings {} must be a perfect square",
+                v.num_position_embeddings
+            ));
+        }
+        if v.out_hidden_size != t.hidden_size {
+            return refuse(format!(
+                "vision_config.out_hidden_size {} does not match text_config.hidden_size {}",
+                v.out_hidden_size, t.hidden_size
+            ));
+        }
+        let token = |name: &str, id: Option<u32>| -> Result<u32, ModelError> {
+            let id = id.ok_or_else(|| {
+                ModelError::Unsupported(format!("config.json: {name} is required when vision_config is present"))
+            })?;
+            if (id as usize) >= t.vocab_size {
+                return Err(ModelError::Unsupported(format!(
+                    "config.json: {name} {id} is outside vocab_size {}",
+                    t.vocab_size
+                )));
+            }
+            Ok(id)
+        };
+        let image_token_id = token("image_token_id", top.image_token_id)?;
+        let video_token_id = token("video_token_id", top.video_token_id)?;
+        let vision_start_token_id = token("vision_start_token_id", top.vision_start_token_id)?;
+        let vision_end_token_id = token("vision_end_token_id", top.vision_end_token_id)?;
+        let ids = [image_token_id, video_token_id, vision_start_token_id, vision_end_token_id];
+        if ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
+            return refuse(format!("vision special token ids must be distinct, got {ids:?}"));
+        }
+        Some(Qwen4VisionConfig {
+            depth: v.depth,
+            hidden_size: v.hidden_size,
+            num_heads: v.num_heads,
+            intermediate_size: v.intermediate_size,
+            in_channels: v.in_channels,
+            patch_size: v.patch_size,
+            temporal_patch_size: v.temporal_patch_size,
+            spatial_merge_size: v.spatial_merge_size,
+            out_hidden_size: v.out_hidden_size,
+            num_position_embeddings: v.num_position_embeddings,
+            rope_theta,
+            image_token_id,
+            video_token_id,
+            vision_start_token_id,
+            vision_end_token_id,
+        })
+    } else {
+        None
+    };
+
     Ok(Qwen4Config {
         hidden_size: t.hidden_size,
         num_hidden_layers: t.num_hidden_layers,
@@ -610,6 +818,7 @@ pub fn load_config(dir: &Path) -> Result<Qwen4Config, ModelError> {
         norm_topk_prob: t.norm_topk_prob,
         weight_format,
         mtp_num_hidden_layers: t.mtp_num_hidden_layers,
+        vision,
     })
 }
 
@@ -717,8 +926,8 @@ pub(crate) fn read_scalar_f32(w: &Weights, name: &str) -> Result<f32, ModelError
 
 /// Checks that the weights hold every tensor the configuration implies, with the expected shape
 /// and stored type. Tensors are checked one at a time, so an absurd layer count fails at the
-/// first missing layer. `visual.*` tensors are not checked or loaded; `mtp.*` tensors are
-/// validated when `cfg.mtp_num_hidden_layers == 1`.
+/// first missing layer. `model.visual.*` tensors are validated when `cfg.vision` is `Some`;
+/// `mtp.*` tensors are validated when `cfg.mtp_num_hidden_layers == 1`.
 pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError> {
     let h = cfg.hidden_size;
     let hc = cfg.hc_count.checked_mul(h).ok_or_else(|| ModelError::Unsupported("hidden width overflows".into()))?;
@@ -891,6 +1100,54 @@ pub fn validate_weights(cfg: &Qwen4Config, w: &Weights) -> Result<(), ModelError
         need(w, format!("{mixer}.input_mix_weight_down.weight"), &[cfg.hc_lowrank, hc], BF16)?;
         need(w, format!("{mixer}.input_mix_weight_up.weight"), &[hc, cfg.hc_lowrank], BF16)?;
     }
+    if let Some(v) = &cfg.vision {
+        validate_vision_weights(v, w)?;
+    }
+    Ok(())
+}
+
+/// Validates all `model.visual.*` BF16 tensors required by `v`.
+pub fn validate_vision_weights(v: &Qwen4VisionConfig, w: &Weights) -> Result<(), ModelError> {
+    let vh = v.hidden_size;
+    let vh3 = vh.checked_mul(3).ok_or_else(|| ModelError::Unsupported("vision qkv width overflows".into()))?;
+    let inter = v.intermediate_size;
+    let merge_unit = v
+        .spatial_merge_size
+        .checked_mul(v.spatial_merge_size)
+        .ok_or_else(|| ModelError::Unsupported("vision spatial merge unit overflows".into()))?;
+    let merged_h =
+        vh.checked_mul(merge_unit).ok_or_else(|| ModelError::Unsupported("vision merged width overflows".into()))?;
+
+    let vis = "model.visual";
+    need(
+        w,
+        format!("{vis}.patch_embed.proj.weight"),
+        &[vh, v.in_channels, v.temporal_patch_size, v.patch_size, v.patch_size],
+        BF16,
+    )?;
+    need(w, format!("{vis}.patch_embed.proj.bias"), &[vh], BF16)?;
+    need(w, format!("{vis}.pos_embed.weight"), &[v.num_position_embeddings, vh], BF16)?;
+    for blk in 0..v.depth {
+        let p = format!("{vis}.blocks.{blk}");
+        need(w, format!("{p}.norm1.weight"), &[vh], BF16)?;
+        need(w, format!("{p}.norm1.bias"), &[vh], BF16)?;
+        need(w, format!("{p}.attn.qkv.weight"), &[vh3, vh], BF16)?;
+        need(w, format!("{p}.attn.qkv.bias"), &[vh3], BF16)?;
+        need(w, format!("{p}.attn.proj.weight"), &[vh, vh], BF16)?;
+        need(w, format!("{p}.attn.proj.bias"), &[vh], BF16)?;
+        need(w, format!("{p}.norm2.weight"), &[vh], BF16)?;
+        need(w, format!("{p}.norm2.bias"), &[vh], BF16)?;
+        need(w, format!("{p}.mlp.linear_fc1.weight"), &[inter, vh], BF16)?;
+        need(w, format!("{p}.mlp.linear_fc1.bias"), &[inter], BF16)?;
+        need(w, format!("{p}.mlp.linear_fc2.weight"), &[vh, inter], BF16)?;
+        need(w, format!("{p}.mlp.linear_fc2.bias"), &[vh], BF16)?;
+    }
+    need(w, format!("{vis}.merger.norm.weight"), &[vh], BF16)?;
+    need(w, format!("{vis}.merger.norm.bias"), &[vh], BF16)?;
+    need(w, format!("{vis}.merger.linear_fc1.weight"), &[merged_h, merged_h], BF16)?;
+    need(w, format!("{vis}.merger.linear_fc1.bias"), &[merged_h], BF16)?;
+    need(w, format!("{vis}.merger.linear_fc2.weight"), &[v.out_hidden_size, merged_h], BF16)?;
+    need(w, format!("{vis}.merger.linear_fc2.bias"), &[v.out_hidden_size], BF16)?;
     Ok(())
 }
 

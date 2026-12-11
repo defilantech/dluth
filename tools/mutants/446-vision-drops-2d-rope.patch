@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_vision tiny_qwen4_vision_matches_pytorch_reference
+# Bug: vision::vision_attention skips axial 2D RoPE on queries.
+--- a/crates/dluth-kernels/src/vision.rs
++++ b/crates/dluth-kernels/src/vision.rs
+@@ -344,7 +344,6 @@
+         q_dst.copy_from_slice(&row[..hidden]);
+         k_dst.copy_from_slice(&row[hidden..2 * hidden]);
+         v_dst.copy_from_slice(&row[2 * hidden..]);
+-        axial_2d_rope_inplace(q_dst, heads, head_dim, pos_hw[s], theta);
+         axial_2d_rope_inplace(k_dst, heads, head_dim, pos_hw[s], theta);
+     }
+ 
