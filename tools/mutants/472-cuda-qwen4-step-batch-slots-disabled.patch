@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_multi_slot_batched_decode_matches_cpu_across_nvfp4_sparse_and_widths
+# Bug: CudaQwen4Ops::step_batch_slots returns None, falling back to sequential per-slot weight reads.
+diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -4528,7 +4528,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+         steps: &mut [SlotStep<'_, CudaPass>],
+     ) -> StepBatchSlotsResult<DevVec<'m>, DevVec<'m>> {
+         let batch = steps.len();
+-        if batch < 2 {
++        if true || batch < 2 {
+             return None;
+         }
+         Some((|| -> Result<Vec<(DevVec<'m>, DevVec<'m>)>, ModelError> {

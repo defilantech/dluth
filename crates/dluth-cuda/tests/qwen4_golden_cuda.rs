@@ -2490,3 +2490,214 @@ fn cuda_multi_slot_shares_ple_and_matches_solo_cpu() {
     }
     assert_eq!(dev.live_buffers(), 0, "leaked device buffers after dropping multi-slot GPU model");
 }
+
+#[test]
+fn cuda_multi_slot_batched_decode_matches_cpu_across_nvfp4_sparse_and_widths() {
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // 1. BF16 mixed dense/sparse QSA positions across B = 2, 4, 8 and matmat launch-count check
+    //    proving weights are read once per batched sweep rather than once per slot.
+    {
+        let dir = fixture();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let cfg = load_config(&dir).unwrap();
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let stats = ops.stats();
+        let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 96, 8, ops).unwrap();
+        let mut cpus: Vec<Qwen4Cpu<'_>> = (0..8).map(|_| Qwen4Cpu::new(cfg.clone(), &weights, 96).unwrap()).collect();
+
+        // Mix lengths below and above indexer_budget (16) so dense and sparse QSA slots decode together.
+        let lengths = [4usize, 15, 21, 29, 6, 17, 25, 33];
+        let mut next = [0u32; 8];
+        for (slot, &len) in lengths.iter().enumerate() {
+            let prompt: Vec<u32> = (0..len).map(|j| ((slot * 13 + j * 7 + 1) % cfg.vocab_size) as u32).collect();
+            gpu.feed_slot(slot, &prompt, 0).unwrap();
+            cpus[slot].feed(&prompt, 0).unwrap();
+            let want = cpus[slot].next_scores().unwrap();
+            next[slot] = argmax(&want);
+        }
+
+        // Measure single-slot matmat launches on slot 0 (1 decode step via forward_token_slot).
+        let solo_before = stats.borrow().matmat;
+        let solo_p0 = cpus[0].next_position();
+        let solo_want0 = cpus[0].forward_token(next[0], solo_p0).unwrap();
+        let solo_got0 = gpu.forward_token_slot(0, next[0], solo_p0).unwrap();
+        let solo_matmat = stats.borrow().matmat - solo_before;
+        assert!(close_scores(&solo_got0, &solo_want0, "solo baseline slot 0") <= 2e-4);
+        next[0] = argmax(&solo_want0);
+
+        for width in [2usize, 4, 8] {
+            let batch: Vec<(usize, u32)> = (0..width).map(|s| (s, next[s])).collect();
+            let before = stats.borrow().matmat;
+            let got_all = gpu.decode_slots(&batch).unwrap();
+            let batched_matmat = stats.borrow().matmat - before;
+            if width >= 4 {
+                assert!(
+                    batched_matmat < solo_matmat * 2,
+                    "B={width} decode_slots used {batched_matmat} matmat calls vs {solo_matmat} solo; weights were not batched"
+                );
+            }
+            for (idx, &(slot, tok)) in batch.iter().enumerate() {
+                let p = cpus[slot].next_position();
+                let want = cpus[slot].forward_token(tok, p).unwrap();
+                let diff = close_scores(&got_all[idx], &want, &format!("BF16 B={width} slot={slot}"));
+                assert!(diff <= 2e-4, "BF16 B={width} slot={slot} max diff {diff}");
+                assert_eq!(argmax(&got_all[idx]), argmax(&want), "BF16 B={width} slot={slot} greedy mismatch");
+                next[slot] = argmax(&want);
+            }
+        }
+    }
+
+    // 2. ModelOpt NVFP4 + FP8 PLE across B = 2 (decode_routed_batch), B = 4 (verify_routed_grouped),
+    //    and B = 9 (moe_batch / prefill_routed_device).
+    {
+        let dir = build_tiny_nvfp4("batch-slots");
+        let cfg = load_config(&dir.0).unwrap();
+        let weights = Weights::open_dir(&dir.0).unwrap();
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir.0).unwrap();
+        let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 64, 9, ops).unwrap();
+        let mut cpus: Vec<Qwen4Cpu<'_>> = (0..9).map(|_| Qwen4Cpu::new(cfg.clone(), &weights, 64).unwrap()).collect();
+
+        let mut next = [0u32; 9];
+        for slot in 0..9 {
+            let len = 5 + (slot * 3) % 18;
+            let prompt: Vec<u32> = (0..len).map(|j| ((slot * 11 + j * 5 + 2) % cfg.vocab_size) as u32).collect();
+            gpu.feed_slot(slot, &prompt, 0).unwrap();
+            cpus[slot].feed(&prompt, 0).unwrap();
+            let want = cpus[slot].next_scores().unwrap();
+            next[slot] = argmax(&want);
+        }
+
+        for width in [2usize, 4, 9] {
+            let batch: Vec<(usize, u32)> = (0..width).map(|s| (s, next[s])).collect();
+            let got_all = gpu.decode_slots(&batch).unwrap();
+            for (idx, &(slot, tok)) in batch.iter().enumerate() {
+                let p = cpus[slot].next_position();
+                let want = cpus[slot].forward_token(tok, p).unwrap();
+                let g_lp = log_softmax(&got_all[idx]);
+                let c_lp = log_softmax(&want);
+                let mut order: Vec<usize> = (0..c_lp.len()).collect();
+                order.sort_by(|&i, &j| c_lp[j].total_cmp(&c_lp[i]));
+                for &id in &order[..5] {
+                    let diff = (g_lp[id] - c_lp[id]).abs();
+                    assert!(
+                        diff < 0.005,
+                        "NVFP4 B={width} slot={slot} token {id}: GPU {} vs CPU {} (diff {diff})",
+                        g_lp[id],
+                        c_lp[id]
+                    );
+                }
+                assert_eq!(argmax(&got_all[idx]), argmax(&want), "NVFP4 B={width} slot={slot} greedy mismatch");
+                next[slot] = argmax(&want);
+            }
+        }
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after multi-slot batched decode tests");
+}
+
+#[test]
+#[ignore = "needs DLUTH_QWEN4_35B_A3B_NVFP4 and a GB10"]
+fn real_qwen4_nvfp4_batched_decode_matches_solo_and_benchmarks_on_gb10() {
+    let Ok(dir) = std::env::var("DLUTH_QWEN4_35B_A3B_NVFP4") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B_NVFP4 not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cfg = load_config(&dir).unwrap();
+    assert_eq!(cfg.weight_format, Qwen4WeightFormat::ModelOptNvfp4);
+    let weights = Weights::open_dir(&dir).unwrap();
+    let dev = CudaDevice::open(0).expect("GPU");
+    let module = Module::load_embedded(&dev).unwrap();
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 1024, 8, ops).unwrap();
+
+    // 1. Parity: 4 distinct prompts decoded concurrently via decode_slots must match solo GPU decode.
+    let prompts: [Vec<u32>; 4] = [
+        (0..24).map(|i| (1000 + i * 37) as u32).collect(),
+        (0..31).map(|i| (2000 + i * 53) as u32).collect(),
+        (0..19).map(|i| (3000 + i * 71) as u32).collect(),
+        (0..40).map(|i| (4000 + i * 89) as u32).collect(),
+    ];
+    let steps = 8usize;
+    let mut solo_toks: Vec<Vec<u32>> = Vec::with_capacity(4);
+    for p in &prompts {
+        gpu.feed_slot(0, p, 0).unwrap();
+        let mut out = Vec::with_capacity(steps);
+        let mut tok = argmax(&gpu.next_scores_slot(0).unwrap());
+        out.push(tok);
+        for s in 1..steps {
+            let logits = gpu.forward_token_slot(0, tok, p.len() + s - 1).unwrap();
+            tok = argmax(&logits);
+            out.push(tok);
+        }
+        solo_toks.push(out);
+    }
+
+    let mut next = [0u32; 4];
+    let mut got_toks: Vec<Vec<u32>> = (0..4).map(|_| Vec::with_capacity(steps)).collect();
+    for (slot, p) in prompts.iter().enumerate() {
+        gpu.feed_slot(slot, p, 0).unwrap();
+        next[slot] = argmax(&gpu.next_scores_slot(slot).unwrap());
+        got_toks[slot].push(next[slot]);
+    }
+    for _ in 1..steps {
+        let batch = [(0, next[0]), (1, next[1]), (2, next[2]), (3, next[3])];
+        let scores = gpu.decode_slots(&batch).unwrap();
+        for slot in 0..4 {
+            next[slot] = argmax(&scores[slot]);
+            got_toks[slot].push(next[slot]);
+        }
+    }
+    for slot in 0..4 {
+        assert_eq!(got_toks[slot], solo_toks[slot], "real Qwen4 NVFP4 slot {slot} diverged from solo");
+    }
+
+    // 2. Benchmark aggregate decode throughput at B = 1, 2, 4, 8 (20 sweeps each after warmup).
+    let bench_prompt: Vec<u32> = (0..64).map(|i| (500 + i * 17) as u32).collect();
+    for width in [1usize, 2, 4, 8] {
+        for slot in 0..width {
+            gpu.feed_slot(slot, &bench_prompt, 0).unwrap();
+        }
+        let mut cur: Vec<(usize, u32)> = (0..width).map(|s| (s, (700 + s as u32))).collect();
+        // Warmup 3 sweeps (populates CUDA graph for B=1 and NVFP4 scratch for B>1).
+        for _ in 0..3 {
+            if width == 1 {
+                let p = gpu.slot_next_position(0).unwrap();
+                let _ = gpu.forward_token_slot(0, cur[0].1, p).unwrap();
+            } else {
+                gpu.decode_slots_advance(&cur).unwrap();
+                for &(slot, _) in &cur {
+                    let mut greedy =
+                        dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
+                    let _ = gpu.sample_next_slot(slot, &mut greedy).unwrap();
+                }
+            }
+        }
+        let iters = 20usize;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            if width == 1 {
+                let p = gpu.slot_next_position(0).unwrap();
+                let mut greedy =
+                    dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
+                gpu.feed_slot(0, &[cur[0].1], p).unwrap();
+                cur[0].1 = gpu.sample_next_slot(0, &mut greedy).unwrap();
+            } else {
+                gpu.decode_slots_advance(&cur).unwrap();
+                for entry in cur.iter_mut() {
+                    let mut greedy =
+                        dluth_model::inkling::sample::Sampler::new(dluth_model::inkling::sample::Sampling::greedy());
+                    entry.1 = gpu.sample_next_slot(entry.0, &mut greedy).unwrap();
+                }
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let ms_per_sweep = secs * 1000.0 / iters as f64;
+        let agg_tok_s = (width * iters) as f64 / secs;
+        let per_user_tok_s = iters as f64 / secs;
+        eprintln!(
+            "=== REAL QWEN4-35B-A3B NVFP4 BATCHED DECODE B={width} ===\n  {ms_per_sweep:.2} ms/sweep | {agg_tok_s:.1} agg tok/s | {per_user_tok_s:.1} tok/s/user"
+        );
+    }
+}

@@ -540,3 +540,83 @@ fn real_qwen4_vision_cuda_matches_cpu_and_benchmarks() {
         eprintln!("real Qwen4 ViT {label} ({n} patches -> {} tokens): {ms:.2} ms", out.len() / vcfg.out_hidden_size);
     }
 }
+
+#[test]
+fn cuda_multi_slot_mixed_multimodal_and_text_batched_decode_matches_cpu() {
+    let dir = fixture_dir("tiny-qwen4-multimodal");
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+    let text_prompt: Vec<u32> = (0..18).map(|i| ((i * 7 + 5) % cfg.vocab_size) as u32).collect();
+
+    let cpu_vis = Qwen4Vision::load(vcfg, &weights).unwrap();
+    let cpu_img = cpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let cpu_vid = cpu_vis.encode(&video_patches, &video_grids).unwrap();
+    let mut cpu_mm = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    cpu_mm.feed_multimodal(&prompt_ids, 0, &cpu_img, &image_grids, &cpu_vid, &video_grids).unwrap();
+    assert!(cpu_mm.rope_delta() < 0, "multimodal slot must have non-zero rope_delta");
+    let mut cpu_txt = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    cpu_txt.feed(&text_prompt, 0).unwrap();
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    {
+        let gpu_vis = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).unwrap();
+        let gpu_img = gpu_vis.encode(&image_patches, &image_grids).unwrap();
+        let gpu_vid = gpu_vis.encode(&video_patches, &video_grids).unwrap();
+        let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu = Qwen4::with_slots(cfg.clone(), &weights, 128, 2, ops).unwrap();
+        gpu.feed_slot_multimodal(0, &prompt_ids, 0, &gpu_img, &image_grids, &gpu_vid, &video_grids).unwrap();
+        gpu.feed_slot(1, &text_prompt, 0).unwrap();
+
+        let ops_solo = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+        let mut gpu_solo_mm = Qwen4::with_ops(cfg.clone(), &weights, 128, ops_solo).unwrap();
+        gpu_solo_mm.feed_multimodal(&prompt_ids, 0, &gpu_img, &image_grids, &gpu_vid, &video_grids).unwrap();
+
+        let mut next_mm = argmax(&cpu_mm.next_scores().unwrap());
+        let mut next_txt = argmax(&cpu_txt.next_scores().unwrap());
+
+        // Step 16 tokens concurrently so slot 0 crosses past uniform_mrope_from into
+        // `CudaQwen4Ops::step_batch_slots` alongside pure-text slot 1.
+        let mut last_mm_lp_err = 0.0f32;
+        for step in 0..16 {
+            let got = gpu.decode_slots(&[(0, next_mm), (1, next_txt)]).unwrap();
+            let p_mm = cpu_mm.next_position();
+            let want_mm = cpu_mm.forward_token(next_mm, p_mm).unwrap();
+            let solo_mm = gpu_solo_mm.forward_token(next_mm, p_mm).unwrap();
+            let p_txt = cpu_txt.next_position();
+            let want_txt = cpu_txt.forward_token(next_txt, p_txt).unwrap();
+
+            let batched_vs_solo_mm = got[0].iter().zip(&solo_mm).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(
+                batched_vs_solo_mm < 2e-4,
+                "step {step} batched GPU multimodal diverged from solo GPU by {batched_vs_solo_mm}"
+            );
+            last_mm_lp_err = log_softmax(&got[0])
+                .iter()
+                .zip(log_softmax(&want_mm))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let err_txt = log_softmax(&got[1])
+                .iter()
+                .zip(log_softmax(&want_txt))
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_txt < 5e-3, "step {step} text slot max logprob err {err_txt}");
+            assert_eq!(argmax(&got[0]), argmax(&want_mm), "step {step} multimodal greedy mismatch");
+            assert_eq!(argmax(&got[1]), argmax(&want_txt), "step {step} text greedy mismatch");
+            next_mm = argmax(&want_mm);
+            next_txt = argmax(&want_txt);
+        }
+        assert!(last_mm_lp_err < 5e-3, "final multimodal slot max logprob err {last_mm_lp_err}");
+    }
+    assert_eq!(dev.live_buffers(), 0, "leaked device buffers after mixed multimodal batched decode");
+}

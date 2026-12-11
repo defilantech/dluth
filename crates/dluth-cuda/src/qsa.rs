@@ -1530,6 +1530,148 @@ impl<'m> Qsa<'m> {
         Ok(())
     }
 
+    /// Runs QSA normalization, RoPE, KV append, indexer compression/selection, attention,
+    /// and output gating for one single-token slot whose `q_proj`, `k_proj`, `v_proj`, and
+    /// `index_qk_proj` projections were already computed in a batched GEMM across active slots.
+    /// Writes `[heads * head_dim]` gated attention output into `attended_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_one_projected(
+        &self,
+        cache: &mut Cache,
+        qg: Floats,
+        k_raw: Floats,
+        v_raw: Floats,
+        qk: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        rope_pos: usize,
+        attended_out: Floats,
+    ) -> Result<(), CudaError> {
+        let what = "qsa::attend_one_projected";
+        checked(what, c)?;
+        cache_for(what, cache, c)?;
+        if pos != cache.written {
+            return refuse(what, format!("position {pos} is out of order (cache has {})", cache.written));
+        }
+        let end = pos.checked_add(1).ok_or_else(|| CudaError::Refused(format!("{what}: position overflows")))?;
+        if end > cache.max_seq {
+            return refuse(what, format!("position {pos} exceeds cache capacity {}", cache.max_seq));
+        }
+
+        let heads = c.heads;
+        let hd = c.head_dim;
+        let kv = c.kv_heads;
+        let idx_heads = c.indexer_heads;
+        let idx_dim = c.indexer_head_dim;
+        let ratio = c.compress_ratio;
+        let q_width = heads * hd;
+        let kv_width = kv * hd;
+        let idx_width = idx_heads * idx_dim;
+        let qk_width = (idx_heads + 1) * idx_dim;
+
+        qg.check(self.dev, what, 2 * q_width)?;
+        k_raw.check(self.dev, what, kv_width)?;
+        v_raw.check(self.dev, what, kv_width)?;
+        qk.check(self.dev, what, qk_width)?;
+        attended_out.check(self.dev, what, q_width)?;
+        Floats::first(w.q_norm, hd).check(self.dev, what, hd)?;
+        Floats::first(w.k_norm, hd).check(self.dev, what, hd)?;
+        Floats::first(w.index_q_norm, idx_dim).check(self.dev, what, idx_dim)?;
+        Floats::first(w.index_k_norm, idx_dim).check(self.dev, what, idx_dim)?;
+
+        self.grow(cache, c, end)?;
+
+        let sparse = end > c.budget;
+        let blocks = if sparse { end / ratio } else { 0 };
+        let list_len = tokens_per_query(c);
+
+        let q_buf = cache.scratch.ensure(self.dev, 5, q_width * 4)?;
+        let gate_buf = cache.scratch.ensure(self.dev, 6, q_width * 4)?;
+        let k_buf = cache.scratch.ensure(self.dev, 7, kv_width * 4)?;
+        let v_buf = cache.scratch.ensure(self.dev, 8, kv_width * 4)?;
+        let q_idx_buf = cache.scratch.ensure(self.dev, 9, idx_width * 4)?;
+        let scores_buf = cache.scratch.ensure(self.dev, 10, blocks.max(1) * 4)?;
+        let tokens_buf = cache.scratch.ensure(self.dev, 11, list_len * 4)?;
+
+        self.prep(
+            qg,
+            k_raw,
+            v_raw,
+            w,
+            Floats::first(&q_buf, q_width),
+            Floats::first(&gate_buf, q_width),
+            Floats::first(&k_buf, kv_width),
+            Floats::first(&v_buf, kv_width),
+            c,
+            rope_pos,
+            1,
+            0,
+        )?;
+        self.append(cache, Floats::first(&k_buf, kv_width), Floats::first(&v_buf, kv_width), c, pos, 1, 0)?;
+
+        let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
+        if rope_pos != pos {
+            self.index_compress_shifted(qk, index_k_norm, cache, c, pos, rope_pos, 1, 0, 0)?;
+        } else {
+            self.index_compress(qk, index_k_norm, cache, c, pos, 1, 0)?;
+        }
+
+        if sparse {
+            let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
+            self.normalize_index_q(qk, index_q_norm, Floats::first(&q_idx_buf, idx_width), c, rope_pos, 1, 0)?;
+            self.score_index(
+                Floats::first(&q_idx_buf, idx_width),
+                cache,
+                Floats::first(&scores_buf, blocks),
+                c,
+                pos,
+                1,
+                blocks,
+                0,
+            )?;
+        }
+        let score_address = Floats::first(&scores_buf, blocks.max(1)).address();
+        self.select_kernel(score_address, Floats::first(&tokens_buf, list_len), c, pos, 1, blocks, list_len, 0)?;
+
+        let active_len = end.min(list_len);
+        let splits = if active_len > 64 { active_len.div_ceil(64).min(32) } else { 0 };
+        if splits > 0 {
+            let partial_m = cache.scratch.ensure(self.dev, 14, heads * splits * 4)?;
+            let partial_l = cache.scratch.ensure(self.dev, 15, heads * splits * 4)?;
+            let partial_o = cache.scratch.ensure(self.dev, 16, heads * splits * hd * 4)?;
+            self.attend_split_kernel(
+                Floats::first(&q_buf, q_width),
+                Floats::first(&tokens_buf, list_len),
+                cache,
+                Floats::first(&partial_m, heads * splits),
+                Floats::first(&partial_l, heads * splits),
+                Floats::first(&partial_o, heads * splits * hd),
+                attended_out,
+                c,
+                list_len,
+                active_len,
+                splits,
+                1,
+                0,
+            )?;
+        } else {
+            self.attend_kernel(
+                Floats::first(&q_buf, q_width),
+                Floats::first(&tokens_buf, list_len),
+                cache,
+                attended_out,
+                c,
+                list_len,
+                active_len,
+                1,
+            )?;
+        }
+        self.attention.sigmoid_mul(attended_out, Floats::first(&gate_buf, q_width))?;
+        cache.written = end;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn normalize_index_q(
         &self,
