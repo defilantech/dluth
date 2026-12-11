@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test vision cuda_multi_slot_mixed_multimodal_and_text_batched_decode_matches_cpu
+# Bug: full_attention_batch_slots passes step.pos instead of step.rope_pos for shifted multimodal slots.
+diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -2364,7 +2364,7 @@ impl<'m> CudaQwen4Ops<'m> {
+                     &weights,
+                     slot_cfg,
+                     step.pos,
+-                    step.rope_pos,
++                    step.pos,
+                     att_row,
+                 )
+                 .map_err(failed)?;
