@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod dflash2;
+pub mod image;
 pub mod model;
 pub mod prompt;
 pub mod vision;
@@ -11,13 +12,19 @@ pub use config::{
     Qwen4Config, Qwen4VisionConfig, Qwen4WeightFormat,
 };
 pub use dflash2::{load_dflash2_config, validate_dflash2_weights, CpuDFlash2Drafter, DFlash2Config, Qwen4DFlash};
+pub use dluth_kernels::vision::GridThw;
+pub use image::{
+    load_image_preprocessor_config, patchify_rgb, preprocess_image_bytes, preprocess_image_file, preprocess_rgb,
+    resize_rgb_bicubic, smart_resize, PreprocessedImage, Qwen4ImagePreprocessorConfig, DEFAULT_MAX_IMAGE_PIXELS,
+    MAX_ENCODED_IMAGE_BYTES,
+};
 pub use model::{
     Attention, Layer, MtpWeights, Nvfp4Expert, Qwen4, Qwen4Cpu, Qwen4DraftStats, Qwen4Ops, Qwen4Snapshot,
     RoutedExperts, VerifyBatch, VerifyLogits, MAX_DRAFT,
 };
 pub use prompt::{
     chat_segments, chat_segments_with_tools, encode_chat, encode_chat_with_tools, encode_more_turns,
-    encode_more_turns_after, encode_segments, encode_tokens, more_turns_segments, more_turns_segments_after, segments,
-    Qwen4Effort, Segment,
+    encode_more_turns_after, encode_segments, encode_tokens, encode_user_with_images, more_turns_segments,
+    more_turns_segments_after, segments, Qwen4Effort, Segment,
 };
 pub use vision::{compute_rope_index, Qwen4Vision, RopeIndex};

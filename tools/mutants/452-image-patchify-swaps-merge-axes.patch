@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --test tiny_qwen4_multimodal image_preprocess_matches_pytorch_reference
+# Bug: patchify_rgb transposes the 2x2 spatial merge block order (mw before mh).
+--- a/crates/dluth-model/src/qwen4/image.rs
++++ b/crates/dluth-model/src/qwen4/image.rs
+@@ -439,8 +439,8 @@
+         for bw in 0..blocks_w {
+             for mh in 0..m {
+                 for mw in 0..m {
+-                    let y0 = (bh * m + mh) * p;
+-                    let x0 = (bw * m + mw) * p;
++                    let y0 = (bh * m + mw) * p;
++                    let x0 = (bw * m + mh) * p;
+                     for c in 0..3 {
+                         let mean = cfg.image_mean[c];
+                         let inv_std = 1.0 / cfg.image_std[c];

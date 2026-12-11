@@ -7,6 +7,7 @@
 
 use crate::error::ModelError;
 use crate::inkling::prompt::{Message, Role, Tool, ToolCall};
+use crate::qwen4::config::Qwen4VisionConfig;
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -91,6 +92,43 @@ pub fn segments(user: &str, effort: Qwen4Effort) -> Vec<Segment> {
 /// Renders the segments for one user turn into token ids.
 pub fn encode_tokens(tokenizer: &Tokenizer, user: &str, effort: Qwen4Effort) -> Result<Vec<u32>, ModelError> {
     encode_segments(tokenizer, &segments(user, effort))
+}
+
+/// Renders one multimodal user turn with `image_token_counts.len()` images preceding `user`
+/// text, followed by the generation prompt. Matches `encoding_qwen4.py` + `processing_qwen4.py`:
+/// each image emits `<|vision_start|>`, `count` copies of `<|image_pad|>`, and `<|vision_end|>`
+/// using the token IDs from `vis`.
+pub fn encode_user_with_images(
+    tokenizer: &Tokenizer,
+    vis: &Qwen4VisionConfig,
+    user: &str,
+    image_token_counts: &[usize],
+    effort: Qwen4Effort,
+) -> Result<Vec<u32>, ModelError> {
+    let prefix = [
+        Segment::special("<|im_start|>system\n"),
+        Segment::data(&effort.line()),
+        Segment::special("<|im_end|>\n"),
+        Segment::special("<|im_start|>user\n"),
+    ];
+    let mut ids = encode_segments(tokenizer, &prefix)?;
+    for &count in image_token_counts {
+        ids.push(vis.vision_start_token_id);
+        ids.extend(std::iter::repeat_n(vis.image_token_id, count));
+        ids.push(vis.vision_end_token_id);
+    }
+    let mut suffix = Vec::new();
+    if !user.is_empty() {
+        suffix.push(Segment::data(user));
+    }
+    suffix.push(Segment::special("<|im_end|>\n"));
+    suffix.push(Segment::special("<|im_start|>assistant\n"));
+    suffix.push(Segment::special("<think>"));
+    if effort == Qwen4Effort::Off {
+        suffix.push(Segment::special("</think>"));
+    }
+    ids.extend(encode_segments(tokenizer, &suffix)?);
+    Ok(ids)
 }
 
 /// Renders a list of segments into token ids, honoring each segment's `allow_special` flag.

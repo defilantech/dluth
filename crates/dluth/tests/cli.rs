@@ -207,3 +207,108 @@ fn an_unknown_model_type_is_named() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_refused(&out, "llama");
 }
+
+fn tiny_qwen4_multimodal_dir() -> String {
+    format!("{}/../../tests/fixtures/tiny-qwen4-multimodal", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn write_test_bmp(path: &std::path::Path, width: u32, height: u32, seed: u8) {
+    let row_stride = (width * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_stride * height;
+    let file_size = 54 + pixel_bytes;
+    let mut buf = Vec::with_capacity(file_size as usize);
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(width as i32).to_le_bytes());
+    buf.extend_from_slice(&(height as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&[0u8; 16]);
+    for y in 0..height {
+        for x in 0..width {
+            buf.push(seed.wrapping_add((x * 13) as u8));
+            buf.push(seed.wrapping_add((y * 17) as u8));
+            buf.push(seed.wrapping_add(((x + y) * 7) as u8));
+        }
+        buf.resize(buf.len() + (row_stride - width * 3) as usize, 0);
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
+#[test]
+fn generates_from_the_tiny_qwen4_multimodal_model_with_image() {
+    let img_path = std::env::temp_dir().join(format!("dluth-cli-mm-{}.bmp", std::process::id()));
+    write_test_bmp(&img_path, 16, 16, 42);
+
+    let text_only = dluth(&[
+        "generate",
+        "--model",
+        &tiny_qwen4_multimodal_dir(),
+        "--prompt",
+        "hi",
+        "--max-new",
+        "4",
+        "--max-seq",
+        "128",
+    ]);
+    let with_img = || {
+        dluth(&[
+            "generate",
+            "--model",
+            &tiny_qwen4_multimodal_dir(),
+            "--image",
+            img_path.to_str().unwrap(),
+            "--max-image-pixels",
+            "256",
+            "--prompt",
+            "hi",
+            "--max-new",
+            "4",
+            "--max-seq",
+            "128",
+        ])
+    };
+    let out = with_img();
+    let out2 = with_img();
+    let _ = std::fs::remove_file(&img_path);
+
+    let stderr_img = String::from_utf8_lossy(&out.stderr);
+    let stderr_txt = String::from_utf8_lossy(&text_only.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr_img}");
+    assert_eq!(text_only.status.code(), Some(0), "stderr: {stderr_txt}");
+    assert!(stderr_img.contains("generated: 4 tokens"), "stderr: {stderr_img}");
+    // 16x16 image with patch=4, merge=2 -> 4 visual tokens + vision_start + vision_end = +6 prompt tokens.
+    let parse_prompt = |s: &str| {
+        s.split("prompt: ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .expect("prompt token count")
+    };
+    assert_eq!(parse_prompt(&stderr_img), parse_prompt(&stderr_txt) + 6);
+    assert_eq!(out2.stdout, out.stdout, "multimodal greedy generation must be repeatable");
+}
+
+#[test]
+fn image_flag_is_refused_for_models_without_vision() {
+    let img_path = std::env::temp_dir().join(format!("dluth-cli-refuse-{}.bmp", std::process::id()));
+    write_test_bmp(&img_path, 8, 8, 1);
+    let p = img_path.to_str().unwrap();
+
+    assert_refused(&dluth(&["generate", "--model", &tiny_model_dir(), "--image", p, "--prompt", "hi"]), "--image");
+    assert_refused(&dluth(&["generate", "--model", &tiny_inkling_dir(), "--image", p, "--prompt", "hi"]), "--image");
+    assert_refused(
+        &dluth(&["generate", "--model", &tiny_qwen4_dir(), "--image", p, "--prompt", "hi"]),
+        "vision encoder",
+    );
+    assert_refused(
+        &dluth(&["generate", "--model", &tiny_qwen4_multimodal_dir(), "--max-image-pixels", "256", "--prompt", "hi"]),
+        "--max-image-pixels",
+    );
+    let _ = std::fs::remove_file(&img_path);
+}

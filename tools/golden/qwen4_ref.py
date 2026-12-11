@@ -676,6 +676,73 @@ def tiny_multimodal(fixtures: Path) -> None:
 
     out_dir = fixtures / "tiny-qwen4-multimodal"
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Reuse tiny-qwen3's tokenizer (max id 259, covering VOCAB=260) so CLI tests can run on this dir.
+    (out_dir / "tokenizer.json").write_text((fixtures / "tiny-qwen3" / "tokenizer.json").read_text())
+
+    # Record a PyTorch reference image-preprocessing fixture matching Qwen2VLImageProcessor:
+    # smart_resize -> uint8 antialiased bicubic F.interpolate -> rescale/normalize -> merge-grouped patchify.
+    import math
+    import torch.nn.functional as F
+
+    def py_smart_resize(h: int, w: int, factor: int, min_pixels: int, max_pixels: int) -> tuple[int, int]:
+        h_bar = round(h / factor) * factor
+        w_bar = round(w / factor) * factor
+        if h_bar * w_bar > max_pixels:
+            beta = math.sqrt((h * w) / max_pixels)
+            h_bar = max(factor, math.floor(h / beta / factor) * factor)
+            w_bar = max(factor, math.floor(w / beta / factor) * factor)
+        elif h_bar * w_bar < min_pixels:
+            beta = math.sqrt(min_pixels / (h * w))
+            h_bar = math.ceil(h * beta / factor) * factor
+            w_bar = math.ceil(w * beta / factor) * factor
+        return h_bar, w_bar
+
+    def py_preprocess(img_hwc_u8: torch.Tensor, patch_size: int, merge_size: int, tp: int, min_px: int, max_px: int):
+        h, w, _ = img_hwc_u8.shape
+        rh, rw = py_smart_resize(h, w, patch_size * merge_size, min_px, max_px)
+        chw = img_hwc_u8.permute(2, 0, 1).unsqueeze(0)
+        resized = F.interpolate(chw, size=(rh, rw), mode="bicubic", align_corners=False, antialias=True)
+        norm = (resized.float() / 255.0 - 0.5) / 0.5
+        gh, gw = rh // patch_size, rw // patch_size
+        patches = norm.reshape(1, 3, gh // merge_size, merge_size, patch_size, gw // merge_size, merge_size, patch_size)
+        patches = patches.permute(0, 2, 5, 3, 6, 1, 4, 7)
+        flat_patches = (
+            patches.unsqueeze(6)
+            .expand(-1, -1, -1, -1, -1, -1, tp, -1, -1)
+            .reshape(gh * gw, 3 * tp * patch_size * patch_size)
+        )
+        return {
+            "width": w,
+            "height": h,
+            "min_pixels": min_px,
+            "max_pixels": max_px,
+            "resized_height": rh,
+            "resized_width": rw,
+            "grid_thw": [1, gh, gw],
+            "rgb": [int(x) for x in img_hwc_u8.reshape(-1).tolist()],
+            "resized_rgb": [int(x) for x in resized[0].permute(1, 2, 0).reshape(-1).tolist()],
+            "patches": flat(flat_patches),
+        }
+
+    pg = torch.Generator().manual_seed(SEED + 41)
+    # Case 1: downsample with area > max_pixels (19x27 rounds to 16x24=384 > 256 -> downscaled to 8x16).
+    # Case 2: upscale with area < min_pixels (7x11 rounds to 8x8=64 < 256 -> upscaled to 16x24).
+    img_down = torch.randint(0, 256, (19, 27, 3), generator=pg, dtype=torch.uint8)
+    img_up = torch.randint(0, 256, (7, 11, 3), generator=pg, dtype=torch.uint8)
+    write(
+        out_dir / "image_preprocess_golden.json",
+        {
+            "patch_size": vis_cfg.patch_size,
+            "temporal_patch_size": vis_cfg.temporal_patch_size,
+            "merge_size": vis_cfg.spatial_merge_size,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "cases": [
+                py_preprocess(img_down, vis_cfg.patch_size, vis_cfg.spatial_merge_size, vis_cfg.temporal_patch_size, 64, 256),
+                py_preprocess(img_up, vis_cfg.patch_size, vis_cfg.spatial_merge_size, vis_cfg.temporal_patch_size, 256, 1024),
+            ],
+        },
+    )
 
     cfg_doc = config_json(text_cfg)
     cfg_doc["language_model_only"] = False

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: dluth generate --model <dir> --prompt <text> [--max-new <n>] [--max-seq <n>] [--effort <level>]\n       dluth serve --model <dir> [--listen <address:port>] [--context <tokens>] (see the README for the rest)\n       dluth measure --url <http://host:port> --model <name> --prompt <text> (times any chat-completions server)";
+const USAGE: &str = "usage: dluth generate --model <dir> --prompt <text> [--image <path>]... [--max-image-pixels <n>] [--max-new <n>] [--max-seq <n>] [--effort <level>]\n       dluth serve --model <dir> [--listen <address:port>] [--context <tokens>] (see the README for the rest)\n       dluth measure --url <http://host:port> --model <name> --prompt <text> (times any chat-completions server)";
 
 /// Why a run ended without doing its job. The two kinds map to different exit statuses.
 enum Failure {
@@ -32,6 +32,10 @@ struct GenerateArgs {
     max_seq: usize,
     /// Reasoning effort, for models that take one.
     effort: Option<String>,
+    /// Optional image files to attach to a Qwen4 multimodal prompt.
+    images: Vec<PathBuf>,
+    /// Optional upper bound on resized pixels per image.
+    max_image_pixels: Option<usize>,
 }
 
 /// What the program needs from a model, whichever one it is.
@@ -81,9 +85,38 @@ impl Generator for Qwen4Cpu<'_> {
     }
 }
 
+struct Qwen4Multimodal<'w> {
+    model: Qwen4Cpu<'w>,
+    image_embeds: Vec<f32>,
+    image_grids: Vec<qwen4::GridThw>,
+}
+
+impl Generator for Qwen4Multimodal<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        self.model.generate_greedy_multimodal_with(
+            prompt,
+            &self.image_embeds,
+            &self.image_grids,
+            &[],
+            &[],
+            max_new,
+            eos,
+            on_token,
+        )
+    }
+}
+
 fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
     let (mut model, mut prompt, mut max_new, mut max_seq) = (None, None, 64usize, 4096usize);
     let mut effort = None;
+    let mut images = Vec::new();
+    let mut max_image_pixels = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -95,6 +128,8 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
             "--max-new" => max_new = count(value()?)?,
             "--max-seq" => max_seq = count(value()?)?,
             "--effort" => effort = Some(value()?.clone()),
+            "--image" => images.push(PathBuf::from(value()?)),
+            "--max-image-pixels" => max_image_pixels = Some(count(value()?)?),
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
@@ -104,6 +139,8 @@ fn parse_generate(args: &[String]) -> Result<GenerateArgs, String> {
         max_new,
         max_seq,
         effort,
+        images,
+        max_image_pixels,
     })
 }
 
@@ -126,6 +163,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             if args.effort.is_some() {
                 return Err(Failure::Refused("--effort is not an option of this model".into()));
             }
+            if !args.images.is_empty() || args.max_image_pixels.is_some() {
+                return Err(Failure::Refused("--image is only supported with Qwen4 vision models".into()));
+            }
             let cfg = load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos_token_id;
             let ids = tokenizer.encode(&qwen3_chat_prompt(&args.prompt)).map_err(refused)?;
@@ -133,6 +173,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             (Box::new(model), eos, ids, vec![eos])
         }
         ModelKind::Inkling2Loop => {
+            if !args.images.is_empty() || args.max_image_pixels.is_some() {
+                return Err(Failure::Refused("--image is only supported with Qwen4 vision models".into()));
+            }
             let effort = Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos;
@@ -146,13 +189,41 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             // The reference stops on either end token: its generation config lists both.
             let end = cfg.eos_token_id;
             let eos = tokenizer.token_id("<|im_end|>").unwrap_or(end);
-            let ids = qwen4::prompt::encode_tokens(&tokenizer, &args.prompt, effort).map_err(refused)?;
-            let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
             let mut stops = vec![eos];
             if end != eos {
                 stops.push(end);
             }
-            (Box::new(model), eos, ids, stops)
+            if args.images.is_empty() {
+                if args.max_image_pixels.is_some() {
+                    return Err(Failure::Refused("--max-image-pixels requires --image".into()));
+                }
+                let ids = qwen4::prompt::encode_tokens(&tokenizer, &args.prompt, effort).map_err(refused)?;
+                let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+                (Box::new(model), eos, ids, stops)
+            } else {
+                let Some(vis_cfg) = cfg.vision else {
+                    return Err(Failure::Refused("this Qwen4 model has no vision encoder".into()));
+                };
+                let mut prep_cfg = qwen4::load_image_preprocessor_config(&args.model, &vis_cfg).map_err(refused)?;
+                if let Some(cap) = args.max_image_pixels {
+                    prep_cfg = prep_cfg.with_max_pixels(cap).map_err(refused)?;
+                }
+                let mut all_patches = Vec::new();
+                let mut image_grids = Vec::with_capacity(args.images.len());
+                let mut token_counts = Vec::with_capacity(args.images.len());
+                for path in &args.images {
+                    let prep = qwen4::preprocess_image_file(path, &prep_cfg).map_err(refused)?;
+                    all_patches.extend_from_slice(&prep.patches);
+                    image_grids.push(prep.grid);
+                    token_counts.push(prep.num_tokens);
+                }
+                let vision = qwen4::Qwen4Vision::load(vis_cfg, &weights).map_err(refused)?;
+                let image_embeds = vision.encode(&all_patches, &image_grids).map_err(refused)?;
+                let ids = qwen4::encode_user_with_images(&tokenizer, &vis_cfg, &args.prompt, &token_counts, effort)
+                    .map_err(refused)?;
+                let model = Qwen4Cpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+                (Box::new(Qwen4Multimodal { model, image_embeds, image_grids }), eos, ids, stops)
+            }
         }
     };
 
