@@ -1537,12 +1537,39 @@ fn qwen4_engine_multimodal_answers_image_and_prevents_same_size_prefix_collision
         Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
             .with_vision(Box::new(vis), prep_cfg);
 
-    // Turn 1 with Image A.
+    // Turn 1 with Image A (`max_tokens = 1` leaves `live.tokens == prompt_a` exactly, so an
+    // identical-token prompt with Image B directly exercises `media_prefix_matches`).
     let msgs_a1 = vec![user_with_image("a", img_a.clone())];
+    let mut req_a1_exact = request(msgs_a1.clone(), 1, 0.0, 0);
+    req_a1_exact.effort = Some(Effort::None);
+    let (_, _, _, u_a1_exact) = ask_split(&mut engine, &req_a1_exact);
+    assert_eq!(u_a1_exact.reused_tokens, 0);
+    assert!(engine.has_live_prefix());
+
+    // Immediately sending Image B with identical resolution and identical text produces the
+    // exact same `Vec<u32>` as `live.tokens`, so only SHA-256 media matching prevents a hit.
+    let msgs_b1 = vec![user_with_image("a", img_b.clone())];
+    let mut req_b1 = request(msgs_b1, 4, 0.0, 0);
+    req_b1.effort = Some(Effort::None);
+    let (_, c_b1, _, u_b1) = ask_split(&mut engine, &req_b1);
+    assert_eq!(
+        u_b1.reused_tokens, 0,
+        "same-resolution different image must never hit Image A's live or cached prefix: {u_b1:?}"
+    );
+    // Verify Image B matches a cold engine with no history.
+    let vis_cold = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
+    let mut cold_engine =
+        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
+            .with_vision(Box::new(vis_cold), prep_cfg);
+    let (_, cold_b1, _, _) = ask_split(&mut cold_engine, &req_b1);
+    assert_eq!(c_b1, cold_b1, "Image B reply must match cold multimodal run");
+
+    // Re-asking Image A must restore Image A's prompt from the host LRU PrefixCache and match
+    // a direct CPU multimodal run bit-for-bit.
     let mut req_a1 = request(msgs_a1.clone(), 4, 0.0, 0);
     req_a1.effort = Some(Effort::None);
     let (_, c_a1, _, u_a1) = ask_split(&mut engine, &req_a1);
-    assert_eq!(u_a1.reused_tokens, 0);
+    assert!(u_a1.reused_tokens > 0, "returning to Image A must restore from LRU cache: {u_a1:?}");
     assert!(engine.has_live_prefix());
 
     // Verify Turn 1 matches a direct CPU multimodal run bit-for-bit.
@@ -1576,38 +1603,11 @@ fn qwen4_engine_multimodal_answers_image_and_prevents_same_size_prefix_collision
     assert_eq!(c_a1, want_a1, "Qwen4Engine multimodal output must match direct Qwen4::feed_multimodal");
 
     // Turn 2 continuing Image A: must reuse Turn 1's live prefix in place.
-    let msgs_a2 = vec![user_with_image("a", img_a.clone()), Message::text(Role::Assistant, c_a1.clone()), user("b")];
-    let mut req_a2 = request(msgs_a2.clone(), 4, 0.0, 0);
+    let msgs_a2 = vec![user_with_image("a", img_a), Message::text(Role::Assistant, c_a1), user("b")];
+    let mut req_a2 = request(msgs_a2, 4, 0.0, 0);
     req_a2.effort = Some(Effort::None);
-    let (_, c_a2, _, u_a2) = ask_split(&mut engine, &req_a2);
+    let (_, _, _, u_a2) = ask_split(&mut engine, &req_a2);
     assert!(u_a2.reused_tokens >= prompt_a.len(), "follow-up on same image must reuse live prefix: {u_a2:?}");
-
-    // Fresh request with Image B (identical resolution and identical token IDs as Image A,
-    // different SHA-256): MUST NOT falsely reuse Image A's cached or live prefix!
-    let msgs_b1 = vec![user_with_image("a", img_b.clone())];
-    let mut req_b1 = request(msgs_b1, 4, 0.0, 0);
-    req_b1.effort = Some(Effort::None);
-    let (_, c_b1, _, u_b1) = ask_split(&mut engine, &req_b1);
-    assert_eq!(
-        u_b1.reused_tokens, 0,
-        "same-resolution different image must never hit Image A's prefix cache: {u_b1:?}"
-    );
-    // Verify Image B matches a cold engine with no history.
-    let vis_cold = qwen4::Qwen4Vision::load(vis_cfg, &weights).unwrap();
-    let mut cold_engine =
-        Qwen4Engine::new(Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(), &tokenizer, Options::default())
-            .with_vision(Box::new(vis_cold), prep_cfg);
-    let (_, cold_b1, _, _) = ask_split(&mut cold_engine, &req_b1);
-    assert_eq!(c_b1, cold_b1, "Image B reply must match cold multimodal run");
-
-    // Returning to Image A's conversation must restore Image A from the host LRU PrefixCache.
-    let mut msgs_a3 = msgs_a2;
-    msgs_a3.push(Message::text(Role::Assistant, c_a2));
-    msgs_a3.push(user("c"));
-    let mut req_a3 = request(msgs_a3, 4, 0.0, 0);
-    req_a3.effort = Some(Effort::None);
-    let (_, _, _, u_a3) = ask_split(&mut engine, &req_a3);
-    assert!(u_a3.reused_tokens >= prompt_a.len(), "returning to Image A must restore from LRU cache: {u_a3:?}");
 }
 
 #[test]
