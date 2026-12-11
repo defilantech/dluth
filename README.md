@@ -24,12 +24,12 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   in 32-bit floats, both pick the same token at every recorded step, and every recorded log-probability is
   within four times the reference's own difference from itself (about 0.00015; measured: 0.00005). A tiny
   model of the same architecture, small enough to exercise every rule, is checked the same way in CI.
-- **Qwen4-35B-A3B** (text input only, no images): a hybrid Gated DeltaNet and sparse-attention
-  mixture-of-experts model with hyper-connections and per-layer n-gram embeddings (PLE), run in BF16 or in
-  NVIDIA ModelOpt mixed precision (NVFP4 routed experts with FP8 PLE and BF16 core weights) on the CPU and
-  on the GB10 with a paged BF16 key and value store, FP8-E4M3 indexer keys, chunked WY Gated DeltaNet
-  prefill, batched prompt sweeps, single-turn state snapshots, device-side top-k routing, and a bounded-RSS
-  or resident PLE reader.
+- **Qwen4-35B-A3B** (text, images, and video): a hybrid Gated DeltaNet and sparse-attention
+  mixture-of-experts model with hyper-connections, per-layer n-gram embeddings (PLE), and a 27-block
+  BF16 vision encoder, run in BF16 or in NVIDIA ModelOpt mixed precision (NVFP4 routed experts with FP8
+  PLE and BF16 core and vision weights) on the CPU and on the GB10 with a paged BF16 key and value store,
+  FP8-E4M3 indexer keys, 3D interleaved mRoPE, chunked WY Gated DeltaNet prefill, batched prompt sweeps,
+  media-hashed prefix caching, device-side top-k routing, and a bounded-RSS or resident PLE reader.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -41,11 +41,16 @@ prompt tokens per second at 8K context, and 4.6 generated and 6.3 prompt tokens 
 With ModelOpt NVFP4 routed experts, resident FP8 PLE, `sm_121a` native NVFP4 block-scaled MMA prefill,
 FlashDecoding split-K sparse attention, fused decode kernels with CUDA Graph replay, chunked WY Gated DeltaNet
 prefill, and parallel FP8-E4M3 indexer scans (default context 262,144 tokens, 524,288 verified), it boots in
-17 s (19 s with `--draft`) and serves at 38.5 generated tokens per second without drafting (35.7 at 8K context),
-50.5 generated tokens per second with its built-in MTP draft head (49.4 at 8K, 24.5 GB device weights), and
-63.0 to 68.7 median generated tokens per second with an optional DFlash2 drafter via `--draft` (64.6 at 8K
-with 7.71 s first token and 1,022.8 prompt tokens per second, 25.2 GB device weights), matching `--guesses 0`
-token for token.
+18 s (21 s with `--draft`, including the 899 MB BF16 vision encoder) and serves text at 38.5 generated tokens
+per second without drafting (35.7 at 8K context), 50.5 generated tokens per second with its built-in MTP draft
+head (49.4 at 8K, 25.4 GB device weights), and 63.0 to 68.7 median generated tokens per second with an optional
+DFlash2 drafter via `--draft` (64.6 at 8K with 7.71 s first token and 1,022.8 prompt tokens per second,
+26.1 GB device weights), matching `--guesses 0` token for token. On the same GB10, the 27-block CUDA vision
+encoder runs a 1024x1024 image (4,096 patches, 1,024 tokens) in 441 ms and a 1920x1088 image (8,160 patches,
+2,040 tokens) in 1,255 ms; end-to-end multimodal prompts finish in 0.96 s for a 512x512 image, 2.09 s (DFlash2)
+or 2.61 s (MTP) for a 1024x1024 image, 4.32 s (DFlash2) or 4.60 s (MTP) for a 1920x1088 image, 2.03 s to 2.35 s
+for an 8-frame 512x512 video, and 3.24 s to 3.55 s for a 16-frame 512x512 video, with cached follow-up turns
+reusing the visual prefix in 0.12 s to 0.21 s and decoding at 38 to 54 tokens per second.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"

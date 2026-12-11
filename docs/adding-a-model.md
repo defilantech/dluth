@@ -1,11 +1,11 @@
 # Adding a model
 
-Two models have been added to Dlúth so far, and both went the same way: read the
-configuration, read the tokenizer, build a tiny model of the same architecture,
-record a reference, write the CPU forward pass, then the GPU one. This page
-writes those steps down as a path, with the files each one touches and the check
-that proves it. The learning notes tell the story of each addition; this page is
-the checklist.
+Three model families have been added to Dlúth so far (Qwen3, Inkling 2, and Qwen4), and
+all went the same way: read the configuration, read the tokenizer, build a tiny model of
+the same architecture, record a reference, write the CPU forward pass, then the GPU one.
+This page writes those steps down as a path, with the files each one touches and the check
+that proves it. The learning notes tell the story of each addition; this page is the
+checklist.
 
 The order matters. Each step produces something the next one can be checked
 against, so a mistake shows up in the step that made it rather than three steps
@@ -124,9 +124,10 @@ gate, not in the CPU sandbox.
 These are the assumptions the code makes about a model right now. Each one is a
 place where a new model either fits or has to change the engine.
 
-- **The model type is one of two.** `model_kind` in
-  `crates/dluth-model/src/inkling/config.rs` maps `model_type` to `qwen3` or
-  `inkling2_loop` and refuses anything else.
+- **The model type is one of three.** `model_kind` in
+  `crates/dluth-model/src/inkling/config.rs` maps `model_type` to `qwen3`,
+  `inkling2_loop`, or `qwen4_moe` (including multimodal checkpoints that carry
+  `text_config.model_type = "qwen4_moe"` plus `vision_config`) and refuses anything else.
 - **A dense decoder is a plain Qwen3.** `load_config` in
   `crates/dluth-model/src/config.rs` refuses `rope_scaling`, non-default
   `rope_parameters`, any `layer_types` other than `full_attention`,
@@ -136,20 +137,33 @@ place where a new model either fits or has to change the engine.
   `NVFP4`, requires `use_gate_bias`, `use_value_norm_no_gamma` and
   `attn_res_normalize_values` to be on, requires `q_bias`, `o_bias` and
   `loop_config.is_varloop` to be off, and requires `n_shared_experts` to be 0.
-- **Sizes are bounded.** The same loader refuses any size field that is zero or
-  larger than `MAX_SIZE`, because tensor shapes are products of two sizes.
+- **A Qwen4 multimodal encoder matches the Qwen3/4-VL ViT contract.** `load_config` in
+  `crates/dluth-model/src/qwen4/config.rs` validates `vision_config` when present,
+  requiring `deepstack_visual_indexes` to be empty, `use_postshuffle_norm` to be false,
+  `gelu_pytorch_tanh` block activations, and matching `out_hidden_size` and
+  `mrope_section`. Image and video preprocessors read `preprocessor_config.json` and
+  `video_preprocessor_config.json`, decode images and frame arrays in pure Rust, and
+  decode video containers through bounded `ffmpeg`/`ffprobe` invocations.
+- **Sizes are bounded.** The config loaders refuse zero sizes and overflows, and the
+  multimodal preprocessors bound decoded image bytes, pixel area (`--max-image-pixels`),
+  decoded video bytes, and sampled frame counts (`--max-video-frames`).
 - **The weights are exactly the tensors the configuration implies.**
-  `validate_weights` in `crates/dluth-model/src/config.rs` and its counterpart
-  in `crates/dluth-model/src/inkling/config.rs` check every tensor's name and
-  shape, and ignore tensors the configuration does not ask for.
+  `validate_weights` in `crates/dluth-model/src/config.rs`,
+  `crates/dluth-model/src/inkling/config.rs`, and `crates/dluth-model/src/qwen4/config.rs`
+  check every tensor's name and shape (including `model.visual.*` when `vision_config` is
+  present), and ignore tensors the configuration does not ask for.
 - **The tokenizer is byte-level BPE.** `Tokenizer::from_file` in
   `crates/dluth-model/src/tokenizer.rs` accepts only a `BPE` model, only an
   `NFC` normalizer or none, and refuses `byte_fallback`, `end_of_word_suffix`,
   `continuing_subword_prefix`, and dropout.
-- **The chat format is Qwen3's.** `qwen3_chat_prompt` in
-  `crates/dluth-model/src/tokenizer.rs` writes the Qwen3 chat template with
-  thinking switched off; a model with a different template needs its own
-  helper, as `crates/dluth-model/src/inkling/prompt.rs` does for Inkling.
-- **One backend interface serves both paths.** The CPU and GPU forward passes
-  implement the same interface in `crates/dluth-core/src/backend.rs`, so a new
-  operation has to be added on both sides.
+- **Each family owns its chat format.** `qwen3_chat_prompt` in
+  `crates/dluth-model/src/tokenizer.rs` writes the Qwen3 template,
+  `crates/dluth-model/src/inkling/prompt.rs` writes Inkling's template, and
+  `crates/dluth-model/src/qwen4/prompt.rs` writes Qwen4's chat, tool, image, and
+  timestamped video templates. Prefix cache keys in `crates/dluth-serve/src/cache.rs`
+  carry SHA-256 media spans alongside token IDs so equal-sized images or clips never
+  collide.
+- **One backend interface serves both paths.** The CPU and GPU forward passes keep the
+  same operation boundaries (`dluth-core`, `dluth-kernels`, `dluth-model`, and
+  `dluth-cuda`), so every new operation starts as a CPU reference and is verified against
+  it on the GPU.

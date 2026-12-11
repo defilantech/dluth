@@ -72,8 +72,9 @@ Build from a fresh checkout. A working copy with gigabytes of build output in `t
 `container` tool spend most of an hour reading the folder before it started, although `.dockerignore`
 leaves that folder out of the image.
 
-The build needs no GPU. The image holds one program, `dluth-cuda`, and no CUDA libraries: the NVIDIA
-container runtime supplies the driver's library when the pod asks for a GPU.
+The build needs no GPU. The image holds `dluth-cuda`, `ffmpeg` and `ffprobe` (for bounded
+`.mp4`/`.webm`/`.mov`/`.mkv` video container decoding; images and video frame arrays decode in pure Rust),
+and no CUDA libraries: the NVIDIA container runtime supplies the driver's library when the pod asks for a GPU.
 
 ## 2. Apply the Model and the InferenceService
 

@@ -2511,6 +2511,7 @@ impl<'m> CudaQwen4Ops<'m> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn mtp_run_sweep(
         &mut self,
         cfg: &Qwen4Config,
@@ -2522,11 +2523,45 @@ impl<'m> CudaQwen4Ops<'m> {
         pos: usize,
         rope_pos: usize,
     ) -> Result<DevVec<'m>, ModelError> {
+        self.mtp_run_sweep_impl(cfg, embed, w, pass, streams, tokens, pos, rope_pos, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_run_sweep_mrope(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut CudaPass,
+        streams: &DevVec<'m>,
+        tokens: &[u32],
+        pos: usize,
+        mrope: qsa::MropeArgs<'_>,
+    ) -> Result<DevVec<'m>, ModelError> {
+        self.mtp_run_sweep_impl(cfg, embed, w, pass, streams, tokens, pos, pos, Some(mrope))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_run_sweep_impl(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut CudaPass,
+        streams: &DevVec<'m>,
+        tokens: &[u32],
+        pos: usize,
+        rope_pos: usize,
+        mrope: Option<qsa::MropeArgs<'_>>,
+    ) -> Result<DevVec<'m>, ModelError> {
         let batch = tokens.len();
         let fused = self.mtp_fuse_batch(cfg, embed, w, streams, tokens)?;
         let x = self.hc_mix_batch(cfg, &w.layer.attn_mixer, &fused, batch)?;
         let y = match &w.layer.attention {
-            Attention::Full(qsa) => self.full_attention_batch_shifted(qsa, pass, &x, pos, rope_pos, batch)?,
+            Attention::Full(qsa) => match mrope {
+                Some(m) => self.full_attention_batch_mrope(qsa, pass, &x, pos, batch, m)?,
+                None => self.full_attention_batch_shifted(qsa, pass, &x, pos, rope_pos, batch)?,
+            },
             Attention::Linear(_) => return Err(ModelError::Unsupported("MTP layer must use full attention".into())),
         };
         let s = self.hc_inject_batch(cfg, &w.layer.attn_mixer, &fused, &y, batch)?;
@@ -3870,10 +3905,10 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
         pos_thw: &[[u32; 3]],
         image_embeds: &[f32],
         video_embeds: &[f32],
-        mtp: Option<MtpFeed<'_, '_, CudaPass, DevVec<'m>>>,
+        mut mtp: Option<MtpFeed<'_, '_, CudaPass, DevVec<'m>>>,
         mut dflash: Option<&mut (dyn Qwen4DFlash<DevVec<'m>> + 'd)>,
     ) -> FeedBatchResult<DevVec<'m>, DevVec<'m>> {
-        if tokens.len() <= 1 || mtp.is_some() {
+        if tokens.len() <= 1 {
             return None;
         }
         Some((|| -> Result<(DevVec<'m>, DevVec<'m>), ModelError> {
@@ -3885,6 +3920,8 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             let mut cur_pos = pos;
             let mut img_cursor = 0usize;
             let mut vid_cursor = 0usize;
+            let mut prev_tail: Option<DevVec<'m>> = mtp.as_ref().and_then(|m| m.prev_streams.cloned());
+            let mut mtp_pos = mtp.as_ref().map_or(0, |m| m.pos);
             let mut last_streams: Option<(DevVec<'m>, usize)> = None;
             let total_end = pos + tokens.len();
             let (df_taps, df_min_pos) = match dflash.as_deref() {
@@ -3924,6 +3961,68 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
                     df.ingest_context(t, cur_pos, chunk.len())?;
                 }
 
+                if let Some(mtp_feed) = mtp.as_mut() {
+                    if let Some(prev) = prev_tail.as_ref() {
+                        let in_streams = self.vec(chunk.len() * hc_hidden)?;
+                        self.dev.copy_dto_d(in_streams.buffer(), 0, prev.buffer(), 0, hc_hidden * 4).map_err(failed)?;
+                        if chunk.len() > 1 {
+                            self.dev
+                                .copy_dto_d(
+                                    in_streams.buffer(),
+                                    hc_hidden * 4,
+                                    streams.buffer(),
+                                    0,
+                                    (chunk.len() - 1) * hc_hidden * 4,
+                                )
+                                .map_err(failed)?;
+                        }
+                        let _ = self.mtp_run_sweep_mrope(
+                            cfg,
+                            embed,
+                            mtp_feed.weights,
+                            mtp_feed.pass,
+                            &in_streams,
+                            chunk,
+                            mtp_pos,
+                            mrope,
+                        )?;
+                        mtp_pos += chunk.len();
+                    } else if chunk.len() > 1 {
+                        let n = chunk.len() - 1;
+                        let in_streams = self.vec(n * hc_hidden)?;
+                        self.dev
+                            .copy_dto_d(in_streams.buffer(), 0, streams.buffer(), 0, n * hc_hidden * 4)
+                            .map_err(failed)?;
+                        let _ = self.mtp_run_sweep_mrope(
+                            cfg,
+                            embed,
+                            mtp_feed.weights,
+                            mtp_feed.pass,
+                            &in_streams,
+                            &chunk[1..],
+                            mtp_pos,
+                            mrope,
+                        )?;
+                        mtp_pos += n;
+                    }
+                    let tail = if chunk.len() == 1 {
+                        streams.clone()
+                    } else {
+                        let t = self.vec(hc_hidden)?;
+                        self.dev
+                            .copy_dto_d(
+                                t.buffer(),
+                                0,
+                                streams.buffer(),
+                                (chunk.len() - 1) * hc_hidden * 4,
+                                hc_hidden * 4,
+                            )
+                            .map_err(failed)?;
+                        t
+                    };
+                    prev_tail = Some(tail);
+                }
+
                 if keep == 0 {
                     win_hist.clear();
                 } else if window.len() >= keep {
@@ -3937,7 +4036,9 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
             }
 
             let (streams, batch) = last_streams.expect("non-empty tokens");
-            let final_s = if batch == 1 {
+            let final_s = if let Some(tail) = prev_tail {
+                tail
+            } else if batch == 1 {
                 streams
             } else {
                 let tail = self.vec(hc_hidden)?;

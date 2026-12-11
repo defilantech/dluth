@@ -7,8 +7,8 @@ use std::io::{self, BufRead, Write};
 
 /// The most bytes of request line and headers.
 pub const MAX_HEAD: usize = 16 * 1024;
-/// The most bytes of body.
-pub const MAX_BODY: usize = 16 * 1024 * 1024;
+/// The most bytes of body (covers base64-encoded video uploads up to `MAX_ENCODED_VIDEO_BYTES`).
+pub const MAX_BODY: usize = 96 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
@@ -218,6 +218,10 @@ mod tests {
         assert_eq!(read("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"), Err(Refusal::LengthRequired));
         let huge = format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1);
         assert_eq!(read(&huge).unwrap_err().status(), 413);
+        assert!(
+            MAX_BODY >= dluth_model::qwen4::MAX_ENCODED_VIDEO_BYTES.div_ceil(3) * 4,
+            "MAX_BODY must cover a base64-encoded video payload"
+        );
         let long = format!("GET /x HTTP/1.1\r\nA: {}\r\n\r\n", "a".repeat(MAX_HEAD));
         assert_eq!(read(&long).unwrap_err().status(), 413);
         // Many headers, none long by itself, are counted together.

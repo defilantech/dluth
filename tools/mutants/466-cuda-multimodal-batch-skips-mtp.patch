@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_multimodal_batched_prefill_with_mtp_matches_cpu_oracle
+# needs: gpu
+# Bug: feed_multimodal_batch skips feeding the MTP head during batched multimodal prefill.
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -3956,7 +3956,7 @@
+                     df.ingest_context(t, cur_pos, chunk.len())?;
+                 }
+ 
+-                if let Some(mtp_feed) = mtp.as_mut() {
++                if let Some(mtp_feed) = Option::<&mut MtpFeed<'_, '_, CudaPass, DevVec<'m>>>::None {
+                     if let Some(prev) = prev_tail.as_ref() {
+                         let in_streams = self.vec(chunk.len() * hc_hidden)?;
+                         self.dev.copy_dto_d(in_streams.buffer(), 0, prev.buffer(), 0, hc_hidden * 4).map_err(failed)?;

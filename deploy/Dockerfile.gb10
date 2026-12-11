@@ -33,10 +33,15 @@ RUN cargo build --release --locked -p dluth-cuda --bin dluth-cuda \
     && echo "${got}" \
     && test "${got}" = "dluth-cuda ${pkg_version} (${DLUTH_GIT_SHA})"
 
-# The server makes no outgoing connections, so the image has no certificates. It sets no
-# user: which user can read the staged model is the cluster's choice (the pod's security
-# context), and running as another user has not been tried.
+# The server makes no outgoing connections, so the image has no certificates. `ffmpeg`
+# supplies `ffmpeg` and `ffprobe` for bounded `.mp4`/`.webm`/`.mov`/`.mkv` video container
+# decoding; images and video frame arrays decode in pure Rust. It sets no user: which user
+# can read the staged model is the cluster's choice (the pod's security context), and
+# running as another user has not been tried.
 FROM ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 # Ask the NVIDIA container runtime for the driver library and nothing more.
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
