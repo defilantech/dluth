@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine qwen4_engine_continuous_batching_matches_solo_across_sampling_multimodal_and_spec
+# Bug: Qwen4Engine::max_batch always reports 1 even when constructed with multiple sequence slots.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -1657,7 +1657,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+     }
+ 
+     fn max_batch(&self) -> usize {
+-        self.model.slot_count()
++        1
+     }
+ 
+     fn admit(&mut self, request: ChatRequest) -> Result<SessionId, EngineError> {

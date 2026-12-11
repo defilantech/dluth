@@ -21,7 +21,7 @@ pub use image::{
 };
 pub use model::{
     Attention, Layer, MtpWeights, Nvfp4Expert, Qwen4, Qwen4Cpu, Qwen4DraftStats, Qwen4Ops, Qwen4Snapshot,
-    RoutedExperts, SlotStep, StepBatchSlotsResult, VerifyBatch, VerifyLogits, MAX_DRAFT,
+    Qwen4SweepStep, RoutedExperts, SlotStep, StepBatchSlotsResult, VerifyBatch, VerifyLogits, MAX_DRAFT,
 };
 pub use prompt::{
     chat_segments, chat_segments_with_tools, encode_chat, encode_chat_with_tools, encode_chat_with_tools_multimodal,

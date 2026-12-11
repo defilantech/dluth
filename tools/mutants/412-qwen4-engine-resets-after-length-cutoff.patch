@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -1047,35 +1047,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
+@@ -1606,35 +1606,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
              } else {
                  self.reset_live();
              }
@@ -34,7 +34,7 @@ diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 -            } else {
 -                None
 -            };
--            self.live = Some(Qwen4Live { tokens: held, media: prepared.media, served });
+-            self.set_slot_idle(0, held, prepared.media, served);
          } else {
              // If the client disconnected before any generated token was fed back into the
              // model, preserve the prefilled prompt snapshot so an immediate retry reuses it.

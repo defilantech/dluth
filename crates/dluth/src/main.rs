@@ -352,6 +352,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.max_video_frames_given {
                 return Err(Failure::Refused("--max-video-frames is only supported with Qwen4 vision models".into()));
             }
+            if args.max_batch_given && args.max_batch > 1 {
+                return Err(Failure::Refused("--max-batch above 1 is only supported with Qwen4 models".into()));
+            }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let cfg = inkling::load_config(&args.model).map_err(refused)?;
@@ -420,7 +423,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 None
             };
             let has_vision = vision.is_some();
-            let mut model = Qwen4Cpu::new(cfg, &weights, context).map_err(refused)?;
+            let mut model = Qwen4Cpu::new_with_slots(cfg, &weights, context, args.max_batch).map_err(refused)?;
             let use_dflash = dflash.is_some();
             if let Some(drafter) = dflash {
                 model.set_dflash(Some(Box::new(drafter))).map_err(refused)?;
@@ -442,6 +445,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             };
             if has_vision {
                 summary.push_str(", vision enabled");
+            }
+            if args.max_batch > 1 {
+                summary.push_str(&format!(", up to {} concurrent requests", args.max_batch));
             }
             let mut engine = dluth_serve::engine::Qwen4Engine::new(model, &tokenizer, args.options.clone());
             if let Some((enc, prep, vprep)) = vision {

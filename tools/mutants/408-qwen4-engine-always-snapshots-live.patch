@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -560,7 +560,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
+@@ -970,7 +970,7 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
                  && entry.state.snapshot.position() == entry.tokens.len()
          });
          let cache_len = cache_hit.map_or(0, |idx| self.cache.get(idx).expect("index from find_best").tokens.len());
 -        let start = if live_len > 0 && live_len >= cache_len {
 +        let start = if false && live_len > 0 && live_len >= cache_len {
              // Live state is already on the device; consume the slot as we advance past it.
-             self.live = None;
+             self.slots[0] = SlotState::Empty;
              live_len

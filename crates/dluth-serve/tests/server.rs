@@ -6,7 +6,7 @@ use dluth_model::qwen4::{self, Qwen4Cpu, Qwen4Effort};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::api::{ChatRequest, Usage};
-use dluth_serve::engine::{Engine, EngineError, Finish, Options, Qwen4Engine};
+use dluth_serve::engine::{Engine, EngineError, Finish, Options, Qwen4Engine, SessionEvent, SessionId};
 use dluth_serve::reply::Delta;
 use dluth_serve::server::{serve, stop, stop_on_signals, Config};
 use serde_json::Value;
@@ -983,4 +983,275 @@ fn a_signal_stops_accepting_and_drains_the_requests_it_has() {
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(lines[0].ends_with("stop") && lines[1].ends_with("stop"), "{lines:?}");
     thread.join().expect("the serve thread panicked");
+}
+
+struct BatchedScripted {
+    max_batch: usize,
+    next_id: u64,
+    active: Vec<(SessionId, String, usize)>,
+    peak_active: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+}
+
+impl Engine for BatchedScripted {
+    fn name(&self) -> &str {
+        "batched-scripted"
+    }
+
+    fn chat(
+        &mut self,
+        _request: &ChatRequest,
+        _sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        unreachable!("max_batch > 1 must use batched scheduler")
+    }
+
+    fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    fn admit(&mut self, request: ChatRequest) -> Result<SessionId, EngineError> {
+        let asked = request.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+        if asked == "refuse" {
+            return Err(EngineError::Refused("bad prompt".into()));
+        }
+        assert!(self.active.len() < self.max_batch, "admitted past max_batch");
+        self.next_id += 1;
+        let id = SessionId(self.next_id);
+        self.active.push((id, asked, 0));
+        self.peak_active.fetch_max(self.active.len(), Ordering::SeqCst);
+        Ok(id)
+    }
+
+    fn step_batch(&mut self) -> Vec<SessionEvent> {
+        std::thread::sleep(Duration::from_millis(25));
+        let mut events = Vec::new();
+        let mut done = Vec::new();
+        for (idx, (id, prompt, step)) in self.active.iter_mut().enumerate() {
+            let pieces = if prompt == "long" { 20 } else { 4 };
+            if *step < pieces {
+                events.push(SessionEvent::Delta { id: *id, delta: Delta::Content(format!("{prompt}[{}]", *step)) });
+                *step += 1;
+            }
+            if *step >= pieces {
+                done.push(idx);
+            }
+        }
+        for idx in done.into_iter().rev() {
+            let (id, _, steps) = self.active.remove(idx);
+            events.push(SessionEvent::Finished {
+                id,
+                finish: Finish::Stop,
+                usage: Usage { prompt_tokens: 2, completion_tokens: steps, sweeps: steps, ..Usage::default() },
+            });
+        }
+        events
+    }
+
+    fn cancel_session(&mut self, id: SessionId) -> Option<Usage> {
+        let pos = self.active.iter().position(|(sid, _, _)| *sid == id)?;
+        let (_, _, steps) = self.active.remove(pos);
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+        Some(Usage { prompt_tokens: 2, completion_tokens: steps, sweeps: steps, ..Usage::default() })
+    }
+}
+
+#[test]
+fn batched_server_runs_concurrent_clients_tracks_idle_and_isolates_dropped_peer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let peak_active = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let (stop_flag, peak_bg, cancel_bg) = (flag.clone(), peak_active.clone(), cancelled.clone());
+    let thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        let mut engine = BatchedScripted {
+            max_batch: 4,
+            next_id: 0,
+            active: Vec::new(),
+            peak_active: peak_bg,
+            cancelled: cancel_bg,
+        };
+        serve(listener, &mut engine, Config { queue: 8, ..Config::default() }, stop_flag, &mut |line| {
+            lines.push(line.to_string())
+        })
+        .unwrap();
+        lines
+    });
+
+    // 1. Launch 8 concurrent clients (4 streaming, 4 non-streaming) against max_batch=4.
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let stream = i % 2 == 0;
+        let label = format!("c{i}");
+        handles.push(std::thread::spawn(move || {
+            let extra = if stream { r#","stream":true"# } else { "" };
+            let (status, body) = post(addr, &chat(&label, extra), "");
+            (label, stream, status, body)
+        }));
+    }
+    let mut saw_multi_answering = false;
+    for _ in 0..40 {
+        let (status, body) = get(addr, "/idle");
+        if status == 503 && json(&body)["answering"].as_u64().unwrap_or(0) >= 2 {
+            saw_multi_answering = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for h in handles {
+        let (label, stream, status, body) = h.join().unwrap();
+        assert_eq!(status, 200, "client {label} failed: {body}");
+        let want = format!("{label}[0]{label}[1]{label}[2]{label}[3]");
+        if stream {
+            let events: Vec<&str> = body.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).collect();
+            assert_eq!(*events.last().unwrap(), "[DONE]");
+            let mut got = String::new();
+            for ev in &events[..events.len() - 1] {
+                if let Some(c) = json(ev)["choices"][0]["delta"]["content"].as_str() {
+                    got.push_str(c);
+                }
+            }
+            assert_eq!(got, want, "streamed reply for {label} mixed with another client");
+        } else {
+            assert_eq!(json(&body)["choices"][0]["message"]["content"], want);
+        }
+    }
+    assert!(peak_active.load(Ordering::SeqCst) >= 2, "scheduler must advance multiple clients concurrently");
+    assert!(saw_multi_answering, "/idle must report answering >= 2 during concurrent batch");
+
+    // 2. Prompt refusal returns 400 and does not leak the answering count.
+    let (status, _) = post(addr, &chat("refuse", ""), "");
+    assert_eq!(status, 400);
+
+    // 3. A dropped client is cancelled without blocking or corrupting its concurrent sibling.
+    let drop_req = chat("long", r#","stream":true"#);
+    let mut drop_sock = TcpStream::connect(addr).unwrap();
+    write!(drop_sock, "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {}\r\n\r\n{drop_req}", drop_req.len())
+        .unwrap();
+    let sibling = std::thread::spawn(move || post(addr, &chat("sib", ""), ""));
+    std::thread::sleep(Duration::from_millis(40));
+    drop(drop_sock);
+    let (sib_status, sib_body) = sibling.join().unwrap();
+    assert_eq!(sib_status, 200, "{sib_body}");
+    assert_eq!(json(&sib_body)["choices"][0]["message"]["content"], "sib[0]sib[1]sib[2]sib[3]");
+
+    // Wait briefly for the cancelled peer to be noticed and drained.
+    let mut drained = false;
+    for _ in 0..40 {
+        let (status, body) = get(addr, "/idle");
+        if status == 200 && json(&body)["idle"] == true && json(&body)["answering"] == 0 {
+            drained = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(drained, "/idle must return 200 idle=true after all concurrent and cancelled sessions finish");
+    assert!(cancelled.load(Ordering::SeqCst) >= 1, "dropped peer must trigger engine.cancel_session");
+
+    stop(addr, &flag);
+    let _ = thread.join().unwrap();
+}
+
+#[test]
+fn batched_qwen4_http_server_matches_solo_across_concurrent_clients() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-qwen4");
+    let cfg = qwen4::load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let prompts = ["alpha", "bravo", "charlie", "delta"];
+    let mut wants = Vec::new();
+    {
+        let mut solo = Qwen4Engine::new(
+            Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tokenizer,
+            Options { name: "tiny-qwen4".into(), guesses: 0, prompt_batch: 4, ..Options::default() },
+        );
+        for p in &prompts {
+            let req = ChatRequest {
+                model: None,
+                messages: vec![Message::text(Role::User, *p)],
+                tools: Vec::new(),
+                max_tokens: Some(8),
+                temperature: Some(0.0),
+                top_p: None,
+                top_k: None,
+                presence_penalty: None,
+                thinking_budget: None,
+                seed: Some(0),
+                stop: Vec::new(),
+                stream: false,
+                include_usage: false,
+                effort: Some(dluth_model::inkling::prompt::Effort::None),
+            };
+            let mut content = String::new();
+            solo.chat(&req, &mut |d| {
+                if let Delta::Content(t) = d {
+                    content.push_str(&t);
+                }
+                true
+            })
+            .unwrap();
+            wants.push(content);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = flag.clone();
+    let server = std::thread::spawn(move || {
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+        let model = Qwen4Cpu::new_with_slots(cfg, &weights, 128, 4).unwrap();
+        let mut engine = Qwen4Engine::new(
+            model,
+            &tokenizer,
+            Options { name: "tiny-qwen4".into(), guesses: 0, prompt_batch: 4, ..Options::default() },
+        );
+        serve(listener, &mut engine, Config { queue: 8, ..Config::default() }, stop_flag, &mut |_| {}).unwrap();
+    });
+
+    let mut handles = Vec::new();
+    for (idx, p) in prompts.iter().enumerate() {
+        let stream = idx % 2 == 0;
+        let prompt = (*p).to_string();
+        handles.push(std::thread::spawn(move || {
+            let extra = if stream {
+                r#","max_tokens":8,"temperature":0,"seed":0,"reasoning_effort":"none","stream":true"#
+            } else {
+                r#","max_tokens":8,"temperature":0,"seed":0,"reasoning_effort":"none""#
+            };
+            let (status, body) = post(addr, &chat(&prompt, extra), "");
+            (idx, stream, status, body)
+        }));
+    }
+    for h in handles {
+        let (idx, stream, status, body) = h.join().unwrap();
+        assert_eq!(status, 200, "prompt {} failed: {body}", prompts[idx]);
+        let got = if stream {
+            let events: Vec<&str> = body.split("\n\n").filter_map(|e| e.strip_prefix("data: ")).collect();
+            assert_eq!(*events.last().unwrap(), "[DONE]");
+            let mut out = String::new();
+            for ev in &events[..events.len() - 1] {
+                if let Some(c) = json(ev)["choices"][0]["delta"]["content"].as_str() {
+                    out.push_str(c);
+                }
+            }
+            out
+        } else {
+            json(&body)["choices"][0]["message"]["content"].as_str().unwrap().to_string()
+        };
+        assert_eq!(got, wants[idx], "concurrent HTTP reply for {} diverged from solo", prompts[idx]);
+    }
+
+    let (status, body) = get(addr, "/idle");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["idle"], true);
+    assert_eq!(json(&body)["answering"], 0);
+
+    stop(addr, &flag);
+    server.join().unwrap();
 }
