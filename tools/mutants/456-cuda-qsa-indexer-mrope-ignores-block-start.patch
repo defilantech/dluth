@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_multimodal_matches_cpu_and_pytorch_golden
+# needs: gpu
+# Bug: qsa_compress_finalize_block_mrope rotates the block key with the block index instead of the group-start 3D mRoPE coordinate.
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -690,7 +690,7 @@
+     for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * inv * (1.0f + weight[d]);
+     __syncthreads();
+     unsigned int half = rotary_dim / 2;
+-    size_t p_off = (size_t)(block * (unsigned long long)ratio) * 3;
++    size_t p_off = (size_t)block * 3;
+     unsigned int pt = pos_thw[p_off];
+     unsigned int ph = pos_thw[p_off + 1];
+     unsigned int pw = pos_thw[p_off + 2];

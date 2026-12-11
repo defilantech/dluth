@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --lib vision::tests::vision_attend_seg_tc_d72_matches_cpu_reference_with_partial_tiles
+# needs: gpu
+# Bug: vision_attend_seg_tc_d72 drops the second 16-token half of each 32-token KV tile in P @ V.
+--- a/crates/dluth-cuda/kernels/vision.cu
++++ b/crates/dluth-cuda/kernels/vision.cu
+@@ -448,7 +448,7 @@
+ 
+         // O += P @ V: 16 rows x 72 cols (9 exact n8 tiles, 2 k16 steps).
+ #pragma unroll
+-        for (unsigned int kp = 0; kp < 2u; ++kp) {
++        for (unsigned int kp = 0; kp < 1u; ++kp) {
+             unsigned int v_off0 = kp * 16u + 2u * tin;
+             unsigned int v_off1 = v_off0 + 8u;
+ #pragma unroll

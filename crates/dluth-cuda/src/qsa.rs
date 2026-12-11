@@ -335,12 +335,23 @@ impl Drop for Scratch<'_> {
     }
 }
 
+/// 3D interleaved mRoPE parameters for `Qsa::step_mrope`.
+#[derive(Clone, Copy)]
+pub struct MropeArgs<'b> {
+    /// Device buffer holding at least `(pos + batch) * 3` `u32` `[t, h, w]` coordinates.
+    pub pos_thw: &'b Buffer,
+    /// Interleaved `[sec_t, sec_h, sec_w]` section widths summing to `rotary_dim / 2`.
+    pub section: [usize; 3],
+}
+
 /// The sparse-attention kernels of a loaded module.
 pub struct Qsa<'m> {
     dev: &'m CudaDevice,
     split_qkv_idx: Kernel<'m>,
     prep_q: Kernel<'m>,
     prep_kv: Kernel<'m>,
+    prep_q_mrope: Kernel<'m>,
+    prep_kv_mrope: Kernel<'m>,
     append: Kernel<'m>,
     attend: Kernel<'m>,
     attend_gqa8: Kernel<'m>,
@@ -348,8 +359,11 @@ pub struct Qsa<'m> {
     attend_split: Kernel<'m>,
     attend_reduce: Kernel<'m>,
     index_q: Kernel<'m>,
+    index_q_mrope: Kernel<'m>,
     index_compress: Kernel<'m>,
+    index_compress_mrope: Kernel<'m>,
     index_compress_blocks: Kernel<'m>,
+    index_compress_blocks_mrope: Kernel<'m>,
     index_compress_tail: Kernel<'m>,
     index_scores: Kernel<'m>,
     index_scores_wide: Kernel<'m>,
@@ -367,6 +381,8 @@ impl<'m> Qsa<'m> {
         let split_qkv_idx = module.kernel("qsa_split_qkv_idx")?;
         let prep_q = module.kernel("qsa_prep_q")?;
         let prep_kv = module.kernel("qsa_prep_kv")?;
+        let prep_q_mrope = module.kernel("qsa_prep_q_mrope")?;
+        let prep_kv_mrope = module.kernel("qsa_prep_kv_mrope")?;
         let append = module.kernel("qsa_append")?;
         let attend = module.kernel("qsa_attend")?;
         let attend_gqa8 = module.kernel("qsa_attend_gqa8")?;
@@ -374,8 +390,11 @@ impl<'m> Qsa<'m> {
         let attend_split = module.kernel("qsa_attend_split")?;
         let attend_reduce = module.kernel("qsa_attend_reduce")?;
         let index_q = module.kernel("qsa_index_q")?;
+        let index_q_mrope = module.kernel("qsa_index_q_mrope")?;
         let index_compress = module.kernel("qsa_index_compress")?;
+        let index_compress_mrope = module.kernel("qsa_index_compress_mrope")?;
         let index_compress_blocks = module.kernel("qsa_index_compress_blocks")?;
+        let index_compress_blocks_mrope = module.kernel("qsa_index_compress_blocks_mrope")?;
         let index_compress_tail = module.kernel("qsa_index_compress_tail")?;
         let index_scores = module.kernel("qsa_index_scores")?;
         let index_scores_wide = module.kernel("qsa_index_scores_wide")?;
@@ -393,6 +412,8 @@ impl<'m> Qsa<'m> {
             split_qkv_idx,
             prep_q,
             prep_kv,
+            prep_q_mrope,
+            prep_kv_mrope,
             append,
             attend,
             attend_gqa8,
@@ -400,8 +421,11 @@ impl<'m> Qsa<'m> {
             attend_split,
             attend_reduce,
             index_q,
+            index_q_mrope,
             index_compress,
+            index_compress_mrope,
             index_compress_blocks,
+            index_compress_blocks_mrope,
             index_compress_tail,
             index_scores,
             index_scores_wide,
@@ -1051,6 +1075,40 @@ impl<'m> Qsa<'m> {
         d_pos: Option<&Buffer>,
         score_blocks_cap: Option<usize>,
     ) -> Result<(), CudaError> {
+        self.step_inner(cache, x, w, c, pos, batch, out, d_pos, score_blocks_cap, None)
+    }
+
+    /// Like `step`, rotating Q, K, indexer Q, and compressed indexer block keys with 3D
+    /// interleaved mRoPE coordinates `mrope.pos_thw[0..pos + batch]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mrope(
+        &self,
+        cache: &mut Cache,
+        x: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        out: Floats,
+        mrope: MropeArgs<'_>,
+    ) -> Result<(), CudaError> {
+        self.step_inner(cache, x, w, c, pos, batch, out, None, None, Some(mrope))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_inner(
+        &self,
+        cache: &mut Cache,
+        x: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        out: Floats,
+        d_pos: Option<&Buffer>,
+        score_blocks_cap: Option<usize>,
+        mrope: Option<MropeArgs<'_>>,
+    ) -> Result<(), CudaError> {
         let what = "qsa::step";
         checked(what, c)?;
         cache_for(what, cache, c)?;
@@ -1067,6 +1125,21 @@ impl<'m> Qsa<'m> {
         }
         if end > cache.max_seq {
             return refuse(what, format!("positions {pos}..{end} over a cache for {}", cache.max_seq));
+        }
+        if let Some(m) = mrope {
+            let need_bytes = end
+                .checked_mul(12)
+                .ok_or_else(|| CudaError::Refused(format!("{what}: mRoPE position buffer overflows")))?;
+            let have = self.dev.size_of(m.pos_thw).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < need_bytes {
+                return refuse(what, format!("pos_thw has {have} bytes, need {need_bytes} for {end} tokens"));
+            }
+            if m.section[0] + m.section[1] + m.section[2] != c.rotary_dim / 2 {
+                return refuse(
+                    what,
+                    format!("mrope_section {:?} does not sum to rotary_dim / 2 ({})", m.section, c.rotary_dim / 2),
+                );
+            }
         }
         let dpos_addr = match d_pos {
             Some(buf) => {
@@ -1234,20 +1307,37 @@ impl<'m> Qsa<'m> {
             )
         };
 
-        self.prep(
-            qg_f,
-            k_raw_f,
-            v_raw_f,
-            w,
-            Floats::first(&q_buf, batch * q_width),
-            Floats::first(&gate_buf, batch * q_width),
-            Floats::first(&k_buf, batch * kv_width),
-            Floats::first(&v_buf, batch * kv_width),
-            c,
-            pos,
-            batch,
-            dpos_addr,
-        )?;
+        if let Some(m) = mrope {
+            self.prep_mrope(
+                qg_f,
+                k_raw_f,
+                v_raw_f,
+                w,
+                Floats::first(&q_buf, batch * q_width),
+                Floats::first(&gate_buf, batch * q_width),
+                Floats::first(&k_buf, batch * kv_width),
+                Floats::first(&v_buf, batch * kv_width),
+                c,
+                pos,
+                batch,
+                m,
+            )?;
+        } else {
+            self.prep(
+                qg_f,
+                k_raw_f,
+                v_raw_f,
+                w,
+                Floats::first(&q_buf, batch * q_width),
+                Floats::first(&gate_buf, batch * q_width),
+                Floats::first(&k_buf, batch * kv_width),
+                Floats::first(&v_buf, batch * kv_width),
+                c,
+                pos,
+                batch,
+                dpos_addr,
+            )?;
+        }
         self.append(
             cache,
             Floats::first(&k_buf, batch * kv_width),
@@ -1261,20 +1351,36 @@ impl<'m> Qsa<'m> {
         // The block keys must cover every position, dense or not: a later call may select a
         // block that starts before this one.
         let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
-        self.index_compress(qk_f, index_k_norm, cache, c, pos, batch, dpos_addr)?;
+        if let Some(m) = mrope {
+            self.index_compress_mrope(qk_f, index_k_norm, cache, c, pos, batch, m)?;
+        } else {
+            self.index_compress(qk_f, index_k_norm, cache, c, pos, batch, dpos_addr)?;
+        }
 
         let sparse = end > c.budget;
         if sparse {
             let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
-            self.normalize_index_q(
-                qk_f,
-                index_q_norm,
-                Floats::first(&q_idx_buf, batch * idx_width),
-                c,
-                pos,
-                batch,
-                dpos_addr,
-            )?;
+            if let Some(m) = mrope {
+                self.normalize_index_q_mrope(
+                    qk_f,
+                    index_q_norm,
+                    Floats::first(&q_idx_buf, batch * idx_width),
+                    c,
+                    pos,
+                    batch,
+                    m,
+                )?;
+            } else {
+                self.normalize_index_q(
+                    qk_f,
+                    index_q_norm,
+                    Floats::first(&q_idx_buf, batch * idx_width),
+                    c,
+                    pos,
+                    batch,
+                    dpos_addr,
+                )?;
+            }
             self.score_index(
                 Floats::first(&q_idx_buf, batch * idx_width),
                 cache,
@@ -1486,6 +1592,213 @@ impl<'m> Qsa<'m> {
         // reads batch rows of (heads + 1) * dim floats (checked by the caller) and writes at most
         // one dim-wide block key per ratio positions into a slab the table names.
         unsafe { self.index_compress.launch((1, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prep_mrope(
+        &self,
+        qg: Floats,
+        k_raw: Floats,
+        v_raw: Floats,
+        w: &Weights,
+        q: Floats,
+        gate: Floats,
+        k: Floats,
+        v: Floats,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        mrope: MropeArgs<'_>,
+    ) -> Result<(), CudaError> {
+        let mut pqg = qg.address();
+        let mut pqn = w.q_norm.handle;
+        let mut pq = q.address();
+        let mut pg = gate.address();
+        let mut ppos = mrope.pos_thw.handle;
+        let (mut heads, mut dim, mut rotary) = (c.heads as u32, c.head_dim as u32, c.rotary_dim as u32);
+        let (mut sec_h, mut sec_w) = (mrope.section[1] as u32, mrope.section[2] as u32);
+        let (mut theta, mut eps) = (c.theta, c.eps);
+        let mut at = pos as u64;
+        let mut args = [
+            ptr(&mut pqg),
+            ptr(&mut pqn),
+            ptr(&mut pq),
+            ptr(&mut pg),
+            ptr(&mut ppos),
+            num(&mut heads),
+            num(&mut dim),
+            num(&mut rotary),
+            num(&mut sec_h),
+            num(&mut sec_w),
+            real(&mut theta),
+            real(&mut eps),
+            ptr(&mut at),
+        ];
+        // SAFETY: arguments match qsa_prep_q_mrope(const float* x2, float* x2, const unsigned*,
+        // unsigned x5, float x2, unsigned long long). `pos_thw` holds at least `(pos + batch) * 3`
+        // u32s and all Q/gate buffers were checked by `step_inner`.
+        unsafe { self.prep_q_mrope.launch((c.heads as u32, batch as u32, 1), (256, 1, 1), &mut args)? };
+
+        let mut pk_raw = k_raw.address();
+        let mut pv_raw = v_raw.address();
+        let mut pkn = w.k_norm.handle;
+        let mut pk = k.address();
+        let mut pv = v.address();
+        let mut kv_heads = c.kv_heads as u32;
+        let mut args = [
+            ptr(&mut pk_raw),
+            ptr(&mut pv_raw),
+            ptr(&mut pkn),
+            ptr(&mut pk),
+            ptr(&mut pv),
+            ptr(&mut ppos),
+            num(&mut kv_heads),
+            num(&mut dim),
+            num(&mut rotary),
+            num(&mut sec_h),
+            num(&mut sec_w),
+            real(&mut theta),
+            real(&mut eps),
+            ptr(&mut at),
+        ];
+        // SAFETY: arguments match qsa_prep_kv_mrope(const float* x3, float* x2, const unsigned*,
+        // unsigned x5, float x2, unsigned long long). `pos_thw` holds at least `(pos + batch) * 3`
+        // u32s and all K/V buffers were checked by `step_inner`.
+        unsafe { self.prep_kv_mrope.launch((c.kv_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn normalize_index_q_mrope(
+        &self,
+        qk: Floats,
+        weight: Floats,
+        q_idx: Floats,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        mrope: MropeArgs<'_>,
+    ) -> Result<(), CudaError> {
+        let mut pqk = qk.address();
+        let mut pw = weight.address();
+        let mut pq = q_idx.address();
+        let mut ppos = mrope.pos_thw.handle;
+        let (mut heads, mut dim, mut rotary) = (c.indexer_heads as u32, c.indexer_head_dim as u32, c.rotary_dim as u32);
+        let (mut sec_h, mut sec_w) = (mrope.section[1] as u32, mrope.section[2] as u32);
+        let (mut theta, mut eps) = (c.theta, c.eps);
+        let mut at = pos as u64;
+        let mut args = [
+            ptr(&mut pqk),
+            ptr(&mut pw),
+            ptr(&mut pq),
+            ptr(&mut ppos),
+            num(&mut heads),
+            num(&mut dim),
+            num(&mut rotary),
+            num(&mut sec_h),
+            num(&mut sec_w),
+            real(&mut theta),
+            real(&mut eps),
+            ptr(&mut at),
+        ];
+        // SAFETY: arguments match qsa_index_q_mrope(const float* x2, float*, const unsigned*,
+        // unsigned x5, float x2, unsigned long long). Buffer bounds checked in `step_inner`.
+        unsafe { self.index_q_mrope.launch((c.indexer_heads as u32, batch as u32, 1), (256, 1, 1), &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_compress_mrope(
+        &self,
+        qk: Floats,
+        weight: Floats,
+        cache: &Cache,
+        c: Config,
+        pos: usize,
+        batch: usize,
+        mrope: MropeArgs<'_>,
+    ) -> Result<(), CudaError> {
+        let mut pqk = qk.address();
+        let mut pw = weight.address();
+        let mut table = cache.slab_table.handle;
+        let mut staging = cache.staging.handle;
+        let mut ppos = mrope.pos_thw.handle;
+        let (mut heads, mut dim, mut ratio) =
+            (c.indexer_heads as u32, c.indexer_head_dim as u32, c.compress_ratio as u32);
+        let mut rotary = c.rotary_dim as u32;
+        let (mut sec_h, mut sec_w) = (mrope.section[1] as u32, mrope.section[2] as u32);
+        let (mut theta, mut eps) = (c.theta, c.eps);
+        let mut at = pos as u64;
+        let mut n = batch as u32;
+        let mut slab_blocks = SLAB_BLOCKS as u64;
+        if batch > MATMAT_MAX_BATCH {
+            let first_block = pos / c.compress_ratio;
+            let end = pos + batch;
+            let last_complete_block = end / c.compress_ratio;
+            let num_blocks = last_complete_block.saturating_sub(first_block);
+            if num_blocks > 0 {
+                let mut block_args = [
+                    ptr(&mut pqk),
+                    ptr(&mut pw),
+                    ptr(&mut table),
+                    ptr(&mut staging),
+                    ptr(&mut ppos),
+                    num(&mut heads),
+                    num(&mut dim),
+                    num(&mut ratio),
+                    num(&mut rotary),
+                    num(&mut sec_h),
+                    num(&mut sec_w),
+                    real(&mut theta),
+                    real(&mut eps),
+                    ptr(&mut at),
+                    num(&mut n),
+                    ptr(&mut slab_blocks),
+                ];
+                // SAFETY: arguments match qsa_index_compress_blocks_mrope. Each block compresses
+                // one disjoint group and rotates with `pos_thw[(block * ratio) * 3 + 0..3]`.
+                unsafe {
+                    self.index_compress_blocks_mrope.launch((num_blocks as u32, 1, 1), (256, 1, 1), &mut block_args)
+                }?;
+            }
+            let trail_pos = pos.max(last_complete_block * c.compress_ratio);
+            let tail_count = end.saturating_sub(trail_pos);
+            if tail_count > 0 {
+                let mut tp = trail_pos as u64;
+                let mut tail_args = [
+                    ptr(&mut pqk),
+                    ptr(&mut staging),
+                    num(&mut heads),
+                    num(&mut dim),
+                    num(&mut ratio),
+                    ptr(&mut at),
+                    ptr(&mut tp),
+                ];
+                // SAFETY: arguments match qsa_index_compress_tail; copies `tail_count < ratio`
+                // trailing raw keys into disjoint slots of `staging`.
+                unsafe { self.index_compress_tail.launch((tail_count as u32, 1, 1), (256, 1, 1), &mut tail_args) }?;
+            }
+            return Ok(());
+        }
+        let mut args = [
+            ptr(&mut pqk),
+            ptr(&mut pw),
+            ptr(&mut table),
+            ptr(&mut staging),
+            ptr(&mut ppos),
+            num(&mut heads),
+            num(&mut dim),
+            num(&mut ratio),
+            num(&mut rotary),
+            num(&mut sec_h),
+            num(&mut sec_w),
+            real(&mut theta),
+            real(&mut eps),
+            ptr(&mut at),
+            num(&mut n),
+            ptr(&mut slab_blocks),
+        ];
+        // SAFETY: arguments match qsa_index_compress_mrope. `pos_thw` holds `(pos + batch) * 3`
+        // u32s, checked in `step_inner`.
+        unsafe { self.index_compress_mrope.launch((1, 1, 1), (256, 1, 1), &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]

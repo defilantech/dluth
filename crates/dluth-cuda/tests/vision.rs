@@ -1,0 +1,253 @@
+//! CUDA vision encoder (`CudaQwen4Vision`) and multimodal 3D mRoPE Qwen4 parity tests
+//! against the CPU oracle (`Qwen4Vision` + `Qwen4Cpu`) and PyTorch golden fixtures.
+
+use dluth_cuda::qwen4::CudaQwen4Ops;
+use dluth_cuda::vision::{estimate_vision_bytes, CudaQwen4Vision};
+use dluth_cuda::{CudaDevice, Module};
+use dluth_kernels::vision::GridThw;
+use dluth_model::qwen4::{load_config, Qwen4, Qwen4Cpu, Qwen4Vision};
+use dluth_model::weights::Weights;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn fixture_dir(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+}
+
+fn parse_grids(val: &Value) -> Vec<GridThw> {
+    val.as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            let a = g.as_array().unwrap();
+            GridThw {
+                t: a[0].as_u64().unwrap() as usize,
+                h: a[1].as_u64().unwrap() as usize,
+                w: a[2].as_u64().unwrap() as usize,
+            }
+        })
+        .collect()
+}
+
+fn parse_f32s(val: &Value) -> Vec<f32> {
+    val.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect()
+}
+
+fn log_softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f32 = logits.iter().map(|&x| (x - max).exp()).sum();
+    let log_sum = max + sum_exp.ln();
+    logits.iter().map(|&x| x - log_sum).collect()
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap()
+}
+
+#[test]
+fn cuda_vision_matches_cpu_oracle_on_tiny_fixture() {
+    let dir = fixture_dir("tiny-qwen4-vision");
+    let cfg = load_config(&dir).expect("load vision config");
+    let vcfg = cfg.vision.expect("vision_config");
+    let weights = Weights::open_dir(&dir).expect("open vision weights");
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("vision_golden.json")).unwrap()).unwrap();
+    let grids = parse_grids(&golden["grid_thw"]);
+    let patches = parse_f32s(&golden["patches"]);
+
+    let cpu = Qwen4Vision::load(vcfg, &weights).expect("load CPU vision");
+    let cpu_out = cpu.encode(&patches, &grids).expect("CPU vision encode");
+
+    let dev = CudaDevice::open(0).expect("open CUDA device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+    let gpu = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).expect("load CUDA vision");
+    assert_eq!(gpu.weight_bytes(), estimate_vision_bytes(&vcfg).unwrap());
+    let gpu_out = gpu.encode(&patches, &grids).expect("CUDA vision encode");
+
+    assert_eq!(gpu_out.len(), cpu_out.len());
+    let mut max_err = 0.0f32;
+    for (i, (&g, &c)) in gpu_out.iter().zip(&cpu_out).enumerate() {
+        let err = (g - c).abs();
+        max_err = max_err.max(err);
+        assert!(err <= 1e-4 * (1.0 + c.abs()), "vision output mismatch at {i}: gpu {g} vs cpu {c} (err {err})");
+    }
+    eprintln!("cuda_vision_matches_cpu_oracle max_err={max_err:.3e}");
+}
+
+#[test]
+fn cuda_multimodal_matches_cpu_and_pytorch_golden() {
+    let dir = fixture_dir("tiny-qwen4-multimodal");
+    let cfg = load_config(&dir).expect("load multimodal config");
+    let vcfg = cfg.vision.expect("vision_config");
+    let weights = Weights::open_dir(&dir).expect("open multimodal weights");
+
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+    let want_generated: Vec<u32> =
+        golden["generated_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let want_top5 = golden["top5"].as_array().unwrap();
+
+    let dev = CudaDevice::open(0).expect("open CUDA device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+    let gpu_vis = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).expect("load CUDA vision");
+    let image_embeds = gpu_vis.encode(&image_patches, &image_grids).expect("encode image");
+    let video_embeds = gpu_vis.encode(&video_patches, &video_grids).expect("encode video");
+
+    let ops = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).expect("init CudaQwen4Ops");
+    let mut gpu_model = Qwen4::with_ops(cfg.clone(), &weights, 64, ops).expect("create CUDA Qwen4");
+    gpu_model
+        .feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids)
+        .expect("CUDA feed_multimodal");
+
+    // Also run CPU oracle for direct logit comparison.
+    let cpu_vis = Qwen4Vision::load(vcfg, &weights).unwrap();
+    let cpu_img = cpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let cpu_vid = cpu_vis.encode(&video_patches, &video_grids).unwrap();
+    let mut cpu_model = Qwen4Cpu::new(cfg, &weights, 64).unwrap();
+    cpu_model.feed_multimodal(&prompt_ids, 0, &cpu_img, &image_grids, &cpu_vid, &video_grids).unwrap();
+
+    let tol = 5e-3f32;
+    let mut max_ref_err = 0.0f32;
+    let mut max_cpu_err = 0.0f32;
+    let mut gpu_logits = gpu_model.next_scores().expect("CUDA prompt logits");
+    let mut cpu_logits = cpu_model.next_scores().expect("CPU prompt logits");
+
+    for (step, (&want_tok, top_entry)) in want_generated.iter().zip(want_top5).enumerate() {
+        let got_tok = argmax(&gpu_logits);
+        assert_eq!(got_tok, want_tok, "step {step}: CUDA top-1 {got_tok} != ref {want_tok}");
+        let gpu_lps = log_softmax(&gpu_logits);
+        let cpu_lps = log_softmax(&cpu_logits);
+        let ids: Vec<usize> =
+            top_entry["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let ref_lps: Vec<f32> =
+            top_entry["logprobs"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+        for (rank, (&id, &want_lp)) in ids.iter().zip(&ref_lps).enumerate() {
+            let err = (gpu_lps[id] - want_lp).abs();
+            let cpu_err = (gpu_lps[id] - cpu_lps[id]).abs();
+            max_ref_err = max_ref_err.max(err);
+            max_cpu_err = max_cpu_err.max(cpu_err);
+            assert!(
+                err <= tol,
+                "step {step} rank {rank} token {id}: CUDA lp {} vs ref {want_lp} (err {err}, tol {tol})",
+                gpu_lps[id]
+            );
+        }
+        if step + 1 < want_generated.len() {
+            let pos = prompt_ids.len() + step;
+            gpu_logits = gpu_model.forward_token(want_tok, pos).expect("CUDA decode step");
+            cpu_logits = cpu_model.forward_token(want_tok, pos).expect("CPU decode step");
+        }
+    }
+    eprintln!("cuda_multimodal max_ref_err={max_ref_err:.3e}, max_cpu_err={max_cpu_err:.3e}");
+}
+
+#[test]
+fn cuda_multimodal_snapshot_restore_and_multi_turn() {
+    let dir = fixture_dir("tiny-qwen4-multimodal");
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let gpu_vis = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).unwrap();
+    let image_embeds = gpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let video_embeds = gpu_vis.encode(&video_patches, &video_grids).unwrap();
+
+    // Single-pass multimodal prefill.
+    let ops1 = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut single = Qwen4::with_ops(cfg.clone(), &weights, 64, ops1).unwrap();
+    single.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let want_logits = single.next_scores().unwrap();
+    let next_tok = argmax(&want_logits);
+    let want_next = single.forward_token(next_tok, prompt_ids.len()).unwrap();
+
+    // Two-turn multimodal prefill with snapshot, text clobber, and restore in between.
+    let cut = 11usize;
+    let ops2 = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut multi = Qwen4::with_ops(cfg, &weights, 64, ops2).unwrap();
+    multi.feed_multimodal(&prompt_ids[..cut], 0, &image_embeds, &image_grids, &[], &[]).unwrap();
+    let snap = multi.snapshot().unwrap();
+    multi.feed(&[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 0).unwrap();
+    multi.restore(&snap).unwrap();
+    multi.feed_multimodal(&prompt_ids[cut..], cut, &[], &[], &video_embeds, &video_grids).unwrap();
+    let got_logits = multi.next_scores().unwrap();
+    let got_next = multi.forward_token(next_tok, prompt_ids.len()).unwrap();
+
+    let max_diff = got_logits
+        .iter()
+        .zip(&want_logits)
+        .chain(got_next.iter().zip(&want_next))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 5e-3, "CUDA multi-turn snapshot/restore max logit diff {max_diff}");
+}
+
+#[test]
+#[ignore = "requires DLUTH_QWEN4_35B_A3B checkpoint on a GB10"]
+fn real_qwen4_vision_cuda_matches_cpu_and_benchmarks() {
+    let Ok(dir_str) = std::env::var("DLUTH_QWEN4_35B_A3B") else {
+        eprintln!("skip: DLUTH_QWEN4_35B_A3B not set");
+        return;
+    };
+    let dir = PathBuf::from(dir_str);
+    let cfg = load_config(&dir).expect("load real Qwen4 config");
+    let vcfg = cfg.vision.expect("real Qwen4 must carry vision_config");
+    let weights = Weights::open_dir(&dir).expect("open real Qwen4 weights");
+
+    let dev = CudaDevice::open(0).expect("open CUDA device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+    let t0 = Instant::now();
+    let gpu = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).expect("load CUDA vision");
+    eprintln!(
+        "real Qwen4 vision loaded {:.1} MB in {:.2} s",
+        gpu.weight_bytes() as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+
+    // 1. Parity check vs CPU oracle on a 128x128 image (64 patches -> 16 merged tokens).
+    let patch_dim = vcfg.kernel_config().patch_dim();
+    let small_grid = [GridThw { t: 1, h: 8, w: 8 }];
+    let small_patches: Vec<f32> = (0..64 * patch_dim).map(|i| ((i as f32) * 0.017).sin() * 0.5).collect();
+    let cpu = Qwen4Vision::load(vcfg, &weights).expect("load CPU vision");
+    let cpu_out = cpu.encode(&small_patches, &small_grid).expect("CPU encode");
+    let gpu_out = gpu.encode(&small_patches, &small_grid).expect("CUDA encode");
+    let mut max_abs = 0.0f32;
+    let mut max_rel = 0.0f32;
+    for (&g, &c) in gpu_out.iter().zip(&cpu_out) {
+        let abs = (g - c).abs();
+        max_abs = max_abs.max(abs);
+        max_rel = max_rel.max(abs / (1.0 + c.abs()));
+    }
+    eprintln!("real 27-block ViT parity (128x128, 64 patches): max_abs={max_abs:.3e}, max_rel={max_rel:.3e}");
+    assert!(max_rel <= 5e-3, "real 27-block ViT parity drift: max_rel={max_rel}");
+
+    // 2. Benchmark 1024x1024 (4,096 patches -> 1,024 tokens) and 1920x1088 (8,160 patches -> 2,040 tokens).
+    for (label, h, w) in [("1024x1024", 64usize, 64usize), ("1920x1088", 68usize, 120usize)] {
+        let n = h * w;
+        let patches: Vec<f32> = (0..n * patch_dim).map(|i| ((i % 251) as f32 - 125.0) * 0.004).collect();
+        let grid = [GridThw { t: 1, h, w }];
+        // Warmup
+        let _ = gpu.encode(&patches, &grid).expect("warmup");
+        let start = Instant::now();
+        let out = gpu.encode(&patches, &grid).expect("bench");
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("real Qwen4 ViT {label} ({n} patches -> {} tokens): {ms:.2} ms", out.len() / vcfg.out_hidden_size);
+    }
+}

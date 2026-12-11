@@ -830,3 +830,89 @@ extern "C" __global__ void qsa_attend_gqa8_tc(const float* q, const unsigned int
     *reinterpret_cast<float4*>(dst + d0) = *reinterpret_cast<const float4*>(&kv_u.o_stage[warp][d0]);
     *reinterpret_cast<float4*>(dst + d0 + 4u) = *reinterpret_cast<const float4*>(&kv_u.o_stage[warp][d0 + 4u]);
 }
+
+// Selects the 3D interleaved mRoPE coordinate for frequency pair `i` from `(pt, ph, pw)`.
+// Matches `dluth_kernels::qsa::partial_mrope_inplace`.
+__device__ __forceinline__ unsigned long long qsa_mrope_coord(unsigned int i, unsigned int pt,
+                                                              unsigned int ph, unsigned int pw,
+                                                              unsigned int sec_h, unsigned int sec_w) {
+    if (i % 3u == 1u && i < sec_h * 3u) return (unsigned long long)ph;
+    if (i % 3u == 2u && i < sec_w * 3u) return (unsigned long long)pw;
+    return (unsigned long long)pt;
+}
+
+// Like `qsa_prep_q`, rotating each query head with 3D interleaved mRoPE coordinates
+// `pos_thw[(pos + t) * 3 + 0..3]`. CPU reference: `qsa::decode_step_mrope`.
+extern "C" __global__ void qsa_prep_q_mrope(const float* qg, const float* weight, float* q, float* gate,
+                                            const unsigned int* pos_thw, unsigned int heads, unsigned int dim,
+                                            unsigned int rotary_dim, unsigned int sec_h, unsigned int sec_w,
+                                            float theta, float eps, unsigned long long pos) {
+    __shared__ float xs[QSA_DIM_MAX];
+    __shared__ float part[256];
+    unsigned int head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    const float* src = qg + ((size_t)t * heads + head) * 2 * dim;
+    float inv = qsa_rms_inv(src, dim, eps, part);
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
+    __syncthreads();
+    unsigned int half = rotary_dim / 2;
+    size_t p_off = (size_t)(pos + t) * 3;
+    unsigned int pt = pos_thw[p_off];
+    unsigned int ph = pos_thw[p_off + 1];
+    unsigned int pw = pos_thw[p_off + 2];
+    for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
+        unsigned long long at = qsa_mrope_coord(i, pt, ph, pw, sec_h, sec_w);
+        float sn, cs;
+        qsa_angle(i, rotary_dim, theta, at, &sn, &cs);
+        float a = xs[i];
+        float b = xs[i + half];
+        xs[i] = a * cs - b * sn;
+        xs[i + half] = a * sn + b * cs;
+    }
+    __syncthreads();
+    float* dst = q + ((size_t)t * heads + head) * dim;
+    float* gdst = gate + ((size_t)t * heads + head) * dim;
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) {
+        dst[i] = xs[i];
+        gdst[i] = src[dim + i];
+    }
+}
+
+// Like `qsa_prep_kv`, rotating each key head with 3D interleaved mRoPE coordinates
+// `pos_thw[(pos + t) * 3 + 0..3]`. CPU reference: `qsa::decode_step_mrope`.
+extern "C" __global__ void qsa_prep_kv_mrope(const float* k_raw, const float* v_raw, const float* weight,
+                                             float* k, float* v, const unsigned int* pos_thw,
+                                             unsigned int kv_heads, unsigned int dim, unsigned int rotary_dim,
+                                             unsigned int sec_h, unsigned int sec_w, float theta, float eps,
+                                             unsigned long long pos) {
+    __shared__ float xs[QSA_DIM_MAX];
+    __shared__ float part[256];
+    unsigned int kv_head = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    const float* src = k_raw + ((size_t)t * kv_heads + kv_head) * dim;
+    float inv = qsa_rms_inv(src, dim, eps, part);
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) xs[i] = src[i] * inv * (1.0f + weight[i]);
+    __syncthreads();
+    unsigned int half = rotary_dim / 2;
+    size_t p_off = (size_t)(pos + t) * 3;
+    unsigned int pt = pos_thw[p_off];
+    unsigned int ph = pos_thw[p_off + 1];
+    unsigned int pw = pos_thw[p_off + 2];
+    for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
+        unsigned long long at = qsa_mrope_coord(i, pt, ph, pw, sec_h, sec_w);
+        float sn, cs;
+        qsa_angle(i, rotary_dim, theta, at, &sn, &cs);
+        float a = xs[i];
+        float b = xs[i + half];
+        xs[i] = a * cs - b * sn;
+        xs[i + half] = a * sn + b * cs;
+    }
+    __syncthreads();
+    float* kdst = k + ((size_t)t * kv_heads + kv_head) * dim;
+    float* vdst = v + ((size_t)t * kv_heads + kv_head) * dim;
+    const float* vsrc = v_raw + ((size_t)t * kv_heads + kv_head) * dim;
+    for (unsigned int i = threadIdx.x; i < dim; i += blockDim.x) {
+        kdst[i] = xs[i];
+        vdst[i] = vsrc[i];
+    }
+}

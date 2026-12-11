@@ -329,6 +329,31 @@ pub trait Qwen4Ops {
         None
     }
 
+    /// Optional batched multimodal forward pass for `tokens.len() > 1` starting at `pos`.
+    /// `pos_thw` holds all `pos + tokens.len()` 3D `[t, h, w]` mRoPE coordinates for the
+    /// sequence so far; `image_embeds` and `video_embeds` hold flattened `[count, hidden]`
+    /// visual embeddings matching the placeholder tokens in `tokens`. Returns `None` to fall
+    /// back to the token-by-token multimodal loop.
+    #[allow(clippy::too_many_arguments)]
+    fn feed_multimodal_batch<'d>(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _embed: &[u8],
+        _layers: &[Layer<'_>],
+        _final_mixer: &Mixer,
+        _passes: &mut [Self::Pass],
+        _history: &[u32],
+        _tokens: &[u32],
+        _pos: usize,
+        _pos_thw: &[[u32; 3]],
+        _image_embeds: &[f32],
+        _video_embeds: &[f32],
+        _mtp: Option<MtpFeed<'_, '_, Self::Pass, Self::Streams>>,
+        _dflash: Option<&mut (dyn Qwen4DFlash<Self::Tapped> + 'd)>,
+    ) -> FeedBatchResult<Self::V, Self::Streams> {
+        None
+    }
+
     /// Optional single-token forward pass through every layer and `final_mixer` at `pos`,
     /// returning `(last_hidden, post_layer_streams, optional_tapped)`. Backends may override
     /// this to capture and replay the full decode pass as a CUDA graph.
@@ -1955,6 +1980,51 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 pos_thw.try_reserve(tokens.len()).map_err(|_| {
                     ModelError::Capacity(format!("out of memory reserving {} mRoPE positions", tokens.len()))
                 })?;
+            }
+
+            if tokens.len() > 1 {
+                let before_len = pos_thw.len();
+                pos_thw.extend_from_slice(&rope_index.positions);
+                let mtp_arg = if self.mtp_active {
+                    match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
+                        (Some(weights), Some(pass)) => Some(MtpFeed {
+                            weights,
+                            pass,
+                            prev_streams: self.last_streams.as_ref(),
+                            pos: self.mtp_cached,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(res) = ops.feed_multimodal_batch(
+                    cfg,
+                    embed,
+                    layers,
+                    final_mixer,
+                    passes,
+                    history,
+                    tokens,
+                    pos,
+                    pos_thw,
+                    image_embeds,
+                    video_embeds,
+                    mtp_arg,
+                    self.dflash.as_deref_mut(),
+                ) {
+                    let (last, last_streams) = res?;
+                    Self::push_history(history, tokens, cfg.ngram_size.saturating_sub(1));
+                    self.last = Some(last);
+                    self.last_streams = Some(last_streams);
+                    self.cached = pos + tokens.len();
+                    if self.mtp_active {
+                        self.mtp_cached = self.cached.saturating_sub(1);
+                    }
+                    self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
+                    return Ok(());
+                }
+                pos_thw.truncate(before_len);
             }
 
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
