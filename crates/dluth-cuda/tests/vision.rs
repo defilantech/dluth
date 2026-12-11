@@ -200,6 +200,125 @@ fn cuda_multimodal_snapshot_restore_and_multi_turn() {
 }
 
 #[test]
+fn cuda_multimodal_cuda_graph_decode_and_verify_match_cpu_oracle() {
+    let dir = fixture_dir("tiny-qwen4-multimodal");
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("multimodal_golden.json")).unwrap()).unwrap();
+    let prompt_ids: Vec<u32> =
+        golden["prompt_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let image_grids = parse_grids(&golden["image_grid_thw"]);
+    let video_grids = parse_grids(&golden["video_grid_thw"]);
+    let image_patches = parse_f32s(&golden["image_patches"]);
+    let video_patches = parse_f32s(&golden["video_patches"]);
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let gpu_vis = CudaQwen4Vision::load(&dev, &module, vcfg, &weights).unwrap();
+    let image_embeds = gpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let video_embeds = gpu_vis.encode(&video_patches, &video_grids).unwrap();
+
+    // CPU 3D mRoPE oracle across 24 generated tokens (crosses sparse boundary and multiple
+    // sparse_block_size = 4 compressed-indexer blocks with rope_delta = -7).
+    let cpu_vis = Qwen4Vision::load(vcfg, &weights).unwrap();
+    let cpu_img = cpu_vis.encode(&image_patches, &image_grids).unwrap();
+    let cpu_vid = cpu_vis.encode(&video_patches, &video_grids).unwrap();
+    let mut cpu_model = Qwen4Cpu::new(cfg.clone(), &weights, 128).unwrap();
+    cpu_model.feed_multimodal(&prompt_ids, 0, &cpu_img, &image_grids, &cpu_vid, &video_grids).unwrap();
+    assert!(cpu_model.rope_delta() < 0, "fixture must exercise non-zero rope_delta");
+
+    let steps = 24usize;
+    let mut cpu_tokens = Vec::with_capacity(steps);
+    let mut cpu_logits = cpu_model.next_scores().unwrap();
+    for step in 0..steps {
+        let tok = argmax(&cpu_logits);
+        cpu_tokens.push(tok);
+        if step + 1 < steps {
+            cpu_logits = cpu_model.forward_token(tok, prompt_ids.len() + step).unwrap();
+        }
+    }
+    let cpu_final_lps = log_softmax(&cpu_logits);
+
+    // 1. CUDA single-token decode (warms up, captures, and replays step_one CUDA graph with
+    //    shifted d_rope_pos across multiple compressed-indexer block completions).
+    let ops1 = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut gpu_step = Qwen4::with_ops(cfg.clone(), &weights, 128, ops1).unwrap();
+    gpu_step.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let mut gpu_step_tokens = Vec::with_capacity(steps);
+    let mut gpu_logits = gpu_step.next_scores().unwrap();
+    for step in 0..steps {
+        let tok = argmax(&gpu_logits);
+        gpu_step_tokens.push(tok);
+        if step + 1 < steps {
+            gpu_logits = gpu_step.forward_token(tok, prompt_ids.len() + step).unwrap();
+        }
+    }
+    assert_eq!(gpu_step_tokens, cpu_tokens, "CUDA-graph multimodal single-token decode diverged from CPU oracle");
+    let step_max_lp_err =
+        log_softmax(&gpu_logits).iter().zip(&cpu_final_lps).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(step_max_lp_err < 5e-3, "CUDA-graph step_one final logprob err {step_max_lp_err}");
+
+    // 2. CUDA speculative verify_batch (warms up, captures, and replays verify_batch CUDA graph
+    //    with shifted d_rope_pos, exercising both full accepts and partial rollbacks via
+    //    rollback_after_step_shifted).
+    let ops2 = CudaQwen4Ops::new(&dev, &module, &weights, &cfg, &dir).unwrap();
+    let mut gpu_verify = Qwen4::with_ops(cfg.clone(), &weights, 128, ops2).unwrap();
+    gpu_verify.feed_multimodal(&prompt_ids, 0, &image_embeds, &image_grids, &video_embeds, &video_grids).unwrap();
+    let mut text = prompt_ids.clone();
+    let mut call_idx = 0usize;
+    let oracle_ref = &cpu_tokens;
+    let prompt_len = prompt_ids.len();
+    let stats = gpu_verify
+        .continue_with_proposer(
+            &mut text,
+            steps,
+            u32::MAX,
+            3,
+            &mut |so_far, room| {
+                let gen_so_far = so_far.len() - prompt_len;
+                call_idx += 1;
+                // Alternate perfect drafts (full accept) with partial matches (rollback).
+                let mut drafts = Vec::with_capacity(room);
+                for j in 0..room {
+                    let want = oracle_ref.get(gen_so_far + j).copied().unwrap_or(1);
+                    if call_idx.is_multiple_of(2) && j == 1 {
+                        drafts.push((want + 1) % (cfg.vocab_size as u32));
+                    } else {
+                        drafts.push(want);
+                    }
+                }
+                drafts
+            },
+            &mut argmax,
+            &mut |_| true,
+        )
+        .unwrap();
+    assert!(stats.drafted > 0 && stats.accepted > 0, "verify test must exercise drafted accepts: {stats:?}");
+    assert_eq!(
+        &text[prompt_len..],
+        cpu_tokens.as_slice(),
+        "CUDA-graph multimodal verify_batch + rollback diverged from CPU oracle"
+    );
+
+    // Final token fed into gpu_verify's position must also match CPU logits and support a
+    // subsequent multimodal turn (confirming `pos_thw` stayed aligned through verify commits).
+    let last_tok = *text.last().unwrap();
+    let verify_final_logits = gpu_verify.forward_token(last_tok, prompt_len + steps - 1).unwrap();
+    let cpu_after = cpu_model.forward_token(last_tok, prompt_len + steps - 1).unwrap();
+    let verify_max_lp_err = log_softmax(&verify_final_logits)
+        .iter()
+        .zip(log_softmax(&cpu_after))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(verify_max_lp_err < 5e-3, "CUDA-graph verify_batch final logprob err {verify_max_lp_err}");
+    eprintln!(
+        "cuda_multimodal_cuda_graph_decode_and_verify: step_lp_err={step_max_lp_err:.3e}, verify_lp_err={verify_max_lp_err:.3e}, stats={stats:?}"
+    );
+}
+
+#[test]
 #[ignore = "requires DLUTH_QWEN4_35B_A3B checkpoint on a GB10"]
 fn real_qwen4_vision_cuda_matches_cpu_and_benchmarks() {
     let Ok(dir_str) = std::env::var("DLUTH_QWEN4_35B_A3B") else {

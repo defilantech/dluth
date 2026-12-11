@@ -789,3 +789,94 @@ extern "C" __global__ void qsa_index_compress_blocks_mrope(
     qsa_compress_finalize_block_mrope(mean, part, weight, slab_table, pos_thw, dim, ratio, rotary_dim,
                                       sec_h, sec_w, theta, eps, block, slab_blocks);
 }
+
+// Like `qsa_compress_finalize_block`, rotating the completed block key with an explicit
+// scalar RoPE coordinate `rope_start` instead of `block * ratio`.
+__device__ __forceinline__ void qsa_compress_finalize_block_at(float* mean, float* part, const float* weight,
+                                                               unsigned long long* slab_table, unsigned int dim,
+                                                               unsigned int rotary_dim, float theta, float eps,
+                                                               unsigned long long block, unsigned long long rope_start,
+                                                               unsigned long long slab_blocks) {
+    float squares = 0.0f;
+    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) squares += mean[d] * mean[d];
+    part[threadIdx.x] = squares;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        for (unsigned int k = 0; k < blockDim.x; ++k) total += part[k];
+        part[0] = 1.0f / sqrtf(total / (float)dim + eps);
+    }
+    __syncthreads();
+    float inv = part[0];
+    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) mean[d] = mean[d] * inv * (1.0f + weight[d]);
+    __syncthreads();
+    unsigned int half = rotary_dim / 2;
+    for (unsigned int i = threadIdx.x; i < half; i += blockDim.x) {
+        float sn, cs;
+        qsa_idx_angle(i, rotary_dim, theta, rope_start, &sn, &cs);
+        float a = mean[i];
+        float c = mean[i + half];
+        mean[i] = a * cs - c * sn;
+        mean[i + half] = a * sn + c * cs;
+    }
+    __syncthreads();
+    float local_max = 0.0f;
+    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float a = fabsf(mean[d]);
+        if (a > local_max) local_max = a;
+    }
+    part[threadIdx.x] = local_max;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float amax = 0.0f;
+        for (unsigned int k = 0; k < blockDim.x; ++k) {
+            if (part[k] > amax) amax = part[k];
+        }
+        part[0] = amax > 0.0f ? (amax / 448.0f) : 1.0f;
+    }
+    __syncthreads();
+    float k_scale = part[0];
+    float inv_scale = 1.0f / k_scale;
+    unsigned long long slab = block / slab_blocks;
+    unsigned long long within = block % slab_blocks;
+    unsigned char* slab_base = (unsigned char*)slab_table[slab];
+    unsigned char* dst = slab_base + (size_t)within * dim;
+    for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) dst[d] = qsa_f32_to_e4m3(mean[d] * inv_scale);
+    if (threadIdx.x == 0) {
+        float* scales = (float*)(slab_base + (size_t)slab_blocks * dim);
+        scales[within] = k_scale;
+    }
+}
+
+// Like `qsa_index_compress`, rotating each completed block key at
+// `rope_start = (base_rope + b) - (ratio - 1)` so post-image text decode and speculative
+// verification remain inside CUDA graphs for arbitrary `rope_delta`.
+extern "C" __global__ void qsa_index_compress_shifted(
+    const float* qk, const float* weight, unsigned long long* slab_table, float* staging,
+    unsigned int heads, unsigned int dim, unsigned int ratio, unsigned int rotary_dim, float theta,
+    float eps, unsigned long long pos, unsigned long long rope_pos, unsigned int batch,
+    unsigned long long slab_blocks, const unsigned long long* d_pos, const unsigned long long* d_rope_pos) {
+    __shared__ float mean[QSA_DIM_MAX];
+    __shared__ float part[256];
+    unsigned int width = (heads + 1) * dim;
+    unsigned long long base_pos = d_pos ? *d_pos : pos;
+    unsigned long long base_rope = d_rope_pos ? *d_rope_pos : rope_pos;
+    for (unsigned int b = 0; b < batch; ++b) {
+        unsigned long long p = base_pos + b;
+        unsigned int slot = (unsigned int)(p % (unsigned long long)ratio);
+        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x)
+            staging[(size_t)slot * dim + d] = qk[(size_t)b * width + heads * dim + d];
+        __syncthreads();
+        if ((p + 1) % (unsigned long long)ratio != 0) continue;
+        unsigned long long block = p / (unsigned long long)ratio;
+        unsigned long long rope_start = base_rope + b - (unsigned long long)(ratio - 1u);
+        for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) {
+            float sum = 0.0f;
+            for (unsigned int j = 0; j < ratio; ++j) sum += staging[(size_t)j * dim + d];
+            mean[d] = sum / (float)ratio;
+        }
+        __syncthreads();
+        qsa_compress_finalize_block_at(mean, part, weight, slab_table, dim, rotary_dim, theta, eps, block,
+                                       rope_start, slab_blocks);
+    }
+}

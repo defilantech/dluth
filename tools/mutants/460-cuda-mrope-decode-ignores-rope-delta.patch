@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_multimodal_cuda_graph_decode_and_verify_match_cpu_oracle
+# needs: gpu
+# Bug: upload_graph_inputs uploads raw sequence pos instead of shifted rope_pos into d_rope_pos.
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -3185,7 +3185,7 @@
+         }
+         let pos_bytes = (pos as u64).to_le_bytes();
+         self.dev.upload(d_pos, &pos_bytes).map_err(failed)?;
+-        let rope_bytes = (rope_pos as u64).to_le_bytes();
++        let rope_bytes = (pos as u64).to_le_bytes();
+         self.dev.upload(d_rope_pos, &rope_bytes).map_err(failed)?;
+         Ok(())
+     }

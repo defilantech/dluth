@@ -361,6 +361,7 @@ pub struct Qsa<'m> {
     index_q: Kernel<'m>,
     index_q_mrope: Kernel<'m>,
     index_compress: Kernel<'m>,
+    index_compress_shifted: Kernel<'m>,
     index_compress_mrope: Kernel<'m>,
     index_compress_blocks: Kernel<'m>,
     index_compress_blocks_mrope: Kernel<'m>,
@@ -392,6 +393,7 @@ impl<'m> Qsa<'m> {
         let index_q = module.kernel("qsa_index_q")?;
         let index_q_mrope = module.kernel("qsa_index_q_mrope")?;
         let index_compress = module.kernel("qsa_index_compress")?;
+        let index_compress_shifted = module.kernel("qsa_index_compress_shifted")?;
         let index_compress_mrope = module.kernel("qsa_index_compress_mrope")?;
         let index_compress_blocks = module.kernel("qsa_index_compress_blocks")?;
         let index_compress_blocks_mrope = module.kernel("qsa_index_compress_blocks_mrope")?;
@@ -423,6 +425,7 @@ impl<'m> Qsa<'m> {
             index_q,
             index_q_mrope,
             index_compress,
+            index_compress_shifted,
             index_compress_mrope,
             index_compress_blocks,
             index_compress_blocks_mrope,
@@ -518,6 +521,22 @@ impl<'m> Qsa<'m> {
         staging_before: &Buffer,
         index_k_norm: &Buffer,
     ) -> Result<(), CudaError> {
+        self.rollback_after_step_shifted(cache, c, pos, pos, keep, staging_before, index_k_norm)
+    }
+
+    /// Like `rollback_after_step`, rotating any completed compressed block key at scalar
+    /// RoPE coordinate `rope_pos + b - (ratio - 1)` when `rope_pos != pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_after_step_shifted(
+        &self,
+        cache: &mut Cache,
+        c: Config,
+        pos: usize,
+        rope_pos: usize,
+        keep: usize,
+        staging_before: &Buffer,
+        index_k_norm: &Buffer,
+    ) -> Result<(), CudaError> {
         let what = "qsa::rollback_after_step";
         checked(what, c)?;
         cache_for(what, cache, c)?;
@@ -532,7 +551,21 @@ impl<'m> Qsa<'m> {
             .copy_dto_d(&cache.staging, 0, staging_before, 0, Self::staging_bytes(c))
             .map_err(|e| CudaError::Device(e.to_string()))?;
         let index_k_norm = Floats::first(index_k_norm, c.indexer_head_dim);
-        self.index_compress(Floats::first(&qk_buf, keep * qk_width), index_k_norm, cache, c, pos, keep, 0)?;
+        if rope_pos != pos {
+            self.index_compress_shifted(
+                Floats::first(&qk_buf, keep * qk_width),
+                index_k_norm,
+                cache,
+                c,
+                pos,
+                rope_pos,
+                keep,
+                0,
+                0,
+            )?;
+        } else {
+            self.index_compress(Floats::first(&qk_buf, keep * qk_width), index_k_norm, cache, c, pos, keep, 0)?;
+        }
         cache.written = pos + keep;
         Ok(())
     }
@@ -1075,7 +1108,28 @@ impl<'m> Qsa<'m> {
         d_pos: Option<&Buffer>,
         score_blocks_cap: Option<usize>,
     ) -> Result<(), CudaError> {
-        self.step_inner(cache, x, w, c, pos, batch, out, d_pos, score_blocks_cap, None)
+        self.step_inner(cache, x, w, c, pos, pos, batch, out, d_pos, d_pos, score_blocks_cap, None)
+    }
+
+    /// Like `step_with_dpos`, rotating Q, K, indexer Q, and compressed indexer block keys with
+    /// scalar RoPE position `rope_pos` (or device `u64` `d_rope_pos`) while keeping KV cache
+    /// slots, block indices, and active token counts at sequence position `pos` (`d_pos`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_dpos_shifted(
+        &self,
+        cache: &mut Cache,
+        x: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        rope_pos: usize,
+        batch: usize,
+        out: Floats,
+        d_pos: Option<&Buffer>,
+        d_rope_pos: Option<&Buffer>,
+        score_blocks_cap: Option<usize>,
+    ) -> Result<(), CudaError> {
+        self.step_inner(cache, x, w, c, pos, rope_pos, batch, out, d_pos, d_rope_pos, score_blocks_cap, None)
     }
 
     /// Like `step`, rotating Q, K, indexer Q, and compressed indexer block keys with 3D
@@ -1092,7 +1146,7 @@ impl<'m> Qsa<'m> {
         out: Floats,
         mrope: MropeArgs<'_>,
     ) -> Result<(), CudaError> {
-        self.step_inner(cache, x, w, c, pos, batch, out, None, None, Some(mrope))
+        self.step_inner(cache, x, w, c, pos, pos, batch, out, None, None, None, Some(mrope))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1103,9 +1157,11 @@ impl<'m> Qsa<'m> {
         w: &Weights,
         c: Config,
         pos: usize,
+        rope_pos: usize,
         batch: usize,
         out: Floats,
         d_pos: Option<&Buffer>,
+        d_rope_pos: Option<&Buffer>,
         score_blocks_cap: Option<usize>,
         mrope: Option<MropeArgs<'_>>,
     ) -> Result<(), CudaError> {
@@ -1146,6 +1202,16 @@ impl<'m> Qsa<'m> {
                 let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
                 if have < 8 {
                     return refuse(what, format!("d_pos has {have} bytes, need 8"));
+                }
+                buf.handle
+            }
+            None => 0u64,
+        };
+        let drope_addr = match d_rope_pos {
+            Some(buf) => {
+                let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+                if have < 8 {
+                    return refuse(what, format!("d_rope_pos has {have} bytes, need 8"));
                 }
                 buf.handle
             }
@@ -1333,9 +1399,9 @@ impl<'m> Qsa<'m> {
                 Floats::first(&k_buf, batch * kv_width),
                 Floats::first(&v_buf, batch * kv_width),
                 c,
-                pos,
+                rope_pos,
                 batch,
-                dpos_addr,
+                drope_addr,
             )?;
         }
         self.append(
@@ -1353,6 +1419,8 @@ impl<'m> Qsa<'m> {
         let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
         if let Some(m) = mrope {
             self.index_compress_mrope(qk_f, index_k_norm, cache, c, pos, batch, m)?;
+        } else if drope_addr != dpos_addr || rope_pos != pos {
+            self.index_compress_shifted(qk_f, index_k_norm, cache, c, pos, rope_pos, batch, dpos_addr, drope_addr)?;
         } else {
             self.index_compress(qk_f, index_k_norm, cache, c, pos, batch, dpos_addr)?;
         }
@@ -1376,9 +1444,9 @@ impl<'m> Qsa<'m> {
                     index_q_norm,
                     Floats::first(&q_idx_buf, batch * idx_width),
                     c,
-                    pos,
+                    rope_pos,
                     batch,
-                    dpos_addr,
+                    drope_addr,
                 )?;
             }
             self.score_index(
@@ -1592,6 +1660,60 @@ impl<'m> Qsa<'m> {
         // reads batch rows of (heads + 1) * dim floats (checked by the caller) and writes at most
         // one dim-wide block key per ratio positions into a slab the table names.
         unsafe { self.index_compress.launch((1, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_compress_shifted(
+        &self,
+        qk: Floats,
+        weight: Floats,
+        cache: &Cache,
+        c: Config,
+        pos: usize,
+        rope_pos: usize,
+        batch: usize,
+        d_pos: u64,
+        d_rope_pos: u64,
+    ) -> Result<(), CudaError> {
+        let mut pqk = qk.address();
+        let mut pw = weight.address();
+        let mut table = cache.slab_table.handle;
+        let mut staging = cache.staging.handle;
+        let (mut heads, mut dim, mut ratio) =
+            (c.indexer_heads as u32, c.indexer_head_dim as u32, c.compress_ratio as u32);
+        let mut rotary = c.rotary_dim as u32;
+        let mut theta = c.theta;
+        let mut eps = c.eps;
+        let mut at = pos as u64;
+        let mut rope_at = rope_pos as u64;
+        let mut n = batch as u32;
+        let mut slab_blocks = SLAB_BLOCKS as u64;
+        let mut pdpos = d_pos;
+        let mut pdrope = d_rope_pos;
+        let mut args = [
+            ptr(&mut pqk),
+            ptr(&mut pw),
+            ptr(&mut table),
+            ptr(&mut staging),
+            num(&mut heads),
+            num(&mut dim),
+            num(&mut ratio),
+            num(&mut rotary),
+            real(&mut theta),
+            real(&mut eps),
+            ptr(&mut at),
+            ptr(&mut rope_at),
+            num(&mut n),
+            ptr(&mut slab_blocks),
+            ptr(&mut pdpos),
+            ptr(&mut pdrope),
+        ];
+        // SAFETY: the arguments match qsa_index_compress_shifted(const float*, const float*,
+        // unsigned long long*, float*, unsigned x4, float, float, unsigned long long x2,
+        // unsigned, unsigned long long, const unsigned long long* x2). One block of 256 threads
+        // reads batch rows of (heads + 1) * dim floats (checked by the caller) and writes at most
+        // one dim-wide block key per ratio positions into a slab the table names.
+        unsafe { self.index_compress_shifted.launch((1, 1, 1), (256, 1, 1), &mut args) }
     }
 
     #[allow(clippy::too_many_arguments)]
