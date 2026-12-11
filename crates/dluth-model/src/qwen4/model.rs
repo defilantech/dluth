@@ -169,6 +169,21 @@ pub struct MtpFeed<'a, 'w, P, S> {
 /// Return type of `Qwen4Ops::feed_batch`.
 pub type FeedBatchResult<V, S> = Option<Result<(V, S), ModelError>>;
 
+/// One sequence slot's inputs and mutable layer passes for a batched multi-slot decode step.
+pub struct SlotStep<'a, P> {
+    pub passes: &'a mut [P],
+    /// Up to `ngram_size` tokens ending with `token` (the PLE window for this position).
+    pub window: &'a [u32],
+    pub token: u32,
+    /// Sequence position being written (`cached` before this step).
+    pub pos: usize,
+    /// Effective scalar RoPE position (`pos + rope_delta`) for this text decode token.
+    pub rope_pos: usize,
+}
+
+/// Return type of `Qwen4Ops::step_batch_slots`: one `(last_hidden, post_layer_streams)` per slot.
+pub type StepBatchSlotsResult<V, S> = Option<Result<Vec<(V, S)>, ModelError>>;
+
 type DraftProposer<'a> = &'a mut dyn FnMut(&[u32], usize) -> Vec<u32>;
 
 enum TokenPicker<'a> {
@@ -351,6 +366,21 @@ pub trait Qwen4Ops {
         _mtp: Option<MtpFeed<'_, '_, Self::Pass, Self::Streams>>,
         _dflash: Option<&mut (dyn Qwen4DFlash<Self::Tapped> + 'd)>,
     ) -> FeedBatchResult<Self::V, Self::Streams> {
+        None
+    }
+
+    /// Optional batched single-token decode across multiple independent sequence slots in one
+    /// weight sweep. Each entry in `steps` is a distinct sequence at its own `pos` and
+    /// `rope_pos` (guaranteed uniform scalar text RoPE, no non-uniform 3D mRoPE). Returns
+    /// `None` to fall back to stepping each slot sequentially (the CPU oracle path).
+    fn step_batch_slots(
+        &mut self,
+        _cfg: &Qwen4Config,
+        _embed: &[u8],
+        _layers: &[Layer<'_>],
+        _final_mixer: &Mixer,
+        _steps: &mut [SlotStep<'_, Self::Pass>],
+    ) -> StepBatchSlotsResult<Self::V, Self::Streams> {
         None
     }
 
@@ -1272,19 +1302,11 @@ impl<O: Qwen4Ops> Qwen4Snapshot<O> {
     }
 }
 
-/// The Qwen4 model, one token at a time, computed by the operations `O`.
-pub struct Qwen4<'w, O: Qwen4Ops> {
-    cfg: Qwen4Config,
-    embed: &'w [u8],
-    unembed: &'w [u8],
-    final_mixer: Mixer,
-    layers: Vec<Layer<'w>>,
+/// Per-conversation mutable state held inside one slot of a `Qwen4` model.
+struct Qwen4Slot<O: Qwen4Ops> {
     passes: Vec<O::Pass>,
-    mtp: Option<MtpWeights<'w>>,
     mtp_pass: Option<O::Pass>,
-    mtp_active: bool,
     mtp_cached: usize,
-    dflash: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>,
     /// The last `ngram_size - 1` tokens fed, which start the next token's window.
     history: Vec<u32>,
     /// 3D `[t, h, w]` mRoPE coordinates for every cached token when the sequence contains
@@ -1301,6 +1323,41 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     last: Option<O::V>,
     last_streams: Option<O::Streams>,
     cached: usize,
+}
+
+impl<O: Qwen4Ops> Qwen4Slot<O> {
+    /// Whether a text-continuation step or batch starting at `pos` has every completable
+    /// sparse-indexer block starting on a uniform `[k + rope_delta; 3]` position, allowing
+    /// the fast shifted-RoPE CUDA-graph, grouped-verify, and batched multi-slot paths.
+    fn can_use_shifted_rope(&self, pos: usize, compress_ratio: usize) -> bool {
+        if self.pos_thw.is_empty() {
+            return true;
+        }
+        let first_block_start = (pos / compress_ratio) * compress_ratio;
+        first_block_start >= self.uniform_mrope_from
+    }
+
+    /// Effective scalar RoPE coordinate for a text token at sequence position `pos`.
+    fn effective_text_pos(&self, pos: usize) -> Result<u32, ModelError> {
+        let eff = (pos as i64)
+            .checked_add(self.rope_delta)
+            .ok_or_else(|| ModelError::Capacity("effective mRoPE position overflows i64".into()))?;
+        u32::try_from(eff)
+            .map_err(|_| ModelError::Capacity(format!("effective mRoPE position {eff} is outside u32 range")))
+    }
+}
+
+/// The Qwen4 model and its sequence slots, computed by the operations `O`.
+pub struct Qwen4<'w, O: Qwen4Ops> {
+    cfg: Qwen4Config,
+    embed: &'w [u8],
+    unembed: &'w [u8],
+    final_mixer: Mixer,
+    layers: Vec<Layer<'w>>,
+    slots: Vec<Qwen4Slot<O>>,
+    mtp: Option<MtpWeights<'w>>,
+    mtp_active: bool,
+    dflash: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>,
     max_seq: usize,
     ops: O,
 }
@@ -1309,15 +1366,41 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
 pub type Qwen4Cpu<'w> = Qwen4<'w, CpuQwen4Ops>;
 
 impl<'w> Qwen4<'w, CpuQwen4Ops> {
-    /// Checks the weights against the configuration and reserves the state for `max_seq`.
+    /// Checks the weights against the configuration and reserves state for one sequence of `max_seq`.
     pub fn new(cfg: Qwen4Config, w: &'w Weights, max_seq: usize) -> Result<Self, ModelError> {
         Self::with_ops(cfg, w, max_seq, CpuQwen4Ops)
+    }
+
+    /// Checks the weights against the configuration and reserves `max_slots` independent
+    /// sequence slots, each with room for `max_seq` positions.
+    pub fn new_with_slots(
+        cfg: Qwen4Config,
+        w: &'w Weights,
+        max_seq: usize,
+        max_slots: usize,
+    ) -> Result<Self, ModelError> {
+        Self::with_slots(cfg, w, max_seq, max_slots, CpuQwen4Ops)
     }
 }
 
 impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// As `Qwen4Cpu::new`, with every operation of the forward pass computed by `ops`.
-    pub fn with_ops(cfg: Qwen4Config, w: &'w Weights, max_seq: usize, mut ops: O) -> Result<Self, ModelError> {
+    pub fn with_ops(cfg: Qwen4Config, w: &'w Weights, max_seq: usize, ops: O) -> Result<Self, ModelError> {
+        Self::with_slots(cfg, w, max_seq, 1, ops)
+    }
+
+    /// As `Qwen4::with_ops`, reserving `max_slots` independent sequence slots sharing one
+    /// copy of the model's weights.
+    pub fn with_slots(
+        cfg: Qwen4Config,
+        w: &'w Weights,
+        max_seq: usize,
+        max_slots: usize,
+        mut ops: O,
+    ) -> Result<Self, ModelError> {
+        if max_slots == 0 {
+            return Err(ModelError::Capacity("max_slots must be at least 1".into()));
+        }
         if max_seq == 0 || max_seq > cfg.max_position_embeddings {
             return Err(ModelError::Capacity(format!(
                 "max_seq {max_seq} must be between 1 and the model's limit of {}",
@@ -1459,11 +1542,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         let final_mixer = mixer(w, &format!("{m}.hyper_connection_mixer"), false)?;
         let embed = w.bytes(&format!("{m}.embed_tokens.weight"))?;
         let unembed = w.bytes("lm_head.weight")?;
-        let mut passes = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            passes.push(ops.new_pass(&cfg, i, max_seq)?);
-        }
-        let (mtp, mtp_pass) = if cfg.mtp_num_hidden_layers == 1 {
+        let mtp = if cfg.mtp_num_hidden_layers == 1 {
             let p = "mtp.layers.0";
             let sa = format!("{p}.self_attn");
             let mlp = format!("{p}.mlp");
@@ -1502,34 +1581,55 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 layer: mtp_layer,
                 final_mixer: mixer(w, "mtp.hyper_connection_mixer", false)?,
             };
-            let pass = ops.new_full_pass(&cfg, max_seq)?;
-            (Some(mtp_weights), Some(pass))
+            Some(mtp_weights)
         } else {
-            (None, None)
+            None
         };
-        let history = Vec::with_capacity(cfg.ngram_size);
+        let mut slots = Vec::with_capacity(max_slots);
+        for slot_idx in 0..max_slots {
+            let mut passes = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                passes.push(ops.new_pass(&cfg, i, max_seq)?);
+            }
+            let mtp_pass = if slot_idx == 0 && mtp.is_some() { Some(ops.new_full_pass(&cfg, max_seq)?) } else { None };
+            slots.push(Qwen4Slot {
+                passes,
+                mtp_pass,
+                mtp_cached: 0,
+                history: Vec::with_capacity(cfg.ngram_size),
+                pos_thw: Vec::new(),
+                rope_delta: 0,
+                uniform_mrope_from: 0,
+                last: None,
+                last_streams: None,
+                cached: 0,
+            });
+        }
         Ok(Qwen4 {
             cfg,
             embed,
             unembed,
             final_mixer,
             layers,
-            passes,
+            slots,
             mtp,
-            mtp_pass,
             mtp_active: false,
-            mtp_cached: 0,
             dflash: None,
-            history,
-            pos_thw: Vec::new(),
-            rope_delta: 0,
-            uniform_mrope_from: 0,
-            last: None,
-            last_streams: None,
-            cached: 0,
             max_seq,
             ops,
         })
+    }
+
+    /// Number of independent sequence slots held by this model.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn check_slot(&self, slot: usize) -> Result<(), ModelError> {
+        if slot >= self.slots.len() {
+            return Err(ModelError::Capacity(format!("slot {slot} is outside the model's {} slots", self.slots.len())));
+        }
+        Ok(())
     }
 
     /// Whether the checkpoint includes a built-in Multi-Token Prediction (MTP) head.
@@ -1556,7 +1656,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     /// the sequence is empty (`next_position() == 0`). Attaching a DFlash2 drafter disables
     /// the built-in MTP head so only one drafter runs.
     pub fn set_dflash(&mut self, drafter: Option<Box<dyn Qwen4DFlash<O::Tapped> + 'w>>) -> Result<(), ModelError> {
-        if self.cached != 0 {
+        if self.slots[0].cached != 0 {
             return Err(ModelError::Capacity("cannot change DFlash2 drafter mid-sequence; call reset() first".into()));
         }
         if let Some(ref d) = drafter {
@@ -1578,120 +1678,153 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     }
 
     /// Enables or disables maintaining the MTP KV cache during `feed` and speculative drafting.
-    /// Must be called while the sequence is empty (`next_position() == 0`).
+    /// Must be called while slot 0 is empty (`next_position() == 0`).
     pub fn set_mtp_active(&mut self, active: bool) -> Result<(), ModelError> {
         if active && self.mtp.is_none() {
             return Err(ModelError::Unsupported("this checkpoint has no MTP head".into()));
         }
-        if self.cached != 0 && self.mtp_active != active {
+        if self.slots[0].cached != 0 && self.mtp_active != active {
             return Err(ModelError::Capacity("cannot toggle MTP mid-sequence; call reset() first".into()));
         }
         self.mtp_active = active;
         Ok(())
     }
 
-    /// Forgets every token fed so far.
+    /// Forgets every token fed so far in slot 0.
     pub fn reset(&mut self) -> Result<(), ModelError> {
-        let (ops, passes) = (&mut self.ops, &mut self.passes);
-        for pass in passes.iter_mut() {
+        self.reset_slot(0)
+    }
+
+    /// Forgets every token fed so far in `slot`.
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
+        let ops = &mut self.ops;
+        let s = &mut self.slots[slot];
+        for pass in s.passes.iter_mut() {
             ops.reset_pass(pass)?;
         }
-        if let Some(mtp_pass) = self.mtp_pass.as_mut() {
+        if let Some(mtp_pass) = s.mtp_pass.as_mut() {
             ops.reset_pass(mtp_pass)?;
         }
-        if let Some(dflash) = self.dflash.as_deref_mut() {
-            dflash.reset()?;
+        if slot == 0 {
+            if let Some(dflash) = self.dflash.as_deref_mut() {
+                dflash.reset()?;
+            }
         }
-        self.history.clear();
-        self.pos_thw.clear();
-        self.rope_delta = 0;
-        self.uniform_mrope_from = 0;
-        self.cached = 0;
-        self.mtp_cached = 0;
-        self.last = None;
-        self.last_streams = None;
+        s.history.clear();
+        s.pos_thw.clear();
+        s.rope_delta = 0;
+        s.uniform_mrope_from = 0;
+        s.cached = 0;
+        s.mtp_cached = 0;
+        s.last = None;
+        s.last_streams = None;
         Ok(())
     }
 
-    /// Captures the model's full self-contained recurrent, conv1d, PLE, and KV state so a
+    /// Captures slot 0's full self-contained recurrent, conv1d, PLE, and KV state so a
     /// saved conversation can be restored even after another sequence overwrites live caches.
     pub fn snapshot(&mut self) -> Result<Qwen4Snapshot<O>, ModelError> {
-        let (ops, passes, cfg) = (&mut self.ops, &self.passes, &self.cfg);
-        let mut saved = Vec::with_capacity(passes.len());
-        for pass in passes {
+        self.snapshot_slot(0)
+    }
+
+    /// Captures `slot`'s full self-contained recurrent, conv1d, PLE, and KV state.
+    pub fn snapshot_slot(&mut self, slot: usize) -> Result<Qwen4Snapshot<O>, ModelError> {
+        self.check_slot(slot)?;
+        let (ops, cfg) = (&mut self.ops, &self.cfg);
+        let s = &self.slots[slot];
+        let mut saved = Vec::with_capacity(s.passes.len());
+        for pass in &s.passes {
             saved.push(ops.snapshot_pass_full(cfg, pass)?);
         }
-        let mtp_pass = match (self.mtp_active, self.mtp_pass.as_ref()) {
+        let mtp_pass = match (slot == 0 && self.mtp_active, s.mtp_pass.as_ref()) {
             (true, Some(pass)) => Some(ops.snapshot_pass_full(cfg, pass)?),
             _ => None,
         };
-        let last_streams = match self.last_streams.as_ref() {
-            Some(s) => Some(ops.snapshot_streams(s)?),
+        let last_streams = match s.last_streams.as_ref() {
+            Some(st) => Some(ops.snapshot_streams(st)?),
             None => None,
         };
-        let dflash = match self.dflash.as_deref_mut() {
-            Some(df) => Some(df.snapshot()?),
-            None => None,
+        let dflash = if slot == 0 {
+            match self.dflash.as_deref_mut() {
+                Some(df) => Some(df.snapshot()?),
+                None => None,
+            }
+        } else {
+            None
         };
         Ok(Qwen4Snapshot {
             passes: saved,
             mtp_pass,
-            mtp_cached: self.mtp_cached,
+            mtp_cached: s.mtp_cached,
             last_streams,
             dflash,
-            history: self.history.clone(),
-            pos_thw: self.pos_thw.clone(),
-            rope_delta: self.rope_delta,
-            cached: self.cached,
+            history: s.history.clone(),
+            pos_thw: s.pos_thw.clone(),
+            rope_delta: s.rope_delta,
+            cached: s.cached,
         })
     }
 
-    /// Restores the model to a previously saved turn-boundary snapshot.
+    /// Restores slot 0 to a previously saved turn-boundary snapshot.
     pub fn restore(&mut self, snapshot: &Qwen4Snapshot<O>) -> Result<(), ModelError> {
-        if snapshot.passes.len() != self.passes.len()
+        self.restore_slot(0, snapshot)
+    }
+
+    /// Restores `slot` to a previously saved turn-boundary snapshot. Snapshots captured on
+    /// slot 0 can be restored onto any slot; slots above 0 ignore optional MTP/DFlash2 fields.
+    pub fn restore_slot(&mut self, slot: usize, snapshot: &Qwen4Snapshot<O>) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
+        if snapshot.passes.len() != self.slots[slot].passes.len()
             || snapshot.cached > self.max_seq
             || (!snapshot.pos_thw.is_empty() && snapshot.pos_thw.len() != snapshot.cached)
         {
             return Err(ModelError::Capacity("snapshot does not match this model".into()));
         }
-        if self.mtp_active && snapshot.mtp_pass.is_none() {
+        if slot == 0 && self.mtp_active && snapshot.mtp_pass.is_none() {
             return Err(ModelError::Capacity("snapshot has no MTP state while MTP is active".into()));
         }
-        if self.dflash.is_some() && snapshot.dflash.is_none() {
+        if slot == 0 && self.dflash.is_some() && snapshot.dflash.is_none() {
             return Err(ModelError::Capacity("snapshot has no DFlash2 state while DFlash2 is attached".into()));
         }
         let mut restored_streams = None;
         let mut restored_last = None;
         let result = (|| -> Result<(), ModelError> {
-            let (ops, passes, cfg) = (&mut self.ops, &mut self.passes, &self.cfg);
-            for (pass, saved) in passes.iter_mut().zip(&snapshot.passes) {
+            let (ops, cfg) = (&mut self.ops, &self.cfg);
+            let s = &mut self.slots[slot];
+            for (pass, saved) in s.passes.iter_mut().zip(&snapshot.passes) {
                 ops.restore_pass(cfg, pass, saved)?;
             }
-            if let (Some(pass), Some(saved)) = (self.mtp_pass.as_mut(), snapshot.mtp_pass.as_ref()) {
-                ops.restore_pass(cfg, pass, saved)?;
+            if slot == 0 {
+                if let (Some(pass), Some(saved)) = (s.mtp_pass.as_mut(), snapshot.mtp_pass.as_ref()) {
+                    ops.restore_pass(cfg, pass, saved)?;
+                }
             }
             if let Some(data) = snapshot.last_streams.as_deref() {
                 let streams = ops.restore_streams(data)?;
                 restored_last = Some(ops.final_mix(cfg, &self.final_mixer, &streams)?);
                 restored_streams = Some(streams);
             }
-            if let (Some(df), Some(saved)) = (self.dflash.as_deref_mut(), snapshot.dflash.as_deref()) {
-                df.restore(saved)?;
+            if slot == 0 {
+                if let (Some(df), Some(saved)) = (self.dflash.as_deref_mut(), snapshot.dflash.as_deref()) {
+                    df.restore(saved)?;
+                }
             }
             Ok(())
         })();
         if result.is_err() {
-            self.forget();
+            self.forget_slot(slot);
             return result;
         }
-        self.history = snapshot.history.clone();
-        self.pos_thw = snapshot.pos_thw.clone();
-        self.rope_delta = snapshot.rope_delta;
-        self.uniform_mrope_from = Self::compute_uniform_mrope_from(&self.pos_thw, self.rope_delta);
-        self.cached = snapshot.cached;
-        self.mtp_cached = snapshot.mtp_cached;
-        self.last_streams = restored_streams;
-        self.last = restored_last;
+        let s = &mut self.slots[slot];
+        s.history = snapshot.history.clone();
+        s.pos_thw = snapshot.pos_thw.clone();
+        s.rope_delta = snapshot.rope_delta;
+        s.uniform_mrope_from = Self::compute_uniform_mrope_from(&s.pos_thw, s.rope_delta);
+        s.cached = snapshot.cached;
+        s.mtp_cached = if slot == 0 { snapshot.mtp_cached } else { 0 };
+        s.last_streams = restored_streams;
+        s.last = restored_last;
         Ok(())
     }
 
@@ -1707,29 +1840,14 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         0
     }
 
-    /// Whether a text-continuation step or batch starting at `pos` has every completable
-    /// sparse-indexer block starting on a uniform `[k + rope_delta; 3]` position, allowing
-    /// the fast shifted-RoPE CUDA-graph and grouped-verify paths.
-    fn can_use_shifted_rope(&self, pos: usize) -> bool {
-        if self.pos_thw.is_empty() {
-            return true;
-        }
-        let ratio = self.cfg.indexer_compress_ratio;
-        let first_block_start = (pos / ratio) * ratio;
-        first_block_start >= self.uniform_mrope_from
-    }
-
-    /// Effective scalar RoPE coordinate for a text token at sequence position `pos`.
-    fn effective_text_pos(&self, pos: usize) -> Result<u32, ModelError> {
-        let eff = (pos as i64)
-            .checked_add(self.rope_delta)
-            .ok_or_else(|| ModelError::Capacity("effective mRoPE position overflows i64".into()))?;
-        u32::try_from(eff)
-            .map_err(|_| ModelError::Capacity(format!("effective mRoPE position {eff} is outside u32 range")))
-    }
-
-    /// Runs one token at `pos` through every layer. Position 0 starts a new sequence.
+    /// Runs one token at `pos` through every layer on slot 0. Position 0 starts a new sequence.
     fn advance(&mut self, token: u32, pos: usize) -> Result<(), ModelError> {
+        self.advance_slot(0, token, pos)
+    }
+
+    /// Runs one token at `pos` through every layer on `slot`. Position 0 starts a new sequence.
+    fn advance_slot(&mut self, slot: usize, token: u32, pos: usize) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
         if token as usize >= self.cfg.vocab_size {
             return Err(ModelError::Capacity(format!(
                 "token id {token} is outside the vocabulary of {}",
@@ -1743,36 +1861,44 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             )));
         }
         if pos == 0 {
-            self.reset()?;
-        } else if pos != self.cached {
+            self.reset_slot(slot)?;
+        } else if pos != self.slots[slot].cached {
             return Err(ModelError::Capacity(format!(
                 "position {pos} is out of order: the next position is {}, and only position 0 starts over",
-                self.cached
+                self.slots[slot].cached
             )));
         }
-        let use_mrope = !self.pos_thw.is_empty();
-        let rope_pos = if use_mrope { self.effective_text_pos(pos)? as usize } else { pos };
+        let use_mrope = !self.slots[slot].pos_thw.is_empty();
+        let rope_pos = if use_mrope { self.slots[slot].effective_text_pos(pos)? as usize } else { pos };
         let next_coord = if use_mrope { Some([rope_pos as u32; 3]) } else { None };
-        let can_shift = self.can_use_shifted_rope(pos);
-        let can_shift_mtp = pos > 0 && self.can_use_shifted_rope(pos - 1);
-        let mtp_rope_pos =
-            if use_mrope && pos > 0 { self.effective_text_pos(pos - 1)? as usize } else { pos.saturating_sub(1) };
+        let can_shift = self.slots[slot].can_use_shifted_rope(pos, self.cfg.indexer_compress_ratio);
+        let can_shift_mtp = pos > 0 && self.slots[slot].can_use_shifted_rope(pos - 1, self.cfg.indexer_compress_ratio);
+        let mtp_rope_pos = if use_mrope && pos > 0 {
+            self.slots[slot].effective_text_pos(pos - 1)? as usize
+        } else {
+            pos.saturating_sub(1)
+        };
         let result = (|| -> Result<(), ModelError> {
             let cfg = &self.cfg;
             let embed = self.embed;
             let final_mixer = &self.final_mixer;
             let layers = &self.layers;
-            let passes = &mut self.passes;
-            let history = &mut self.history;
-            let pos_thw = &mut self.pos_thw;
             let ops = &mut self.ops;
+            let s = &mut self.slots[slot];
+            let passes = &mut s.passes;
+            let history = &mut s.history;
+            let pos_thw = &mut s.pos_thw;
 
             if let Some(coord) = next_coord {
                 pos_thw.push(coord);
             }
             history.push(token);
-            let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
-            let fast = if can_shift {
+            let tap_layers: Vec<usize> = if slot == 0 {
+                self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec())
+            } else {
+                Vec::new()
+            };
+            let fast = if can_shift && slot == 0 {
                 ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos, rope_pos, &tap_layers)
             } else {
                 None
@@ -1796,9 +1922,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         }
                         Attention::Full(w) => ops.full_attention_step(cfg, w, pass, &x, pos)?,
                     };
-                    for (slot, &target_l) in tap_layers.iter().enumerate() {
+                    for (tap_slot, &target_l) in tap_layers.iter().enumerate() {
                         if target_l == i {
-                            captured[slot] = Some(x.clone());
+                            captured[tap_slot] = Some(x.clone());
                         }
                     }
                     streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
@@ -1815,28 +1941,40 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 let last = ops.final_mix(cfg, final_mixer, &streams)?;
                 (last, streams, tapped)
             };
-            if let (Some(df), Some(t)) = (self.dflash.as_deref_mut(), tapped.as_ref()) {
-                df.ingest_context(t, pos, 1)?;
-            }
-            if self.mtp_active {
-                if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
-                    (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
-                {
-                    if use_mrope {
-                        if let Some(res) = can_shift_mtp
-                            .then(|| {
-                                ops.mtp_step_one_shifted(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, mtp_rope_pos)
-                            })
-                            .flatten()
-                        {
-                            let _ = res?;
+            if slot == 0 {
+                if let (Some(df), Some(t)) = (self.dflash.as_deref_mut(), tapped.as_ref()) {
+                    df.ingest_context(t, pos, 1)?;
+                }
+                if self.mtp_active {
+                    if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
+                        (s.last_streams.as_ref(), self.mtp.as_ref(), s.mtp_pass.as_mut())
+                    {
+                        if use_mrope {
+                            if let Some(res) = can_shift_mtp
+                                .then(|| {
+                                    ops.mtp_step_one_shifted(
+                                        cfg,
+                                        embed,
+                                        mtp_w,
+                                        mtp_p,
+                                        prev,
+                                        token,
+                                        pos - 1,
+                                        mtp_rope_pos,
+                                    )
+                                })
+                                .flatten()
+                            {
+                                let _ = res?;
+                            } else {
+                                let _ =
+                                    ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, pos_thw)?;
+                            }
                         } else {
-                            let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, pos_thw)?;
+                            let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
                         }
-                    } else {
-                        let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
+                        s.mtp_cached = pos;
                     }
-                    self.mtp_cached = pos;
                 }
             }
             let keep = cfg.ngram_size.saturating_sub(1);
@@ -1844,64 +1982,76 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 let drop = history.len() - keep;
                 history.drain(..drop);
             }
-            self.last = Some(last);
-            self.last_streams = Some(streams);
-            self.cached = pos + 1;
+            s.last = Some(last);
+            s.last_streams = Some(streams);
+            s.cached = pos + 1;
             Ok(())
         })();
         if result.is_err() {
-            self.forget();
+            self.forget_slot(slot);
         }
         result
     }
 
-    /// Forgets the sequence after a failed token: `ModelError::Device` says a half-finished
+    /// Forgets `slot`'s sequence after a failed token: `ModelError::Device` says a half-finished
     /// position must not be reused, and a half-finished pass must not be extended.
-    fn forget(&mut self) {
-        self.history.clear();
-        self.pos_thw.clear();
-        self.rope_delta = 0;
-        self.uniform_mrope_from = 0;
-        self.cached = 0;
-        self.mtp_cached = 0;
-        self.last = None;
-        self.last_streams = None;
-        let (ops, passes) = (&mut self.ops, &mut self.passes);
-        for pass in passes.iter_mut() {
+    fn forget_slot(&mut self, slot: usize) {
+        let ops = &mut self.ops;
+        let s = &mut self.slots[slot];
+        s.history.clear();
+        s.pos_thw.clear();
+        s.rope_delta = 0;
+        s.uniform_mrope_from = 0;
+        s.cached = 0;
+        s.mtp_cached = 0;
+        s.last = None;
+        s.last_streams = None;
+        for pass in s.passes.iter_mut() {
             let _ = ops.reset_pass(pass);
         }
-        if let Some(mtp_pass) = self.mtp_pass.as_mut() {
+        if let Some(mtp_pass) = s.mtp_pass.as_mut() {
             let _ = ops.reset_pass(mtp_pass);
         }
-        if let Some(df) = self.dflash.as_deref_mut() {
-            let _ = df.reset();
+        if slot == 0 {
+            if let Some(df) = self.dflash.as_deref_mut() {
+                let _ = df.reset();
+            }
         }
     }
 
-    /// Ensures `self.last` is populated from `self.last_streams` when needed (for instance
+    fn forget(&mut self) {
+        self.forget_slot(0);
+    }
+
+    /// Ensures `slot.last` is populated from `slot.last_streams` when needed (for instance
     /// immediately after a verified speculative batch).
-    fn ensure_last(&mut self) -> Result<(), ModelError> {
-        if self.last.is_none() {
-            let Some(streams) = self.last_streams.as_ref() else {
+    fn ensure_last_slot(&mut self, slot: usize) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
+        if self.slots[slot].last.is_none() {
+            let Some(streams) = self.slots[slot].last_streams.as_ref() else {
                 return Err(ModelError::Capacity("no token has been fed yet".into()));
             };
-            self.last = Some(self.ops.final_mix(&self.cfg, &self.final_mixer, streams)?);
+            self.slots[slot].last = Some(self.ops.final_mix(&self.cfg, &self.final_mixer, streams)?);
         }
         Ok(())
     }
 
-    /// Scores every token of the vocabulary from the last hidden state.
-    fn logits(&mut self) -> Result<Vec<f32>, ModelError> {
-        self.ensure_last()?;
-        let last = self.last.as_ref().expect("set by ensure_last");
+    /// Scores every token of the vocabulary from `slot`'s last hidden state.
+    fn logits_slot(&mut self, slot: usize) -> Result<Vec<f32>, ModelError> {
+        self.ensure_last_slot(slot)?;
+        let last = self.slots[slot].last.as_ref().expect("set by ensure_last_slot");
         self.ops.lm_head(&self.cfg, self.unembed, last)
     }
 
-    /// Picks the next token using `sampler`, preferring device-side argmax or top-`k`
-    /// extraction when `sampler` does not need the full vocabulary.
-    fn sample_next(&mut self, sampler: &mut Sampler) -> Result<u32, ModelError> {
-        self.ensure_last()?;
-        let last = self.last.as_ref().expect("set by ensure_last");
+    fn logits(&mut self) -> Result<Vec<f32>, ModelError> {
+        self.logits_slot(0)
+    }
+
+    /// Picks the next token on `slot` using `sampler`, preferring device-side argmax or
+    /// top-`k` extraction when `sampler` does not need the full vocabulary.
+    pub fn sample_next_slot(&mut self, slot: usize, sampler: &mut Sampler) -> Result<u32, ModelError> {
+        self.ensure_last_slot(slot)?;
+        let last = self.slots[slot].last.as_ref().expect("set by ensure_last_slot");
         if sampler.is_greedy() {
             return self.ops.lm_head_argmax(&self.cfg, self.unembed, last);
         }
@@ -1915,8 +2065,18 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(sampler.pick(&scores))
     }
 
-    /// Feeds a batch of consecutive tokens without scoring anything.
+    fn sample_next(&mut self, sampler: &mut Sampler) -> Result<u32, ModelError> {
+        self.sample_next_slot(0, sampler)
+    }
+
+    /// Feeds a batch of consecutive tokens on slot 0 without scoring anything.
     pub fn feed(&mut self, tokens: &[u32], pos: usize) -> Result<(), ModelError> {
+        self.feed_slot(0, tokens, pos)
+    }
+
+    /// Feeds a batch of consecutive tokens on `slot` without scoring anything.
+    pub fn feed_slot(&mut self, slot: usize, tokens: &[u32], pos: usize) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
         if tokens.is_empty() {
             return Err(ModelError::Capacity("an empty batch of tokens".into()));
         }
@@ -1929,10 +2089,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         }
         // Reject the whole batch before any token advances, so a bad tail leaves the
         // sequence where it was.
-        if pos != 0 && pos != self.cached {
+        if pos != 0 && pos != self.slots[slot].cached {
             return Err(ModelError::Capacity(format!(
                 "position {pos} is out of order: the next position is {}, and only position 0 starts over",
-                self.cached
+                self.slots[slot].cached
             )));
         }
         for &token in tokens {
@@ -1945,47 +2105,46 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         }
         if tokens.len() > 1 {
             if pos == 0 {
-                self.reset()?;
+                self.reset_slot(slot)?;
             }
-            if self.pos_thw.is_empty() {
-                let mtp_arg = if self.mtp_active {
-                    match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                        (Some(weights), Some(pass)) => Some(MtpFeed {
-                            weights,
-                            pass,
-                            prev_streams: self.last_streams.as_ref(),
-                            pos: self.mtp_cached,
-                        }),
+            if self.slots[slot].pos_thw.is_empty() {
+                let s = &mut self.slots[slot];
+                let mtp_arg = if slot == 0 && self.mtp_active {
+                    match (self.mtp.as_ref(), s.mtp_pass.as_mut()) {
+                        (Some(weights), Some(pass)) => {
+                            Some(MtpFeed { weights, pass, prev_streams: s.last_streams.as_ref(), pos: s.mtp_cached })
+                        }
                         _ => None,
                     }
                 } else {
                     None
                 };
+                let dflash_arg = if slot == 0 { self.dflash.as_deref_mut() } else { None };
                 if let Some(res) = self.ops.feed_batch(
                     &self.cfg,
                     self.embed,
                     &self.layers,
                     &self.final_mixer,
-                    &mut self.passes,
-                    &self.history,
+                    &mut s.passes,
+                    &s.history,
                     tokens,
                     pos,
                     mtp_arg,
-                    self.dflash.as_deref_mut(),
+                    dflash_arg,
                 ) {
                     match res {
                         Ok((last, last_streams)) => {
-                            Self::push_history(&mut self.history, tokens, self.cfg.ngram_size.saturating_sub(1));
-                            self.last = Some(last);
-                            self.last_streams = Some(last_streams);
-                            self.cached = pos + tokens.len();
-                            if self.mtp_active {
-                                self.mtp_cached = self.cached.saturating_sub(1);
+                            Self::push_history(&mut s.history, tokens, self.cfg.ngram_size.saturating_sub(1));
+                            s.last = Some(last);
+                            s.last_streams = Some(last_streams);
+                            s.cached = pos + tokens.len();
+                            if slot == 0 && self.mtp_active {
+                                s.mtp_cached = s.cached.saturating_sub(1);
                             }
                             return Ok(());
                         }
                         Err(e) => {
-                            self.forget();
+                            self.forget_slot(slot);
                             return Err(e);
                         }
                     }
@@ -1993,20 +2152,13 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             }
         }
         for (i, &token) in tokens.iter().enumerate() {
-            self.advance(token, pos + i)?;
+            self.advance_slot(slot, token, pos + i)?;
         }
         Ok(())
     }
 
     /// Feeds a batch of consecutive tokens containing image and/or video placeholder tokens
-    /// starting at `pos`.
-    ///
-    /// Placeholder tokens (`image_token_id` and `video_token_id`) have their initial
-    /// embeddings replaced by rows from `image_embeds` and `video_embeds`, while PLE n-gram
-    /// hashing keeps reading the raw token IDs. Full-attention layers and QSA block indexers
-    /// rotate with 3D interleaved mRoPE coordinates derived from `image_grids` and
-    /// `video_grids`, and `rope_delta` is updated so subsequent text tokens continue from
-    /// `max_pos + 1`.
+    /// starting at `pos` on slot 0.
     pub fn feed_multimodal(
         &mut self,
         tokens: &[u32],
@@ -2016,6 +2168,23 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         video_embeds: &[f32],
         video_grids: &[GridThw],
     ) -> Result<(), ModelError> {
+        self.feed_slot_multimodal(0, tokens, pos, image_embeds, image_grids, video_embeds, video_grids)
+    }
+
+    /// Feeds a batch of consecutive tokens containing image and/or video placeholder tokens
+    /// starting at `pos` on `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn feed_slot_multimodal(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        pos: usize,
+        image_embeds: &[f32],
+        image_grids: &[GridThw],
+        video_embeds: &[f32],
+        video_grids: &[GridThw],
+    ) -> Result<(), ModelError> {
+        self.check_slot(slot)?;
         let Some(vis) = self.cfg.vision else {
             return Err(ModelError::Unsupported("this model has no vision configuration".into()));
         };
@@ -2029,10 +2198,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 self.max_seq
             )));
         }
-        if pos != 0 && pos != self.cached {
+        if pos != 0 && pos != self.slots[slot].cached {
             return Err(ModelError::Capacity(format!(
                 "position {pos} is out of order: the next position is {}, and only position 0 starts over",
-                self.cached
+                self.slots[slot].cached
             )));
         }
         for &token in tokens {
@@ -2043,7 +2212,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 )));
             }
         }
-        let start_rope_pos = if pos == 0 { 0 } else { self.effective_text_pos(pos)? };
+        let start_rope_pos = if pos == 0 { 0 } else { self.slots[slot].effective_text_pos(pos)? };
         let rope_index = compute_rope_index(tokens, &vis, image_grids, video_grids, start_rope_pos)?;
         let hidden = self.cfg.hidden_size;
         let expected_img = rope_index
@@ -2069,17 +2238,18 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             )));
         }
         if pos == 0 {
-            self.reset()?;
+            self.reset_slot(slot)?;
         }
         let result = (|| -> Result<(), ModelError> {
             let cfg = &self.cfg;
             let embed = self.embed;
             let final_mixer = &self.final_mixer;
             let layers = &self.layers;
-            let passes = &mut self.passes;
-            let history = &mut self.history;
-            let pos_thw = &mut self.pos_thw;
             let ops = &mut self.ops;
+            let s = &mut self.slots[slot];
+            let passes = &mut s.passes;
+            let history = &mut s.history;
+            let pos_thw = &mut s.pos_thw;
 
             if pos_thw.len() < pos {
                 pos_thw.try_reserve(pos - pos_thw.len() + tokens.len()).map_err(|_| {
@@ -2097,19 +2267,17 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if tokens.len() > 1 {
                 let before_len = pos_thw.len();
                 pos_thw.extend_from_slice(&rope_index.positions);
-                let mtp_arg = if self.mtp_active {
-                    match (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                        (Some(weights), Some(pass)) => Some(MtpFeed {
-                            weights,
-                            pass,
-                            prev_streams: self.last_streams.as_ref(),
-                            pos: self.mtp_cached,
-                        }),
+                let mtp_arg = if slot == 0 && self.mtp_active {
+                    match (self.mtp.as_ref(), s.mtp_pass.as_mut()) {
+                        (Some(weights), Some(pass)) => {
+                            Some(MtpFeed { weights, pass, prev_streams: s.last_streams.as_ref(), pos: s.mtp_cached })
+                        }
                         _ => None,
                     }
                 } else {
                     None
                 };
+                let dflash_arg = if slot == 0 { self.dflash.as_deref_mut() } else { None };
                 if let Some(res) = ops.feed_multimodal_batch(
                     cfg,
                     embed,
@@ -2123,24 +2291,28 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     image_embeds,
                     video_embeds,
                     mtp_arg,
-                    self.dflash.as_deref_mut(),
+                    dflash_arg,
                 ) {
                     let (last, last_streams) = res?;
                     Self::push_history(history, tokens, cfg.ngram_size.saturating_sub(1));
-                    self.last = Some(last);
-                    self.last_streams = Some(last_streams);
-                    self.cached = pos + tokens.len();
-                    if self.mtp_active {
-                        self.mtp_cached = self.cached.saturating_sub(1);
+                    s.last = Some(last);
+                    s.last_streams = Some(last_streams);
+                    s.cached = pos + tokens.len();
+                    if slot == 0 && self.mtp_active {
+                        s.mtp_cached = s.cached.saturating_sub(1);
                     }
-                    self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
-                    self.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, self.rope_delta);
+                    s.rope_delta = (rope_index.max_pos as i64 + 1) - (s.cached as i64);
+                    s.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, s.rope_delta);
                     return Ok(());
                 }
                 pos_thw.truncate(before_len);
             }
 
-            let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
+            let tap_layers: Vec<usize> = if slot == 0 {
+                self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec())
+            } else {
+                Vec::new()
+            };
             let keep = cfg.ngram_size.saturating_sub(1);
             let mut img_cursor = 0usize;
             let mut vid_cursor = 0usize;
@@ -2174,9 +2346,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         Attention::Linear(w) => ops.linear_attention_step(cfg, w, pass, &x)?,
                         Attention::Full(w) => ops.full_attention_step_mrope(cfg, w, pass, &x, cur_pos, pos_thw)?,
                     };
-                    for (slot, &target_l) in tap_layers.iter().enumerate() {
+                    for (tap_slot, &target_l) in tap_layers.iter().enumerate() {
                         if target_l == l {
-                            captured[slot] = Some(x.clone());
+                            captured[tap_slot] = Some(x.clone());
                         }
                     }
                     streams = ops.hc_inject(cfg, &layer.attn_mixer, &streams, &y)?;
@@ -2184,17 +2356,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     let y = ops.moe_step(cfg, &layer.moe, &x)?;
                     streams = ops.hc_inject(cfg, &layer.mlp_mixer, &streams, &y)?;
                 }
-                if let Some(df) = self.dflash.as_deref_mut() {
-                    let ordered: Vec<O::V> = captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
-                    let tapped = ops.pack_tapped(&ordered)?;
-                    df.ingest_context(&tapped, cur_pos, 1)?;
-                }
-                if self.mtp_active {
-                    if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
-                        (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
-                    {
-                        let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, cur_pos - 1, pos_thw)?;
-                        self.mtp_cached = cur_pos;
+                if slot == 0 {
+                    if let Some(df) = self.dflash.as_deref_mut() {
+                        let ordered: Vec<O::V> = captured.into_iter().map(|v| v.expect("tapped layer ran")).collect();
+                        let tapped = ops.pack_tapped(&ordered)?;
+                        df.ingest_context(&tapped, cur_pos, 1)?;
+                    }
+                    if self.mtp_active {
+                        if let (Some(prev), Some(mtp_w), Some(mtp_p)) =
+                            (s.last_streams.as_ref(), self.mtp.as_ref(), s.mtp_pass.as_mut())
+                        {
+                            let _ =
+                                ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, cur_pos - 1, pos_thw)?;
+                            s.mtp_cached = cur_pos;
+                        }
                     }
                 }
                 if history.len() > keep {
@@ -2202,21 +2377,161 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     history.drain(..drop);
                 }
                 if i + 1 == tokens.len() {
-                    self.last = Some(ops.final_mix(cfg, final_mixer, &streams)?);
+                    s.last = Some(ops.final_mix(cfg, final_mixer, &streams)?);
                 } else {
-                    self.last = None;
+                    s.last = None;
                 }
-                self.last_streams = Some(streams);
-                self.cached = cur_pos + 1;
+                s.last_streams = Some(streams);
+                s.cached = cur_pos + 1;
             }
-            self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
-            self.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, self.rope_delta);
+            s.rope_delta = (rope_index.max_pos as i64 + 1) - (s.cached as i64);
+            s.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, s.rope_delta);
             Ok(())
         })();
         if result.is_err() {
-            self.forget();
+            self.forget_slot(slot);
         }
         result
+    }
+
+    /// Advances each `(slot, token)` pair by one decode step at that slot's current
+    /// `slot_next_position(slot)`, leaving each slot's last hidden state ready for
+    /// `next_scores_slot` or `sample_next_slot`.
+    ///
+    /// When `steps.len() > 1` and every participating slot is in the uniform scalar-RoPE
+    /// regime, delegates to `Qwen4Ops::step_batch_slots` so GPU backends read the model
+    /// weights once across the entire batch; otherwise falls back to stepping each slot
+    /// sequentially (the CPU oracle path).
+    pub fn decode_slots_advance(&mut self, steps: &[(usize, u32)]) -> Result<(), ModelError> {
+        if steps.is_empty() {
+            return Err(ModelError::Capacity("decode_slots requires at least one slot".into()));
+        }
+        let mut seen = vec![false; self.slots.len()];
+        let mut meta: Vec<(usize, u32, usize, usize, bool)> = Vec::with_capacity(steps.len());
+        let mut all_uniform = true;
+        for &(slot, token) in steps {
+            self.check_slot(slot)?;
+            if seen[slot] {
+                return Err(ModelError::Capacity(format!("duplicate slot {slot} in decode_slots batch")));
+            }
+            seen[slot] = true;
+            if token as usize >= self.cfg.vocab_size {
+                return Err(ModelError::Capacity(format!(
+                    "token id {token} is outside the vocabulary of {}",
+                    self.cfg.vocab_size
+                )));
+            }
+            if slot == 0 && self.mtp_active && steps.len() > 1 {
+                return Err(ModelError::Unsupported(
+                    "decode_slots requires MTP to be inactive when decoding multiple slots".into(),
+                ));
+            }
+            let s = &self.slots[slot];
+            let pos = s.cached;
+            if pos >= self.max_seq {
+                return Err(ModelError::Capacity(format!(
+                    "position {pos} is outside the history of {} positions",
+                    self.max_seq
+                )));
+            }
+            let use_mrope = !s.pos_thw.is_empty();
+            let rope_pos = if use_mrope { s.effective_text_pos(pos)? as usize } else { pos };
+            if !s.can_use_shifted_rope(pos, self.cfg.indexer_compress_ratio) || (slot == 0 && self.dflash.is_some()) {
+                all_uniform = false;
+            }
+            meta.push((slot, token, pos, rope_pos, use_mrope));
+        }
+
+        if steps.len() > 1 && all_uniform {
+            // Prepare PLE windows per requested step before borrowing disjoint slot passes.
+            let mut order: Vec<usize> = (0..meta.len()).collect();
+            order.sort_unstable_by_key(|&i| meta[i].0);
+            let windows: Vec<Vec<u32>> = order
+                .iter()
+                .map(|&orig_i| {
+                    let (slot, token, _, _, _) = meta[orig_i];
+                    let mut w = Vec::with_capacity(self.slots[slot].history.len() + 1);
+                    w.extend_from_slice(&self.slots[slot].history);
+                    w.push(token);
+                    w
+                })
+                .collect();
+
+            // Borrow disjoint `&mut [O::Pass]` slices in ascending slot order using safe `split_at_mut`.
+            let batch_res = {
+                let mut rest = self.slots.as_mut_slice();
+                let mut base = 0usize;
+                let mut slot_steps: Vec<SlotStep<'_, O::Pass>> = Vec::with_capacity(order.len());
+                for (sorted_i, &orig_i) in order.iter().enumerate() {
+                    let (slot, token, pos, rope_pos, _) = meta[orig_i];
+                    let rel = slot - base;
+                    let (_, tail) = rest.split_at_mut(rel);
+                    let (head, after) = tail.split_first_mut().expect("validated unique sorted slot index");
+                    rest = after;
+                    base = slot + 1;
+                    slot_steps.push(SlotStep {
+                        passes: &mut head.passes,
+                        window: &windows[sorted_i],
+                        token,
+                        pos,
+                        rope_pos,
+                    });
+                }
+                self.ops.step_batch_slots(&self.cfg, self.embed, &self.layers, &self.final_mixer, &mut slot_steps)
+            };
+
+            if let Some(res) = batch_res {
+                match res {
+                    Ok(outputs) => {
+                        if outputs.len() != order.len() {
+                            for &(slot, _, _, _, _) in &meta {
+                                self.forget_slot(slot);
+                            }
+                            return Err(ModelError::Device(format!(
+                                "step_batch_slots returned {} outputs for {} slots",
+                                outputs.len(),
+                                order.len()
+                            )));
+                        }
+                        let keep = self.cfg.ngram_size.saturating_sub(1);
+                        for (orig_i, (last, streams)) in order.into_iter().zip(outputs) {
+                            let (slot, token, pos, rope_pos, use_mrope) = meta[orig_i];
+                            let s = &mut self.slots[slot];
+                            if use_mrope {
+                                s.pos_thw.push([rope_pos as u32; 3]);
+                            }
+                            Self::push_history(&mut s.history, &[token], keep);
+                            s.last = Some(last);
+                            s.last_streams = Some(streams);
+                            s.cached = pos + 1;
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        for &(slot, _, _, _, _) in &meta {
+                            self.forget_slot(slot);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        for &(slot, token, pos, _, _) in &meta {
+            self.advance_slot(slot, token, pos)?;
+        }
+        Ok(())
+    }
+
+    /// Advances each `(slot, token)` pair by one decode step and returns each slot's
+    /// vocabulary logits in the same order as `steps`.
+    pub fn decode_slots(&mut self, steps: &[(usize, u32)]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.decode_slots_advance(steps)?;
+        let mut out = Vec::with_capacity(steps.len());
+        for &(slot, _) in steps {
+            out.push(self.logits_slot(slot)?);
+        }
+        Ok(out)
     }
 
     fn push_history(history: &mut Vec<u32>, tokens: &[u32], keep: usize) {
@@ -2246,27 +2561,32 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         k: usize,
         deferred_catchup: Option<(Vec<O::Streams>, Vec<u32>, usize)>,
     ) -> Result<Vec<u32>, ModelError> {
-        let Some(prev_streams) = self.last_streams.clone() else {
+        let Some(prev_streams) = self.slots[0].last_streams.clone() else {
             return Err(ModelError::Capacity("MTP drafting requires a fed token".into()));
         };
-        let use_mrope = !self.pos_thw.is_empty();
+        let use_mrope = !self.slots[0].pos_thw.is_empty();
         let mtp_start_pos = deferred_catchup.as_ref().map_or(pos - 1, |(_, _, c_pos)| *c_pos);
-        let can_shift_mtp = self.can_use_shifted_rope(mtp_start_pos);
-        let mtp_rope_pos = if use_mrope { self.effective_text_pos(pos - 1)? as usize } else { pos - 1 };
-        let c_rope_pos = if use_mrope { self.effective_text_pos(mtp_start_pos)? as usize } else { mtp_start_pos };
+        let can_shift_mtp = self.slots[0].can_use_shifted_rope(mtp_start_pos, self.cfg.indexer_compress_ratio);
+        let mtp_rope_pos = if use_mrope { self.slots[0].effective_text_pos(pos - 1)? as usize } else { pos - 1 };
+        let c_rope_pos =
+            if use_mrope { self.slots[0].effective_text_pos(mtp_start_pos)? as usize } else { mtp_start_pos };
         let mtp_pos = if use_mrope && !can_shift_mtp {
-            let mut v = self.pos_thw.clone();
+            let mut v = self.slots[0].pos_thw.clone();
             for j in 0..k {
-                let eff = self.effective_text_pos(pos + j)?;
+                let eff = self.slots[0].effective_text_pos(pos + j)?;
                 v.push([eff; 3]);
             }
             v
         } else {
             Vec::new()
         };
-        let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) else {
+        let slot0 = &mut self.slots[0];
+        let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), slot0.mtp_pass.as_mut()) else {
             return Err(ModelError::Unsupported("this model has no MTP head".into()));
         };
+        let slot_pos_thw = &slot0.pos_thw;
+        let slot_rope_delta = slot0.rope_delta;
+        let slot_mtp_cached = &mut slot0.mtp_cached;
         let result = (|| -> Result<Vec<u32>, ModelError> {
             let mut drafts = Vec::with_capacity(k);
             // Step 0 uses true main-model streams[pos-1] and the already-accepted `next`:
@@ -2303,9 +2623,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     res?
                 } else {
                     let full_mtp_pos = if mtp_pos.is_empty() {
-                        let mut v = self.pos_thw.clone();
+                        let mut v = slot_pos_thw.clone();
                         for j in 0..k {
-                            let eff = (pos + j) as i64 + self.rope_delta;
+                            let eff = (pos + j) as i64 + slot_rope_delta;
                             v.push([eff as u32; 3]);
                         }
                         v
@@ -2349,7 +2669,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     _ => self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &prev_streams, next, pos - 1)?,
                 }
             };
-            self.mtp_cached = pos;
+            *slot_mtp_cached = pos;
             let snap = if k > 1 { Some(self.ops.snapshot_pass(&self.cfg, mtp_pass)?) } else { None };
             let h0 = self.ops.final_mix(&self.cfg, &mtp_w.final_mixer, &cur_streams)?;
             let mut d = self.ops.lm_head_argmax(&self.cfg, self.unembed, &h0)?;
@@ -2369,9 +2689,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         ) {
                             res?
                         } else {
-                            let mut v = self.pos_thw.clone();
+                            let mut v = slot_pos_thw.clone();
                             for m in 0..k {
-                                v.push([((pos + m) as i64 + self.rope_delta) as u32; 3]);
+                                v.push([((pos + m) as i64 + slot_rope_delta) as u32; 3]);
                             }
                             self.ops.mtp_step_one_mrope(
                                 &self.cfg,
@@ -2386,9 +2706,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         }
                     } else {
                         let full_mtp_pos = if mtp_pos.is_empty() {
-                            let mut v = self.pos_thw.clone();
+                            let mut v = slot_pos_thw.clone();
                             for m in 0..k {
-                                v.push([((pos + m) as i64 + self.rope_delta) as u32; 3]);
+                                v.push([((pos + m) as i64 + slot_rope_delta) as u32; 3]);
                             }
                             v
                         } else {
@@ -2439,13 +2759,13 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         decide: impl FnOnce(&mut TokenPicker<'_>, &VerifyLogits) -> usize,
     ) -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
         debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
-        let use_mrope = !self.pos_thw.is_empty();
-        let can_shift = self.can_use_shifted_rope(pos);
-        let rope_pos = if use_mrope { self.effective_text_pos(pos)? as usize } else { pos };
+        let use_mrope = !self.slots[0].pos_thw.is_empty();
+        let can_shift = self.slots[0].can_use_shifted_rope(pos, self.cfg.indexer_compress_ratio);
+        let rope_pos = if use_mrope { self.slots[0].effective_text_pos(pos)? as usize } else { pos };
         let batch_coords = if use_mrope {
             let mut v = Vec::with_capacity(batch.len());
             for i in 0..batch.len() {
-                v.push([self.effective_text_pos(pos + i)?; 3]);
+                v.push([self.slots[0].effective_text_pos(pos + i)?; 3]);
             }
             v
         } else {
@@ -2456,14 +2776,15 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
             let presence = picker.presence();
             let maybe = if can_shift {
+                let s = &mut self.slots[0];
                 self.ops.verify_batch(
                     &self.cfg,
                     self.embed,
                     self.unembed,
                     &self.layers,
                     &self.final_mixer,
-                    &mut self.passes,
-                    &self.history,
+                    &mut s.passes,
+                    &s.history,
                     batch,
                     pos,
                     rope_pos,
@@ -2481,9 +2802,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     if keep == 0 || keep > batch.len() {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
-                    self.ops.commit_verify(&self.cfg, &mut self.passes, keep)?;
+                    self.ops.commit_verify(&self.cfg, &mut self.slots[0].passes, keep)?;
                     if use_mrope {
-                        self.pos_thw.extend_from_slice(&batch_coords[..keep]);
+                        self.slots[0].pos_thw.extend_from_slice(&batch_coords[..keep]);
                     }
                     (keep, verified.streams, verified.tapped)
                 }
@@ -2494,15 +2815,16 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     let mut streams_all = Vec::with_capacity(batch.len());
                     let mut tapped_rows = Vec::with_capacity(batch.len());
                     let mut snaps: Vec<Vec<O::Snapshot>> = Vec::with_capacity(batch.len() - 1);
-                    let mut cur_history = self.history.clone();
+                    let slot0 = &mut self.slots[0];
+                    let mut cur_history = slot0.history.clone();
                     for (i, &tok) in batch.iter().enumerate() {
                         if use_mrope {
-                            self.pos_thw.push(batch_coords[i]);
+                            slot0.pos_thw.push(batch_coords[i]);
                         }
                         cur_history.push(tok);
                         let mut s = self.ops.embed(self.embed, tok, &self.cfg)?;
                         let mut captured: Vec<Option<O::V>> = vec![None; tap_layers.len()];
-                        for (layer_idx, (layer, pass)) in self.layers.iter().zip(self.passes.iter_mut()).enumerate() {
+                        for (layer_idx, (layer, pass)) in self.layers.iter().zip(slot0.passes.iter_mut()).enumerate() {
                             if let Some(ple) = &layer.ple {
                                 self.ops.ple_step(&self.cfg, ple, pass, &cur_history, &mut s)?;
                             }
@@ -2515,13 +2837,13 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                                     pass,
                                     &x,
                                     pos + i,
-                                    &self.pos_thw,
+                                    &slot0.pos_thw,
                                 )?,
                                 Attention::Full(w) => self.ops.full_attention_step(&self.cfg, w, pass, &x, pos + i)?,
                             };
-                            for (slot, &target_l) in tap_layers.iter().enumerate() {
+                            for (tap_slot, &target_l) in tap_layers.iter().enumerate() {
                                 if target_l == layer_idx {
-                                    captured[slot] = Some(x.clone());
+                                    captured[tap_slot] = Some(x.clone());
                                 }
                             }
                             s = self.ops.hc_inject(&self.cfg, &layer.attn_mixer, &s, &y)?;
@@ -2542,8 +2864,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         logits.extend_from_slice(&self.ops.lm_head(&self.cfg, self.unembed, &final_v)?);
                         streams_all.push(s);
                         if i + 1 < batch.len() {
-                            let mut snap_row = Vec::with_capacity(self.passes.len());
-                            for pass in &self.passes {
+                            let mut snap_row = Vec::with_capacity(slot0.passes.len());
+                            for pass in &slot0.passes {
                                 snap_row.push(self.ops.snapshot_pass(&self.cfg, pass)?);
                             }
                             snaps.push(snap_row);
@@ -2555,11 +2877,11 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
                     if keep < batch.len() {
-                        for (pass, saved) in self.passes.iter_mut().zip(&snaps[keep - 1]) {
+                        for (pass, saved) in slot0.passes.iter_mut().zip(&snaps[keep - 1]) {
                             self.ops.restore_pass(&self.cfg, pass, saved)?;
                         }
                         if use_mrope {
-                            self.pos_thw.truncate(pos + keep);
+                            slot0.pos_thw.truncate(pos + keep);
                         }
                     }
                     let tapped =
@@ -2570,10 +2892,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             if let (Some(df), Some(t)) = (self.dflash.as_deref_mut(), tapped.as_ref()) {
                 df.ingest_context(t, pos, keep)?;
             }
-            Self::push_history(&mut self.history, &batch[..keep], keep_len);
-            self.cached = pos + keep;
-            self.last = None;
-            self.last_streams = Some(streams[keep - 1].clone());
+            Self::push_history(&mut self.slots[0].history, &batch[..keep], keep_len);
+            self.slots[0].cached = pos + keep;
+            self.slots[0].last = None;
+            self.slots[0].last_streams = Some(streams[keep - 1].clone());
             if return_catchup && self.mtp_active && keep > 1 {
                 return Ok(Some((streams[..keep - 1].to_vec(), batch[1..keep].to_vec(), pos)));
             }
@@ -2667,10 +2989,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             return Ok(stats);
         }
         let mut pos = text.len();
-        if pos == 0 || pos != self.cached {
+        if pos == 0 || pos != self.slots[0].cached {
             return Err(ModelError::Capacity(format!(
                 "generation continues a text of {pos} tokens, and the model has been fed {}",
-                self.cached
+                self.slots[0].cached
             )));
         }
         if max_new > self.max_seq - pos {
@@ -2704,11 +3026,15 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let guessed = batch.len() - 1;
             if guessed == 0 {
                 if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
-                    let can_shift_c = self.can_use_shifted_rope(c_pos);
-                    let c_rope_pos =
-                        if !self.pos_thw.is_empty() { self.effective_text_pos(c_pos)? as usize } else { c_pos };
-                    if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                        if self.pos_thw.is_empty() {
+                    let can_shift_c = self.slots[0].can_use_shifted_rope(c_pos, self.cfg.indexer_compress_ratio);
+                    let c_rope_pos = if !self.slots[0].pos_thw.is_empty() {
+                        self.slots[0].effective_text_pos(c_pos)? as usize
+                    } else {
+                        c_pos
+                    };
+                    let slot0 = &mut self.slots[0];
+                    if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), slot0.mtp_pass.as_mut()) {
+                        if slot0.pos_thw.is_empty() {
                             self.ops.mtp_catchup_batch(
                                 &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos,
                             )?;
@@ -2731,11 +3057,11 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                                     s,
                                     tok,
                                     c_pos + i,
-                                    &self.pos_thw,
+                                    &slot0.pos_thw,
                                 )?;
                             }
                         }
-                        self.mtp_cached = c_pos + c_tokens.len();
+                        slot0.mtp_cached = c_pos + c_tokens.len();
                     }
                 }
                 self.advance(next, pos)?;
@@ -2770,10 +3096,15 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         // Flush any pending MTP catchup so `mtp_cached == cached - 1` holds on exit
         // (including before `snapshot()`).
         if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
-            let can_shift_c = self.can_use_shifted_rope(c_pos);
-            let c_rope_pos = if !self.pos_thw.is_empty() { self.effective_text_pos(c_pos)? as usize } else { c_pos };
-            if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
-                if self.pos_thw.is_empty() {
+            let can_shift_c = self.slots[0].can_use_shifted_rope(c_pos, self.cfg.indexer_compress_ratio);
+            let c_rope_pos = if !self.slots[0].pos_thw.is_empty() {
+                self.slots[0].effective_text_pos(c_pos)? as usize
+            } else {
+                c_pos
+            };
+            let slot0 = &mut self.slots[0];
+            if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), slot0.mtp_pass.as_mut()) {
+                if slot0.pos_thw.is_empty() {
                     self.ops.mtp_catchup_batch(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?;
                 } else if let Some(res) = can_shift_c
                     .then(|| {
@@ -2794,25 +3125,35 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                             s,
                             tok,
                             c_pos + i,
-                            &self.pos_thw,
+                            &slot0.pos_thw,
                         )?;
                     }
                 }
-                self.mtp_cached = c_pos + c_tokens.len();
+                slot0.mtp_cached = c_pos + c_tokens.len();
             }
         }
         Ok(stats)
     }
 
-    /// The scores for the token after the last one fed.
+    /// The scores for the token after the last one fed in slot 0.
     pub fn next_scores(&mut self) -> Result<Vec<f32>, ModelError> {
-        self.logits()
+        self.logits_slot(0)
     }
 
-    /// Feeds one token at position `pos` and returns the scores for the token after it.
+    /// The scores for the token after the last one fed in `slot`.
+    pub fn next_scores_slot(&mut self, slot: usize) -> Result<Vec<f32>, ModelError> {
+        self.logits_slot(slot)
+    }
+
+    /// Feeds one token at position `pos` in slot 0 and returns the scores for the token after it.
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, ModelError> {
-        self.advance(token, pos)?;
-        self.logits()
+        self.forward_token_slot(0, token, pos)
+    }
+
+    /// Feeds one token at position `pos` in `slot` and returns the scores for the token after it.
+    pub fn forward_token_slot(&mut self, slot: usize, token: u32, pos: usize) -> Result<Vec<f32>, ModelError> {
+        self.advance_slot(slot, token, pos)?;
+        self.logits_slot(slot)
     }
 
     /// Greedy generation: feed the prompt, then repeatedly take the highest-scoring token.
@@ -2888,20 +3229,33 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         Ok(generated)
     }
 
-    /// The position the next token fed must have.
+    /// The position the next token fed in slot 0 must have.
     pub fn next_position(&self) -> usize {
-        self.cached
+        self.slots[0].cached
     }
 
-    /// Current mRoPE offset added to scalar positions during text continuation (`0` for text-only).
+    /// The position the next token fed in `slot` must have.
+    pub fn slot_next_position(&self, slot: usize) -> Result<usize, ModelError> {
+        self.check_slot(slot)?;
+        Ok(self.slots[slot].cached)
+    }
+
+    /// Current mRoPE offset added to scalar positions during text continuation in slot 0
+    /// (`0` for text-only).
     pub fn rope_delta(&self) -> i64 {
-        self.rope_delta
+        self.slots[0].rope_delta
     }
 
-    /// 3D `[t, h, w]` mRoPE coordinates for every cached token when multimodal mode is active
-    /// (empty for pure-text sequences).
+    /// Current mRoPE offset for `slot` (`0` for text-only).
+    pub fn slot_rope_delta(&self, slot: usize) -> Result<i64, ModelError> {
+        self.check_slot(slot)?;
+        Ok(self.slots[slot].rope_delta)
+    }
+
+    /// 3D `[t, h, w]` mRoPE coordinates for every cached token in slot 0 when multimodal
+    /// mode is active (empty for pure-text sequences).
     pub fn pos_thw(&self) -> &[[u32; 3]] {
-        &self.pos_thw
+        &self.slots[0].pos_thw
     }
 
     /// How many positions a sequence can have.

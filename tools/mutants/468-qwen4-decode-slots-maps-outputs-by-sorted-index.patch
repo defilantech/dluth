@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --test qwen4_multi_slot multi_slot_batch_hook_runs_and_preserves_caller_order_and_refuses_bad_requests
+# Bug: Qwen4::decode_slots_advance stores step_batch_slots outputs by sorted index instead of original caller slot order.
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -2494,8 +2494,8 @@
+                             )));
+                         }
+                         let keep = self.cfg.ngram_size.saturating_sub(1);
+-                        for (orig_i, (last, streams)) in order.into_iter().zip(outputs) {
+-                            let (slot, token, pos, rope_pos, use_mrope) = meta[orig_i];
++                        for (sorted_i, (_orig_i, (last, streams))) in order.into_iter().zip(outputs).enumerate() {
++                            let (slot, token, pos, rope_pos, use_mrope) = meta[sorted_i];
+                             let s = &mut self.slots[slot];
+                             if use_mrope {
+                                 s.pos_thw.push([rope_pos as u32; 3]);

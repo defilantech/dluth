@@ -2,13 +2,13 @@
 # Bug: CPU verify_and_commit skips rolling back layer state when speculative guesses are rejected.
 --- a/crates/dluth-model/src/qwen4/model.rs
 +++ b/crates/dluth-model/src/qwen4/model.rs
-@@ -2269,8 +2269,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
+@@ -2877,8 +2877,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                      }
                      if keep < batch.len() {
-                         for (pass, saved) in self.passes.iter_mut().zip(&snaps[keep - 1]) {
+                         for (pass, saved) in slot0.passes.iter_mut().zip(&snaps[keep - 1]) {
 -                            self.ops.restore_pass(&self.cfg, pass, saved)?;
 +                            let _ = (pass, saved);
                          }
                          if use_mrope {
-                             self.pos_thw.truncate(pos + keep);
+                             slot0.pos_thw.truncate(pos + keep);
                          }

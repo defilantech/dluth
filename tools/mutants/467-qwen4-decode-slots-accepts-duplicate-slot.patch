@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test qwen4_multi_slot multi_slot_batch_hook_runs_and_preserves_caller_order_and_refuses_bad_requests
+# Bug: Qwen4::decode_slots_advance omits duplicate-slot validation.
+--- a/crates/dluth-model/src/qwen4/model.rs
++++ b/crates/dluth-model/src/qwen4/model.rs
+@@ -2411,9 +2411,6 @@
+         let mut all_uniform = true;
+         for &(slot, token) in steps {
+             self.check_slot(slot)?;
+-            if seen[slot] {
+-                return Err(ModelError::Capacity(format!("duplicate slot {slot} in decode_slots batch")));
+-            }
+             seen[slot] = true;
+             if token as usize >= self.cfg.vocab_size {
+                 return Err(ModelError::Capacity(format!(
