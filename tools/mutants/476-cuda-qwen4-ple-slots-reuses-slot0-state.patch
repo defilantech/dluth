@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_multi_slot_shares_ple_and_matches_solo_cpu
+# Bug: ple_conv_slots reads slot 0's convolution state pointer for every slot in the batch.
+diff --git a/crates/dluth-cuda/kernels/qwen4_ple.cu b/crates/dluth-cuda/kernels/qwen4_ple.cu
+--- a/crates/dluth-cuda/kernels/qwen4_ple.cu
++++ b/crates/dluth-cuda/kernels/qwen4_ple.cu
+@@ -124,7 +124,7 @@ extern "C" __global__ void ple_conv_slots(const float* x, const unsigned long lo
+     if (c >= channels || b >= batch) return;
+     unsigned int taps = (kernel - 1) * dilation;
+     const float* w = weight + (size_t)c * kernel;
+-    float* s = reinterpret_cast<float*>(state_ptrs[b]) + (size_t)c * taps;
++    float* s = reinterpret_cast<float*>(state_ptrs[0]) + (size_t)c * taps;
+     float xb = x[(size_t)b * channels + c];
+     float sum = w[kernel - 1] * xb;
+     for (unsigned int j = 0; j + 1 < kernel; ++j) sum += w[j] * s[j * dilation];

@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_multi_slot_batched_lm_head_and_graph_replay_match_cpu
+# Bug: CudaQwen4Ops::lm_head_batch returns None, falling back to per-slot unembed weight reads.
+diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
+--- a/crates/dluth-cuda/src/qwen4.rs
++++ b/crates/dluth-cuda/src/qwen4.rs
+@@ -5989,7 +5989,7 @@ impl<'m> Qwen4Ops for CudaQwen4Ops<'m> {
+         requests: &[LmHeadReq<'_>],
+     ) -> LmHeadBatchResult {
+         let batch = xs.len();
+-        if batch < 2 || requests.len() != batch {
++        if true || batch < 2 || requests.len() != batch {
+             return None;
+         }
+         Some((|| -> Result<Vec<LmHeadOut>, ModelError> {

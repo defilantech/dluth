@@ -1548,6 +1548,29 @@ impl<'m> Qsa<'m> {
         rope_pos: usize,
         attended_out: Floats,
     ) -> Result<(), CudaError> {
+        self.attend_one_projected_dpos(cache, qg, k_raw, v_raw, qk, w, c, pos, rope_pos, attended_out, 0, 0, None)
+    }
+
+    /// CUDA-graph-capable variant of `attend_one_projected` reading sequence and RoPE
+    /// positions from device `u64` addresses `dpos_addr` and `drope_addr` (0 uses host
+    /// `pos`/`rope_pos`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_one_projected_dpos(
+        &self,
+        cache: &mut Cache,
+        qg: Floats,
+        k_raw: Floats,
+        v_raw: Floats,
+        qk: Floats,
+        w: &Weights,
+        c: Config,
+        pos: usize,
+        rope_pos: usize,
+        attended_out: Floats,
+        dpos_addr: u64,
+        drope_addr: u64,
+        score_blocks_cap: Option<usize>,
+    ) -> Result<(), CudaError> {
         let what = "qsa::attend_one_projected";
         checked(what, c)?;
         cache_for(what, cache, c)?;
@@ -1583,7 +1606,14 @@ impl<'m> Qsa<'m> {
         self.grow(cache, c, end)?;
 
         let sparse = end > c.budget;
-        let blocks = if sparse { end / ratio } else { 0 };
+        let blocks = if sparse {
+            match score_blocks_cap {
+                Some(cap) => cap.max(end / ratio),
+                None => end / ratio,
+            }
+        } else {
+            0
+        };
         let list_len = tokens_per_query(c);
 
         let q_buf = cache.scratch.ensure(self.dev, 5, q_width * 4)?;
@@ -1606,20 +1636,20 @@ impl<'m> Qsa<'m> {
             c,
             rope_pos,
             1,
-            0,
+            drope_addr,
         )?;
-        self.append(cache, Floats::first(&k_buf, kv_width), Floats::first(&v_buf, kv_width), c, pos, 1, 0)?;
+        self.append(cache, Floats::first(&k_buf, kv_width), Floats::first(&v_buf, kv_width), c, pos, 1, dpos_addr)?;
 
         let index_k_norm = Floats::first(w.index_k_norm, idx_dim);
-        if rope_pos != pos {
-            self.index_compress_shifted(qk, index_k_norm, cache, c, pos, rope_pos, 1, 0, 0)?;
+        if drope_addr != dpos_addr || rope_pos != pos {
+            self.index_compress_shifted(qk, index_k_norm, cache, c, pos, rope_pos, 1, dpos_addr, drope_addr)?;
         } else {
-            self.index_compress(qk, index_k_norm, cache, c, pos, 1, 0)?;
+            self.index_compress(qk, index_k_norm, cache, c, pos, 1, dpos_addr)?;
         }
 
         if sparse {
             let index_q_norm = Floats::first(w.index_q_norm, idx_dim);
-            self.normalize_index_q(qk, index_q_norm, Floats::first(&q_idx_buf, idx_width), c, rope_pos, 1, 0)?;
+            self.normalize_index_q(qk, index_q_norm, Floats::first(&q_idx_buf, idx_width), c, rope_pos, 1, drope_addr)?;
             self.score_index(
                 Floats::first(&q_idx_buf, idx_width),
                 cache,
@@ -1628,14 +1658,29 @@ impl<'m> Qsa<'m> {
                 pos,
                 1,
                 blocks,
-                0,
+                dpos_addr,
             )?;
         }
         let score_address = Floats::first(&scores_buf, blocks.max(1)).address();
-        self.select_kernel(score_address, Floats::first(&tokens_buf, list_len), c, pos, 1, blocks, list_len, 0)?;
+        self.select_kernel(
+            score_address,
+            Floats::first(&tokens_buf, list_len),
+            c,
+            pos,
+            1,
+            blocks,
+            list_len,
+            dpos_addr,
+        )?;
 
         let active_len = end.min(list_len);
-        let splits = if active_len > 64 { active_len.div_ceil(64).min(32) } else { 0 };
+        let splits = if dpos_addr != 0 {
+            GRAPH_SPLITS
+        } else if active_len > 64 {
+            active_len.div_ceil(64).min(32)
+        } else {
+            0
+        };
         if splits > 0 {
             let partial_m = cache.scratch.ensure(self.dev, 14, heads * splits * 4)?;
             let partial_l = cache.scratch.ensure(self.dev, 15, heads * splits * 4)?;
@@ -1653,7 +1698,7 @@ impl<'m> Qsa<'m> {
                 active_len,
                 splits,
                 1,
-                0,
+                dpos_addr,
             )?;
         } else {
             self.attend_kernel(

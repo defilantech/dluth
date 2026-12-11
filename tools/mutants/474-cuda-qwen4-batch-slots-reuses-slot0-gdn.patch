@@ -1,15 +1,15 @@
 # needs: gpu
 # test: cargo test --release -p dluth-cuda --test qwen4_golden_cuda cuda_multi_slot_shares_ple_and_matches_solo_cpu
-# Bug: gdn_step_batch_slots reads slot 0's projected row for every slot in the batch.
-diff --git a/crates/dluth-cuda/src/qwen4.rs b/crates/dluth-cuda/src/qwen4.rs
---- a/crates/dluth-cuda/src/qwen4.rs
-+++ b/crates/dluth-cuda/src/qwen4.rs
-@@ -2254,7 +2254,7 @@ impl<'m> CudaQwen4Ops<'m> {
-                 return Err(ModelError::Device("a linear layer has no recurrent state".into()));
-             };
-             let pos = pass.positions;
--            let row_off = b * total_rows;
-+            let row_off = 0;
-             let qkv_f = Floats { buffer: packed_in.buffer(), at: row_off, len: conv_dim };
-             let z_f = Floats { buffer: packed_in.buffer(), at: row_off + conv_dim, len: value_dim };
-             let b_f = Floats { buffer: packed_in.buffer(), at: row_off + conv_dim + value_dim, len: d.heads_v };
+# Bug: gdn_recurrent_gated_norm_slots reads slot 0's recurrent state pointer for every slot in the batch.
+diff --git a/crates/dluth-cuda/kernels/gdn.cu b/crates/dluth-cuda/kernels/gdn.cu
+--- a/crates/dluth-cuda/kernels/gdn.cu
++++ b/crates/dluth-cuda/kernels/gdn.cu
+@@ -865,7 +865,7 @@ extern "C" __global__ void gdn_recurrent_gated_norm_slots(
+     unsigned int warp = threadIdx.x / 32;
+     unsigned int lane = threadIdx.x % 32;
+     size_t head_offset = (size_t)h * k_dim * v_dim;
+-    float* base = reinterpret_cast<float*>(state_ptrs[slot]) + head_offset;
++    float* base = reinterpret_cast<float*>(state_ptrs[0]) + head_offset;
+ 
+     float s[GDN_ROWS][GDN_COLS];
+     bool vec4 = (v_dim == 128u) && (((size_t)base & 15u) == 0u);

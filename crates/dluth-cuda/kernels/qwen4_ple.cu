@@ -112,3 +112,23 @@ extern "C" __global__ void ple_conv_batch(const float* x, float* state, const fl
         if (taps > 0) s[taps - 1] = xb;
     }
 }
+
+// Multi-slot version of `ple_conv_step`: one launch advances `batch` independent sequence
+// slots (`blockIdx.y` = slot index), each updating its own conv state pointer `state_ptrs[b]`
+// with bit-identical addition order to `ple_conv_step`.
+extern "C" __global__ void ple_conv_slots(const float* x, const unsigned long long* state_ptrs, const float* weight,
+                                          float* out, unsigned int channels, unsigned int kernel, unsigned int dilation,
+                                          unsigned int batch) {
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int b = blockIdx.y;
+    if (c >= channels || b >= batch) return;
+    unsigned int taps = (kernel - 1) * dilation;
+    const float* w = weight + (size_t)c * kernel;
+    float* s = reinterpret_cast<float*>(state_ptrs[b]) + (size_t)c * taps;
+    float xb = x[(size_t)b * channels + c];
+    float sum = w[kernel - 1] * xb;
+    for (unsigned int j = 0; j + 1 < kernel; ++j) sum += w[j] * s[j * dilation];
+    out[(size_t)b * channels + c] = sum / (1.0f + expf(-sum));
+    for (unsigned int t = 0; t + 1 < taps; ++t) s[t] = s[t + 1];
+    if (taps > 0) s[taps - 1] = xb;
+}

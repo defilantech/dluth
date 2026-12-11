@@ -90,6 +90,7 @@ struct ChunkScratch {
 pub struct Gdn<'m> {
     dev: &'m CudaDevice,
     conv: Kernel<'m>,
+    conv_slots: Kernel<'m>,
     conv_strided: Kernel<'m>,
     conv_strided_k4_wide: Kernel<'m>,
     conv_ring_store: Kernel<'m>,
@@ -97,6 +98,7 @@ pub struct Gdn<'m> {
     split_in_vec4: Kernel<'m>,
     recurrent: Kernel<'m>,
     recurrent_gated_norm: Kernel<'m>,
+    recurrent_gated_norm_slots: Kernel<'m>,
     recurrent_verify_replay: Kernel<'m>,
     recurrent_commit_replay: Kernel<'m>,
     chunk_prep: Kernel<'m>,
@@ -123,6 +125,7 @@ impl<'m> Gdn<'m> {
         Ok(Gdn {
             dev,
             conv: module.kernel("gdn_conv_step")?,
+            conv_slots: module.kernel("gdn_conv_slots")?,
             conv_strided: module.kernel("gdn_conv_strided")?,
             conv_strided_k4_wide: module.kernel("gdn_conv_strided_k4_wide")?,
             conv_ring_store: module.kernel("gdn_conv_ring_store")?,
@@ -130,6 +133,7 @@ impl<'m> Gdn<'m> {
             split_in_vec4: module.kernel("gdn_split_in_vec4")?,
             recurrent: module.kernel("gdn_recurrent_step")?,
             recurrent_gated_norm: module.kernel("gdn_recurrent_gated_norm")?,
+            recurrent_gated_norm_slots: module.kernel("gdn_recurrent_gated_norm_slots")?,
             recurrent_verify_replay: module.kernel("gdn_recurrent_verify_replay")?,
             recurrent_commit_replay: module.kernel("gdn_recurrent_commit_replay")?,
             chunk_prep: module.kernel("gdn_chunk_prep")?,
@@ -744,6 +748,146 @@ impl<'m> Gdn<'m> {
         // SAFETY: arguments match gdn_recurrent_gated_norm(...). Every input, output, live state,
         // and non-null checkpoint buffer was verified above; k_dim and v_dim are at most 128.
         unsafe { self.recurrent_gated_norm.launch((d.heads_v as u32, 1, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Multi-slot causal convolution and SiLU across `batch` independent sequence slots in one
+    /// launch. `ring_ptrs` and `d_pos` hold `batch` `u64` device addresses and sequence positions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_slots(
+        &self,
+        ring_ptrs: &Buffer,
+        d_pos: &Buffer,
+        x: Floats,
+        x_stride: usize,
+        weight: Floats,
+        out: Floats,
+        d: Dims,
+        batch: usize,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_conv_slots";
+        Self::checked_dims(what, d)?;
+        if batch == 0 || x_stride < d.conv_dim() {
+            return refuse(what, format!("batch {batch} with stride {x_stride} < {}", d.conv_dim()));
+        }
+        let channels = d.conv_dim();
+        let x_span = (batch - 1) * x_stride + channels;
+        x.check(self.dev, what, x_span)?;
+        weight.check(self.dev, what, channels * d.kernel)?;
+        out.check(self.dev, what, batch * channels)?;
+        for (name, buf) in [("ring_ptrs", ring_ptrs), ("d_pos", d_pos)] {
+            let have = self.dev.size_of(buf).map_err(|e| CudaError::Refused(e.to_string()))?;
+            if have < batch * 8 {
+                return refuse(what, format!("{name} has {have} bytes for {batch} slots"));
+            }
+        }
+        let mut px = x.address();
+        let mut prings = ring_ptrs.handle;
+        let mut pw = weight.address();
+        let mut po = out.address();
+        let mut ch = channels as u32;
+        let mut stride = x_stride as u32;
+        let mut k = d.kernel as u32;
+        let mut slots = Self::slots(d) as u32;
+        let mut ppos = d_pos.handle;
+        let mut b = batch as u32;
+        let mut args = [
+            ptr(&mut px),
+            ptr(&mut prings),
+            ptr(&mut pw),
+            ptr(&mut po),
+            num(&mut ch),
+            num(&mut stride),
+            num(&mut k),
+            num(&mut slots),
+            ptr(&mut ppos),
+            num(&mut b),
+        ];
+        let blocks_x = (channels as u32).div_ceil(256);
+        // SAFETY: arguments match gdn_conv_slots(const float*, const unsigned long long*,
+        // const float*, float*, unsigned x4, const unsigned long long*, unsigned). Every
+        // buffer bound and pointer table length is checked above; caller guarantees each
+        // `ring_ptrs[s]` points to a valid `State::conv` buffer.
+        unsafe { self.conv_slots.launch((blocks_x, batch as u32, 1), (256, 1, 1), &mut args) }
+    }
+
+    /// Multi-slot fused delta-rule step + per-head gated RMS norm across `batch` independent
+    /// sequence slots in one launch. `state_ptrs` holds `batch` `u64` device addresses of
+    /// `State::recurrent` buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recurrent_gated_norm_slots(
+        &self,
+        state_ptrs: &Buffer,
+        mixed: Floats,
+        a: Floats,
+        b: Floats,
+        z: Floats,
+        ab_stride: usize,
+        z_stride: usize,
+        a_log: Floats,
+        dt_bias: Floats,
+        norm_w: Floats,
+        out: Floats,
+        d: Dims,
+        batch: usize,
+        eps: f32,
+    ) -> Result<(), CudaError> {
+        let what = "gdn_recurrent_gated_norm_slots";
+        Self::checked_dims(what, d)?;
+        let channels = d.conv_dim();
+        let value_dim = d.value_dim();
+        if batch == 0 || ab_stride < d.heads_v || z_stride < value_dim || eps < 0.0 || !eps.is_finite() {
+            return refuse(what, format!("batch {batch}, strides ({ab_stride}, {z_stride}), eps {eps}"));
+        }
+        mixed.check(self.dev, what, batch * channels)?;
+        out.check(self.dev, what, batch * value_dim)?;
+        let ab_span = (batch - 1) * ab_stride + d.heads_v;
+        let z_span = (batch - 1) * z_stride + value_dim;
+        a.check(self.dev, what, ab_span)?;
+        b.check(self.dev, what, ab_span)?;
+        z.check(self.dev, what, z_span)?;
+        a_log.check(self.dev, what, d.heads_v)?;
+        dt_bias.check(self.dev, what, d.heads_v)?;
+        norm_w.check(self.dev, what, d.v_dim)?;
+        let have = self.dev.size_of(state_ptrs).map_err(|e| CudaError::Refused(e.to_string()))?;
+        if have < batch * 8 {
+            return refuse(what, format!("state_ptrs has {have} bytes for {batch} slots"));
+        }
+        let mut pm = mixed.address();
+        let mut pa = a.address();
+        let mut pb = b.address();
+        let mut pz = z.address();
+        let mut pal = a_log.address();
+        let mut pdb = dt_bias.address();
+        let mut pnw = norm_w.address();
+        let mut pst = state_ptrs.handle;
+        let mut po = out.address();
+        let (mut hk, mut hv) = (d.heads_k as u32, d.heads_v as u32);
+        let (mut kd, mut vd, mut cd) = (d.k_dim as u32, d.v_dim as u32, channels as u32);
+        let (mut abs, mut zs, mut n, mut e) = (ab_stride as u32, z_stride as u32, batch as u32, eps);
+        let mut args = [
+            ptr(&mut pm),
+            ptr(&mut pa),
+            ptr(&mut pb),
+            ptr(&mut pz),
+            ptr(&mut pal),
+            ptr(&mut pdb),
+            ptr(&mut pnw),
+            ptr(&mut pst),
+            ptr(&mut po),
+            num(&mut hk),
+            num(&mut hv),
+            num(&mut kd),
+            num(&mut vd),
+            num(&mut cd),
+            num(&mut abs),
+            num(&mut zs),
+            num(&mut n),
+            real(&mut e),
+        ];
+        // SAFETY: arguments match gdn_recurrent_gated_norm_slots(...). Every input, output, and
+        // pointer-table length is checked above; caller guarantees each `state_ptrs[s]` points
+        // to a valid `State::recurrent` buffer of `[heads_v, k_dim, v_dim]` floats.
+        unsafe { self.recurrent_gated_norm_slots.launch((d.heads_v as u32, batch as u32, 1), (256, 1, 1), &mut args) }
     }
 
     /// Allocates a packed device replay buffer sized for up to `max_positions` speculative verify
