@@ -354,9 +354,10 @@ pub trait Qwen4Ops {
         None
     }
 
-    /// Optional single-token forward pass through every layer and `final_mixer` at `pos`,
-    /// returning `(last_hidden, post_layer_streams, optional_tapped)`. Backends may override
-    /// this to capture and replay the full decode pass as a CUDA graph.
+    /// Optional single-token forward pass through every layer and `final_mixer` at `pos`
+    /// with scalar RoPE coordinate `rope_pos` (`pos + rope_delta`), returning
+    /// `(last_hidden, post_layer_streams, optional_tapped)`. Backends may override this to
+    /// capture and replay the full decode pass as a CUDA graph.
     #[allow(clippy::too_many_arguments)]
     fn step_one(
         &mut self,
@@ -368,17 +369,19 @@ pub trait Qwen4Ops {
         _history: &[u32],
         _token: u32,
         _pos: usize,
+        _rope_pos: usize,
         _tap_layers: &[usize],
     ) -> StepOneResult<Self::V, Self::Streams, Self::Tapped> {
         None
     }
 
     /// Optional batched speculative verification for `2 <= tokens.len() <= MAX_DRAFT + 1`
-    /// starting at `pos`. Computes logits (or per-row top-`top_k` `(id, adjusted_score)` pairs
-    /// when `top_k > 0` and supported by the backend, applying `presence` row by row across
-    /// `tokens[1..=row]`), pre-final-mixer streams, and optional tapped target features for every
-    /// token while retaining per-token checkpoints so `commit_verify(keep)` can keep the first
-    /// `keep` (`1..=tokens.len()`) tokens and roll back the rest.
+    /// starting at `pos` with scalar RoPE coordinate `rope_pos` (`pos + rope_delta`).
+    /// Computes logits (or per-row top-`top_k` `(id, adjusted_score)` pairs when `top_k > 0`
+    /// and supported by the backend, applying `presence` row by row across `tokens[1..=row]`),
+    /// pre-final-mixer streams, and optional tapped target features for every token while
+    /// retaining per-token checkpoints so `commit_verify(keep)` can keep the first `keep`
+    /// (`1..=tokens.len()`) tokens and roll back the rest.
     #[allow(clippy::too_many_arguments)]
     fn verify_batch(
         &mut self,
@@ -391,6 +394,7 @@ pub trait Qwen4Ops {
         _history: &[u32],
         _tokens: &[u32],
         _pos: usize,
+        _rope_pos: usize,
         _tap_layers: &[usize],
         _top_k: usize,
         _presence: Option<PresencePenalty<'_>>,
@@ -508,6 +512,67 @@ pub trait Qwen4Ops {
             let _ = self.mtp_step_one(cfg, embed, w, pass, s, tok, pos + i)?;
         }
         Ok(())
+    }
+
+    /// Optional shifted-RoPE MTP single step at `(pos, rope_pos)`. Returns `None` when the
+    /// backend does not accelerate shifted scalar RoPE (falling back to `mtp_step_one_mrope`).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_step_one_shifted(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &Self::Streams,
+        token: u32,
+        pos: usize,
+        rope_pos: usize,
+    ) -> Option<Result<Self::Streams, ModelError>> {
+        if rope_pos == pos {
+            Some(self.mtp_step_one(cfg, embed, w, pass, streams, token, pos))
+        } else {
+            None
+        }
+    }
+
+    /// Optional shifted-RoPE batched MTP catchup + step at `(pos, rope_pos)`.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_catchup_and_step_shifted(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &[Self::Streams],
+        tokens: &[u32],
+        pos: usize,
+        rope_pos: usize,
+    ) -> Option<Result<Self::Streams, ModelError>> {
+        if rope_pos == pos {
+            Some(self.mtp_catchup_and_step(cfg, embed, w, pass, streams, tokens, pos))
+        } else {
+            None
+        }
+    }
+
+    /// Optional shifted-RoPE batched MTP catchup at `(pos, rope_pos)`.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_catchup_batch_shifted(
+        &mut self,
+        cfg: &Qwen4Config,
+        embed: &[u8],
+        w: &MtpWeights<'_>,
+        pass: &mut Self::Pass,
+        streams: &[Self::Streams],
+        tokens: &[u32],
+        pos: usize,
+        rope_pos: usize,
+    ) -> Option<Result<(), ModelError>> {
+        if rope_pos == pos {
+            Some(self.mtp_catchup_batch(cfg, embed, w, pass, streams, tokens, pos))
+        } else {
+            None
+        }
     }
 
     /// The token's embedding row, copied into every stream.
@@ -1228,6 +1293,11 @@ pub struct Qwen4<'w, O: Qwen4Ops> {
     /// Offset added to scalar sequence position `pos` during text continuation after
     /// multimodal inputs (`rope_pos = pos + rope_delta`).
     rope_delta: i64,
+    /// Smallest sequence index `p` from which every position `k >= p` in `pos_thw` has
+    /// uniform coordinates `[k + rope_delta; 3]`. Any decode/verify/MTP batch whose earliest
+    /// completable sparse block starts at `>= uniform_mrope_from` is bit-for-bit identical to
+    /// scalar shifted RoPE (`rope_pos = pos + rope_delta`) and stays on CUDA graphs.
+    uniform_mrope_from: usize,
     last: Option<O::V>,
     last_streams: Option<O::Streams>,
     cached: usize,
@@ -1453,6 +1523,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             history,
             pos_thw: Vec::new(),
             rope_delta: 0,
+            uniform_mrope_from: 0,
             last: None,
             last_streams: None,
             cached: 0,
@@ -1534,6 +1605,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         self.history.clear();
         self.pos_thw.clear();
         self.rope_delta = 0;
+        self.uniform_mrope_from = 0;
         self.cached = 0;
         self.mtp_cached = 0;
         self.last = None;
@@ -1615,11 +1687,36 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         self.history = snapshot.history.clone();
         self.pos_thw = snapshot.pos_thw.clone();
         self.rope_delta = snapshot.rope_delta;
+        self.uniform_mrope_from = Self::compute_uniform_mrope_from(&self.pos_thw, self.rope_delta);
         self.cached = snapshot.cached;
         self.mtp_cached = snapshot.mtp_cached;
         self.last_streams = restored_streams;
         self.last = restored_last;
         Ok(())
+    }
+
+    /// Computes the smallest index `p` such that every `k >= p` in `pos_thw` has uniform
+    /// coordinates `[k + rope_delta; 3]`.
+    fn compute_uniform_mrope_from(pos_thw: &[[u32; 3]], rope_delta: i64) -> usize {
+        for idx in (0..pos_thw.len()).rev() {
+            let want = (idx as i64).checked_add(rope_delta).and_then(|v| u32::try_from(v).ok());
+            if want.is_none_or(|w| pos_thw[idx] != [w; 3]) {
+                return idx + 1;
+            }
+        }
+        0
+    }
+
+    /// Whether a text-continuation step or batch starting at `pos` has every completable
+    /// sparse-indexer block starting on a uniform `[k + rope_delta; 3]` position, allowing
+    /// the fast shifted-RoPE CUDA-graph and grouped-verify paths.
+    fn can_use_shifted_rope(&self, pos: usize) -> bool {
+        if self.pos_thw.is_empty() {
+            return true;
+        }
+        let ratio = self.cfg.indexer_compress_ratio;
+        let first_block_start = (pos / ratio) * ratio;
+        first_block_start >= self.uniform_mrope_from
     }
 
     /// Effective scalar RoPE coordinate for a text token at sequence position `pos`.
@@ -1654,7 +1751,12 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             )));
         }
         let use_mrope = !self.pos_thw.is_empty();
-        let next_coord = if use_mrope { Some([self.effective_text_pos(pos)?; 3]) } else { None };
+        let rope_pos = if use_mrope { self.effective_text_pos(pos)? as usize } else { pos };
+        let next_coord = if use_mrope { Some([rope_pos as u32; 3]) } else { None };
+        let can_shift = self.can_use_shifted_rope(pos);
+        let can_shift_mtp = pos > 0 && self.can_use_shifted_rope(pos - 1);
+        let mtp_rope_pos =
+            if use_mrope && pos > 0 { self.effective_text_pos(pos - 1)? as usize } else { pos.saturating_sub(1) };
         let result = (|| -> Result<(), ModelError> {
             let cfg = &self.cfg;
             let embed = self.embed;
@@ -1670,10 +1772,10 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             }
             history.push(token);
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
-            let fast = if use_mrope {
-                None
+            let fast = if can_shift {
+                ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos, rope_pos, &tap_layers)
             } else {
-                ops.step_one(cfg, embed, layers, final_mixer, passes, history, token, pos, &tap_layers)
+                None
             };
             let (last, streams, tapped) = if let Some(res) = fast {
                 res?
@@ -1721,7 +1823,16 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     (self.last_streams.as_ref(), self.mtp.as_ref(), self.mtp_pass.as_mut())
                 {
                     if use_mrope {
-                        let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, pos_thw)?;
+                        if let Some(res) = can_shift_mtp
+                            .then(|| {
+                                ops.mtp_step_one_shifted(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, mtp_rope_pos)
+                            })
+                            .flatten()
+                        {
+                            let _ = res?;
+                        } else {
+                            let _ = ops.mtp_step_one_mrope(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1, pos_thw)?;
+                        }
                     } else {
                         let _ = ops.mtp_step_one(cfg, embed, mtp_w, mtp_p, prev, token, pos - 1)?;
                     }
@@ -1750,6 +1861,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         self.history.clear();
         self.pos_thw.clear();
         self.rope_delta = 0;
+        self.uniform_mrope_from = 0;
         self.cached = 0;
         self.mtp_cached = 0;
         self.last = None;
@@ -2022,6 +2134,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         self.mtp_cached = self.cached.saturating_sub(1);
                     }
                     self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
+                    self.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, self.rope_delta);
                     return Ok(());
                 }
                 pos_thw.truncate(before_len);
@@ -2097,6 +2210,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                 self.cached = cur_pos + 1;
             }
             self.rope_delta = (rope_index.max_pos as i64 + 1) - (self.cached as i64);
+            self.uniform_mrope_from = Self::compute_uniform_mrope_from(pos_thw, self.rope_delta);
             Ok(())
         })();
         if result.is_err() {
@@ -2136,7 +2250,11 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             return Err(ModelError::Capacity("MTP drafting requires a fed token".into()));
         };
         let use_mrope = !self.pos_thw.is_empty();
-        let mtp_pos = if use_mrope {
+        let mtp_start_pos = deferred_catchup.as_ref().map_or(pos - 1, |(_, _, c_pos)| *c_pos);
+        let can_shift_mtp = self.can_use_shifted_rope(mtp_start_pos);
+        let mtp_rope_pos = if use_mrope { self.effective_text_pos(pos - 1)? as usize } else { pos - 1 };
+        let c_rope_pos = if use_mrope { self.effective_text_pos(mtp_start_pos)? as usize } else { mtp_start_pos };
+        let mtp_pos = if use_mrope && !can_shift_mtp {
             let mut v = self.pos_thw.clone();
             for j in 0..k {
                 let eff = self.effective_text_pos(pos + j)?;
@@ -2153,33 +2271,72 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let mut drafts = Vec::with_capacity(k);
             // Step 0 uses true main-model streams[pos-1] and the already-accepted `next`:
             // this slot in `mtp_pass` stays valid even if every draft is rejected.
+            let mut used_fast_mtp = !use_mrope;
             let mut cur_streams = if use_mrope {
-                let mut cur = None;
-                if let Some((c_streams, c_tokens, c_pos)) = deferred_catchup {
-                    for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
-                        cur = Some(self.ops.mtp_step_one_mrope(
+                let fast = if can_shift_mtp {
+                    match &deferred_catchup {
+                        Some((c_streams, c_tokens, c_pos)) if !c_tokens.is_empty() => {
+                            let mut all_s = c_streams.clone();
+                            let mut all_t = c_tokens.clone();
+                            all_s.push(prev_streams.clone());
+                            all_t.push(next);
+                            self.ops.mtp_catchup_and_step_shifted(
+                                &self.cfg, self.embed, mtp_w, mtp_pass, &all_s, &all_t, *c_pos, c_rope_pos,
+                            )
+                        }
+                        _ => self.ops.mtp_step_one_shifted(
                             &self.cfg,
                             self.embed,
                             mtp_w,
                             mtp_pass,
-                            s,
-                            tok,
-                            c_pos + i,
-                            &mtp_pos,
-                        )?);
+                            &prev_streams,
+                            next,
+                            pos - 1,
+                            mtp_rope_pos,
+                        ),
                     }
+                } else {
+                    None
+                };
+                if let Some(res) = fast {
+                    used_fast_mtp = true;
+                    res?
+                } else {
+                    let full_mtp_pos = if mtp_pos.is_empty() {
+                        let mut v = self.pos_thw.clone();
+                        for j in 0..k {
+                            let eff = (pos + j) as i64 + self.rope_delta;
+                            v.push([eff as u32; 3]);
+                        }
+                        v
+                    } else {
+                        mtp_pos.clone()
+                    };
+                    if let Some((c_streams, c_tokens, c_pos)) = deferred_catchup {
+                        for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
+                            let _ = self.ops.mtp_step_one_mrope(
+                                &self.cfg,
+                                self.embed,
+                                mtp_w,
+                                mtp_pass,
+                                s,
+                                tok,
+                                c_pos + i,
+                                &full_mtp_pos,
+                            )?;
+                        }
+                    }
+                    self.ops.mtp_step_one_mrope(
+                        &self.cfg,
+                        self.embed,
+                        mtp_w,
+                        mtp_pass,
+                        &prev_streams,
+                        next,
+                        pos - 1,
+                        &full_mtp_pos,
+                    )?
                 }
-                let _ = cur;
-                self.ops.mtp_step_one_mrope(
-                    &self.cfg,
-                    self.embed,
-                    mtp_w,
-                    mtp_pass,
-                    &prev_streams,
-                    next,
-                    pos - 1,
-                    &mtp_pos,
-                )?
             } else {
                 match deferred_catchup {
                     Some((mut c_streams, mut c_tokens, c_pos)) if !c_tokens.is_empty() => {
@@ -2199,16 +2356,55 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             drafts.push(d);
             for j in 1..k {
                 cur_streams = if use_mrope {
-                    self.ops.mtp_step_one_mrope(
-                        &self.cfg,
-                        self.embed,
-                        mtp_w,
-                        mtp_pass,
-                        &cur_streams,
-                        d,
-                        pos - 1 + j,
-                        &mtp_pos,
-                    )?
+                    if used_fast_mtp {
+                        if let Some(res) = self.ops.mtp_step_one_shifted(
+                            &self.cfg,
+                            self.embed,
+                            mtp_w,
+                            mtp_pass,
+                            &cur_streams,
+                            d,
+                            pos - 1 + j,
+                            mtp_rope_pos + j,
+                        ) {
+                            res?
+                        } else {
+                            let mut v = self.pos_thw.clone();
+                            for m in 0..k {
+                                v.push([((pos + m) as i64 + self.rope_delta) as u32; 3]);
+                            }
+                            self.ops.mtp_step_one_mrope(
+                                &self.cfg,
+                                self.embed,
+                                mtp_w,
+                                mtp_pass,
+                                &cur_streams,
+                                d,
+                                pos - 1 + j,
+                                &v,
+                            )?
+                        }
+                    } else {
+                        let full_mtp_pos = if mtp_pos.is_empty() {
+                            let mut v = self.pos_thw.clone();
+                            for m in 0..k {
+                                v.push([((pos + m) as i64 + self.rope_delta) as u32; 3]);
+                            }
+                            v
+                        } else {
+                            mtp_pos.clone()
+                        };
+                        self.ops.mtp_step_one_mrope(
+                            &self.cfg,
+                            self.embed,
+                            mtp_w,
+                            mtp_pass,
+                            &cur_streams,
+                            d,
+                            pos - 1 + j,
+                            &full_mtp_pos,
+                        )?
+                    }
                 } else {
                     self.ops.mtp_step_one(&self.cfg, self.embed, mtp_w, mtp_pass, &cur_streams, d, pos - 1 + j)?
                 };
@@ -2244,6 +2440,8 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
     ) -> Result<Option<(Vec<O::Streams>, Vec<u32>, usize)>, ModelError> {
         debug_assert!(batch.len() >= 2 && batch.len() <= MAX_DRAFT + 1);
         let use_mrope = !self.pos_thw.is_empty();
+        let can_shift = self.can_use_shifted_rope(pos);
+        let rope_pos = if use_mrope { self.effective_text_pos(pos)? as usize } else { pos };
         let batch_coords = if use_mrope {
             let mut v = Vec::with_capacity(batch.len());
             for i in 0..batch.len() {
@@ -2257,9 +2455,7 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let keep_len = self.cfg.ngram_size.saturating_sub(1);
             let tap_layers: Vec<usize> = self.dflash.as_deref().map_or_else(Vec::new, |d| d.tap_layers().to_vec());
             let presence = picker.presence();
-            let maybe = if use_mrope {
-                None
-            } else {
+            let maybe = if can_shift {
                 self.ops.verify_batch(
                     &self.cfg,
                     self.embed,
@@ -2270,10 +2466,13 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                     &self.history,
                     batch,
                     pos,
+                    rope_pos,
                     &tap_layers,
                     top_k,
                     presence,
                 )
+            } else {
+                None
             };
             let (keep, streams, tapped) = match maybe {
                 Some(res) => {
@@ -2283,6 +2482,9 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
                         return Err(ModelError::Device(format!("verify keep {keep} outside 1..={}", batch.len())));
                     }
                     self.ops.commit_verify(&self.cfg, &mut self.passes, keep)?;
+                    if use_mrope {
+                        self.pos_thw.extend_from_slice(&batch_coords[..keep]);
+                    }
                     (keep, verified.streams, verified.tapped)
                 }
                 None => {
@@ -2502,11 +2704,23 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
             let guessed = batch.len() - 1;
             if guessed == 0 {
                 if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
+                    let can_shift_c = self.can_use_shifted_rope(c_pos);
+                    let c_rope_pos =
+                        if !self.pos_thw.is_empty() { self.effective_text_pos(c_pos)? as usize } else { c_pos };
                     if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
                         if self.pos_thw.is_empty() {
                             self.ops.mtp_catchup_batch(
                                 &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos,
                             )?;
+                        } else if let Some(res) = can_shift_c
+                            .then(|| {
+                                self.ops.mtp_catchup_batch_shifted(
+                                    &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos, c_rope_pos,
+                                )
+                            })
+                            .flatten()
+                        {
+                            res?;
                         } else {
                             for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
                                 let _ = self.ops.mtp_step_one_mrope(
@@ -2556,9 +2770,20 @@ impl<'w, O: Qwen4Ops> Qwen4<'w, O> {
         // Flush any pending MTP catchup so `mtp_cached == cached - 1` holds on exit
         // (including before `snapshot()`).
         if let Some((c_streams, c_tokens, c_pos)) = deferred_mtp.take() {
+            let can_shift_c = self.can_use_shifted_rope(c_pos);
+            let c_rope_pos = if !self.pos_thw.is_empty() { self.effective_text_pos(c_pos)? as usize } else { c_pos };
             if let (Some(mtp_w), Some(mtp_pass)) = (self.mtp.as_ref(), self.mtp_pass.as_mut()) {
                 if self.pos_thw.is_empty() {
                     self.ops.mtp_catchup_batch(&self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos)?;
+                } else if let Some(res) = can_shift_c
+                    .then(|| {
+                        self.ops.mtp_catchup_batch_shifted(
+                            &self.cfg, self.embed, mtp_w, mtp_pass, &c_streams, &c_tokens, c_pos, c_rope_pos,
+                        )
+                    })
+                    .flatten()
+                {
+                    res?;
                 } else {
                     for (i, (s, &tok)) in c_streams.iter().zip(&c_tokens).enumerate() {
                         let _ = self.ops.mtp_step_one_mrope(
@@ -2925,6 +3150,7 @@ mod tests {
             history: &[u32],
             tokens: &[u32],
             pos: usize,
+            _rope_pos: usize,
             _tap_layers: &[usize],
             top_k: usize,
             presence: Option<PresencePenalty<'_>>,

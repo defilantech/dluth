@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test vision cuda_multimodal_cuda_graph_decode_and_verify_match_cpu_oracle
+# needs: gpu
+# Bug: qsa_index_compress_shifted rotates completed block keys with base_pos instead of base_rope.
+--- a/crates/dluth-cuda/kernels/qsa_indexer.cu
++++ b/crates/dluth-cuda/kernels/qsa_indexer.cu
+@@ -869,7 +869,7 @@
+         __syncthreads();
+         if ((p + 1) % (unsigned long long)ratio != 0) continue;
+         unsigned long long block = p / (unsigned long long)ratio;
+-        unsigned long long rope_start = base_rope + b - (unsigned long long)(ratio - 1u);
++        unsigned long long rope_start = base_pos + b - (unsigned long long)(ratio - 1u);
+         for (unsigned int d = threadIdx.x; d < dim; d += blockDim.x) {
+             float sum = 0.0f;
+             for (unsigned int j = 0; j < ratio; ++j) sum += staging[(size_t)j * dim + d];
