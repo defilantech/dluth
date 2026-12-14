@@ -30,6 +30,13 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   PLE and BF16 core and vision weights) on the CPU and on the GB10 with a paged BF16 key and value store,
   FP8-E4M3 indexer keys, 3D interleaved mRoPE, chunked WY Gated DeltaNet prefill, batched prompt sweeps,
   media-hashed prefix caching, device-side top-k routing, and a bounded-RSS or resident PLE reader.
+- **DeepSeek-V4.1-Flash** (`deepseek_v41`, text backbone + Engram): a 40-layer mixture-of-experts model
+  with lagged 4-stream manifold hyper-connections (Sinkhorn-Knopp), compressed sparse latent attention
+  with two-level indexer selection and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear
+  weights, and disk-backed MXFP8 Engram n-gram tables. Runs on the CPU reference oracle (`dluth generate`
+  and `dluth serve`, verified against the PyTorch reference fixture in single-rank and 3-rank `EP=3` modes)
+  and on NVIDIA GB10 clusters via `dluth-cuda serve` with pure-Rust expert-parallel sharding (`--world-size`)
+  over `libibverbs` RoCE v2 or TCP collectives (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -60,21 +67,21 @@ Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
 
 The program reads the model type from the directory's `config.json`. `--effort` sets the reasoning effort:
-`none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, and `off`, `low`, `high`, `xhigh` for Qwen4
-(the default is `high`).
+`none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, `off`, `low`, `high`, `xhigh` for Qwen4,
+and `off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1 (the default is `high`).
 
 ## Serve
 
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
 
-serves an Inkling 2 or Qwen4 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
+serves an Inkling 2, Qwen4 or DeepSeek-V4.1 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
 the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
 whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1) |
 | `--name <name>` | the name the model is listed under | the directory's name |
 | `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 7 with Qwen4 `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
@@ -92,6 +99,10 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
+| `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving | 0 |
+| `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving | 1 |
+| `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` | none |
+| `--comm auto\|rdma\|tcp` | collective transport for `--world-size > 1` (`libibverbs` RoCE v2 or TCP) | auto |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
 

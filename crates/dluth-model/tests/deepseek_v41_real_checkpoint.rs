@@ -3,7 +3,8 @@
 
 use dluth_model::deepseek_v41::{
     build_compressed_token_map, conversation_segments, encode_chat, load_config, validate_dspark_weights,
-    validate_vision_weights, validate_weights, DeepseekV41Effort, DeepseekV41WeightFormat, ScoringFunc,
+    validate_vision_weights, validate_weights, DeepseekV41Effort, DeepseekV41WeightFormat, EngramMode, EngramOpts,
+    EngramTable, ScoringFunc,
 };
 use dluth_model::inkling::prompt::{Message, Role, ToolCall};
 use dluth_model::inkling::{model_kind, ModelKind};
@@ -99,4 +100,22 @@ fn the_released_checkpoint_passes_validation() {
     validate_dspark_weights(&weights, &cfg).unwrap();
     validate_vision_weights(&weights, &cfg).unwrap();
     assert_eq!(weights.names().count(), 96_085);
+
+    // Exercise real positional pread off the two 95 GiB MXFP8 Engram shards (shards 47 & 48).
+    for (idx, &layer_id) in cfg.engram_layer_ids.iter().enumerate() {
+        let mut table = EngramTable::open(
+            &dir,
+            layer_id,
+            &cfg,
+            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 4 << 30 },
+        )
+        .unwrap();
+        assert!(table.is_positional());
+        let last = cfg.engram_num_embeddings[idx] - 1;
+        let sample_rows = [0usize, 1024, last / 2, last];
+        let mut out = vec![0.0f32; sample_rows.len() * cfg.engram_head_dim];
+        table.gather_rows(&sample_rows, &mut out).unwrap();
+        assert!(out.iter().all(|v| v.is_finite()), "layer {layer_id} MXFP8 Engram decoded non-finite values");
+        assert!(out.iter().any(|&v| v != 0.0), "layer {layer_id} MXFP8 Engram decoded all zeros");
+    }
 }
