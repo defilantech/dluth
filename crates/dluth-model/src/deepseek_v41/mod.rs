@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod engram;
+pub mod engram_io;
 pub mod model;
 pub mod prompt;
 
@@ -11,6 +12,7 @@ pub use config::{
     DeepseekV41VisionConfig, DeepseekV41WeightFormat, RopeScaling, ScoringFunc,
 };
 pub use engram::build_compressed_token_map;
+pub use engram_io::{EngramMode, EngramOpts, EngramTable};
 pub use model::{DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
 pub use prompt::{
     conversation_segments, encode_chat, encode_more_turns_after, encode_single_turn, parse_completion,

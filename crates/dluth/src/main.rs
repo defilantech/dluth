@@ -367,6 +367,11 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
 fn serve(args: &[String]) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
     let args = dluth_serve::cli::parse(args).map_err(Failure::Refused)?;
+    if args.world_size > 1 {
+        return Err(Failure::Refused(
+            "--world-size > 1 is only supported by dluth-cuda for DeepSeek-V4.1 models".into(),
+        ));
+    }
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
     match kind {
         ModelKind::Inkling2Loop => {

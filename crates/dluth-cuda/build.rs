@@ -86,4 +86,54 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={cuda}/lib64");
     println!("cargo:rustc-link-lib=dylib=cuda");
+
+    // Optional pure-Rust libibverbs RoCE v2 RDMA backend (enabled automatically when
+    // `libibverbs-dev` is installed, e.g. on GB10 clusters and deploy/Dockerfile.gb10).
+    println!("cargo::rustc-check-cfg=cfg(has_ibverbs)");
+    println!("cargo:rerun-if-changed=rdma_shim.h");
+    println!("cargo:rerun-if-changed=rdma_shim.c");
+    if Path::new("/usr/include/infiniband/verbs.h").exists() {
+        let obj = out.join("rdma_shim.o");
+        let lib = out.join("libdluth_rdma_shim.a");
+        let cc_status = Command::new("cc")
+            .args(["-O2", "-fPIC", "-c", "rdma_shim.c", "-o"])
+            .arg(&obj)
+            .status()
+            .expect("run cc on rdma_shim.c");
+        assert!(cc_status.success(), "cc failed to compile rdma_shim.c");
+        let ar_status = Command::new("ar").args(["rcs"]).arg(&lib).arg(&obj).status().expect("run ar on rdma_shim.o");
+        assert!(ar_status.success(), "ar failed to archive libdluth_rdma_shim.a");
+
+        let mut ibv_builder = bindgen::Builder::default().header("rdma_shim.h");
+        if let Ok(o) = Command::new("cc").arg("-print-file-name=include").output() {
+            let dir = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if Path::new(&dir).join("stddef.h").exists() {
+                ibv_builder = ibv_builder.clang_arg(format!("-I{dir}"));
+            }
+        }
+        ibv_builder
+            .allowlist_function(
+                "ibv_get_device_list|ibv_free_device_list|ibv_get_device_name|ibv_open_device|ibv_close_device\
+                 |ibv_alloc_pd|ibv_dealloc_pd|ibv_create_cq|ibv_destroy_cq|ibv_create_qp|ibv_destroy_qp\
+                 |ibv_modify_qp|ibv_dereg_mr|ibv_query_gid\
+                 |dluth_ibv_query_port|dluth_ibv_reg_mr|dluth_ibv_post_send|dluth_ibv_post_recv|dluth_ibv_poll_cq",
+            )
+            .allowlist_type(
+                "ibv_context|ibv_device|ibv_pd|ibv_cq|ibv_qp|ibv_mr|ibv_gid|ibv_port_attr|ibv_qp_init_attr\
+                 |ibv_qp_attr|ibv_qp_attr_mask|ibv_qp_state|ibv_qp_type|ibv_access_flags|ibv_send_wr|ibv_recv_wr\
+                 |ibv_sge|ibv_wc|ibv_wc_status|ibv_wr_opcode|ibv_send_flags|ibv_port_state|ibv_mtu",
+            )
+            .prepend_enum_name(false)
+            .layout_tests(false)
+            .generate_comments(false)
+            .generate()
+            .expect("bindgen could not generate libibverbs bindings from rdma_shim.h")
+            .write_to_file(out.join("ibv_sys.rs"))
+            .expect("write ibv_sys.rs");
+
+        println!("cargo:rustc-cfg=has_ibverbs");
+        println!("cargo:rustc-link-search=native={}", out.display());
+        println!("cargo:rustc-link-lib=static=dluth_rdma_shim");
+        println!("cargo:rustc-link-lib=dylib=ibverbs");
+    }
 }
