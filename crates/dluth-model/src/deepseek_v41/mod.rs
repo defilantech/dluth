@@ -11,8 +11,8 @@ pub use config::{
     DeepseekV41VisionConfig, DeepseekV41WeightFormat, RopeScaling, ScoringFunc,
 };
 pub use engram::build_compressed_token_map;
-pub use model::DeepseekV41Cpu;
+pub use model::{DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
 pub use prompt::{
-    conversation_segments, encode_single_turn, parse_completion, single_turn_segments, DeepseekV41Effort,
-    ParsedCompletion,
+    conversation_segments, encode_chat, encode_more_turns_after, encode_single_turn, parse_completion,
+    parse_dsml_calls_body, single_turn_segments, DeepseekV41Effort, ParsedCompletion,
 };

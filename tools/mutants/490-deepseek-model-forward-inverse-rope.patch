@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-model/src/deepseek_v41/model.rs b/crates/dluth-model/src/deepseek_v41/model.rs
 --- a/crates/dluth-model/src/deepseek_v41/model.rs
 +++ b/crates/dluth-model/src/deepseek_v41/model.rs
-@@ -604,7 +604,7 @@ impl<'a> DeepseekV41Cpu<'a> {
+@@ -731,7 +731,7 @@ impl<'a> DeepseekV41Cpu<'a> {
              };
  
              deepseek_attn::sparse_attn_token(&q, kv_slice, &layer.attn_sink, &all_idxs, nh, d, &mut attn_o);

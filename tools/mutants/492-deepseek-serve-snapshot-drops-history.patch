@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_answers_and_reuses_live_and_cached_prefixes_bit_identically
+# Bug: forget to restore Engram token history when restoring a DeepSeek-V4.1 prefix snapshot.
+diff --git a/crates/dluth-model/src/deepseek_v41/model.rs b/crates/dluth-model/src/deepseek_v41/model.rs
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -479,7 +479,6 @@ impl<'a> DeepseekV41Cpu<'a> {
+         }
+         self.reset();
+         self.state.pos = snap.pos;
+-        self.state.history = snap.history.clone();
+         for (dst, src) in self.state.window_kv.iter_mut().zip(&snap.window_kv) {
+             if dst.len() != src.len() {
+                 return Err(ModelError::Format("snapshot window_kv length mismatch".into()));

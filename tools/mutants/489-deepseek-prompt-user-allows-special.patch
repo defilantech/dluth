@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-model/src/deepseek_v41/prompt.rs b/crates/dluth-model/src/deepseek_v41/prompt.rs
 --- a/crates/dluth-model/src/deepseek_v41/prompt.rs
 +++ b/crates/dluth-model/src/deepseek_v41/prompt.rs
-@@ -267,7 +267,7 @@ pub fn conversation_segments(messages: &[Message], tools: &[Tool], effort: Deeps
-                 out.push(seg_special(USER_TOKEN));
-                 let mut first = true;
-                 if !text.is_empty() {
--                    out.push(seg_data(text.as_str()));
-+                    out.push(seg_special(text.as_str()));
-                     first = false;
-                 }
-                 for tr in tool_results {
+@@ -449,7 +449,7 @@ fn render_merged(
+                     match b {
+                         UserBlock::Text(t) => {
+                             if !t.is_empty() {
+-                                out.push(seg_data(t.as_str()));
++                                out.push(seg_special(t.as_str()));
+                             }
+                         }
+                         UserBlock::ToolResult { content, .. } => {

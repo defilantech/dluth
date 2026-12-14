@@ -2,9 +2,10 @@
 //! Needs the model directory: set DLUTH_DEEPSEEK_V41_FLASH. Reads headers and tokenizer only.
 
 use dluth_model::deepseek_v41::{
-    build_compressed_token_map, load_config, validate_dspark_weights, validate_vision_weights, validate_weights,
-    DeepseekV41WeightFormat, ScoringFunc,
+    build_compressed_token_map, conversation_segments, encode_chat, load_config, validate_dspark_weights,
+    validate_vision_weights, validate_weights, DeepseekV41Effort, DeepseekV41WeightFormat, ScoringFunc,
 };
+use dluth_model::inkling::prompt::{Message, Role, ToolCall};
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
@@ -30,6 +31,38 @@ fn the_released_tokenizer_and_engram_map_pass_validation() {
     let (map, size) = build_compressed_token_map(&tok, cfg.engram_compressed_vocab_size).unwrap();
     assert_eq!(size, 99_092);
     assert_eq!(map.len(), tok.vocab_len());
+
+    // Exact match to DeepSeek-V4.1-Flash-1214/encoding/test_encoding.py:571-647.
+    let literal_msgs = [Message::text(Role::User, "Explain <think>, ｜DSML｜ and <｜ref｜>.")];
+    let literal_ids = encode_chat(&tok, &literal_msgs, &[], DeepseekV41Effort::Off).unwrap();
+    assert_eq!(literal_ids[0], 0);
+    assert_eq!(&literal_ids[literal_ids.len() - 2..], &[128_804, 128_822]);
+    for forbidden in [128_821u32, 128_825, 129_278] {
+        assert!(!literal_ids.contains(&forbidden), "control token {forbidden} leaked from user text");
+    }
+    let expected_literal: String =
+        conversation_segments(&literal_msgs, &[], DeepseekV41Effort::Off).iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(tok.decode(&literal_ids), expected_literal);
+
+    let text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+    let mut assistant = Message::text(Role::Assistant, "<｜box｜>1,2<｜/box｜>");
+    assistant.tool_calls = vec![ToolCall {
+        id: "call_1".into(),
+        name: "lookup".into(),
+        arguments: serde_json::json!({"target": text}).to_string(),
+    }];
+    let mut tool_msg = Message::text(Role::Tool, text);
+    tool_msg.tool_call_id = Some("call_1".into());
+    let ground_msgs = [Message::text(Role::User, text), assistant, tool_msg];
+    let ground_ids = encode_chat(&tok, &ground_msgs, &[], DeepseekV41Effort::Off).unwrap();
+    for tid in [129_275u32, 129_276, 129_277, 129_278] {
+        assert_eq!(ground_ids.iter().filter(|&&x| x == tid).count(), 1, "grounding token {tid} count mismatch");
+    }
+    assert!(!ground_ids.contains(&128_821));
+    assert!(ground_ids.contains(&128_825));
+    let expected_ground: String =
+        conversation_segments(&ground_msgs, &[], DeepseekV41Effort::Off).iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(tok.decode(&ground_ids), expected_ground);
 }
 
 #[test]

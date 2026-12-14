@@ -124,6 +124,43 @@ struct KvState {
     pos: usize,
 }
 
+/// Host-side snapshot of a DeepSeek-V4.1 conversation prefix (sliding-window KV ring buffers,
+/// compressed KV caches, indexer key caches, compressor partial groups, and Engram token history).
+#[derive(Clone, Debug)]
+pub struct DeepseekV41Snapshot {
+    pub pos: usize,
+    pub window_kv: Vec<Vec<f32>>,
+    pub compressors: HashMap<usize, CompressorState>,
+    pub compress_kv: HashMap<usize, Vec<f32>>,
+    pub index_k: HashMap<usize, Vec<f32>>,
+    pub history: Vec<i64>,
+}
+
+impl DeepseekV41Snapshot {
+    /// Approximate heap bytes occupied by this snapshot, used by `PrefixCache` for LRU eviction.
+    pub fn byte_size(&self) -> usize {
+        let f32_bytes = std::mem::size_of::<f32>();
+        let win: usize = self.window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+        let comp: usize = self.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * f32_bytes).sum();
+        let ckv: usize = self.compress_kv.values().map(|v| v.len() * f32_bytes).sum();
+        let ik: usize = self.index_k.values().map(|v| v.len() * f32_bytes).sum();
+        let hist = self.history.len() * std::mem::size_of::<i64>();
+        win + comp + ckv + ik + hist
+    }
+}
+
+/// Model-execution interface shared by the CPU reference (`DeepseekV41Cpu`) and the CUDA /
+/// multi-node RoCE backend so `DeepseekV41Engine` in `dluth-serve` works identically on both.
+pub trait DeepseekV41Model {
+    fn vocab_size(&self) -> usize;
+    fn capacity(&self) -> usize;
+    fn next_position(&self) -> usize;
+    fn reset(&mut self);
+    fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError>;
+    fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError>;
+    fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError>;
+}
+
 /// CPU reference implementation of DeepSeek-V4.1-Flash (text backbone + Engram).
 pub struct DeepseekV41Cpu<'a> {
     cfg: DeepseekV41Config,
@@ -392,6 +429,96 @@ impl<'a> DeepseekV41Cpu<'a> {
         }
     }
 
+    /// Vocabulary size (`logits.len()`).
+    pub fn vocab_size(&self) -> usize {
+        self.cfg.vocab_size
+    }
+
+    /// Maximum sequence length this instance was allocated for.
+    pub fn capacity(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Number of tokens currently committed in the KV / Engram state.
+    pub fn next_position(&self) -> usize {
+        self.state.pos
+    }
+
+    /// Captures only the live prefix of the KV caches, compressors, and Engram history.
+    pub fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+        let pos = self.state.pos;
+        let d = self.cfg.head_dim;
+        let idim = self.cfg.index_head_dim;
+        let mut compress_kv = HashMap::with_capacity(self.state.compress_kv.len());
+        let mut index_k = HashMap::with_capacity(self.state.index_k.len());
+        for (&owner, buf) in &self.state.compress_kv {
+            let used = pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0);
+            compress_kv.insert(owner, buf[..used * d].to_vec());
+        }
+        for (&owner, buf) in &self.state.index_k {
+            let used = pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0);
+            index_k.insert(owner, buf[..used * idim].to_vec());
+        }
+        Ok(DeepseekV41Snapshot {
+            pos,
+            window_kv: self.state.window_kv.clone(),
+            compressors: self.state.compressors.clone(),
+            compress_kv,
+            index_k,
+            history: self.state.history.clone(),
+        })
+    }
+
+    /// Restores KV caches, compressors, and Engram history from a previously captured snapshot.
+    pub fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+        if snap.pos > self.max_seq {
+            return Err(ModelError::Capacity(format!("snapshot pos {} exceeds max_seq {}", snap.pos, self.max_seq)));
+        }
+        if snap.window_kv.len() != self.state.window_kv.len() {
+            return Err(ModelError::Format("snapshot layer count mismatch".into()));
+        }
+        self.reset();
+        self.state.pos = snap.pos;
+        self.state.history = snap.history.clone();
+        for (dst, src) in self.state.window_kv.iter_mut().zip(&snap.window_kv) {
+            if dst.len() != src.len() {
+                return Err(ModelError::Format("snapshot window_kv length mismatch".into()));
+            }
+            dst.copy_from_slice(src);
+        }
+        for (&owner, src) in &snap.compressors {
+            let dst = self
+                .state
+                .compressors
+                .get_mut(&owner)
+                .ok_or_else(|| ModelError::Format(format!("snapshot compressor owner {owner} missing")))?;
+            *dst = src.clone();
+        }
+        for (&owner, src) in &snap.compress_kv {
+            let dst = self
+                .state
+                .compress_kv
+                .get_mut(&owner)
+                .ok_or_else(|| ModelError::Format(format!("snapshot compress_kv owner {owner} missing")))?;
+            if src.len() > dst.len() {
+                return Err(ModelError::Capacity(format!("snapshot compress_kv owner {owner} exceeds capacity")));
+            }
+            dst[..src.len()].copy_from_slice(src);
+        }
+        for (&owner, src) in &snap.index_k {
+            let dst = self
+                .state
+                .index_k
+                .get_mut(&owner)
+                .ok_or_else(|| ModelError::Format(format!("snapshot index_k owner {owner} missing")))?;
+            if src.len() > dst.len() {
+                return Err(ModelError::Capacity(format!("snapshot index_k owner {owner} exceeds capacity")));
+            }
+            dst[..src.len()].copy_from_slice(src);
+        }
+        Ok(())
+    }
+
     /// Runs one token through the full 40-layer backbone + Engram and returns `[vocab_size]` logits.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
         self.step_with_ep(token, 1)
@@ -405,7 +532,7 @@ impl<'a> DeepseekV41Cpu<'a> {
             return Err(ModelError::Format(format!("token id {token} >= vocab_size {}", self.cfg.vocab_size)));
         }
         if self.state.pos >= self.max_seq {
-            return Err(ModelError::Format(format!(
+            return Err(ModelError::Capacity(format!(
                 "sequence length {} reached max_seq {}",
                 self.state.pos, self.max_seq
             )));
@@ -788,5 +915,35 @@ impl<'a> DeepseekV41Cpu<'a> {
             }
         }
         Ok(out)
+    }
+}
+
+impl DeepseekV41Model for DeepseekV41Cpu<'_> {
+    fn vocab_size(&self) -> usize {
+        self.vocab_size()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity()
+    }
+
+    fn next_position(&self) -> usize {
+        self.next_position()
+    }
+
+    fn reset(&mut self) {
+        DeepseekV41Cpu::reset(self)
+    }
+
+    fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+        self.step(token)
+    }
+
+    fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+        DeepseekV41Cpu::snapshot(self)
+    }
+
+    fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+        DeepseekV41Cpu::restore(self, snap)
     }
 }

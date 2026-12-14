@@ -482,8 +482,33 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
-        ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2 or Qwen4 model".into())),
-        ModelKind::DeepseekV41 => Err(Failure::Refused("DeepSeek-V4.1 serving is not yet wired".into())),
+        ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2, Qwen4 or DeepSeek-V4.1 model".into())),
+        ModelKind::DeepseekV41 => {
+            if args.draft.is_some() {
+                return Err(Failure::Refused("--draft is not supported for DeepSeek-V4.1 models".into()));
+            }
+            if args.max_image_pixels_given || args.max_video_frames_given {
+                return Err(Failure::Refused("DeepSeek-V4.1 vision serving is not yet implemented".into()));
+            }
+            if args.max_batch > 1 {
+                return Err(Failure::Refused("--max-batch > 1 is not yet supported for DeepSeek-V4.1 models".into()));
+            }
+            let cfg = deepseek_v41::load_config(&args.model).map_err(refused)?;
+            let eos = cfg.eos_token_id;
+            let context = if args.context_given {
+                args.context
+            } else {
+                cfg.max_position_embeddings.min(dluth_serve::cli::DEEPSEEK_V41_DEFAULT_CONTEXT)
+            };
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, context).map_err(refused)?;
+            let mut options = args.options.clone();
+            options.guesses = 0;
+            let summary = format!("context {context} tokens");
+            let mut engine = dluth_serve::engine::DeepseekV41Engine::new(model, &tokenizer, eos, options);
+            dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
+        }
     }
 }
 

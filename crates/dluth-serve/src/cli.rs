@@ -13,6 +13,9 @@ use std::sync::Arc;
 /// Default context length for Qwen4 when `--context` is not given.
 pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
+/// Default context length for DeepSeek-V4.1 when `--context` is not given.
+pub const DEEPSEEK_V41_DEFAULT_CONTEXT: usize = 163_840;
+
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
