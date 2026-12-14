@@ -27,8 +27,8 @@ pub struct Tokenizer {
     /// Tokens matched as whole strings before anything else, longest first.
     added: Vec<(String, u32)>,
     nfc: bool,
-    /// The pattern that cuts text into pieces; merges never cross a piece boundary.
-    split: Option<fancy_regex::Regex>,
+    /// Patterns that cut text into pieces in sequence; merges never cross a piece boundary.
+    splits: Vec<fancy_regex::Regex>,
     /// The file's `ignore_merges` option: a piece that is a vocabulary entry as a whole
     /// becomes that one token, and merges run only on pieces that are not.
     whole_pieces: bool,
@@ -91,40 +91,45 @@ fn check_byte_level(v: &Value) -> Result<(), ModelError> {
     Ok(())
 }
 
-fn parse_pre_tokenizer(v: &Value) -> Result<Option<fancy_regex::Regex>, ModelError> {
+fn parse_split(split: &Value) -> Result<fancy_regex::Regex, ModelError> {
+    let behavior = split.get("behavior").and_then(Value::as_str).unwrap_or("<none>");
+    if behavior != "Isolated" {
+        return unsupported(format!("Split behavior {behavior}, only Isolated is supported"));
+    }
+    if flag(split, "invert")? {
+        return unsupported("Split invert is true");
+    }
+    let Some(pattern) = split.pointer("/pattern/Regex").and_then(Value::as_str) else {
+        return unsupported("Split pattern is not a Regex");
+    };
+    fancy_regex::Regex::new(pattern).map_err(|e| format_err(format!("Split pattern: {e}")))
+}
+
+fn parse_pre_tokenizer(v: &Value) -> Result<Vec<fancy_regex::Regex>, ModelError> {
     match type_of(v) {
         "ByteLevel" => {
             check_byte_level(v)?;
-            Ok(None)
+            Ok(Vec::new())
         }
         "Sequence" => {
             let steps = v.get("pretokenizers").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-            let [split, byte_level] = steps else {
-                return unsupported(format!(
-                    "pre_tokenizer Sequence of {} steps, expected Split then ByteLevel",
-                    steps.len()
-                ));
+            let Some((byte_level, split_steps)) = steps.split_last() else {
+                return unsupported("pre_tokenizer Sequence is empty, expected Split(s) then ByteLevel");
             };
-            if type_of(split) != "Split" || type_of(byte_level) != "ByteLevel" {
-                return unsupported(format!(
-                    "pre_tokenizer Sequence [{}, {}], expected [Split, ByteLevel]",
-                    type_of(split),
-                    type_of(byte_level)
-                ));
+            if split_steps.is_empty() || type_of(byte_level) != "ByteLevel" {
+                let names: Vec<&str> = steps.iter().map(type_of).collect();
+                return unsupported(format!("pre_tokenizer Sequence {names:?}, expected [Split+, ByteLevel]"));
             }
             check_byte_level(byte_level)?;
-            let behavior = split.get("behavior").and_then(Value::as_str).unwrap_or("<none>");
-            if behavior != "Isolated" {
-                return unsupported(format!("Split behavior {behavior}, only Isolated is supported"));
+            let mut splits = Vec::with_capacity(split_steps.len());
+            for step in split_steps {
+                if type_of(step) != "Split" {
+                    let names: Vec<&str> = steps.iter().map(type_of).collect();
+                    return unsupported(format!("pre_tokenizer Sequence {names:?}, expected [Split+, ByteLevel]"));
+                }
+                splits.push(parse_split(step)?);
             }
-            if flag(split, "invert")? {
-                return unsupported("Split invert is true");
-            }
-            let Some(pattern) = split.pointer("/pattern/Regex").and_then(Value::as_str) else {
-                return unsupported("Split pattern is not a Regex");
-            };
-            let re = fancy_regex::Regex::new(pattern).map_err(|e| format_err(format!("Split pattern: {e}")))?;
-            Ok(Some(re))
+            Ok(splits)
         }
         other => unsupported(format!("pre_tokenizer type {other}")),
     }
@@ -155,9 +160,16 @@ impl Tokenizer {
         let nfc = match root.get("normalizer") {
             None | Some(Value::Null) => false,
             Some(n) if type_of(n) == "NFC" => true,
+            // An empty Sequence normalizer is an identity pass (used by DeepSeek-V4.1 checkpoints).
+            Some(n)
+                if type_of(n) == "Sequence"
+                    && n.get("normalizers").and_then(Value::as_array).is_some_and(Vec::is_empty) =>
+            {
+                false
+            }
             Some(n) => return unsupported(format!("normalizer type {}", type_of(n))),
         };
-        let split = parse_pre_tokenizer(root.get("pre_tokenizer").unwrap_or(&Value::Null))?;
+        let splits = parse_pre_tokenizer(root.get("pre_tokenizer").unwrap_or(&Value::Null))?;
 
         let model = root.get("model").ok_or_else(|| format_err("no model section"))?;
         if type_of(model) != "BPE" {
@@ -236,18 +248,23 @@ impl Tokenizer {
                 return Err(format_err(format!("added token without content or id: {entry}")));
             };
             // These options change where a token may match; none is implemented, so a file
-            // that uses one would tokenize differently from its reference.
-            for name in ["lstrip", "rstrip", "single_word", "normalized"] {
+            // that uses one would tokenize differently from its reference. `normalized: true`
+            // only matters when an actual normalizer (NFC) is active; under an identity
+            // normalizer, matching before or after normalization is identical.
+            for name in ["lstrip", "rstrip", "single_word"] {
                 if flag(entry, name)? {
                     return unsupported(format!("added token {content} sets {name}"));
                 }
+            }
+            if flag(entry, "normalized")? && nfc {
+                return unsupported(format!("added token {content} sets normalized"));
             }
             claim_id(&mut pieces, id, content.as_bytes().to_vec())?;
             added.push((content.to_string(), id));
         }
         added.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-        Ok(Tokenizer { vocab, pieces, byte_ids, merges, added, nfc, split, whole_pieces })
+        Ok(Tokenizer { vocab, pieces, byte_ids, merges, added, nfc, splits, whole_pieces })
     }
 
     /// The id of a token given its exact text: an added token, or a vocabulary entry
@@ -299,20 +316,36 @@ impl Tokenizer {
             return Ok(());
         }
         let text: Cow<str> = if self.nfc { Cow::Owned(text.nfc().collect()) } else { Cow::Borrowed(text) };
-        let Some(split) = &self.split else {
+        if self.splits.is_empty() {
             self.merge_piece(text.as_ref(), out);
             return Ok(());
-        };
-        let text: &str = &text;
-        let mut last = 0;
-        for found in split.find_iter(text) {
-            let found = found.map_err(|e| ModelError::Format(format!("tokenizer pattern failed on input: {e}")))?;
-            // "Isolated": each match is a piece, and so is any text between matches.
-            self.merge_piece(&text[last..found.start()], out);
-            self.merge_piece(&text[found.start()..found.end()], out);
-            last = found.end();
         }
-        self.merge_piece(&text[last..], out);
+        let mut pieces: Vec<&str> = vec![text.as_ref()];
+        for split in &self.splits {
+            let mut next = Vec::with_capacity(pieces.len());
+            for piece in pieces {
+                let mut last = 0;
+                for found in split.find_iter(piece) {
+                    let found =
+                        found.map_err(|e| ModelError::Format(format!("tokenizer pattern failed on input: {e}")))?;
+                    // "Isolated": each match is a piece, and so is any text between matches.
+                    if found.start() > last {
+                        next.push(&piece[last..found.start()]);
+                    }
+                    if found.end() > found.start() {
+                        next.push(&piece[found.start()..found.end()]);
+                    }
+                    last = found.end();
+                }
+                if last < piece.len() {
+                    next.push(&piece[last..]);
+                }
+            }
+            pieces = next;
+        }
+        for piece in pieces {
+            self.merge_piece(piece, out);
+        }
         Ok(())
     }
 
@@ -579,13 +612,43 @@ mod tests {
     #[test]
     fn added_token_with_unsupported_flags_is_refused() {
         for (index, content) in [(0, "<|x|>"), (1, "<|x|><|y|>")] {
-            for flag in ["lstrip", "rstrip", "single_word", "normalized"] {
+            for flag in ["lstrip", "rstrip", "single_word"] {
                 let mut v = tiny_json();
                 v["added_tokens"][index][flag] = json!(true);
                 let m = unsupported(&v);
                 assert!(m.contains(content) && m.contains(flag), "{m}");
             }
+            // `normalized: true` is refused when an active normalizer (NFC) is configured.
+            let mut v = tiny_json();
+            v["normalizer"] = json!({"type": "NFC"});
+            v["added_tokens"][index]["normalized"] = json!(true);
+            let m = unsupported(&v);
+            assert!(m.contains(content) && m.contains("normalized"), "{m}");
         }
+    }
+
+    #[test]
+    fn empty_sequence_normalizer_and_chained_splits_match_deepseek_v41_layout() {
+        let mut v = tiny_json();
+        v["normalizer"] = json!({"type": "Sequence", "normalizers": []});
+        v["added_tokens"][0]["normalized"] = json!(true);
+        v["pre_tokenizer"] = json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": "\\p{N}{1,3}"}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": "[A-Za-z]+"}, "behavior": "Isolated", "invert": false},
+                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            ]
+        });
+        let tok = load(&v).unwrap();
+        // Digits split into groups of at most 3, separate from letters; "hello" still merges.
+        let ids = tok.encode("hello1234<|x|>").unwrap();
+        assert_eq!(ids, vec![259, b'1' as u32, b'2' as u32, b'3' as u32, b'4' as u32, 300]);
+        assert_eq!(tok.decode(&ids), "hello1234<|x|>");
+
+        // Non-empty Sequence normalizers are still refused.
+        v["normalizer"] = json!({"type": "Sequence", "normalizers": [{"type": "Lowercase"}]});
+        assert!(unsupported(&v).contains("Sequence"));
     }
 
     #[test]

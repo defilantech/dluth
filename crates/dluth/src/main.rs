@@ -292,6 +292,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
                 )
             }
         }
+        ModelKind::DeepseekV41 => {
+            return Err(Failure::Refused("DeepSeek-V4.1 forward pass is not yet wired into generate".into()));
+        }
     };
 
     let started = Instant::now();
@@ -456,6 +459,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::Qwen3 => Err(Failure::Refused("serve takes an Inkling 2 or Qwen4 model".into())),
+        ModelKind::DeepseekV41 => Err(Failure::Refused("DeepSeek-V4.1 serving is not yet wired".into())),
     }
 }
 

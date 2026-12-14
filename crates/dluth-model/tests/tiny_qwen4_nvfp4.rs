@@ -44,8 +44,10 @@ fn dtype_str(d: DType) -> &'static str {
         DType::F32 => "F32",
         DType::BF16 => "BF16",
         DType::I64 => "I64",
+        DType::I8 => "I8",
         DType::U8 => "U8",
         DType::F8E4M3 => "F8_E4M3",
+        DType::F8E8M0 => "F8_E8M0",
         DType::F16 => "F16",
         DType::I32 => "I32",
     }

@@ -1,6 +1,7 @@
 //! Model loading and model definitions: weights, configuration, tokenizer and forward pass.
 
 pub mod config;
+pub mod deepseek_v41;
 pub mod error;
 pub mod inkling;
 pub mod qwen3;

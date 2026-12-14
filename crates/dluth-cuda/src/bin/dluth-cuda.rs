@@ -260,6 +260,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::Inkling2Loop => serve_inkling(args),
         ModelKind::Qwen4Moe => serve_qwen4(args),
         ModelKind::Qwen3 => Err("serve takes an Inkling 2 or Qwen4 model".into()),
+        ModelKind::DeepseekV41 => Err("DeepSeek-V4.1 CUDA serving is not yet wired".into()),
     }
 }
 
