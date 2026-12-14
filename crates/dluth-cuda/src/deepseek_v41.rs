@@ -394,20 +394,24 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 cfg.engram_vocab_size,
                 cfg.engram_compressed_vocab_size,
             );
-            let pad_id = map.get(cfg.pad_token_id as usize).copied().unwrap_or(0);
+            let pad_id = map.get(cfg.engram_pad_token_id as usize).copied().unwrap_or(0);
             (Some(layout), map, pad_id)
         } else {
             (None, Vec::new(), 0)
         };
 
-        let freqs_base_vec = deepseek_attn::yarn_inv_freqs(cfg.qk_rope_head_dim, cfg.rope_theta, None);
-        let freqs_comp_vec = deepseek_attn::yarn_inv_freqs(
-            cfg.qk_rope_head_dim,
-            cfg.rope_theta,
-            cfg.rope_scaling
-                .as_ref()
-                .map(|rs| (rs.factor, rs.original_max_position_embeddings, rs.beta_fast, rs.beta_slow)),
-        );
+        let freqs_base_vec = deepseek_attn::yarn_inv_freqs(cfg.qk_rope_head_dim, 0, cfg.rope_theta, 1.0, 32.0, 1.0);
+        let freqs_comp_vec = match cfg.rope_scaling {
+            Some(rs) => deepseek_attn::yarn_inv_freqs(
+                cfg.qk_rope_head_dim,
+                rs.original_max_position_embeddings,
+                cfg.compress_rope_theta,
+                rs.factor,
+                rs.beta_fast,
+                rs.beta_slow,
+            ),
+            None => deepseek_attn::yarn_inv_freqs(cfg.qk_rope_head_dim, 0, cfg.compress_rope_theta, 1.0, 32.0, 1.0),
+        };
         let freqs_base = alloc_upload_f32(dev, &freqs_base_vec)?;
         let freqs_compress = alloc_upload_f32(dev, &freqs_comp_vec)?;
 
@@ -695,6 +699,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         unsafe { self.k.bf16_matvec.launch((r, 1, 1), (32, 1, 1), &mut args) }.map_err(cuda_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_mxfp4_matvec(
         &self,
         codes: &Buffer,
@@ -742,6 +747,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         unsafe { self.k.rmsnorm.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_rope(
         &self,
         x: &Buffer,
@@ -1240,7 +1246,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             let limit = self.cfg.swiglu_limit;
             match &self.layers[l].routed {
                 DevRoutedExperts::Mxfp4(exps) => {
-                    // Quantize `normed` once for all active routed experts on this rank.
+                    // Quantize `normed` once (block-32 FP8 UE8M0, W4A8) for all active routed experts on this rank.
                     self.dev
                         .copy_dto_d(&self.scratch.quant_tmp, 0, &self.scratch.normed, 0, h * 4)
                         .map_err(cuda_err)?;
@@ -1250,7 +1256,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut args: [*mut c_void; 2] =
                             [&mut ptr as *mut _ as *mut c_void, &mut hu as *mut _ as *mut c_void];
                         // SAFETY: `quant_tmp` holds `h` f32s (divisible by 32).
-                        unsafe { self.k.act_quant_fp4_ue8m0.launch((hu / 32, 1, 1), (32, 1, 1), &mut args) }
+                        unsafe { self.k.act_quant_fp8_ue8m0.launch((hu / 32, 1, 1), (32, 1, 1), &mut args) }
                             .map_err(cuda_err)?;
                     }
                     for &(ei, weight) in &chosen {
@@ -1299,7 +1305,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             let mut qargs: [*mut c_void; 2] =
                                 [&mut aptr as *mut _ as *mut c_void, &mut nu as *mut _ as *mut c_void];
                             // SAFETY: `moe_act` holds `inter` f32s (divisible by 32).
-                            unsafe { self.k.act_quant_fp4_ue8m0.launch((nu / 32, 1, 1), (32, 1, 1), &mut qargs) }
+                            unsafe { self.k.act_quant_fp8_ue8m0.launch((nu / 32, 1, 1), (32, 1, 1), &mut qargs) }
                                 .map_err(cuda_err)?;
                         }
                         self.launch_mxfp4_matvec(

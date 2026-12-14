@@ -140,7 +140,7 @@ impl CompressorState {
             return None;
         }
         let mut pooled = vec![0.0f32; self.head_dim];
-        for d in 0..self.head_dim {
+        for (d, slot) in pooled.iter_mut().enumerate() {
             let mut max_s = f32::NEG_INFINITY;
             for s in 0..self.ratio {
                 max_s = max_s.max(self.score_state[s * self.head_dim + d]);
@@ -152,7 +152,7 @@ impl CompressorState {
                 sum_exp += e;
                 acc += e * self.kv_state[s * self.head_dim + d];
             }
-            pooled[d] = acc / sum_exp;
+            *slot = acc / sum_exp;
         }
         let mut out = vec![0.0f32; self.head_dim];
         rmsnorm(&pooled, norm_weight, eps, &mut out);

@@ -43,7 +43,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: dluth-cuda
-          image: ghcr.io/defilan/dluth-cuda-gb10:latest
+          image: ghcr.io/defilantech/dluth-cuda-gb10:latest
           imagePullPolicy: Always
           command:
             - /bin/sh
