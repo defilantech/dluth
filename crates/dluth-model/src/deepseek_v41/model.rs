@@ -5,6 +5,7 @@
 //! checkpoints, plus an optional multi-rank `EP` collective callback so `EP=3` sharding can be
 //! verified directly on the CPU.
 
+use crate::comm::{Comm, SingleRankComm};
 use crate::deepseek_v41::config::{validate_weights, DeepseekV41Config, DeepseekV41WeightFormat, ScoringFunc};
 use crate::deepseek_v41::engram::build_compressed_token_map;
 use crate::error::ModelError;
@@ -20,6 +21,7 @@ use dluth_kernels::{
     router,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 fn load_f32_vec(w: &Weights, name: &str) -> Result<Vec<f32>, ModelError> {
     let info = w.info(name)?;
@@ -165,6 +167,8 @@ pub trait DeepseekV41Model {
 pub struct DeepseekV41Cpu<'a> {
     cfg: DeepseekV41Config,
     max_seq: usize,
+    comm: Arc<dyn Comm>,
+    expert_offset: usize,
     embed: &'a [u8],
     norm: Vec<f32>,
     head: &'a [u8],
@@ -178,14 +182,40 @@ pub struct DeepseekV41Cpu<'a> {
 }
 
 impl<'a> DeepseekV41Cpu<'a> {
-    /// Builds a validated CPU forward pass for `cfg`, `weights`, and `tokenizer`, with KV caches
-    /// sized for up to `max_seq` tokens.
+    /// Builds a validated single-rank CPU forward pass for `cfg`, `weights`, and `tokenizer`,
+    /// with KV caches sized for up to `max_seq` tokens.
     pub fn new(
         cfg: DeepseekV41Config,
         weights: &'a Weights,
         tokenizer: &Tokenizer,
         max_seq: usize,
     ) -> Result<Self, ModelError> {
+        Self::new_with_comm(cfg, weights, tokenizer, max_seq, Arc::new(SingleRankComm))
+    }
+
+    /// Builds a validated CPU forward pass sharded across `comm.world_size()` expert-parallel
+    /// ranks. Rank `r` loads only routed experts `[r * per_rank .. (r + 1) * per_rank)` and
+    /// synchronizes each layer's MoE output via `comm.allreduce_sum_f32`.
+    pub fn new_with_comm(
+        cfg: DeepseekV41Config,
+        weights: &'a Weights,
+        tokenizer: &Tokenizer,
+        max_seq: usize,
+        comm: Arc<dyn Comm>,
+    ) -> Result<Self, ModelError> {
+        let world_size = comm.world_size();
+        let rank = comm.rank();
+        if world_size == 0 || rank >= world_size {
+            return Err(ModelError::Format(format!("invalid comm rank {rank} for world_size {world_size}")));
+        }
+        if !cfg.n_routed_experts.is_multiple_of(world_size) {
+            return Err(ModelError::Format(format!(
+                "world_size {world_size} does not divide n_routed_experts {}",
+                cfg.n_routed_experts
+            )));
+        }
+        let per_rank = cfg.n_routed_experts / world_size;
+        let expert_offset = rank * per_rank;
         if max_seq == 0 || max_seq > cfg.max_position_embeddings {
             return Err(ModelError::Format(format!(
                 "max_seq {max_seq} out of range 1..={}",
@@ -285,8 +315,8 @@ impl<'a> DeepseekV41Cpu<'a> {
 
             let routed = match fmt {
                 DeepseekV41WeightFormat::Fp8Mxfp4 => {
-                    let mut exps = Vec::with_capacity(cfg.n_routed_experts);
-                    for e in 0..cfg.n_routed_experts {
+                    let mut exps = Vec::with_capacity(per_rank);
+                    for e in expert_offset..expert_offset + per_rank {
                         let ep = format!("{p}.ffn.experts.{e}");
                         exps.push(DeepseekMxfp4Expert {
                             w1_codes: weights.bytes(&format!("{ep}.w1.weight"))?,
@@ -300,8 +330,8 @@ impl<'a> DeepseekV41Cpu<'a> {
                     RoutedExperts::Mxfp4(exps)
                 }
                 DeepseekV41WeightFormat::Bf16 => {
-                    let mut exps = Vec::with_capacity(cfg.n_routed_experts);
-                    for e in 0..cfg.n_routed_experts {
+                    let mut exps = Vec::with_capacity(per_rank);
+                    for e in expert_offset..expert_offset + per_rank {
                         let ep = format!("{p}.ffn.experts.{e}");
                         exps.push((
                             weights.bytes(&format!("{ep}.w1.weight"))?,
@@ -401,6 +431,8 @@ impl<'a> DeepseekV41Cpu<'a> {
             },
             cfg,
             max_seq,
+            comm,
+            expert_offset,
         })
     }
 
@@ -778,7 +810,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                 ScoringFunc::Softmax => router::softmax_topk(&gate_logits, self.cfg.num_experts_per_tok),
             };
 
-            let ffn_out = self.run_moe_layer(layer, &normed, &chosen, ep_size);
+            let ffn_out = self.run_moe_layer(layer, &normed, &chosen, ep_size)?;
             deepseek_hc::hc_post(&ffn_out, &streams, &ffn_mix.post, &ffn_mix.comb, h, &mut next_streams);
             std::mem::swap(&mut streams, &mut next_streams);
             pre_mix = ffn_mix.pre;
@@ -793,9 +825,17 @@ impl<'a> DeepseekV41Cpu<'a> {
         Ok(logits)
     }
 
-    fn run_moe_layer(&self, layer: &LayerWeights<'a>, x: &[f32], chosen: &[(usize, f32)], ep_size: usize) -> Vec<f32> {
+    fn run_moe_layer(
+        &self,
+        layer: &LayerWeights<'a>,
+        x: &[f32],
+        chosen: &[(usize, f32)],
+        ep_size: usize,
+    ) -> Result<Vec<f32>, ModelError> {
         let h = self.cfg.hidden_size;
         let inter = self.cfg.moe_intermediate_size;
+        let rank = self.comm.rank();
+        let world_size = self.comm.world_size();
         match (&layer.routed, &layer.shared_w1, &layer.shared_w2, &layer.shared_w3) {
             (
                 RoutedExperts::Mxfp4(exps),
@@ -806,6 +846,40 @@ impl<'a> DeepseekV41Cpu<'a> {
                 let sw1 = Fp8Block2dWeight { values: s1v, scales: s1s };
                 let sw2 = Fp8Block2dWeight { values: s2v, scales: s2s };
                 let sw3 = Fp8Block2dWeight { values: s3v, scales: s3s };
+                if world_size > 1 {
+                    let mut out = vec![0.0f32; h];
+                    let mut g = vec![0.0f32; inter];
+                    let mut u = vec![0.0f32; inter];
+                    let mut act = vec![0.0f32; inter];
+                    let mut down = vec![0.0f32; h];
+                    for &(ei, weight) in chosen {
+                        if ei < self.expert_offset || ei >= self.expert_offset + exps.len() {
+                            continue;
+                        }
+                        let exp = &exps[ei - self.expert_offset];
+                        blockfloat::matvec_mxfp4_quant_act(exp.w1_codes, exp.w1_scales, inter, h, x, &mut g);
+                        blockfloat::matvec_mxfp4_quant_act(exp.w3_codes, exp.w3_scales, inter, h, x, &mut u);
+                        moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
+                        for v in &mut act {
+                            *v *= weight;
+                        }
+                        blockfloat::matvec_mxfp4_quant_act(exp.w2_codes, exp.w2_scales, h, inter, &act, &mut down);
+                        for (o, &dv) in out.iter_mut().zip(&down) {
+                            *o += dv;
+                        }
+                    }
+                    if rank == 0 {
+                        blockfloat::matvec_fp8_block2d(sw1.values, sw1.scales, inter, h, x, &mut g);
+                        blockfloat::matvec_fp8_block2d(sw3.values, sw3.scales, inter, h, x, &mut u);
+                        moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
+                        blockfloat::matvec_fp8_block2d(sw2.values, sw2.scales, h, inter, &act, &mut down);
+                        for (o, &dv) in out.iter_mut().zip(&down) {
+                            *o += dv;
+                        }
+                    }
+                    self.comm.allreduce_sum_f32(&mut out)?;
+                    return Ok(out);
+                }
                 if ep_size == 1 {
                     let w = DeepseekMxfp4Weights {
                         expert_offset: 0,
@@ -814,7 +888,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                         shared_w2: sw2,
                         shared_w3: sw3,
                     };
-                    return moe::deepseek_step_mxfp4_with_routing(
+                    return Ok(moe::deepseek_step_mxfp4_with_routing(
                         x,
                         &w,
                         h,
@@ -822,7 +896,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                         inter,
                         self.cfg.swiglu_limit,
                         chosen,
-                    );
+                    ));
                 }
                 // Simulated EP across `ep_size` ranks: each rank computes its routed slice,
                 // rank 0 adds the shared expert, and partials are summed (AllReduce).
@@ -845,7 +919,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                         *a += b;
                     }
                 }
-                sum
+                Ok(sum)
             }
             (RoutedExperts::Bf16(exps), LinearRef::Bf16(s1), LinearRef::Bf16(s2), LinearRef::Bf16(s3)) => {
                 let mut out = vec![0.0f32; h];
@@ -854,7 +928,10 @@ impl<'a> DeepseekV41Cpu<'a> {
                 let mut act = vec![0.0f32; inter];
                 let mut down = vec![0.0f32; h];
                 for &(ei, weight) in chosen {
-                    let (w1, w2, w3) = exps[ei];
+                    if ei < self.expert_offset || ei >= self.expert_offset + exps.len() {
+                        continue;
+                    }
+                    let (w1, w2, w3) = exps[ei - self.expert_offset];
                     cpu::matvec_bf16(w1, inter, h, x, &mut g);
                     cpu::matvec_bf16(w3, inter, h, x, &mut u);
                     moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
@@ -866,14 +943,19 @@ impl<'a> DeepseekV41Cpu<'a> {
                         *o += dv;
                     }
                 }
-                cpu::matvec_bf16(s1, inter, h, x, &mut g);
-                cpu::matvec_bf16(s3, inter, h, x, &mut u);
-                moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
-                cpu::matvec_bf16(s2, h, inter, &act, &mut down);
-                for (o, &dv) in out.iter_mut().zip(&down) {
-                    *o += dv;
+                if rank == 0 {
+                    cpu::matvec_bf16(s1, inter, h, x, &mut g);
+                    cpu::matvec_bf16(s3, inter, h, x, &mut u);
+                    moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
+                    cpu::matvec_bf16(s2, h, inter, &act, &mut down);
+                    for (o, &dv) in out.iter_mut().zip(&down) {
+                        *o += dv;
+                    }
                 }
-                out
+                if world_size > 1 {
+                    self.comm.allreduce_sum_f32(&mut out)?;
+                }
+                Ok(out)
             }
             _ => unreachable!("validate_weights ensures consistent weight format"),
         }
