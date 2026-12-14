@@ -1,6 +1,7 @@
 //! The `dluth` command-line program.
 
 use dluth_model::config::load_config;
+use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort};
 use dluth_model::inkling::prompt::{single_turn, Effort};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
 use dluth_model::qwen3::Qwen3Cpu;
@@ -86,6 +87,18 @@ impl Generator for Qwen4Cpu<'_> {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<Vec<u32>, ModelError> {
         self.generate_greedy_with(prompt, max_new, eos, on_token)
+    }
+}
+
+impl Generator for DeepseekV41Cpu<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        self.generate(prompt, max_new, eos, &mut |t| on_token(t))
     }
 }
 
@@ -293,7 +306,18 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             }
         }
         ModelKind::DeepseekV41 => {
-            return Err(Failure::Refused("DeepSeek-V4.1 forward pass is not yet wired into generate".into()));
+            if !args.images.is_empty() || args.max_image_pixels.is_some() {
+                return Err(Failure::Refused("--image is not yet supported for DeepSeek-V4.1".into()));
+            }
+            if !args.videos.is_empty() || args.max_video_frames.is_some() {
+                return Err(Failure::Refused("--video is only supported with Qwen4 vision models".into()));
+            }
+            let effort = DeepseekV41Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
+            let cfg = deepseek_v41::load_config(&args.model).map_err(refused)?;
+            let eos = cfg.eos_token_id;
+            let ids = deepseek_v41::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?;
+            let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, args.max_seq).map_err(refused)?;
+            (Box::new(model), eos, ids, vec![eos])
         }
     };
 

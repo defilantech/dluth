@@ -2,13 +2,35 @@
 //! Needs the model directory: set DLUTH_DEEPSEEK_V41_FLASH. Reads headers and tokenizer only.
 
 use dluth_model::deepseek_v41::{
-    load_config, validate_dspark_weights, validate_vision_weights, validate_weights, DeepseekV41WeightFormat,
-    ScoringFunc,
+    build_compressed_token_map, load_config, validate_dspark_weights, validate_vision_weights, validate_weights,
+    DeepseekV41WeightFormat, ScoringFunc,
 };
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use std::path::PathBuf;
+
+#[test]
+fn the_released_tokenizer_and_engram_map_pass_validation() {
+    let Ok(dir) = std::env::var("DLUTH_DEEPSEEK_V41_FLASH") else {
+        eprintln!("skip: DLUTH_DEEPSEEK_V41_FLASH not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    assert_eq!(model_kind(&dir).unwrap(), ModelKind::DeepseekV41);
+    let cfg = load_config(&dir).unwrap();
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    assert_eq!(tok.token_id("<｜begin▁of▁sentence｜>"), Some(cfg.bos_token_id));
+    assert_eq!(tok.token_id("<｜end▁of▁sentence｜>"), Some(cfg.eos_token_id));
+    let sample = "Hello 123456 世界!";
+    let ids = tok.encode(sample).unwrap();
+    assert_eq!(tok.decode(&ids), sample);
+
+    // Exact match to DeepSeek-V4.1-Flash-1214/inference/engram.py (99,092 compressed tokens).
+    let (map, size) = build_compressed_token_map(&tok, cfg.engram_compressed_vocab_size).unwrap();
+    assert_eq!(size, 99_092);
+    assert_eq!(map.len(), tok.vocab_len());
+}
 
 #[test]
 fn the_released_checkpoint_passes_validation() {

@@ -18,6 +18,8 @@ const REPLACEMENT: &str = "\u{FFFD}";
 pub struct Tokenizer {
     /// Token text (in the byte-to-character alphabet) to id.
     vocab: HashMap<String, u32>,
+    /// Id to raw vocabulary / added-token string (matches HF `id_to_token`).
+    id_to_raw: HashMap<u32, String>,
     /// Id to the bytes that token stands for.
     pieces: HashMap<u32, Vec<u8>>,
     /// The starting symbol for each byte value.
@@ -191,11 +193,13 @@ impl Tokenizer {
         let raw_vocab =
             model.get("vocab").and_then(Value::as_object).ok_or_else(|| format_err("model has no vocab object"))?;
         let mut vocab = HashMap::with_capacity(raw_vocab.len());
+        let mut id_to_raw = HashMap::with_capacity(raw_vocab.len());
         for (token, id) in raw_vocab {
             let id = id.as_u64().and_then(|n| u32::try_from(n).ok());
             let id =
                 id.ok_or_else(|| format_err(format!("vocab id for {token:?} is not a 32-bit unsigned integer")))?;
             vocab.insert(token.clone(), id);
+            id_to_raw.insert(id, token.clone());
         }
 
         let mut byte_ids = [0u32; 256];
@@ -260,17 +264,28 @@ impl Tokenizer {
                 return unsupported(format!("added token {content} sets normalized"));
             }
             claim_id(&mut pieces, id, content.as_bytes().to_vec())?;
+            id_to_raw.insert(id, content.to_string());
             added.push((content.to_string(), id));
         }
         added.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-        Ok(Tokenizer { vocab, pieces, byte_ids, merges, added, nfc, splits, whole_pieces })
+        Ok(Tokenizer { vocab, id_to_raw, pieces, byte_ids, merges, added, nfc, splits, whole_pieces })
     }
 
     /// The id of a token given its exact text: an added token, or a vocabulary entry
     /// written in the byte-to-character alphabet.
     pub fn token_id(&self, s: &str) -> Option<u32> {
         self.added.iter().find(|(content, _)| content == s).map(|&(_, id)| id).or_else(|| self.vocab.get(s).copied())
+    }
+
+    /// The raw token string for `id` (the added-token spelling or byte-level BPE string).
+    pub fn id_to_token(&self, id: u32) -> Option<&str> {
+        self.id_to_raw.get(&id).map(String::as_str)
+    }
+
+    /// Number of distinct token ids defined by this tokenizer.
+    pub fn vocab_len(&self) -> usize {
+        self.pieces.len()
     }
 
     /// Loads a tokenizer from a model directory: the root `tokenizer.json` when it is a file,

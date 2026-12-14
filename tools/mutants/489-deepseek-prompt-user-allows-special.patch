@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model deepseek_v41::prompt::tests::user_special_token_spellings_stay_ordinary_data_segments
+# Bug: user message text is emitted with allow_special = true instead of ordinary data.
+diff --git a/crates/dluth-model/src/deepseek_v41/prompt.rs b/crates/dluth-model/src/deepseek_v41/prompt.rs
+--- a/crates/dluth-model/src/deepseek_v41/prompt.rs
++++ b/crates/dluth-model/src/deepseek_v41/prompt.rs
+@@ -267,7 +267,7 @@ pub fn conversation_segments(messages: &[Message], tools: &[Tool], effort: Deeps
+                 out.push(seg_special(USER_TOKEN));
+                 let mut first = true;
+                 if !text.is_empty() {
+-                    out.push(seg_data(text.as_str()));
++                    out.push(seg_special(text.as_str()));
+                     first = false;
+                 }
+                 for tr in tool_results {

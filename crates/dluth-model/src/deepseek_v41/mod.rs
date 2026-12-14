@@ -2,8 +2,17 @@
 //! slices) forward pass and prompt formatting.
 
 pub mod config;
+pub mod engram;
+pub mod model;
+pub mod prompt;
 
 pub use config::{
     load_config, validate_dspark_weights, validate_vision_weights, validate_weights, DeepseekV41Config,
     DeepseekV41VisionConfig, DeepseekV41WeightFormat, RopeScaling, ScoringFunc,
+};
+pub use engram::build_compressed_token_map;
+pub use model::DeepseekV41Cpu;
+pub use prompt::{
+    conversation_segments, encode_single_turn, parse_completion, single_turn_segments, DeepseekV41Effort,
+    ParsedCompletion,
 };

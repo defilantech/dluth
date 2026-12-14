@@ -665,14 +665,15 @@ def main() -> None:
                             pad_n = (-comp_len) % 2
                             bs = F.pad(iscore, (0, pad_n), value=-math.inf).view(-1, 2).amax(dim=-1)
                             bs[(comp_len - 1) // 2] = math.inf
-                            top_b = bs.topk(min(2, bs.numel()))
+                            top_b_idx = torch.argsort(bs, descending=True, stable=True)[: min(2, bs.numel())]
+                            top_b_val = bs[top_b_idx]
                             keep_b = torch.zeros_like(bs, dtype=torch.bool)
-                            keep_b[top_b.indices[top_b.values > -math.inf]] = True
+                            keep_b[top_b_idx[top_b_val > -math.inf]] = True
                             shared_candidates = keep_b.repeat_interleave(2)[:comp_len]
                         elif l == 4:
                             iscore = iscore.masked_fill(~shared_candidates, -math.inf)
                         k_top = min(4, comp_len)
-                        t_idxs = iscore.topk(k_top, sorted=False).indices.sort().values
+                        t_idxs = torch.argsort(iscore, descending=True, stable=True)[:k_top].sort().values
                         shared_topk = [int(i) + 8 if iscore[int(i)] > -math.inf else -1 for i in t_idxs]
                         if record_kernels and l == 4:
                             kernel_golden["indexer_l4"] = {
