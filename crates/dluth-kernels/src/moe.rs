@@ -189,6 +189,122 @@ pub fn step_nvfp4_with_routing(x: &[f32], w: &Nvfp4Weights, d: Dims, chosen: &[(
     out
 }
 
+/// Clamped SwiGLU matching DeepSeek-V4.1's `Expert::forward`:
+/// `up` is clamped to `[-limit, limit]`, `gate` is clamped to `<= limit`, then `silu(gate) * up`.
+/// When `limit == 0.0`, no clamping is applied.
+pub fn silu_mul_clamped(gate: &[f32], up: &[f32], limit: f32, out: &mut [f32]) {
+    assert!(
+        gate.len() == up.len() && gate.len() == out.len() && limit >= 0.0,
+        "moe::silu_mul_clamped: gate {}, up {}, out {}, limit {limit}",
+        gate.len(),
+        up.len(),
+        out.len()
+    );
+    if limit == 0.0 {
+        cpu::silu_mul(gate, up, out);
+        return;
+    }
+    for ((&g, &u), o) in gate.iter().zip(up).zip(out.iter_mut()) {
+        let g = g.min(limit);
+        let u = u.clamp(-limit, limit);
+        *o = g * cpu::sigmoid(g) * u;
+    }
+}
+
+/// One DeepSeek-V4.1 routed expert stored in MXFP4 (`I8` packed E2M1 + `F8_E8M0` block-32).
+#[derive(Clone, Copy)]
+pub struct DeepseekMxfp4Expert<'a> {
+    /// `[intermediate, hidden / 2]` packed E2M1.
+    pub w1_codes: &'a [u8],
+    /// `[intermediate, hidden / 32]` UE8M0.
+    pub w1_scales: &'a [u8],
+    /// `[hidden, intermediate / 2]` packed E2M1.
+    pub w2_codes: &'a [u8],
+    /// `[hidden, intermediate / 32]` UE8M0.
+    pub w2_scales: &'a [u8],
+    /// `[intermediate, hidden / 2]` packed E2M1.
+    pub w3_codes: &'a [u8],
+    /// `[intermediate, hidden / 32]` UE8M0.
+    pub w3_scales: &'a [u8],
+}
+
+/// One DeepSeek-V4.1 2D `[32, 32]` block-scaled FP8 linear matrix.
+#[derive(Clone, Copy)]
+pub struct Fp8Block2dWeight<'a> {
+    pub values: &'a [u8],
+    pub scales: &'a [u8],
+}
+
+/// DeepSeek-V4.1 MoE layer with MXFP4 routed experts and 2D `[32, 32]` FP8 shared expert.
+///
+/// `expert_offset` lets a rank hold only a slice `[expert_offset .. expert_offset + experts.len())`
+/// of the routed experts (for `EP=3` sharding); pass `0` with all experts for single-rank execution.
+pub struct DeepseekMxfp4Weights<'a> {
+    pub expert_offset: usize,
+    pub experts: &'a [DeepseekMxfp4Expert<'a>],
+    pub shared_w1: Fp8Block2dWeight<'a>,
+    pub shared_w2: Fp8Block2dWeight<'a>,
+    pub shared_w3: Fp8Block2dWeight<'a>,
+}
+
+/// Executes a DeepSeek-V4.1 quantized MoE layer for one token given pre-selected `(expert, weight)`
+/// pairs. Computes the local rank's routed experts plus the shared expert (which can also be
+/// TP-sharded by passing the local `shared_intermediate` width).
+pub fn deepseek_step_mxfp4_with_routing(
+    x: &[f32],
+    w: &DeepseekMxfp4Weights,
+    hidden: usize,
+    intermediate: usize,
+    shared_intermediate: usize,
+    swiglu_limit: f32,
+    chosen: &[(usize, f32)],
+) -> Vec<f32> {
+    assert_eq!(x.len(), hidden, "deepseek_step_mxfp4: x len {} != hidden {hidden}", x.len());
+    let mut out = vec![0.0f32; hidden];
+    let mut gate = vec![0.0f32; intermediate];
+    let mut up = vec![0.0f32; intermediate];
+    let mut gated = vec![0.0f32; intermediate];
+    let mut down = vec![0.0f32; hidden];
+
+    let end = w.expert_offset + w.experts.len();
+    for &(expert, weight) in chosen {
+        if expert < w.expert_offset || expert >= end {
+            continue;
+        }
+        let e = &w.experts[expert - w.expert_offset];
+        blockfloat::matvec_mxfp4_quant_act(e.w1_codes, e.w1_scales, intermediate, hidden, x, &mut gate);
+        blockfloat::matvec_mxfp4_quant_act(e.w3_codes, e.w3_scales, intermediate, hidden, x, &mut up);
+        silu_mul_clamped(&gate, &up, swiglu_limit, &mut gated);
+        for v in &mut gated {
+            *v *= weight;
+        }
+        blockfloat::matvec_mxfp4_quant_act(e.w2_codes, e.w2_scales, hidden, intermediate, &gated, &mut down);
+        for (o, &d) in out.iter_mut().zip(&down) {
+            *o += d;
+        }
+    }
+
+    let mut s_gate = vec![0.0f32; shared_intermediate];
+    let mut s_up = vec![0.0f32; shared_intermediate];
+    let mut s_gated = vec![0.0f32; shared_intermediate];
+    let mut s_down = vec![0.0f32; hidden];
+    blockfloat::matvec_fp8_block2d(w.shared_w1.values, w.shared_w1.scales, shared_intermediate, hidden, x, &mut s_gate);
+    blockfloat::matvec_fp8_block2d(w.shared_w3.values, w.shared_w3.scales, shared_intermediate, hidden, x, &mut s_up);
+    silu_mul_clamped(&s_gate, &s_up, swiglu_limit, &mut s_gated);
+    blockfloat::matvec_fp8_block2d(
+        w.shared_w2.values,
+        w.shared_w2.scales,
+        hidden,
+        shared_intermediate,
+        &s_gated,
+        &mut s_down,
+    );
+    for (o, &d) in out.iter_mut().zip(&s_down) {
+        *o += d;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +448,19 @@ mod tests {
         for (i, &v) in got.iter().enumerate() {
             assert!((v - want).abs() < 1e-4, "index {i}: {v} vs {want}");
         }
+    }
+
+    #[test]
+    fn silu_mul_clamped_caps_gate_above_and_up_on_both_sides() {
+        // gate = -20 is NOT clamped from below; gate = 20 clamps to 10.
+        // up = -20 clamps to -10; up = 20 clamps to 10.
+        let gate = [-20.0f32, 20.0, 2.0];
+        let up = [-20.0f32, 20.0, -5.0];
+        let mut out = [0.0f32; 3];
+        silu_mul_clamped(&gate, &up, 10.0, &mut out);
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        assert!((out[0] - silu(-20.0) * (-10.0)).abs() < 1e-6);
+        assert!((out[1] - silu(10.0) * 10.0).abs() < 1e-5);
+        assert!((out[2] - silu(2.0) * (-5.0)).abs() < 1e-6);
     }
 }

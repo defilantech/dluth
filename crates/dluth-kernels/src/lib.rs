@@ -2,6 +2,9 @@
 
 pub mod blockfloat;
 pub mod cpu;
+pub mod deepseek_attn;
+pub mod deepseek_engram;
+pub mod deepseek_hc;
 pub mod depthmix;
 pub mod dflash2;
 pub mod gdn;

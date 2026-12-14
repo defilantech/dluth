@@ -53,6 +53,42 @@ pub fn softmax_topk(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     order.into_iter().map(|e| (e, probabilities[e] / chosen)).collect()
 }
 
+/// Chooses `k` experts using DeepSeek-V4.1's `sqrtsoftplus` + `noaux_tc` bias rule.
+///
+/// Each expert's raw score is `sqrt(softplus(logit))` (matching PyTorch's `F.softplus` with
+/// threshold 20). The `k` experts with the highest `score + bias` are chosen (lower index wins
+/// ties); the bias affects selection only. Weights come from the unbiased scores, optionally
+/// renormalized by `sum + 1e-20` when `norm_topk_prob && k > 1`, then scaled by `route_scale`.
+///
+/// Returns `(expert, weight)` pairs in ascending expert order.
+pub fn choose_sqrtsoftplus(
+    logits: &[f32],
+    bias: &[f32],
+    k: usize,
+    norm_topk_prob: bool,
+    route_scale: f32,
+) -> Vec<(usize, f32)> {
+    assert!(
+        logits.len() == bias.len() && k >= 1 && k <= logits.len(),
+        "router::choose_sqrtsoftplus: {} logits, {} biases, choosing {k}",
+        logits.len(),
+        bias.len()
+    );
+    let scores: Vec<f32> = logits
+        .iter()
+        .map(|&l| {
+            let sp = if l > 20.0 { l } else { (1.0 + l.exp()).ln() };
+            sp.sqrt()
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
+    order.truncate(k);
+    order.sort_unstable();
+    let denom = if norm_topk_prob && k > 1 { order.iter().map(|&e| scores[e]).sum::<f32>() + 1e-20 } else { 1.0 };
+    order.into_iter().map(|e| (e, scores[e] / denom * route_scale)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +183,20 @@ mod tests {
     #[should_panic(expected = "router::softmax_topk")]
     fn softmax_topk_refuses_more_experts_than_exist() {
         softmax_topk(&[0.0, 1.0], 3);
+    }
+
+    #[test]
+    fn sqrtsoftplus_router_biases_selection_only_and_scales_by_route_scale() {
+        let logits = [-2.0f32, 0.0, 2.0, 25.0];
+        let sp = |x: f32| if x > 20.0 { x } else { (1.0 + x.exp()).ln() }.sqrt();
+        // Bias lifts expert 0 above expert 2, while expert 3 still wins.
+        let bias = [10.0, 0.0, 0.0, 0.0];
+        let chosen = choose_sqrtsoftplus(&logits, &bias, 2, true, 1.5);
+        assert_eq!(chosen.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 3]);
+        let s0 = sp(-2.0);
+        let s3 = sp(25.0);
+        let denom = s0 + s3 + 1e-20;
+        assert!((chosen[0].1 - s0 / denom * 1.5).abs() < 1e-6);
+        assert!((chosen[1].1 - s3 / denom * 1.5).abs() < 1e-6);
     }
 }
