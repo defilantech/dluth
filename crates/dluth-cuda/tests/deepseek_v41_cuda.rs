@@ -768,3 +768,155 @@ fn gpu_vision_and_vl_prefill_match_cpu_oracle() {
         assert!(diff < 5e-4, "GPU EP=3+TP=3 rank {r} VL prefill max_diff {diff}");
     }
 }
+
+/// Clones `tiny-deepseek-v41` with `moe_intermediate_size = 96` (`96 / 32 = 3 >= world_size = 3`)
+/// and distinct per-block MXFP4/FP8 expert weights so 3-rank GPU execution takes the zero-skew
+/// TP-sharded routed MoE (`32` inter/rank) and 8-lane grouped down-projection paths.
+fn make_gpu_tp_moe_fixture(tag: &str) -> TempDir {
+    use serde_json::{json, Value};
+
+    let base = fixture_dir();
+    let dst = TempDir::new(&format!("gpu_tp_moe_{tag}"));
+    std::fs::copy(base.join("tokenizer.json"), dst.path().join("tokenizer.json")).unwrap();
+    let mut cfg_val: Value = serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+    cfg_val["text_config"]["moe_intermediate_size"] = json!(96);
+    std::fs::write(dst.path().join("config.json"), serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let w1 = Weights::open_dir(&base).unwrap();
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut push = |name: String, dt: &str, shape: Vec<usize>, bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let end = data.len();
+        header.insert(name, json!({"dtype": dt, "shape": shape, "data_offsets": [start, end]}));
+    };
+
+    // Deterministic non-repeating bytes per slice so wrong row/col offsets never alias.
+    let mut rng_state: u64 = 0x54_50_33_4D_4F_45_41;
+    let mut next_u8 = || -> u8 {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng_state >> 32) as u8
+    };
+
+    let base_names: Vec<String> = w1.names().map(str::to_string).collect();
+    for name in &base_names {
+        let is_routed_or_shared = name.contains(".ffn.experts.") || name.contains(".ffn.shared_experts.");
+        if is_routed_or_shared {
+            continue;
+        }
+        let info = w1.info(name).unwrap();
+        let dt = match info.dtype {
+            dluth_core::DType::F32 => "F32",
+            dluth_core::DType::F16 => "F16",
+            dluth_core::DType::BF16 => "BF16",
+            dluth_core::DType::F8E4M3 => "F8_E4M3",
+            dluth_core::DType::F8E8M0 => "F8_E8M0",
+            dluth_core::DType::I32 => "I32",
+            dluth_core::DType::I64 => "I64",
+            dluth_core::DType::I8 => "I8",
+            dluth_core::DType::U8 => "U8",
+        };
+        let bytes = w1.bytes(name).unwrap();
+        push(name.clone(), dt, info.shape.clone(), bytes);
+    }
+
+    let h = 32usize;
+    let inter = 96usize;
+    for l in 0..5 {
+        let p = format!("layers.{l}");
+        // Routed MXFP4 experts (6 experts, [96, 32] w1/w3, [32, 96] w2).
+        for e in 0..6 {
+            let ep = format!("{p}.ffn.experts.{e}");
+            for (proj, rows, cols) in [("w1", inter, h), ("w2", h, inter), ("w3", inter, h)] {
+                let codes: Vec<u8> = (0..rows * (cols / 2)).map(|_| next_u8()).collect();
+                // UE8M0 scales around 2^-3..2^-1 (`124..=126`) keep activations well-conditioned.
+                let scales: Vec<u8> = (0..rows * (cols / 32)).map(|_| 124 + (next_u8() % 3)).collect();
+                push(format!("{ep}.{proj}.weight"), "I8", vec![rows, cols / 2], &codes);
+                push(format!("{ep}.{proj}.scale"), "F8_E8M0", vec![rows, cols / 32], &scales);
+            }
+        }
+        // Shared FP8 expert ([96, 32] w1/w3, [32, 96] w2).
+        for (proj, rows, cols) in [("w1", inter, h), ("w2", h, inter), ("w3", inter, h)] {
+            // Keep E4M3 codes finite (exponent < 15 -> avoid 0x7f/0xff NaNs).
+            let vals: Vec<u8> = (0..rows * cols).map(|_| next_u8() & 0xbf).collect();
+            let scales: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| 124 + (next_u8() % 3)).collect();
+            push(format!("{p}.ffn.shared_experts.{proj}.weight"), "F8_E4M3", vec![rows, cols], &vals);
+            push(format!("{p}.ffn.shared_experts.{proj}.scale"), "F8_E8M0", vec![rows / 32, cols / 32], &scales);
+        }
+    }
+
+    let hbytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut st = Vec::with_capacity(8 + hbytes.len() + data.len());
+    st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hbytes);
+    st.extend_from_slice(&data);
+    std::fs::write(dst.path().join("model.safetensors"), st).unwrap();
+    dst
+}
+
+#[test]
+fn gpu_tp3_routed_moe_and_8lane_down_match_cpu_oracle() {
+    let dir = make_gpu_tp_moe_fixture("oracle");
+    let cfg = load_config(dir.path()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+    let prompt = [0u32, 12, 34, 56, 78, 90];
+    let step_tok = 42u32;
+
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+    let cpu_prefill = cpu.prefill_tokens(&prompt, true).unwrap();
+    let cpu_step = cpu.step(step_tok).unwrap();
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let mut gpu1 = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg.clone(), &weights, &tok, 64).unwrap();
+    let gpu1_prefill = gpu1.prefill_tokens(&prompt, true).unwrap();
+    let gpu1_step = gpu1.step(step_tok).unwrap();
+    let d1p = cpu_prefill.iter().zip(&gpu1_prefill).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d1s = cpu_step.iter().zip(&gpu1_step).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d1p < 5e-4, "single-rank GPU TP-MoE fixture prefill max_diff {d1p}");
+    assert!(d1s < 5e-4, "single-rank GPU TP-MoE fixture step max_diff {d1s}");
+
+    // 3-rank TP=3 routed MoE (32 inter/rank, 8-lane grouped down kernel, overlapped Engram).
+    let group = InProcessComm::new_group(3).unwrap();
+    let results: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|comm| {
+                let cfg = cfg.clone();
+                let weights = &weights;
+                let tok = &tok;
+                let dir_path = dir.path();
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let comm_dyn: Arc<dyn Comm> = comm;
+                    let mut g = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        dir_path,
+                        cfg,
+                        weights,
+                        tok,
+                        64,
+                        comm_dyn,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    let lp = g.prefill_tokens(&prompt, true).unwrap();
+                    let ls = g.step(step_tok).unwrap();
+                    (lp, ls)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (r, (lp, ls)) in results.iter().enumerate() {
+        let dp = cpu_prefill.iter().zip(lp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let ds = cpu_step.iter().zip(ls).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(dp < 5e-4, "TP=3 rank {r} GPU prefill max_diff {dp}");
+        assert!(ds < 5e-4, "TP=3 rank {r} GPU step max_diff {ds}");
+    }
+}

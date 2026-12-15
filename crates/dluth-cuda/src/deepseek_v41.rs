@@ -324,10 +324,193 @@ struct DevIndexer {
 
 struct DevEngramLayer {
     layer_hash_idx: usize,
-    table: EngramTable,
+    table: Arc<EngramTable>,
     wkv: DevLinear,
     q_weight: Buffer,
     k_weight: Buffer,
+}
+
+type EngramPrefetchRx = std::sync::mpsc::Receiver<Result<(usize, usize, Vec<f32>), ModelError>>;
+
+fn slice_cols_into(
+    src: &[u8],
+    rows: usize,
+    total_row_bytes: usize,
+    col_byte_off: usize,
+    local_row_bytes: usize,
+    dst: &mut Vec<u8>,
+) {
+    dst.clear();
+    dst.reserve(rows * local_row_bytes);
+    for r in 0..rows {
+        let base = r * total_row_bytes + col_byte_off;
+        dst.extend_from_slice(&src[base..base + local_row_bytes]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_routed_experts(
+    dev: &CudaDevice,
+    weights: &Weights,
+    prefix: &str,
+    fmt: DeepseekV41WeightFormat,
+    h: usize,
+    inter: usize,
+    inter_offset: usize,
+    local_inter: usize,
+    expert_offset: usize,
+    local_experts: usize,
+    tmp_w2_codes: &mut Vec<u8>,
+    tmp_w2_scales: &mut Vec<u8>,
+) -> Result<DevRoutedExperts, ModelError> {
+    let sliced = inter_offset != 0 || local_inter != inter;
+    match fmt {
+        DeepseekV41WeightFormat::Fp8Mxfp4 => {
+            let mut experts = Vec::with_capacity(local_experts);
+            let mut p1c = Vec::with_capacity(local_experts);
+            let mut p1s = Vec::with_capacity(local_experts);
+            let mut p2c = Vec::with_capacity(local_experts);
+            let mut p2s = Vec::with_capacity(local_experts);
+            let mut p3c = Vec::with_capacity(local_experts);
+            let mut p3s = Vec::with_capacity(local_experts);
+            let c_row = h / 2;
+            let s_row = h / 32;
+            let c_start = inter_offset * c_row;
+            let c_end = (inter_offset + local_inter) * c_row;
+            let s_start = inter_offset * s_row;
+            let s_end = (inter_offset + local_inter) * s_row;
+            for e in expert_offset..expert_offset + local_experts {
+                let ep = format!("{prefix}.ffn.experts.{e}");
+                let w1c_all = weights.bytes(&format!("{ep}.w1.weight"))?;
+                let w1s_all = weights.bytes(&format!("{ep}.w1.scale"))?;
+                let w2c_all = weights.bytes(&format!("{ep}.w2.weight"))?;
+                let w2s_all = weights.bytes(&format!("{ep}.w2.scale"))?;
+                let w3c_all = weights.bytes(&format!("{ep}.w3.weight"))?;
+                let w3s_all = weights.bytes(&format!("{ep}.w3.scale"))?;
+                let (w1_codes, w1_scales, w2_codes, w2_scales, w3_codes, w3_scales) = if sliced {
+                    slice_cols_into(w2c_all, h, inter / 2, inter_offset / 2, local_inter / 2, tmp_w2_codes);
+                    slice_cols_into(w2s_all, h, inter / 32, inter_offset / 32, local_inter / 32, tmp_w2_scales);
+                    (
+                        alloc_upload(dev, &w1c_all[c_start..c_end])?,
+                        alloc_upload(dev, &w1s_all[s_start..s_end])?,
+                        alloc_upload(dev, tmp_w2_codes)?,
+                        alloc_upload(dev, tmp_w2_scales)?,
+                        alloc_upload(dev, &w3c_all[c_start..c_end])?,
+                        alloc_upload(dev, &w3s_all[s_start..s_end])?,
+                    )
+                } else {
+                    (
+                        alloc_upload(dev, w1c_all)?,
+                        alloc_upload(dev, w1s_all)?,
+                        alloc_upload(dev, w2c_all)?,
+                        alloc_upload(dev, w2s_all)?,
+                        alloc_upload(dev, w3c_all)?,
+                        alloc_upload(dev, w3s_all)?,
+                    )
+                };
+                p1c.push(w1_codes.handle);
+                p1s.push(w1_scales.handle);
+                p2c.push(w2_codes.handle);
+                p2s.push(w2_scales.handle);
+                p3c.push(w3_codes.handle);
+                p3s.push(w3_scales.handle);
+                experts.push(DevMxfp4Expert { w1_codes, w1_scales, w2_codes, w2_scales, w3_codes, w3_scales });
+            }
+            if p1c.is_empty() {
+                p1c.push(0);
+                p1s.push(0);
+                p2c.push(0);
+                p2s.push(0);
+                p3c.push(0);
+                p3s.push(0);
+            }
+            Ok(DevRoutedExperts::Mxfp4 {
+                experts,
+                w1_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p1c))?,
+                w1_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p1s))?,
+                w2_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p2c))?,
+                w2_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p2s))?,
+                w3_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p3c))?,
+                w3_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p3s))?,
+            })
+        }
+        DeepseekV41WeightFormat::Bf16 => {
+            let mut experts = Vec::with_capacity(local_experts);
+            let mut p1 = Vec::with_capacity(local_experts);
+            let mut p2 = Vec::with_capacity(local_experts);
+            let mut p3 = Vec::with_capacity(local_experts);
+            let r_start = inter_offset * h * 2;
+            let r_end = (inter_offset + local_inter) * h * 2;
+            for e in expert_offset..expert_offset + local_experts {
+                let ep = format!("{prefix}.ffn.experts.{e}");
+                let w1_all = weights.bytes(&format!("{ep}.w1.weight"))?;
+                let w2_all = weights.bytes(&format!("{ep}.w2.weight"))?;
+                let w3_all = weights.bytes(&format!("{ep}.w3.weight"))?;
+                let (w1, w2, w3) = if sliced {
+                    slice_cols_into(w2_all, h, inter * 2, inter_offset * 2, local_inter * 2, tmp_w2_codes);
+                    (
+                        alloc_upload(dev, &w1_all[r_start..r_end])?,
+                        alloc_upload(dev, tmp_w2_codes)?,
+                        alloc_upload(dev, &w3_all[r_start..r_end])?,
+                    )
+                } else {
+                    (alloc_upload(dev, w1_all)?, alloc_upload(dev, w2_all)?, alloc_upload(dev, w3_all)?)
+                };
+                p1.push(w1.handle);
+                p2.push(w2.handle);
+                p3.push(w3.handle);
+                experts.push((w1, w2, w3));
+            }
+            if p1.is_empty() {
+                p1.push(0);
+                p2.push(0);
+                p3.push(0);
+            }
+            Ok(DevRoutedExperts::Bf16 {
+                experts,
+                w1_ptrs: alloc_upload(dev, u64_as_bytes(&p1))?,
+                w2_ptrs: alloc_upload(dev, u64_as_bytes(&p2))?,
+                w3_ptrs: alloc_upload(dev, u64_as_bytes(&p3))?,
+            })
+        }
+    }
+}
+
+fn spawn_engram_prefetch(
+    layers: &[DevLayer],
+    e_dim: usize,
+    per_tok_hashes: &[Vec<Vec<usize>>],
+) -> Option<EngramPrefetchRx> {
+    if per_tok_hashes.is_empty() {
+        return None;
+    }
+    let mut jobs: Vec<(usize, Arc<EngramTable>, usize, Vec<usize>)> = Vec::new();
+    for (l, layer) in layers.iter().enumerate() {
+        if let Some(eg) = &layer.engram {
+            let ids_len = per_tok_hashes[0][eg.layer_hash_idx].len();
+            let in_dim = ids_len * e_dim;
+            let mut all_ids = Vec::with_capacity(per_tok_hashes.len() * ids_len);
+            for hashes in per_tok_hashes {
+                all_ids.extend_from_slice(&hashes[eg.layer_hash_idx]);
+            }
+            jobs.push((l, Arc::clone(&eg.table), in_dim, all_ids));
+        }
+    }
+    if jobs.is_empty() {
+        return None;
+    }
+    let batch = per_tok_hashes.len();
+    let (tx, rx) = std::sync::mpsc::sync_channel(jobs.len());
+    std::thread::spawn(move || {
+        for (l, table, in_dim, all_ids) in jobs {
+            let mut g = vec![0.0f32; batch * in_dim];
+            let res = table.gather_rows(&all_ids, &mut g).map(|()| (l, in_dim, g));
+            if tx.send(res).is_err() {
+                break;
+            }
+        }
+    });
+    Some(rx)
 }
 
 struct DevLayer {
@@ -410,6 +593,7 @@ struct Kernels<'m> {
     moe_group_tokens: Kernel<'m>,
     mxfp4_gate_up_silu_grouped: Kernel<'m>,
     mxfp4_down_grouped: Kernel<'m>,
+    mxfp4_down_grouped_8lane: Kernel<'m>,
     moe_sum_partials: Kernel<'m>,
     bf16_gate_up_silu_routed: Kernel<'m>,
     bf16_down_routed: Kernel<'m>,
@@ -465,6 +649,7 @@ impl<'m> Kernels<'m> {
             moe_group_tokens: k("ds_moe_group_tokens")?,
             mxfp4_gate_up_silu_grouped: k("ds_mxfp4_gate_up_silu_grouped")?,
             mxfp4_down_grouped: k("ds_mxfp4_down_grouped")?,
+            mxfp4_down_grouped_8lane: k("ds_mxfp4_down_grouped_8lane")?,
             moe_sum_partials: k("ds_moe_sum_partials")?,
             bf16_gate_up_silu_routed: k("ds_bf16_gate_up_silu_routed")?,
             bf16_down_routed: k("ds_bf16_down_routed")?,
@@ -566,6 +751,7 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     comm: Arc<dyn Comm>,
     expert_offset: usize,
     local_experts: usize,
+    routed_local_inter: usize,
     local_o_groups: usize,
     local_heads: usize,
     local_wo_rows: usize,
@@ -653,8 +839,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         validate_weights(weights, &cfg)?;
         let k = Kernels::load(module)?;
 
-        let per_rank = cfg.n_routed_experts / world_size;
-        let expert_offset = rank * per_rank;
         let fmt = cfg.weight_format;
         let h = cfg.hidden_size;
         let d = cfg.head_dim;
@@ -671,7 +855,19 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let (sh_blk_start, sh_blk_count) = balanced_partition(inter / 32, rank, world_size);
         let shared_start = sh_blk_start * 32;
         let shared_count = sh_blk_count * 32;
+        // Prefer zero-skew TP-sharded routed MoE (`inter` split in multiples of 32 across all
+        // experts) whenever every rank gets at least one 32-element block; fall back to EP only
+        // for tiny models (`inter / 32 < world_size`). Same VRAM and same single AllReduce/layer.
+        let use_tp_moe = world_size > 1 && inter.is_multiple_of(32) && (inter / 32) >= world_size;
+        let (routed_inter_offset, routed_local_inter, expert_offset, local_experts) = if use_tp_moe {
+            (shared_start, shared_count, 0, cfg.n_routed_experts)
+        } else {
+            let per_rank = cfg.n_routed_experts / world_size;
+            (0, inter, rank * per_rank, per_rank)
+        };
         let (vocab_start, vocab_count) = balanced_partition(cfg.vocab_size, rank, world_size);
+        let mut tmp_w2_codes = Vec::new();
+        let mut tmp_w2_scales = Vec::new();
 
         let (engram_layout, token_map, pad_compressed_id) = if !cfg.engram_layer_ids.is_empty() {
             let (map, _) = build_compressed_token_map(tokenizer, cfg.engram_compressed_vocab_size)?;
@@ -777,64 +973,20 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 None
             };
 
-            let routed = match fmt {
-                DeepseekV41WeightFormat::Fp8Mxfp4 => {
-                    let mut experts = Vec::with_capacity(per_rank);
-                    let mut p1c = Vec::with_capacity(per_rank);
-                    let mut p1s = Vec::with_capacity(per_rank);
-                    let mut p2c = Vec::with_capacity(per_rank);
-                    let mut p2s = Vec::with_capacity(per_rank);
-                    let mut p3c = Vec::with_capacity(per_rank);
-                    let mut p3s = Vec::with_capacity(per_rank);
-                    for e in expert_offset..expert_offset + per_rank {
-                        let ep = format!("{p}.ffn.experts.{e}");
-                        let w1_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.weight"))?)?;
-                        let w1_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.scale"))?)?;
-                        let w2_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.weight"))?)?;
-                        let w2_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.scale"))?)?;
-                        let w3_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.weight"))?)?;
-                        let w3_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.scale"))?)?;
-                        p1c.push(w1_codes.handle);
-                        p1s.push(w1_scales.handle);
-                        p2c.push(w2_codes.handle);
-                        p2s.push(w2_scales.handle);
-                        p3c.push(w3_codes.handle);
-                        p3s.push(w3_scales.handle);
-                        experts.push(DevMxfp4Expert { w1_codes, w1_scales, w2_codes, w2_scales, w3_codes, w3_scales });
-                    }
-                    DevRoutedExperts::Mxfp4 {
-                        experts,
-                        w1_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p1c))?,
-                        w1_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p1s))?,
-                        w2_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p2c))?,
-                        w2_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p2s))?,
-                        w3_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p3c))?,
-                        w3_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p3s))?,
-                    }
-                }
-                DeepseekV41WeightFormat::Bf16 => {
-                    let mut experts = Vec::with_capacity(per_rank);
-                    let mut p1 = Vec::with_capacity(per_rank);
-                    let mut p2 = Vec::with_capacity(per_rank);
-                    let mut p3 = Vec::with_capacity(per_rank);
-                    for e in expert_offset..expert_offset + per_rank {
-                        let ep = format!("{p}.ffn.experts.{e}");
-                        let w1 = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.weight"))?)?;
-                        let w2 = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.weight"))?)?;
-                        let w3 = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.weight"))?)?;
-                        p1.push(w1.handle);
-                        p2.push(w2.handle);
-                        p3.push(w3.handle);
-                        experts.push((w1, w2, w3));
-                    }
-                    DevRoutedExperts::Bf16 {
-                        experts,
-                        w1_ptrs: alloc_upload(dev, u64_as_bytes(&p1))?,
-                        w2_ptrs: alloc_upload(dev, u64_as_bytes(&p2))?,
-                        w3_ptrs: alloc_upload(dev, u64_as_bytes(&p3))?,
-                    }
-                }
-            };
+            let routed = load_routed_experts(
+                dev,
+                weights,
+                &p,
+                fmt,
+                h,
+                inter,
+                routed_inter_offset,
+                routed_local_inter,
+                expert_offset,
+                local_experts,
+                &mut tmp_w2_codes,
+                &mut tmp_w2_scales,
+            )?;
 
             let engram = cfg
                 .engram_layer_ids
@@ -842,7 +994,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 .position(|&id| id == l)
                 .map(|layer_hash_idx| {
                     let ep = format!("{p}.engram");
-                    let table = EngramTable::open(dir, l, &cfg, engram_opts)?;
+                    let table = Arc::new(EngramTable::open(dir, l, &cfg, engram_opts)?);
                     Ok::<_, ModelError>(DevEngramLayer {
                         layer_hash_idx,
                         table,
@@ -949,8 +1101,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         // Optional 3-layer DSpark speculative draft stack (`mtp.0..num_nextn_predict_layers`).
         let dspark = if cfg.num_nextn_predict_layers > 0 && cfg.dspark_block_size > 0 {
             validate_dspark_weights(weights, &cfg)?;
-            let (mtp_expert_offset, mtp_local_experts) =
-                balanced_partition(cfg.dspark_n_routed_experts, rank, world_size);
+            let (mtp_expert_offset, mtp_local_experts) = if use_tp_moe {
+                (0, cfg.dspark_n_routed_experts)
+            } else {
+                balanced_partition(cfg.dspark_n_routed_experts, rank, world_size)
+            };
             let mut mtp_layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
             let mut mtp_window_kv = Vec::with_capacity(cfg.num_nextn_predict_layers);
             for m in 0..cfg.num_nextn_predict_layers {
@@ -965,84 +1120,20 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     wo_row_start,
                     local_wo_rows,
                 )?;
-                let routed = match fmt {
-                    DeepseekV41WeightFormat::Fp8Mxfp4 => {
-                        let mut experts = Vec::with_capacity(mtp_local_experts);
-                        let mut p1c = Vec::with_capacity(mtp_local_experts);
-                        let mut p1s = Vec::with_capacity(mtp_local_experts);
-                        let mut p2c = Vec::with_capacity(mtp_local_experts);
-                        let mut p2s = Vec::with_capacity(mtp_local_experts);
-                        let mut p3c = Vec::with_capacity(mtp_local_experts);
-                        let mut p3s = Vec::with_capacity(mtp_local_experts);
-                        for e in mtp_expert_offset..mtp_expert_offset + mtp_local_experts {
-                            let ep = format!("{p}.ffn.experts.{e}");
-                            let w1_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.weight"))?)?;
-                            let w1_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.scale"))?)?;
-                            let w2_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.weight"))?)?;
-                            let w2_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.scale"))?)?;
-                            let w3_codes = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.weight"))?)?;
-                            let w3_scales = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.scale"))?)?;
-                            p1c.push(w1_codes.handle);
-                            p1s.push(w1_scales.handle);
-                            p2c.push(w2_codes.handle);
-                            p2s.push(w2_scales.handle);
-                            p3c.push(w3_codes.handle);
-                            p3s.push(w3_scales.handle);
-                            experts.push(DevMxfp4Expert {
-                                w1_codes,
-                                w1_scales,
-                                w2_codes,
-                                w2_scales,
-                                w3_codes,
-                                w3_scales,
-                            });
-                        }
-                        if p1c.is_empty() {
-                            p1c.push(0);
-                            p1s.push(0);
-                            p2c.push(0);
-                            p2s.push(0);
-                            p3c.push(0);
-                            p3s.push(0);
-                        }
-                        DevRoutedExperts::Mxfp4 {
-                            experts,
-                            w1_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p1c))?,
-                            w1_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p1s))?,
-                            w2_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p2c))?,
-                            w2_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p2s))?,
-                            w3_codes_ptrs: alloc_upload(dev, u64_as_bytes(&p3c))?,
-                            w3_scales_ptrs: alloc_upload(dev, u64_as_bytes(&p3s))?,
-                        }
-                    }
-                    DeepseekV41WeightFormat::Bf16 => {
-                        let mut experts = Vec::with_capacity(mtp_local_experts);
-                        let mut p1 = Vec::with_capacity(mtp_local_experts);
-                        let mut p2 = Vec::with_capacity(mtp_local_experts);
-                        let mut p3 = Vec::with_capacity(mtp_local_experts);
-                        for e in mtp_expert_offset..mtp_expert_offset + mtp_local_experts {
-                            let ep = format!("{p}.ffn.experts.{e}");
-                            let w1 = alloc_upload(dev, weights.bytes(&format!("{ep}.w1.weight"))?)?;
-                            let w2 = alloc_upload(dev, weights.bytes(&format!("{ep}.w2.weight"))?)?;
-                            let w3 = alloc_upload(dev, weights.bytes(&format!("{ep}.w3.weight"))?)?;
-                            p1.push(w1.handle);
-                            p2.push(w2.handle);
-                            p3.push(w3.handle);
-                            experts.push((w1, w2, w3));
-                        }
-                        if p1.is_empty() {
-                            p1.push(0);
-                            p2.push(0);
-                            p3.push(0);
-                        }
-                        DevRoutedExperts::Bf16 {
-                            experts,
-                            w1_ptrs: alloc_upload(dev, u64_as_bytes(&p1))?,
-                            w2_ptrs: alloc_upload(dev, u64_as_bytes(&p2))?,
-                            w3_ptrs: alloc_upload(dev, u64_as_bytes(&p3))?,
-                        }
-                    }
-                };
+                let routed = load_routed_experts(
+                    dev,
+                    weights,
+                    &p,
+                    fmt,
+                    h,
+                    inter,
+                    routed_inter_offset,
+                    routed_local_inter,
+                    mtp_expert_offset,
+                    mtp_local_experts,
+                    &mut tmp_w2_codes,
+                    &mut tmp_w2_scales,
+                )?;
                 let attn_scale: [f32; 3] = load_f32_vec(weights, &format!("{p}.hc_attn_scale"))?
                     .try_into()
                     .map_err(|_| ModelError::Format(format!("{p}.hc_attn_scale len")))?;
@@ -1215,13 +1306,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             chosen_weights: alloc_zeroed(dev, mb * top_k * 4)?,
             moe_g: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
             moe_u: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
-            moe_act: alloc_zeroed(dev, mb * top_k * inter * 4)?,
+            moe_act: alloc_zeroed(dev, mb * top_k * routed_local_inter.max(shared_count).max(1) * 4)?,
             moe_out: alloc_zeroed(dev, mb * h * 4)?,
             moe_partials: alloc_zeroed(dev, mb * top_k * h * 4)?,
-            moe_grp_expert: alloc_zeroed(dev, 64 * 4)?,
-            moe_grp_start: alloc_zeroed(dev, 64 * 4)?,
-            moe_grp_count: alloc_zeroed(dev, 64 * 4)?,
-            moe_grp_slots: alloc_zeroed(dev, 64 * 4)?,
+            moe_grp_expert: alloc_zeroed(dev, 128 * 4)?,
+            moe_grp_start: alloc_zeroed(dev, 128 * 4)?,
+            moe_grp_count: alloc_zeroed(dev, 128 * 4)?,
+            moe_grp_slots: alloc_zeroed(dev, 128 * 4)?,
             moe_grp_num: alloc_zeroed(dev, 4)?,
             hc_pre_a: alloc_zeroed(dev, mb * hc * 4)?,
             hc_pre_b: alloc_zeroed(dev, mb * hc * 4)?,
@@ -1250,7 +1341,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             max_seq,
             comm,
             expert_offset,
-            local_experts: per_rank,
+            local_experts,
+            routed_local_inter,
             local_o_groups,
             local_heads,
             local_wo_rows,
@@ -1462,7 +1554,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let d = self.cfg.head_dim;
         let rd = self.cfg.qk_rope_head_dim;
         let hc = self.cfg.hc_mult;
-        let inter = self.cfg.moe_intermediate_size;
         let top_k = self.cfg.num_experts_per_tok;
         let eps = self.cfg.rms_norm_eps;
         let win = self.cfg.sliding_window;
@@ -1520,26 +1611,24 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ScoringFunc::Softmax => 2,
         };
 
+        let engram_rx = engram_hashes.as_ref().and_then(|hashes| {
+            spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, std::slice::from_ref(hashes))
+        });
+
         for l in 0..self.cfg.num_hidden_layers {
-            // 1. Optional disk-backed Engram injection.
-            if self.layers[l].engram.is_some() {
-                if let Some(hashes) = &engram_hashes {
-                    let (ids_len, e_dim, gathered) = {
-                        let eg = self.layers[l].engram.as_mut().expect("checked");
-                        let ids = &hashes[eg.layer_hash_idx];
-                        let e_dim = self.cfg.engram_head_dim;
-                        let mut g = vec![0.0f32; ids.len() * e_dim];
-                        eg.table.gather_rows(ids, &mut g)?;
-                        (ids.len(), e_dim, g)
-                    };
+            // 1. Optional disk-backed Engram injection (prefetched on a background thread before layer 0).
+            if let Some(eg) = &self.layers[l].engram {
+                if let Some(rx) = &engram_rx {
+                    let (got_l, in_dim, gathered) =
+                        rx.recv().map_err(|_| ModelError::Device("engram prefetch thread aborted".into()))??;
+                    debug_assert_eq!(got_l, l);
                     self.dev.upload(&self.scratch.engram_in, f32_as_bytes(&gathered)).map_err(cuda_err)?;
-                    let eg = self.layers[l].engram.as_ref().expect("checked");
                     self.launch_linear(
                         &eg.wkv,
                         &self.scratch.engram_in,
                         &self.scratch.engram_kv,
                         (hc + 1) * h,
-                        ids_len * e_dim,
+                        in_dim,
                         false,
                     )?;
                     let mut sptr = self.scratch.streams.handle;
@@ -2001,7 +2090,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             let mut limit = self.cfg.swiglu_limit;
-            let mut inter_u = inter as u32;
+            let mut inter_u = self.routed_local_inter as u32;
             let mut h_u = h as u32;
             let mut tk_u = top_k as u32;
             let mut off_u = self.expert_offset as u32;
@@ -2258,8 +2347,17 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         Ok(logits)
     }
 
+    fn launch_quantize_fp8_batch(&self, x: &Buffer, cols: usize, batch: usize) -> Result<(), ModelError> {
+        self.dev.copy_dto_d(&self.scratch.quant_tmp, 0, x, 0, batch * cols * 4).map_err(cuda_err)?;
+        let mut qptr = self.scratch.quant_tmp.handle;
+        let mut tot = (batch * cols) as u32;
+        let mut qargs: [*mut c_void; 2] = [&mut qptr as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void];
+        // SAFETY: `quant_tmp` holds at least `batch * cols` f32s and `cols` is a multiple of 32.
+        unsafe { self.k.act_quant_fp8_ue8m0.launch((tot / 32, 1, 1), (32, 1, 1), &mut qargs) }.map_err(cuda_err)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn launch_linear_batch(
+    fn launch_linear_batch_prequantized(
         &self,
         lin: &DevLinear,
         x: &Buffer,
@@ -2275,16 +2373,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut acc = u32::from(accumulate);
         match lin {
             DevLinear::Fp8 { values, scales } => {
-                self.dev.copy_dto_d(&self.scratch.quant_tmp, 0, x, 0, batch * cols * 4).map_err(cuda_err)?;
-                let mut qptr = self.scratch.quant_tmp.handle;
-                let mut tot = (batch * cols) as u32;
-                let mut qargs: [*mut c_void; 2] =
-                    [&mut qptr as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void];
-                // SAFETY: `quant_tmp` holds at least `batch * cols` f32s and `cols` is a multiple of 32.
-                unsafe { self.k.act_quant_fp8_ue8m0.launch((tot / 32, 1, 1), (32, 1, 1), &mut qargs) }
-                    .map_err(cuda_err)?;
                 let mut vptr = values.handle;
                 let mut sptr = scales.handle;
+                let mut qptr = self.scratch.quant_tmp.handle;
                 let mut optr = out.handle;
                 let mut args: [*mut c_void; 8] = [
                     &mut vptr as *mut _ as *mut c_void,
@@ -2296,7 +2387,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     &mut b as *mut _ as *mut c_void,
                     &mut acc as *mut _ as *mut c_void,
                 ];
-                // SAFETY: `values` is `[rows, cols]`, `scales` is `[rows/32, cols/32]`, `quant_tmp` is `[batch, cols]`, `out` is `[batch, rows]`.
+                // SAFETY: `quant_tmp` already holds FP8-quantized `x` (`[batch, cols]`); `out` is `[batch, rows]`.
                 if batch <= 8 && rows <= 2048 {
                     unsafe { self.k.fp8_block2d_small_batch.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }
                         .map_err(cuda_err)
@@ -2307,6 +2398,23 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
             DevLinear::Bf16(w) => self.launch_bf16_gemm(w, x, out, rows, cols, batch, accumulate),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_linear_batch(
+        &self,
+        lin: &DevLinear,
+        x: &Buffer,
+        out: &Buffer,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        accumulate: bool,
+    ) -> Result<(), ModelError> {
+        if matches!(lin, DevLinear::Fp8 { .. }) {
+            self.launch_quantize_fp8_batch(x, cols, batch)?;
+        }
+        self.launch_linear_batch_prequantized(lin, x, out, rows, cols, batch, accumulate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2513,7 +2621,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         local_experts: usize,
     ) -> Result<(), ModelError> {
         let h = self.cfg.hidden_size;
-        let inter = self.cfg.moe_intermediate_size;
+        let inter = self.routed_local_inter;
         let mut h_u = h as u32;
         let mut inter_u = inter as u32;
         let mut batch_u = batch as u32;
@@ -2543,7 +2651,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 &mut gsl as *mut _ as *mut c_void,
                 &mut gn as *mut _ as *mut c_void,
             ];
-            // SAFETY: `batch * top_k <= 64` and group scratch arrays each hold 64 u32s.
+            // SAFETY: `batch * top_k <= 128` and group scratch arrays each hold 128 u32s.
             unsafe { self.k.moe_group_tokens.launch((1, 1, 1), (1, 1, 1), &mut args) }.map_err(cuda_err)?;
         }
 
@@ -2628,8 +2736,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 &mut tk_u as *mut _ as *mut c_void,
             ];
             // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `moe_act` holds `[batch, top_k, inter]`.
-            unsafe { self.k.mxfp4_down_grouped.launch((h_u.div_ceil(4), max_groups, 1), (32, 4, 1), &mut args) }
+            if inter <= 1024 {
+                unsafe {
+                    self.k.mxfp4_down_grouped_8lane.launch((h_u.div_ceil(16), max_groups, 1), (32, 4, 1), &mut args)
+                }
                 .map_err(cuda_err)?;
+            } else {
+                unsafe { self.k.mxfp4_down_grouped.launch((h_u.div_ceil(4), max_groups, 1), (32, 4, 1), &mut args) }
+                    .map_err(cuda_err)?;
+            }
         }
         {
             let mut part = self.scratch.moe_partials.handle;
@@ -2800,7 +2915,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let d = self.cfg.head_dim;
         let rd = self.cfg.qk_rope_head_dim;
         let hc = self.cfg.hc_mult;
-        let inter = self.cfg.moe_intermediate_size;
         let top_k = self.cfg.num_experts_per_tok;
         let eps = self.cfg.rms_norm_eps;
         let win = self.cfg.sliding_window;
@@ -2892,25 +3006,18 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ScoringFunc::Sigmoid => 1,
             ScoringFunc::Softmax => 2,
         };
+        let engram_rx = engram_hashes_batch
+            .as_ref()
+            .and_then(|per_tok| spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, per_tok));
+
         for l in 0..self.cfg.num_hidden_layers {
-            // 1. Optional disk-backed Engram injection (batched parallel pread across `batch` tokens).
-            if self.layers[l].engram.is_some() {
-                if let Some(per_tok_hashes) = &engram_hashes_batch {
-                    let (in_dim, gathered) = {
-                        let eg = self.layers[l].engram.as_mut().expect("checked");
-                        let e_dim = self.cfg.engram_head_dim;
-                        let ids_len = per_tok_hashes[0][eg.layer_hash_idx].len();
-                        let in_dim = ids_len * e_dim;
-                        let mut all_ids = Vec::with_capacity(batch * ids_len);
-                        for hashes in per_tok_hashes {
-                            all_ids.extend_from_slice(&hashes[eg.layer_hash_idx]);
-                        }
-                        let mut g = vec![0.0f32; batch * in_dim];
-                        eg.table.gather_rows(&all_ids, &mut g)?;
-                        (in_dim, g)
-                    };
+            // 1. Optional disk-backed Engram injection (prefetched in parallel on a background thread before layer 0).
+            if let Some(eg) = &self.layers[l].engram {
+                if let Some(rx) = &engram_rx {
+                    let (got_l, in_dim, gathered) =
+                        rx.recv().map_err(|_| ModelError::Device("engram prefetch thread aborted".into()))??;
+                    debug_assert_eq!(got_l, l);
                     self.dev.upload(&self.scratch.engram_in, f32_as_bytes(&gathered)).map_err(cuda_err)?;
-                    let eg = self.layers[l].engram.as_ref().expect("checked");
                     self.launch_linear_batch(
                         &eg.wkv,
                         &self.scratch.engram_in,
@@ -2975,11 +3082,26 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             let ratio = self.cfg.compress_ratios[l];
             let freqs = if ratio > 0 { &self.freqs_compress } else { &self.freqs_base };
 
-            self.launch_linear_batch(
+            // Quantize `normed` once for both `wq_a` and `wkv` when FP8!
+            if matches!(self.layers[l].wq_a, DevLinear::Fp8 { .. })
+                || matches!(self.layers[l].wkv, DevLinear::Fp8 { .. })
+            {
+                self.launch_quantize_fp8_batch(&self.scratch.normed, h, batch)?;
+            }
+            self.launch_linear_batch_prequantized(
                 &self.layers[l].wq_a,
                 &self.scratch.normed,
                 &self.scratch.qr_raw,
                 self.cfg.q_lora_rank,
+                h,
+                batch,
+                false,
+            )?;
+            self.launch_linear_batch_prequantized(
+                &self.layers[l].wkv,
+                &self.scratch.normed,
+                &self.scratch.wkv_raw,
+                d,
                 h,
                 batch,
                 false,
@@ -2992,8 +3114,17 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 eps,
                 batch,
             )?;
+            // Quantize `qr` once for both `wq_b` and `indexer.wq_b` when FP8!
+            let need_idx_q = std::num::NonZeroUsize::new(ratio)
+                .is_some_and(|nz| self.layers[l].indexer.is_some() && (pos0 + batch) / nz > 0);
+            let qr_fp8 = self.layers[l].wq_b.as_ref().is_some_and(|w| matches!(w, DevLinear::Fp8 { .. }))
+                || (need_idx_q
+                    && self.layers[l].indexer.as_ref().is_some_and(|idx| matches!(idx.wq_b, DevLinear::Fp8 { .. })));
+            if qr_fp8 {
+                self.launch_quantize_fp8_batch(&self.scratch.qr, self.cfg.q_lora_rank, batch)?;
+            }
             if let Some(wq_b) = &self.layers[l].wq_b {
-                self.launch_linear_batch(
+                self.launch_linear_batch_prequantized(
                     wq_b,
                     &self.scratch.qr,
                     &self.scratch.q,
@@ -3005,15 +3136,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 self.launch_rope_batch(&self.scratch.q, freqs, self.local_heads, d, rd, pos0, batch, false)?;
             }
 
-            self.launch_linear_batch(
-                &self.layers[l].wkv,
-                &self.scratch.normed,
-                &self.scratch.wkv_raw,
-                d,
-                h,
-                batch,
-                false,
-            )?;
             self.launch_rmsnorm_batch(
                 &self.scratch.wkv_raw,
                 &self.layers[l].kv_norm,
@@ -3062,7 +3184,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     if max_comp_len > 0 {
                         let idim = self.cfg.index_head_dim;
                         let ih = self.cfg.index_n_heads;
-                        self.launch_linear_batch(
+                        self.launch_linear_batch_prequantized(
                             &idx_w.wq_b,
                             &self.scratch.qr,
                             &self.scratch.iq,
@@ -3523,7 +3645,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             let mut limit = self.cfg.swiglu_limit;
-            let mut inter_u = inter as u32;
+            let mut inter_u = self.routed_local_inter as u32;
             let mut h_u = h as u32;
             let mut tk_u = top_k as u32;
             let mut off_u = self.expert_offset as u32;
@@ -3552,7 +3674,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         unsafe { self.k.act_quant_fp8_ue8m0.launch((tot / 32, 1, 1), (32, 1, 1), &mut args) }
                             .map_err(cuda_err)?;
                     }
-                    if batch > 1 && batch * top_k <= 64 {
+                    if batch > 1 && batch * top_k <= 128 {
                         self.launch_mxfp4_moe_grouped(
                             w1_codes_ptrs,
                             w1_scales_ptrs,
@@ -3909,7 +4031,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let d = self.cfg.head_dim;
         let rd = self.cfg.qk_rope_head_dim;
         let hc = self.cfg.hc_mult;
-        let inter = self.cfg.moe_intermediate_size;
         let top_k = self.cfg.dspark_num_experts_per_tok;
         let eps = self.cfg.rms_norm_eps;
         let win = self.cfg.sliding_window;
@@ -4257,7 +4378,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
 
                 let mut limit = self.cfg.swiglu_limit;
-                let mut inter_u = inter as u32;
+                let mut inter_u = self.routed_local_inter as u32;
                 let mut h_u = h as u32;
                 let mut tk_u = top_k as u32;
                 let mut off_u = mtp_expert_offset as u32;
@@ -4286,7 +4407,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             unsafe { self.k.act_quant_fp8_ue8m0.launch((tot / 32, 1, 1), (32, 1, 1), &mut args) }
                                 .map_err(cuda_err)?;
                         }
-                        if block > 1 && block * top_k <= 64 {
+                        if block > 1 && block * top_k <= 128 {
                             self.launch_mxfp4_moe_grouped(
                                 w1_codes_ptrs,
                                 w1_scales_ptrs,

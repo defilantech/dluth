@@ -3360,7 +3360,7 @@ extern "C" __global__ void ds_vit_gelu_exact_inplace(float* x, unsigned int n) {
 // ---------------------------------------------------------------------------
 
 // Groups all local `(tok, slot)` hits in `chosen_ids[0..batch*top_k]` by `local_e`.
-// Grid: `(1, 1, 1)`, Block: `(1, 1, 1)`. Supports `batch * top_k <= 64`.
+// Grid: `(1, 1, 1)`, Block: `(1, 1, 1)`. Supports `batch * top_k <= 128`.
 extern "C" __global__ void ds_moe_group_tokens(
     const unsigned int* __restrict__ chosen_ids,
     unsigned int batch,
@@ -3374,8 +3374,8 @@ extern "C" __global__ void ds_moe_group_tokens(
     unsigned int* __restrict__ grp_num
 ) {
     unsigned int ng = 0u;
-    unsigned int counts[64];
-    unsigned int bucket[64];
+    unsigned int counts[128];
+    unsigned int bucket[128];
     unsigned int total_slots = batch * top_k;
     for (unsigned int i = 0u; i < total_slots; ++i) {
         counts[i] = 0u;
@@ -3402,7 +3402,7 @@ extern "C" __global__ void ds_moe_group_tokens(
     }
 
     unsigned int off = 0u;
-    unsigned int cursors[64];
+    unsigned int cursors[128];
     for (unsigned int g = 0u; g < ng; ++g) {
         grp_start[g] = off;
         grp_count[g] = counts[g];
@@ -3623,6 +3623,96 @@ extern "C" __global__ void ds_mxfp4_down_grouped(
                 a += __shfl_xor_sync(0xffffffffu, a, off);
             }
             if (lane == 0u) {
+                moe_partials[(size_t)slot_gs[k] * hidden + row] = a;
+            }
+        }
+    }
+}
+
+// 8-lane-per-row (4 rows/warp, 16 rows/CTA) grouped MXFP4 down-projection for narrow `inter`
+// (e.g., TP=3 sharded `inter = 768` -> 24 blocks / 8 lanes = 3 exact iterations, 100% lane utilization).
+// Grid: `((hidden + 15) / 16, max_groups, 1)`, Block: `(32, 4, 1)`.
+extern "C" __global__ void ds_mxfp4_down_grouped_8lane(
+    const uint64_t* w2_codes_ptrs,
+    const uint64_t* w2_scales_ptrs,
+    const float* __restrict__ moe_act,
+    const unsigned int* __restrict__ grp_expert,
+    const unsigned int* __restrict__ grp_start,
+    const unsigned int* __restrict__ grp_count,
+    const unsigned int* __restrict__ grp_slots,
+    const unsigned int* __restrict__ grp_num,
+    float* __restrict__ moe_partials,
+    unsigned int hidden,
+    unsigned int inter,
+    unsigned int top_k
+) {
+    unsigned int g = blockIdx.y;
+    if (g >= grp_num[0]) return;
+    unsigned int lane_in_row = threadIdx.x & 7u;
+    unsigned int row_in_warp = threadIdx.x >> 3;
+    unsigned int row = blockIdx.x * 16u + threadIdx.y * 4u + row_in_warp;
+    if (row >= hidden) return;
+
+    unsigned int local_e = grp_expert[g];
+    unsigned int start = grp_start[g];
+    unsigned int cnt = grp_count[g];
+    unsigned int blocks = inter >> 5;
+    size_t code_row_off = (size_t)row * (inter >> 1);
+    size_t scale_row_off = (size_t)row * blocks;
+
+    const uint4* w2c = reinterpret_cast<const uint4*>(
+        reinterpret_cast<const unsigned char*>(w2_codes_ptrs[local_e]) + code_row_off);
+    const unsigned char* w2s = reinterpret_cast<const unsigned char*>(w2_scales_ptrs[local_e]) + scale_row_off;
+
+    if (cnt == 1u) {
+        unsigned int packed = grp_slots[start];
+        unsigned int slot_g = (packed >> 8) * top_k + (packed & 0xffu);
+        const float4* a4 = reinterpret_cast<const float4*>(moe_act + (size_t)slot_g * inter);
+        float acc = 0.0f;
+        for (unsigned int b = lane_in_row; b < blocks; b += 8u) {
+            float s2 = ds_e8m0_to_f32(__ldg(&w2s[b]));
+            uint4 c2 = __ldg(&w2c[b]);
+            acc = fmaf(ds_dot_mxfp4_block32(c2, a4 + (b << 3)), s2, acc);
+        }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (lane_in_row == 0u) {
+            moe_partials[(size_t)slot_g * hidden + row] = acc;
+        }
+        return;
+    }
+
+    for (unsigned int base = 0u; base < cnt; base += 8u) {
+        unsigned int sub = (cnt - base < 8u) ? (cnt - base) : 8u;
+        unsigned int slot_gs[8];
+        float acc[8];
+        #pragma unroll
+        for (unsigned int k = 0u; k < 8u; ++k) {
+            if (k < sub) {
+                unsigned int packed = grp_slots[start + base + k];
+                slot_gs[k] = (packed >> 8) * top_k + (packed & 0xffu);
+            } else {
+                slot_gs[k] = 0u;
+            }
+            acc[k] = 0.0f;
+        }
+
+        for (unsigned int b = lane_in_row; b < blocks; b += 8u) {
+            float s2 = ds_e8m0_to_f32(__ldg(&w2s[b]));
+            uint4 c2 = __ldg(&w2c[b]);
+            for (unsigned int k = 0u; k < sub; ++k) {
+                const float4* ab = reinterpret_cast<const float4*>(moe_act + (size_t)slot_gs[k] * inter) + (b << 3);
+                acc[k] = fmaf(ds_dot_mxfp4_block32(c2, ab), s2, acc[k]);
+            }
+        }
+
+        for (unsigned int k = 0u; k < sub; ++k) {
+            float a = acc[k];
+            a += __shfl_xor_sync(0xffffffffu, a, 4);
+            a += __shfl_xor_sync(0xffffffffu, a, 2);
+            a += __shfl_xor_sync(0xffffffffu, a, 1);
+            if (lane_in_row == 0u) {
                 moe_partials[(size_t)slot_gs[k] * hidden + row] = a;
             }
         }
