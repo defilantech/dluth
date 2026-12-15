@@ -27,13 +27,13 @@ pub struct RdmaConfig {
     pub traffic_class: u8,
     /// InfiniBand/RoCE Service Level (`DLUTH_RDMA_SL`, default `0`).
     pub service_level: u8,
-    /// Maximum AllReduce payload in bytes (default `256 KiB`).
+    /// Maximum single-round AllReduce payload in bytes (default `1 MiB`; larger buffers chunk automatically).
     pub max_bytes: usize,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 256 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 1024 * 1024 }
     }
 }
 
@@ -538,52 +538,53 @@ mod imp {
             if buf.is_empty() {
                 return Ok(());
             }
-            let byte_len = buf.len() * 4;
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
-            if byte_len > inner.max_bytes {
-                return Err(ModelError::Capacity(format!(
-                    "RDMA allreduce payload {byte_len} bytes exceeds registered buffer {}",
-                    inner.max_bytes
-                )));
-            }
-            if inner.is_master {
-                let n_peers = inner.peers.len();
-                // 1. Wait for all workers' SEND completions into pre-posted RECV buffers.
-                poll_completions(inner.recv_cq, n_peers)?;
-                // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
-                for peer in &inner.peers {
-                    for (acc, chunk) in buf.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
-                        *acc += f32::from_le_bytes(*chunk);
+            let max_elems = (inner.max_bytes / 4).max(1);
+            for chunk in buf.chunks_mut(max_elems) {
+                let byte_len = chunk.len() * 4;
+                if inner.is_master {
+                    let n_peers = inner.peers.len();
+                    // 1. Wait for all workers' SEND completions into pre-posted RECV buffers.
+                    poll_completions(inner.recv_cq, n_peers)?;
+                    // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
+                    for peer in &inner.peers {
+                        for (acc, bytes) in chunk.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
+                            *acc += f32::from_le_bytes(*bytes);
+                        }
                     }
-                }
-                for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(buf.iter()) {
-                    *dst = v.to_le_bytes();
-                }
-                // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR.
-                let max_bytes = inner.max_bytes;
-                for (i, peer) in inner.peers.iter().enumerate() {
-                    post_recv(peer.qp, &peer.recv_buf, max_bytes, i as u64)?;
-                }
-                // 4. Send reduced vector to every worker and wait for send completions.
-                for (i, peer) in inner.peers.iter().enumerate() {
-                    post_send(peer.qp, &inner.send_buf, byte_len, 1000 + i as u64)?;
-                }
-                poll_completions(inner.send_cq, n_peers)?;
-            } else {
-                for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(buf.iter()) {
-                    *dst = v.to_le_bytes();
-                }
-                let qp = inner.peers[0].qp;
-                let max_bytes = inner.max_bytes;
-                // 1. Pre-post RECV before SEND so rank 0's reply never hits RNR.
-                post_recv(qp, &inner.peers[0].recv_buf, max_bytes, 1)?;
-                // 2. Send partial to rank 0.
-                post_send(qp, &inner.send_buf, byte_len, 2)?;
-                // 3. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
-                poll_completions(inner.send_cq, 1)?;
-                poll_completions(inner.recv_cq, 1)?;
-                for (dst, chunk) in buf.iter_mut().zip(inner.peers[0].recv_buf.data[..byte_len].as_chunks::<4>().0) {
-                    *dst = f32::from_le_bytes(*chunk);
+                    for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
+                    {
+                        *dst = v.to_le_bytes();
+                    }
+                    // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR.
+                    let max_bytes = inner.max_bytes;
+                    for (i, peer) in inner.peers.iter().enumerate() {
+                        post_recv(peer.qp, &peer.recv_buf, max_bytes, i as u64)?;
+                    }
+                    // 4. Send reduced vector to every worker and wait for send completions.
+                    for (i, peer) in inner.peers.iter().enumerate() {
+                        post_send(peer.qp, &inner.send_buf, byte_len, 1000 + i as u64)?;
+                    }
+                    poll_completions(inner.send_cq, n_peers)?;
+                } else {
+                    for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
+                    {
+                        *dst = v.to_le_bytes();
+                    }
+                    let qp = inner.peers[0].qp;
+                    let max_bytes = inner.max_bytes;
+                    // 1. Pre-post RECV before SEND so rank 0's reply never hits RNR.
+                    post_recv(qp, &inner.peers[0].recv_buf, max_bytes, 1)?;
+                    // 2. Send partial to rank 0.
+                    post_send(qp, &inner.send_buf, byte_len, 2)?;
+                    // 3. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
+                    poll_completions(inner.send_cq, 1)?;
+                    poll_completions(inner.recv_cq, 1)?;
+                    for (dst, bytes) in
+                        chunk.iter_mut().zip(inner.peers[0].recv_buf.data[..byte_len].as_chunks::<4>().0)
+                    {
+                        *dst = f32::from_le_bytes(*bytes);
+                    }
                 }
             }
             Ok(())

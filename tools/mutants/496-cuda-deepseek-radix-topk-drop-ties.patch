@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_indexer_and_radix_topk_match_cpu_oracle
+# needs: gpu
+# Bug: skip boundary tie slots (`eq_rank < eq_budget`) in GPU radix top-k selection.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -1531,7 +1531,7 @@ extern "C" __global__ void ds_select_topk_compressed(
+         unsigned int eq_rank = eq_so_far + ds_block_excl_scan_u32(is_eq, tid, warp_totals, &sh_total);
+         eq_so_far += sh_total;
+ 
+-        unsigned int take = (i < comp_len && ((key > threshold) || (is_eq && eq_rank < eq_budget))) ? 1u : 0u;
++        unsigned int take = (i < comp_len && (key > threshold)) ? 1u : 0u;
+         unsigned int out_pos = out_so_far + ds_block_excl_scan_u32(take, tid, warp_totals, &sh_total);
+         out_so_far += sh_total;
+         if (take) {

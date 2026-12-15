@@ -35,8 +35,10 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   with two-level indexer selection and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear
   weights, and disk-backed MXFP8 Engram n-gram tables. Runs on the CPU reference oracle (`dluth generate`
   and `dluth serve`, verified against the PyTorch reference fixture in single-rank and 3-rank `EP=3` modes)
-  and on NVIDIA GB10 clusters via `dluth-cuda serve` with pure-Rust expert-parallel sharding (`--world-size`)
-  over `libibverbs` RoCE v2 or TCP collectives (no NCCL).
+  and on NVIDIA GB10 clusters via `dluth-cuda serve` with Split-K multi-head sparse attention, GPU-resident
+  mHC/compressor/indexer/radix top-k, 32x16 shared-memory tiled batched prefill, and pure-Rust expert +
+  attention + shared-expert + `lm_head` sharding (`--world-size`) over `libibverbs` RoCE v2 or TCP
+  collectives (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that

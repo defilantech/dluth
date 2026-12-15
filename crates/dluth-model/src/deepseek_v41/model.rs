@@ -159,6 +159,18 @@ pub trait DeepseekV41Model {
     fn next_position(&self) -> usize;
     fn reset(&mut self);
     fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError>;
+    /// Advances through `tokens` in order, returning the final token's logits when `compute_logits`
+    /// is true (or an empty vector when false, allowing backends to skip `lm_head` on intermediate chunks).
+    fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        let mut last = Vec::new();
+        for &tok in tokens {
+            last = self.step_token(tok)?;
+        }
+        if !compute_logits {
+            last.clear();
+        }
+        Ok(last)
+    }
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError>;
     fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError>;
 }

@@ -2364,8 +2364,10 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             }
         };
 
+        const PREFILL_CHUNK: usize = 16;
         let mut last_logits = Vec::new();
-        for (fed, &tok) in (reused..).zip(tokens[reused..].iter()) {
+        let mut fed = reused;
+        while fed < tokens.len() {
             if !on_progress() {
                 if fed > 0 && self.cache.budget_bytes() > 0 && self.model.next_position() == fed {
                     self.live = Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), served: None });
@@ -2374,7 +2376,10 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 }
                 return Ok((Vec::new(), reused, true));
             }
-            last_logits = self.model.step_token(tok)?;
+            let end = (fed + PREFILL_CHUNK).min(tokens.len());
+            let is_last = end == tokens.len();
+            last_logits = self.model.prefill_tokens(&tokens[fed..end], is_last)?;
+            fed = end;
         }
         Ok((last_logits, reused, false))
     }

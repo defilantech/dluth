@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda tiny_deepseek_v41_cuda_three_threads_ep3_matches_golden
+# needs: gpu
+# Bug: skip Attention-TP `attn_out` AllReduce during batched prefill on `world_size > 1`.
+diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
+--- a/crates/dluth-cuda/src/deepseek_v41.rs
++++ b/crates/dluth-cuda/src/deepseek_v41.rs
+@@ -2783,7 +2783,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+                 } else {
+                     reduce_host.fill(0.0);
+                 }
+-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
+                 self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+             }
+ 

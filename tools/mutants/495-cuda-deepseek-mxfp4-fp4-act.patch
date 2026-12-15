@@ -4,12 +4,12 @@
 diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -1260,7 +1260,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+@@ -1711,7 +1711,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                          let mut args: [*mut c_void; 2] =
-                             [&mut ptr as *mut _ as *mut c_void, &mut hu as *mut _ as *mut c_void];
+                             [&mut ptr as *mut _ as *mut c_void, &mut h_u as *mut _ as *mut c_void];
                          // SAFETY: `quant_tmp` holds `h` f32s (divisible by 32).
--                        unsafe { self.k.act_quant_fp8_ue8m0.launch((hu / 32, 1, 1), (32, 1, 1), &mut args) }
-+                        unsafe { self.k.act_quant_fp4_ue8m0.launch((hu / 32, 1, 1), (32, 1, 1), &mut args) }
+-                        unsafe { self.k.act_quant_fp8_ue8m0.launch((h_u / 32, 1, 1), (32, 1, 1), &mut args) }
++                        unsafe { self.k.act_quant_fp4_ue8m0.launch((h_u / 32, 1, 1), (32, 1, 1), &mut args) }
                              .map_err(cuda_err)?;
                      }
-                     for &(ei, weight) in &chosen {
+                     {

@@ -256,6 +256,7 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
 const OP_STEP: u32 = 1;
 const OP_RESET: u32 = 2;
 const OP_SHUTDOWN: u32 = 3;
+const OP_PREFILL: u32 = 4;
 
 /// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
 /// before invoking the local GPU forward pass.
@@ -291,6 +292,20 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             self.comm.broadcast_u32(0, &mut cmd)?;
         }
         self.inner.step_token(token)
+    }
+
+    fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.comm.world_size() > 1 {
+            let packed = ((tokens.len() as u32) << 1) | u32::from(compute_logits);
+            let mut cmd = [OP_PREFILL, packed];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut buf)?;
+        }
+        self.inner.prefill_tokens(tokens, compute_logits)
     }
 
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
@@ -398,6 +413,13 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
             match cmd[0] {
                 OP_STEP => {
                     let _ = model.step_token(cmd[1]).map_err(|e| text(&e))?;
+                }
+                OP_PREFILL => {
+                    let count = (cmd[1] >> 1) as usize;
+                    let compute_logits = (cmd[1] & 1) != 0;
+                    let mut buf = vec![0u32; count];
+                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                    let _ = model.prefill_tokens(&buf, compute_logits).map_err(|e| text(&e))?;
                 }
                 OP_RESET => model.reset(),
                 OP_SHUTDOWN => break,
