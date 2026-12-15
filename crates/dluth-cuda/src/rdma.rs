@@ -38,25 +38,34 @@ impl Default for RdmaConfig {
 }
 
 impl RdmaConfig {
-    /// Loads RoCE v2 settings from `DLUTH_RDMA_DEVS`, `DLUTH_RDMA_GID_INDEX`, `DLUTH_RDMA_TC`,
-    /// and `DLUTH_RDMA_SL`.
+    /// Loads RoCE v2 settings from `DLUTH_RDMA_DEVS` (fallback `NCCL_IB_HCA`),
+    /// `DLUTH_RDMA_GID_INDEX` (fallback `NCCL_IB_GID_INDEX`), `DLUTH_RDMA_TC` (fallback
+    /// `NCCL_IB_TC`), and `DLUTH_RDMA_SL`.
     pub fn from_env() -> Result<Self, ModelError> {
         let mut cfg = Self::default();
-        if let Ok(raw) = std::env::var("DLUTH_RDMA_DEVS") {
+        let pick = |primary: &str, fallback: &str| {
+            std::env::var(primary)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var(fallback).ok().filter(|s| !s.trim().is_empty()))
+        };
+        if let Some(raw) = pick("DLUTH_RDMA_DEVS", "NCCL_IB_HCA") {
             cfg.devs = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
         }
-        if let Ok(raw) = std::env::var("DLUTH_RDMA_GID_INDEX") {
-            cfg.gid_index = raw
-                .parse::<u8>()
-                .map_err(|_| ModelError::Format(format!("DLUTH_RDMA_GID_INDEX={raw:?} is not a valid u8")))?;
+        if let Some(raw) = pick("DLUTH_RDMA_GID_INDEX", "NCCL_IB_GID_INDEX") {
+            cfg.gid_index = raw.trim().parse::<u8>().map_err(|_| {
+                ModelError::Format(format!("DLUTH_RDMA_GID_INDEX/NCCL_IB_GID_INDEX={raw:?} is not a valid u8"))
+            })?;
         }
-        if let Ok(raw) = std::env::var("DLUTH_RDMA_TC") {
+        if let Some(raw) = pick("DLUTH_RDMA_TC", "NCCL_IB_TC") {
             cfg.traffic_class = raw
+                .trim()
                 .parse::<u8>()
-                .map_err(|_| ModelError::Format(format!("DLUTH_RDMA_TC={raw:?} is not a valid u8")))?;
+                .map_err(|_| ModelError::Format(format!("DLUTH_RDMA_TC/NCCL_IB_TC={raw:?} is not a valid u8")))?;
         }
         if let Ok(raw) = std::env::var("DLUTH_RDMA_SL") {
             cfg.service_level = raw
+                .trim()
                 .parse::<u8>()
                 .map_err(|_| ModelError::Format(format!("DLUTH_RDMA_SL={raw:?} is not a valid u8")))?;
         }

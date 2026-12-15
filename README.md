@@ -37,11 +37,12 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   n-gram tables, and a 3-layer DSpark speculative draft head. Runs on the CPU reference oracle
   (`dluth generate` and `dluth serve`, verified against the PyTorch reference fixture in single-rank and
   3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with batched Split-K multi-head
-  sparse attention, GPU-resident mHC/compressor/indexer/radix top-k, zero-barrier direct Split-K `sm_121a`
-  `m16n8k32` FP8 Tensor Core GEMMs and fused gate+up+SwiGLU, zero-skew TP-sharded MXFP4 routed MoE with
-  8-lane grouped down-projection, overlapped background Engram prefetch, 8-thread slab weight loading,
-  GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over direct-mesh `libibverbs`
-  RoCE v2 inline control and collective RDMA or TCP (no NCCL).
+  sparse attention, lossless BF16 compressed KV and indexer keys, batched `sm_121a` `m16n8k16` BF16 Tensor
+  Core indexer scoring with compact candidate pruning and 512-thread per-warp-histogram radix top-k,
+  zero-barrier direct Split-K `sm_121a` `m16n8k32` FP8 Tensor Core GEMMs and fused gate+up+SwiGLU, zero-skew
+  TP-sharded MXFP4 routed MoE with 8-lane grouped down-projection, overlapped background Engram prefetch,
+  8-thread slab weight loading, GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over
+  direct-mesh `libibverbs` RoCE v2 inline control and collective RDMA or TCP (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -67,12 +68,16 @@ enabled (`--max-batch`), concurrent Qwen4-35B-A3B NVFP4 decode on the same GB10 
 per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2 per slot), and 166.7 at batch 8
 (20.8 per slot) while matching solo greedy output token for token and resuming DFlash2 or MTP speculation whenever
 only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 200GbE direct-mesh RoCE v2,
-`TP=3` across attention, routed MoE, shared expert, and `lm_head`, 96.37 GiB device weights per node with
-Engram on disk), DeepSeek-V4.1-Flash (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s and serves with 5 DSpark
-guesses per sweep at 125.0 to 129.7 prompt tokens per second (1,414-token prompt in 10.90 s) and 47.5 to 59.0
-generated tokens per second on code and concise replies (87.7 to 88.6 ms per draft-plus-verify sweep, 69% to
-89% draft acceptance), or 35.5 to 37.6 generated tokens per second on open-ended reasoning
-(`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
+`TP=3` across attention, routed MoE, shared expert, and `lm_head`, Engram on disk), DeepSeek-V4.1-Flash
+(476 GB FP8+MXFP4 checkpoint) loads in 81.7 s at `--context 8192` (96.37 GiB estimated device footprint per
+node) and in 83.6 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
+lossless BF16 compressed KV, indexer keys, and scratch, leaving 13.6 to 14.3 GiB free plus reclaimable host
+headroom per node). With 5 DSpark guesses per sweep, it serves at 125.0 to 129.7 prompt tokens per second
+(1,414-token prompt in 10.90 s; 22,464-token needle-in-a-haystack prompt at `--context 524288` in 173.95 s,
+129.1 prompt tokens per second, with exact needle recall and 75.8 ms per decode sweep) and 47.5 to 59.0
+generated tokens per second on code and concise replies (53.2 generated tokens per second at 89.1 ms per
+sweep on Rust code at `--context 524288`, 69% to 89% draft acceptance), or 25.4 to 37.6 generated tokens per
+second on open-ended reasoning (`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -110,10 +115,10 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
-| `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving | 0 |
-| `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving | 1 |
-| `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` | none |
-| `--comm auto\|rdma\|tcp` | collective transport for `--world-size > 1` (`libibverbs` RoCE v2 or TCP) | auto |
+| `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
+| `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
+| `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` (falls back to `DLUTH_MASTER_ADDR`, or `MASTER_ADDR` with `MASTER_PORT`, default 29500) | none |
+| `--comm auto\|rdma\|tcp` | collective transport for `--world-size > 1` (`libibverbs` RoCE v2 or TCP; `DLUTH_RDMA_*` falls back to `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_IB_TC`) | auto |
 
 If the environment variable `DLUTH_API_KEY` is set, requests under `/v1/` must send it as a bearer token.
 

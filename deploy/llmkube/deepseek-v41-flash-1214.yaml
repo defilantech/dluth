@@ -1,18 +1,18 @@
 # 3-node NVIDIA GB10 (ahazidgx1/2/3) deployment for DeepSeek-V4.1-Flash-1214 using
-# Dlúth's pure-Rust EP=3 engine + disk-backed MXFP8 Engram + pure-Rust libibverbs RoCE v2.
+# Dlúth's pure-Rust TP=3 engine + disk-backed MXFP8 Engram + pure-Rust libibverbs RoCE v2.
 #
-# Per-Spark unified memory budget (121.6 GiB physical, 110Gi pod limit):
-#   - 128/384 routed MXFP4 experts (40 layers): ~89.65 GiB
-#   - Replicated attention, shared experts, norms, head: ~8.0 GiB
-#   - Sliding-window + compressed KV + indexer caches: ~0.4 GiB
+# Per-Spark unified memory budget (121.63 GiB physical, zero swap):
+#   - TP=3 weights across 40 layers + 3-layer DSpark MTP + lossless BF16 KV/indexer at 524,288 context:
+#     97.88 GiB estimated device footprint (~105.4 GiB total CUDA including context and scratch)
+#     (lossless BF16 KV + indexer + scratch is ~1.58 GiB at 524,288 context, ~3.17 GiB at 1,048,576)
 #   - Engram L1/L14 MXFP8 tables (188.83 GiB): positional pread off local NVMe (~0 GiB RAM)
+#   - OS + K8s + dluth host RSS (~245 MiB): ~3.6 GiB
+#   - Measured free + reclaimable headroom per GB10 at 524,288 context: 13.6 to 14.3 GiB
 #
 # Prerequisites on ahazidgx1/2/3:
-#   1. Stage `DeepSeek-V4.1-Flash-1214` on each Spark's local NVMe mount (511 GB; verify
-#      available space before staging alongside existing checkpoints).
-#   2. Build and push the GB10 image:
-#        docker build -f deploy/Dockerfile.gb10 -t <registry>/dluth-cuda-gb10:<tag> .
-#   3. Update `image:` and `DLUTH_MASTER_ADDR` if rank 0 is not `192.168.1.28`.
+#   1. Stage `DeepSeek-V4.1-Flash-1214` on each Spark's local NVMe mount (476 GiB).
+#   2. Pin `image:` to a version tag or digest of `ghcr.io/defilantech/dluth-cuda-gb10`.
+#   3. Update `MASTER_ADDR` if rank 0 is not `192.168.1.28`.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -49,21 +49,24 @@ spec:
             - /bin/sh
             - -ec
             - |
-              RANK="${POD_NAME##*-}"
+              export RANK="${POD_NAME##*-}"
               exec /usr/local/bin/dluth-cuda serve \
                 --model /models/DeepSeek-V4.1-Flash-1214 \
                 --name deepseek-v4.1-flash-1214 \
                 --listen 0.0.0.0:8080 \
-                --context 163840 \
-                --rank "${RANK}" \
-                --world-size 3 \
-                --master-addr 192.168.1.28:29500 \
-                --comm auto
+                --context 524288 \
+                --comm rdma
           env:
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: WORLD_SIZE
+              value: "3"
+            - name: MASTER_ADDR
+              value: "192.168.1.28"
+            - name: MASTER_PORT
+              value: "29500"
             - name: DLUTH_RDMA_DEVS
               value: "rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1"
             - name: DLUTH_RDMA_GID_INDEX

@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle
+# needs: gpu
+# Bug: drop head group 1 (heads 16..31) in ds_indexer_scores_bf16_tc score reduction.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -1942,7 +1942,7 @@ extern "C" __global__ void ds_indexer_scores_bf16_tc(
+             unsigned int key_abs = key_base + lane;
+             unsigned int comp_b = (pos0 + b + 1u) / ratio;
+             if (key_abs < comp_b) {
+-                scores[(size_t)b * score_stride + key_abs] = smem_sum[warp_k][0][lane] + smem_sum[warp_k][1][lane];
++                scores[(size_t)b * score_stride + key_abs] = smem_sum[warp_k][0][lane];
+             }
+         }
+         if (b + 1u < sub) __syncthreads();

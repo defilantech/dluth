@@ -401,6 +401,52 @@ extern "C" __global__ void ds_act_quant_fp4_e4m3(float* x, unsigned int n) {
     x[idx] = ds_quant_e2m1_f32(v / scale) * scale;
 }
 
+// Out-of-place block-32 UE8M0 FP4 activation quantization directly into lossless BF16 (`E2M1 * 2^e`
+// has at most 2 mantissa bits, so BF16's 7 mantissa bits and identical 8-bit exponent are bit-exact).
+// Grid: `(n / 32, 1, 1)`, Block: `(32, 1, 1)`.
+extern "C" __global__ void ds_act_quant_fp4_ue8m0_bf16(
+    const float* __restrict__ x,
+    unsigned short* __restrict__ out_bf16,
+    unsigned int n
+) {
+    unsigned int g = blockIdx.x;
+    unsigned int lane = threadIdx.x;
+    unsigned int idx = g * 32u + lane;
+    if (idx >= n) return;
+    float v = __ldg(&x[idx]);
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float floor_val = ldexpf(6.0f, -126);
+    float scale = ds_ue8m0_ceil_f32(fmaxf(amax, floor_val) / 6.0f);
+    float q = ds_quant_e2m1_f32(v / scale) * scale;
+    out_bf16[idx] = (unsigned short)(__float_as_uint(q) >> 16);
+}
+
+// Out-of-place block-16 E4M3 FP4 activation quantization directly into lossless BF16 (`E2M1 * E4M3`
+// has at most 5 mantissa bits <= BF16's 7 mantissa bits and lies well inside BF16 normal range).
+// Grid: `(n / 16, 1, 1)`, Block: `(16, 1, 1)`.
+extern "C" __global__ void ds_act_quant_fp4_e4m3_bf16(
+    const float* __restrict__ x,
+    unsigned short* __restrict__ out_bf16,
+    unsigned int n
+) {
+    unsigned int g = blockIdx.x;
+    unsigned int lane = threadIdx.x;
+    unsigned int idx = g * 16u + lane;
+    if (idx >= n) return;
+    float v = __ldg(&x[idx]);
+    float amax = fabsf(v);
+    for (int off = 8; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0x0000ffffu, amax, off));
+    }
+    const float floor_val = ldexpf(6.0f, -9);
+    float scale = ds_quant_e4m3_f32(fmaxf(amax, floor_val) / 6.0f);
+    float q = ds_quant_e2m1_f32(v / scale) * scale;
+    out_bf16[idx] = (unsigned short)(__float_as_uint(q) >> 16);
+}
+
 // Vectorized 4-warp MXFP4 GEMV (`codes: [rows, cols/2]`, `scales: [rows, cols/32]`, `x_q: [cols]`).
 // Grid: `((rows + 3) / 4, 1, 1)`, Block: `(32, 4, 1)`.
 extern "C" __global__ void ds_mxfp4_matvec(
@@ -1804,6 +1850,510 @@ extern "C" __global__ void ds_select_topk_compressed(
     }
 }
 
+__device__ __forceinline__ void ds_mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// Native Blackwell (`sm_121a`) BF16 Tensor Core batched indexer scoring (`idim == 128`, `ih <= 32`).
+// Both `iq` and `ik` are FP4-UE8M0 (exact in BF16), so `m16n8k16` matches the FP32 oracle tightly.
+// Loads each `ik_bf16` key ONCE into registers across all `sub <= 8` tokens.
+// Grid: `((max_comp + 15) / 16, 1, 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_indexer_scores_bf16_tc(
+    const unsigned short* __restrict__ iq_bf16,
+    const unsigned short* __restrict__ ik_bf16,
+    const float* __restrict__ iw,
+    float* __restrict__ scores,
+    unsigned int ih,
+    unsigned int idim,
+    unsigned int sub,
+    unsigned int score_stride,
+    unsigned int pos0,
+    unsigned int ratio
+) {
+    __shared__ float smem_sum[2][2][8];
+    unsigned int max_comp = (pos0 + sub) / ratio;
+    if (blockIdx.x * 16u >= max_comp) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_k = warp & 1u;
+    unsigned int warp_h = warp >> 1;
+    unsigned int g = lane >> 2;
+    unsigned int k_p = (lane & 3u) << 1;
+
+    unsigned int key_base = blockIdx.x * 16u + warp_k * 8u;
+    unsigned int k_idx = key_base + g;
+    const unsigned short* k_ptr = (k_idx < max_comp) ? (ik_bf16 + (size_t)k_idx * idim) : nullptr;
+
+    unsigned int kb0[8], kb1[8];
+    #pragma unroll
+    for (unsigned int kt = 0u; kt < 8u; ++kt) {
+        unsigned int off = kt * 16u + k_p;
+        kb0[kt] = k_ptr ? __ldg(reinterpret_cast<const unsigned int*>(k_ptr + off)) : 0u;
+        kb1[kt] = k_ptr ? __ldg(reinterpret_cast<const unsigned int*>(k_ptr + off + 8u)) : 0u;
+    }
+
+    unsigned int h0 = warp_h * 16u + g;
+    unsigned int h1 = h0 + 8u;
+    unsigned int col0 = (lane & 3u) << 1;
+    unsigned int col1 = col0 + 1u;
+
+    for (unsigned int b = 0u; b < sub; ++b) {
+        const unsigned short* q_base = iq_bf16 + (size_t)b * ih * idim;
+        const unsigned short* q0_ptr = (h0 < ih) ? (q_base + (size_t)h0 * idim) : nullptr;
+        const unsigned short* q1_ptr = (h1 < ih) ? (q_base + (size_t)h1 * idim) : nullptr;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        #pragma unroll
+        for (unsigned int kt = 0u; kt < 8u; ++kt) {
+            unsigned int off = kt * 16u + k_p;
+            unsigned int a0 = q0_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q0_ptr + off)) : 0u;
+            unsigned int a2 = q0_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q0_ptr + off + 8u)) : 0u;
+            unsigned int a1 = q1_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q1_ptr + off)) : 0u;
+            unsigned int a3 = q1_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q1_ptr + off + 8u)) : 0u;
+            ds_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, kb0[kt], kb1[kt]);
+        }
+        const float* iw_b = iw + (size_t)b * ih;
+        float w0 = (h0 < ih) ? __ldg(&iw_b[h0]) : 0.0f;
+        float w1 = (h1 < ih) ? __ldg(&iw_b[h1]) : 0.0f;
+        float s_c0 = fmaxf(d0, 0.0f) * w0 + fmaxf(d2, 0.0f) * w1;
+        float s_c1 = fmaxf(d1, 0.0f) * w0 + fmaxf(d3, 0.0f) * w1;
+        s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 16);
+        s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 16);
+        s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 8);
+        s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 8);
+        s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 4);
+        s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 4);
+        if (g == 0u) {
+            smem_sum[warp_k][warp_h][col0] = s_c0;
+            smem_sum[warp_k][warp_h][col1] = s_c1;
+        }
+        __syncthreads();
+        if (warp_h == 0u && lane < 8u) {
+            unsigned int key_abs = key_base + lane;
+            unsigned int comp_b = (pos0 + b + 1u) / ratio;
+            if (key_abs < comp_b) {
+                scores[(size_t)b * score_stride + key_abs] = smem_sum[warp_k][0][lane] + smem_sum[warp_k][1][lane];
+            }
+        }
+        if (b + 1u < sub) __syncthreads();
+    }
+}
+
+// Native Blackwell (`sm_121a`) BF16 Tensor Core compact-candidate indexer (`idim == 128`, `ih <= 32`).
+// Only scores the `cand_counts[b]` (<= 16,384) surviving candidates instead of all `max_seq` slots.
+// Grid: `((cand_cap + 15) / 16, sub, 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_indexer_scores_bf16_tc_cands(
+    const unsigned short* __restrict__ iq_bf16,
+    const unsigned short* __restrict__ ik_bf16,
+    const float* __restrict__ iw,
+    const int* __restrict__ cand_idxs,
+    const unsigned int* __restrict__ cand_counts,
+    float* __restrict__ scores,
+    unsigned int ih,
+    unsigned int idim,
+    unsigned int cand_cap,
+    unsigned int score_stride
+) {
+    __shared__ float smem_sum[2][2][8];
+    unsigned int b = blockIdx.y;
+    unsigned int n_cands = cand_counts[b];
+    if (blockIdx.x * 16u >= n_cands) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int warp_k = warp & 1u;
+    unsigned int warp_h = warp >> 1;
+    unsigned int g = lane >> 2;
+    unsigned int k_p = (lane & 3u) << 1;
+
+    unsigned int ci_base = blockIdx.x * 16u + warp_k * 8u;
+    unsigned int ci = ci_base + g;
+    int slot = (ci < n_cands) ? cand_idxs[(size_t)b * cand_cap + ci] : -1;
+    const unsigned short* k_ptr = (slot >= 0) ? (ik_bf16 + (size_t)slot * idim) : nullptr;
+
+    unsigned int h0 = warp_h * 16u + g;
+    unsigned int h1 = h0 + 8u;
+    const unsigned short* q_base = iq_bf16 + (size_t)b * ih * idim;
+    const unsigned short* q0_ptr = (h0 < ih) ? (q_base + (size_t)h0 * idim) : nullptr;
+    const unsigned short* q1_ptr = (h1 < ih) ? (q_base + (size_t)h1 * idim) : nullptr;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    #pragma unroll
+    for (unsigned int kt = 0u; kt < 8u; ++kt) {
+        unsigned int off = kt * 16u + k_p;
+        unsigned int a0 = q0_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q0_ptr + off)) : 0u;
+        unsigned int a2 = q0_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q0_ptr + off + 8u)) : 0u;
+        unsigned int a1 = q1_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q1_ptr + off)) : 0u;
+        unsigned int a3 = q1_ptr ? __ldg(reinterpret_cast<const unsigned int*>(q1_ptr + off + 8u)) : 0u;
+        unsigned int b0 = k_ptr ? __ldg(reinterpret_cast<const unsigned int*>(k_ptr + off)) : 0u;
+        unsigned int b1 = k_ptr ? __ldg(reinterpret_cast<const unsigned int*>(k_ptr + off + 8u)) : 0u;
+        ds_mma_m16n8k16_bf16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+    }
+    const float* iw_b = iw + (size_t)b * ih;
+    float w0 = (h0 < ih) ? __ldg(&iw_b[h0]) : 0.0f;
+    float w1 = (h1 < ih) ? __ldg(&iw_b[h1]) : 0.0f;
+    float s_c0 = fmaxf(d0, 0.0f) * w0 + fmaxf(d2, 0.0f) * w1;
+    float s_c1 = fmaxf(d1, 0.0f) * w0 + fmaxf(d3, 0.0f) * w1;
+    s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 16);
+    s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 16);
+    s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 8);
+    s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 8);
+    s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 4);
+    s_c1 += __shfl_xor_sync(0xffffffffu, s_c1, 4);
+    unsigned int col0 = (lane & 3u) << 1;
+    if (g == 0u) {
+        smem_sum[warp_k][warp_h][col0] = s_c0;
+        smem_sum[warp_k][warp_h][col0 + 1u] = s_c1;
+    }
+    __syncthreads();
+    if (warp_h == 0u && lane < 8u && ci_base + lane < n_cands) {
+        scores[(size_t)b * score_stride + ci_base + lane] = smem_sum[warp_k][0][lane] + smem_sum[warp_k][1][lane];
+    }
+}
+
+// Generic BF16 batched indexer scoring for arbitrary `(ih, idim)` (full or compact candidates).
+// Grid: `((max_len + 7) / 8, sub, 1)`, Block: `(32, 8, 1)`.
+extern "C" __global__ void ds_indexer_scores_bf16_batch(
+    const unsigned short* __restrict__ iq_bf16,
+    const unsigned short* __restrict__ ik_bf16,
+    const float* __restrict__ iw,
+    const int* __restrict__ cand_idxs,
+    const unsigned int* __restrict__ cand_counts,
+    float* __restrict__ scores,
+    unsigned int ih,
+    unsigned int idim,
+    unsigned int cand_cap,
+    unsigned int score_stride,
+    unsigned int pos0,
+    unsigned int ratio
+) {
+    unsigned int b = blockIdx.y;
+    unsigned int len = cand_counts ? cand_counts[b] : ((pos0 + b + 1u) / ratio);
+    unsigned int warp = threadIdx.y;
+    unsigned int lane = threadIdx.x;
+    unsigned int idx = blockIdx.x * 8u + warp;
+    if (idx >= len) return;
+
+    int slot = cand_idxs ? cand_idxs[(size_t)b * cand_cap + idx] : (int)idx;
+    if (slot < 0) {
+        if (lane == 0u) scores[(size_t)b * score_stride + idx] = -__int_as_float(0x7f800000);
+        return;
+    }
+
+    const unsigned short* k_row = ik_bf16 + (size_t)slot * idim;
+    const unsigned short* q_base = iq_bf16 + (size_t)b * ih * idim;
+    const float* iw_b = iw + (size_t)b * ih;
+    float total = 0.0f;
+    for (unsigned int h = 0u; h < ih; ++h) {
+        const unsigned short* q_row = q_base + (size_t)h * idim;
+        float dot = 0.0f;
+        for (unsigned int d = lane; d < idim; d += 32u) {
+            float qv = ds_bf16_to_f32(__ldg(&q_row[d]));
+            float kv = ds_bf16_to_f32(__ldg(&k_row[d]));
+            dot = fmaf(qv, kv, dot);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        if (lane == 0u && dot > 0.0f) {
+            total = fmaf(dot, __ldg(&iw_b[h]), total);
+        }
+    }
+    if (lane == 0u) scores[(size_t)b * score_stride + idx] = total;
+}
+
+__device__ __forceinline__ unsigned int ds_block512_excl_scan_u32(
+    unsigned int flag,
+    unsigned int tid,
+    unsigned int* warp_totals,
+    unsigned int* out_total
+) {
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int mask = __ballot_sync(0xffffffffu, flag != 0u);
+    unsigned int in_warp = __popc(mask & ((1u << lane) - 1u));
+    if (lane == 31u) warp_totals[warp] = in_warp + flag;
+    __syncthreads();
+    if (tid == 0u) {
+        unsigned int s = 0u;
+        for (unsigned int w = 0u; w < 16u; ++w) {
+            unsigned int c = warp_totals[w];
+            warp_totals[w] = s;
+            s += c;
+        }
+        *out_total = s;
+    }
+    __syncthreads();
+    return warp_totals[warp] + in_warp;
+}
+
+// Batched 512-thread per-warp-histogram candidate block selection emitting compact ascending
+// `cand_idxs[b, 0..cand_counts[b]]` (<= `topk_blocks * block_size`).
+// Grid: `(sub, 1, 1)`, Block: `(512, 1, 1)`.
+extern "C" __global__ void ds_select_candidate_blocks_batch(
+    const float* __restrict__ scores,
+    float* __restrict__ block_scores,
+    int* __restrict__ cand_idxs,
+    unsigned int* __restrict__ cand_counts,
+    unsigned int score_stride,
+    unsigned int block_stride,
+    unsigned int cand_cap,
+    unsigned int pos0,
+    unsigned int ratio,
+    unsigned int topk_blocks,
+    unsigned int block_size
+) {
+    __shared__ unsigned int warp_hist[16][256];
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int warp_totals[16];
+    __shared__ unsigned int sh_prefix;
+    __shared__ unsigned int sh_rem_k;
+    __shared__ unsigned int sh_total;
+
+    unsigned int b = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int comp_len = (pos0 + b + 1u) / ratio;
+    if (comp_len == 0u || block_size == 0u || topk_blocks == 0u) {
+        if (tid == 0u) cand_counts[b] = 0u;
+        return;
+    }
+
+    const float* sc_b = scores + (size_t)b * score_stride;
+    float* bs_b = block_scores + (size_t)b * block_stride;
+    int* ci_b = cand_idxs + (size_t)b * cand_cap;
+
+    unsigned int num_blocks = (comp_len + block_size - 1u) / block_size;
+    float neg_inf = -__int_as_float(0x7f800000);
+    float pos_inf = __int_as_float(0x7f800000);
+    unsigned int neg_inf_key = ds_f32_to_ordered_u32(neg_inf);
+
+    for (unsigned int blk = tid; blk < num_blocks; blk += 512u) {
+        unsigned int start = blk * block_size;
+        unsigned int end = start + block_size;
+        if (end > comp_len) end = comp_len;
+        float mx = neg_inf;
+        for (unsigned int i = start; i < end; ++i) {
+            float v = __ldg(&sc_b[i]);
+            if (v > mx) mx = v;
+        }
+        bs_b[blk] = (blk == num_blocks - 1u) ? pos_inf : mx;
+    }
+    __syncthreads();
+
+    unsigned int k = (topk_blocks < num_blocks) ? topk_blocks : num_blocks;
+    if (k >= num_blocks) {
+        for (unsigned int blk = tid; blk < num_blocks; blk += 512u) {
+            bs_b[blk] = (bs_b[blk] > neg_inf) ? 1.0f : 0.0f;
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0u) {
+            sh_prefix = 0u;
+            sh_rem_k = k;
+        }
+        __syncthreads();
+        unsigned int prefix_mask = 0u;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (unsigned int bin = lane; bin < 256u; bin += 32u) warp_hist[warp][bin] = 0u;
+            __syncwarp();
+            unsigned int cur_prefix = sh_prefix;
+            for (unsigned int blk = tid; blk < num_blocks; blk += 512u) {
+                unsigned int key = ds_f32_to_ordered_u32(bs_b[blk]);
+                if ((key & prefix_mask) == cur_prefix) {
+                    atomicAdd(&warp_hist[warp][(key >> shift) & 0xffu], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid < 256u) {
+                unsigned int s = 0u;
+                #pragma unroll
+                for (unsigned int w = 0u; w < 16u; ++w) s += warp_hist[w][tid];
+                hist[tid] = s;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                unsigned int rem = sh_rem_k;
+                unsigned int chosen = 0u;
+                for (int bin = 255; bin >= 0; --bin) {
+                    unsigned int c = hist[bin];
+                    if (rem <= c) {
+                        chosen = (unsigned int)bin;
+                        break;
+                    }
+                    rem -= c;
+                }
+                sh_prefix = cur_prefix | (chosen << shift);
+                sh_rem_k = rem;
+            }
+            prefix_mask |= (0xffu << shift);
+            __syncthreads();
+        }
+        unsigned int threshold = sh_prefix;
+        unsigned int eq_budget = sh_rem_k;
+        unsigned int eq_so_far = 0u;
+        for (unsigned int base = 0u; base < num_blocks; base += 512u) {
+            unsigned int blk = base + tid;
+            unsigned int key = (blk < num_blocks) ? ds_f32_to_ordered_u32(bs_b[blk]) : 0u;
+            unsigned int is_eq = (blk < num_blocks && key == threshold) ? 1u : 0u;
+            unsigned int eq_rank = eq_so_far + ds_block512_excl_scan_u32(is_eq, tid, warp_totals, &sh_total);
+            eq_so_far += sh_total;
+            if (blk < num_blocks) {
+                bool keep = ((key > threshold) || (is_eq && eq_rank < eq_budget)) && (key > neg_inf_key);
+                bs_b[blk] = keep ? 1.0f : 0.0f;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Compact kept slots in ascending order into `cand_idxs[b, 0..out_so_far]`.
+    unsigned int out_so_far = 0u;
+    for (unsigned int base = 0u; base < comp_len; base += 512u) {
+        unsigned int i = base + tid;
+        unsigned int keep = (i < comp_len && bs_b[i / block_size] > 0.5f) ? 1u : 0u;
+        unsigned int dst = out_so_far + ds_block512_excl_scan_u32(keep, tid, warp_totals, &sh_total);
+        if (keep && dst < cand_cap) {
+            ci_b[dst] = (int)i;
+        }
+        out_so_far += sh_total;
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        cand_counts[b] = (out_so_far < cand_cap) ? out_so_far : cand_cap;
+    }
+}
+
+// Batched 512-thread per-warp-histogram exact radix top-k over full `scores[b, 0..comp_len]` or
+// compact candidates (`cand_idxs[b, 0..cand_counts[b]]`). Preserves lower-index tie-breaking and
+// ascending index order identically to `deepseek_attn::select_topk_compressed`.
+// Grid: `(sub, 1, 1)`, Block: `(512, 1, 1)`.
+extern "C" __global__ void ds_select_topk_compressed_batch(
+    const float* __restrict__ scores,
+    const int* __restrict__ cand_idxs,
+    const unsigned int* __restrict__ cand_counts,
+    int* __restrict__ out_idxs,
+    unsigned int score_stride,
+    unsigned int cand_cap,
+    unsigned int out_stride,
+    unsigned int pos0,
+    unsigned int ratio,
+    unsigned int topk,
+    unsigned int offset,
+    unsigned int pad_to
+) {
+    __shared__ unsigned int warp_hist[16][256];
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int warp_totals[16];
+    __shared__ unsigned int sh_prefix;
+    __shared__ unsigned int sh_rem_k;
+    __shared__ unsigned int sh_total;
+
+    unsigned int b = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+
+    unsigned int comp_len = cand_counts ? cand_counts[b] : ((pos0 + b + 1u) / ratio);
+    const float* sc_b = scores + (size_t)b * score_stride;
+    const int* ci_b = cand_idxs ? (cand_idxs + (size_t)b * cand_cap) : nullptr;
+    int* out_b = out_idxs + (size_t)b * out_stride;
+
+    unsigned int k = (topk < comp_len) ? topk : comp_len;
+    if (k < pad_to) {
+        for (unsigned int i = k + tid; i < pad_to; i += 512u) {
+            out_b[i] = -1;
+        }
+    }
+    if (comp_len == 0u || topk == 0u) return;
+
+    float neg_inf = -__int_as_float(0x7f800000);
+    unsigned int neg_inf_key = ds_f32_to_ordered_u32(neg_inf);
+
+    if (k >= comp_len) {
+        for (unsigned int i = tid; i < comp_len; i += 512u) {
+            float v = __ldg(&sc_b[i]);
+            int src_slot = ci_b ? ci_b[i] : (int)i;
+            out_b[i] = (v > neg_inf && src_slot >= 0) ? (src_slot + (int)offset) : -1;
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        sh_prefix = 0u;
+        sh_rem_k = k;
+    }
+    __syncthreads();
+    unsigned int prefix_mask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (unsigned int bin = lane; bin < 256u; bin += 32u) warp_hist[warp][bin] = 0u;
+        __syncwarp();
+        unsigned int cur_prefix = sh_prefix;
+        for (unsigned int i = tid; i < comp_len; i += 512u) {
+            unsigned int key = ds_f32_to_ordered_u32(__ldg(&sc_b[i]));
+            if ((key & prefix_mask) == cur_prefix) {
+                atomicAdd(&warp_hist[warp][(key >> shift) & 0xffu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid < 256u) {
+            unsigned int s = 0u;
+            #pragma unroll
+            for (unsigned int w = 0u; w < 16u; ++w) s += warp_hist[w][tid];
+            hist[tid] = s;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            unsigned int rem = sh_rem_k;
+            unsigned int chosen = 0u;
+            for (int bin = 255; bin >= 0; --bin) {
+                unsigned int c = hist[bin];
+                if (rem <= c) {
+                    chosen = (unsigned int)bin;
+                    break;
+                }
+                rem -= c;
+            }
+            sh_prefix = cur_prefix | (chosen << shift);
+            sh_rem_k = rem;
+        }
+        prefix_mask |= (0xffu << shift);
+        __syncthreads();
+    }
+    unsigned int threshold = sh_prefix;
+    unsigned int eq_budget = sh_rem_k;
+
+    unsigned int eq_so_far = 0u;
+    unsigned int out_so_far = 0u;
+    for (unsigned int base = 0u; base < comp_len; base += 512u) {
+        unsigned int i = base + tid;
+        unsigned int key = (i < comp_len) ? ds_f32_to_ordered_u32(__ldg(&sc_b[i])) : 0u;
+        unsigned int is_eq = (i < comp_len && key == threshold) ? 1u : 0u;
+        unsigned int eq_rank = eq_so_far + ds_block512_excl_scan_u32(is_eq, tid, warp_totals, &sh_total);
+        eq_so_far += sh_total;
+
+        unsigned int take = (i < comp_len && ((key > threshold) || (is_eq && eq_rank < eq_budget))) ? 1u : 0u;
+        unsigned int out_pos = out_so_far + ds_block512_excl_scan_u32(take, tid, warp_totals, &sh_total);
+        out_so_far += sh_total;
+        if (take) {
+            int src_slot = ci_b ? ci_b[i] : (int)i;
+            out_b[out_pos] = (key > neg_inf_key && src_slot >= 0) ? (src_slot + (int)offset) : -1;
+        }
+        __syncthreads();
+    }
+}
+
 // Register-resident 128-thread `float4` sparse attention reading `(win_kv, comp_kv)` directly
 // with ZERO `kv_gather` copy and ZERO global memory traffic for `oh` inside the KV loop!
 // Supports any `head_dim <= 512` divisible by 4 (`d4 = head_dim / 4 <= 128`).
@@ -1884,7 +2434,7 @@ extern "C" __global__ void ds_sparse_attn_token(
 extern "C" __global__ __launch_bounds__(256, 2) void ds_sparse_attn_splitk(
     const float* q,
     const float* win_kv,
-    const float* comp_kv,
+    const unsigned short* comp_kv,
     const float* attn_sink,
     const int* all_idxs,
     float* out,
@@ -1943,15 +2493,30 @@ extern "C" __global__ __launch_bounds__(256, 2) void ds_sparse_attn_splitk(
             int slot = __ldg(&all_idxs[s_idx]);
             if (slot >= 0) {
                 valid = 1;
-                const float* kv_ptr = ((unsigned int)slot < win_size)
-                    ? (win_kv + (size_t)slot * head_dim)
-                    : (comp_kv + (size_t)((unsigned int)slot - win_size) * head_dim);
-                const float4* src = reinterpret_cast<const float4*>(kv_ptr);
                 float4* dst = smem_kv + (size_t)warp * d4;
-                #pragma unroll
-                for (unsigned int k = 0; k < 4u; ++k) {
-                    unsigned int i = lane + k * 32u;
-                    if (i < d4) dst[i] = __ldg(&src[i]);
+                if ((unsigned int)slot < win_size) {
+                    const float4* src = reinterpret_cast<const float4*>(win_kv + (size_t)slot * head_dim);
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        if (i < d4) dst[i] = __ldg(&src[i]);
+                    }
+                } else {
+                    const uint2* src = reinterpret_cast<const uint2*>(
+                        comp_kv + (size_t)((unsigned int)slot - win_size) * head_dim);
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        if (i < d4) {
+                            uint2 raw = __ldg(&src[i]);
+                            dst[i] = make_float4(
+                                __uint_as_float(raw.x << 16),
+                                __uint_as_float(raw.x & 0xffff0000u),
+                                __uint_as_float(raw.y << 16),
+                                __uint_as_float(raw.y & 0xffff0000u)
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2155,7 +2720,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void ds_sparse_attn_splitk_batch
     const float* __restrict__ q,
     const float* __restrict__ win_kv,
     const float* __restrict__ batch_kv,
-    const float* __restrict__ comp_kv,
+    const unsigned short* __restrict__ comp_kv,
     const float* __restrict__ attn_sink,
     const int* __restrict__ all_idxs,
     float* __restrict__ out,
@@ -2223,20 +2788,32 @@ extern "C" __global__ __launch_bounds__(256, 2) void ds_sparse_attn_splitk_batch
             if (slot >= 0) {
                 valid = 1;
                 unsigned int us = (unsigned int)slot;
-                const float* kv_ptr;
-                if (us < win_size) {
-                    kv_ptr = win_kv + (size_t)us * head_dim;
-                } else if (us < comp_base) {
-                    kv_ptr = batch_kv + (size_t)(us - win_size) * head_dim;
-                } else {
-                    kv_ptr = comp_kv + (size_t)(us - comp_base) * head_dim;
-                }
-                const float4* src = reinterpret_cast<const float4*>(kv_ptr);
                 float4* dst = smem_kv + (size_t)warp * d4;
-                #pragma unroll
-                for (unsigned int k = 0; k < 4u; ++k) {
-                    unsigned int i = lane + k * 32u;
-                    if (i < d4) dst[i] = __ldg(&src[i]);
+                if (us < comp_base) {
+                    const float* kv_ptr = (us < win_size)
+                        ? (win_kv + (size_t)us * head_dim)
+                        : (batch_kv + (size_t)(us - win_size) * head_dim);
+                    const float4* src = reinterpret_cast<const float4*>(kv_ptr);
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        if (i < d4) dst[i] = __ldg(&src[i]);
+                    }
+                } else {
+                    const uint2* src = reinterpret_cast<const uint2*>(comp_kv + (size_t)(us - comp_base) * head_dim);
+                    #pragma unroll
+                    for (unsigned int k = 0; k < 4u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        if (i < d4) {
+                            uint2 raw = __ldg(&src[i]);
+                            dst[i] = make_float4(
+                                __uint_as_float(raw.x << 16),
+                                __uint_as_float(raw.x & 0xffff0000u),
+                                __uint_as_float(raw.y << 16),
+                                __uint_as_float(raw.y & 0xffff0000u)
+                            );
+                        }
+                    }
                 }
             }
         }
