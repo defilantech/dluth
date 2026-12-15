@@ -529,6 +529,249 @@ impl<'t> Qwen4ReplyReader<'t> {
     }
 }
 
+/// The ids of the DeepSeek-V4.1 tokens that structure a reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeepseekV41Markers {
+    pub think_open: Option<u32>,
+    pub think_close: Option<u32>,
+    pub eos: Option<u32>,
+    pub dsml: Option<u32>,
+}
+
+impl DeepseekV41Markers {
+    pub fn of(tokenizer: &Tokenizer) -> Self {
+        DeepseekV41Markers {
+            think_open: tokenizer.token_id(dluth_model::deepseek_v41::prompt::THINK_START),
+            think_close: tokenizer.token_id(dluth_model::deepseek_v41::prompt::THINK_END),
+            eos: tokenizer.token_id(dluth_model::deepseek_v41::prompt::EOS_TOKEN),
+            dsml: tokenizer.token_id(dluth_model::deepseek_v41::prompt::DSML_TOKEN),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeepseekV41Channel {
+    Thinking,
+    Text,
+    DsmlBlock,
+    Done,
+}
+
+const DSML_OPEN: &str = "\n\n<｜DSML｜ calls>\n";
+const DSML_CLOSE: &str = "\n</｜DSML｜ calls>";
+
+/// Length of the longest suffix of `s` that is a non-empty strict prefix of `DSML_OPEN`.
+fn dsml_open_prefix_suffix_len(s: &str) -> usize {
+    let max_k = s.len().min(DSML_OPEN.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if s.is_char_boundary(s.len() - k) && DSML_OPEN.is_char_boundary(k) && s.ends_with(&DSML_OPEN[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
+/// Turns a DeepSeek-V4.1 reply's tokens into streaming reasoning, text, and parallel DSML tool calls.
+///
+/// When `tools_enabled` is true, holds back only a trailing suffix that could begin
+/// `"\n\n<｜DSML｜ calls>\n"` so an incoming DSML block never leaks markup into `Delta::Content`.
+/// Any malformed or unclosed DSML block is flushed back as plain `Delta::Content`.
+pub struct DeepseekV41ReplyReader<'t> {
+    tokenizer: &'t Tokenizer,
+    markers: DeepseekV41Markers,
+    channel: DeepseekV41Channel,
+    tools_enabled: bool,
+    call_id_prefix: String,
+    pending: Vec<u32>,
+    held_text: String,
+    dsml_raw: String,
+    next_tool_index: usize,
+    reasoning_tokens: usize,
+}
+
+impl<'t> DeepseekV41ReplyReader<'t> {
+    pub fn new(
+        tokenizer: &'t Tokenizer,
+        markers: DeepseekV41Markers,
+        thinking: bool,
+        tools_enabled: bool,
+        call_id_prefix: impl Into<String>,
+    ) -> Self {
+        let channel = if thinking { DeepseekV41Channel::Thinking } else { DeepseekV41Channel::Text };
+        Self {
+            tokenizer,
+            markers,
+            channel,
+            tools_enabled,
+            call_id_prefix: call_id_prefix.into(),
+            pending: Vec::new(),
+            held_text: String::new(),
+            dsml_raw: String::new(),
+            next_tool_index: 0,
+            reasoning_tokens: 0,
+        }
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    pub fn in_thinking(&self) -> bool {
+        self.channel == DeepseekV41Channel::Thinking
+    }
+
+    fn drain_pending_text(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = self.tokenizer.decode(&self.pending);
+        self.pending.clear();
+        Some(text)
+    }
+
+    fn process_dsml_chunk(&mut self, chunk: &str, out: &mut Vec<Delta>) {
+        self.dsml_raw.push_str(chunk);
+        if let Some(close_at) = self.dsml_raw.find(DSML_CLOSE) {
+            let body_end = close_at;
+            let after_close = self.dsml_raw[close_at + DSML_CLOSE.len()..].to_string();
+            let parsed = self.dsml_raw[..body_end]
+                .strip_prefix(DSML_OPEN)
+                .and_then(|body| dluth_model::deepseek_v41::parse_dsml_calls_body(body, &self.call_id_prefix));
+            if let Some(calls) = parsed {
+                self.dsml_raw.clear();
+                self.channel = DeepseekV41Channel::Text;
+                for mut call in calls {
+                    let index = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    call.id = format!("{}_{index}", self.call_id_prefix);
+                    out.push(Delta::ToolCall { index, call });
+                }
+            } else {
+                let raw_block = self.dsml_raw[..close_at + DSML_CLOSE.len()].to_string();
+                self.dsml_raw.clear();
+                self.channel = DeepseekV41Channel::Text;
+                out.push(Delta::Content(raw_block));
+            }
+            if !after_close.is_empty() {
+                self.emit_text_chunk(&after_close, out);
+            }
+        }
+    }
+
+    fn emit_text_chunk(&mut self, chunk: &str, out: &mut Vec<Delta>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.tools_enabled {
+            out.push(Delta::Content(chunk.to_string()));
+            return;
+        }
+        self.held_text.push_str(chunk);
+        if let Some(open_at) = self.held_text.find(DSML_OPEN) {
+            if open_at > 0 {
+                out.push(Delta::Content(self.held_text[..open_at].to_string()));
+            }
+            let rest = self.held_text[open_at..].to_string();
+            self.held_text.clear();
+            self.channel = DeepseekV41Channel::DsmlBlock;
+            self.dsml_raw.clear();
+            self.process_dsml_chunk(&rest, out);
+            return;
+        }
+        let keep = dsml_open_prefix_suffix_len(&self.held_text);
+        let emit_len = self.held_text.len() - keep;
+        if emit_len > 0 {
+            let ready = self.held_text[..emit_len].to_string();
+            self.held_text.drain(..emit_len);
+            out.push(Delta::Content(ready));
+        }
+    }
+
+    fn flush_held_text(&mut self, out: &mut Vec<Delta>) {
+        if !self.held_text.is_empty() {
+            out.push(Delta::Content(std::mem::take(&mut self.held_text)));
+        }
+    }
+
+    fn flush_dsml_as_text(&mut self, out: &mut Vec<Delta>) {
+        if !self.dsml_raw.is_empty() {
+            out.push(Delta::Content(std::mem::take(&mut self.dsml_raw)));
+        }
+    }
+
+    /// Feeds one generated token and appends any completed deltas to `out`.
+    pub fn push(&mut self, token: u32, out: &mut Vec<Delta>) {
+        if self.channel == DeepseekV41Channel::Done {
+            return;
+        }
+        let is = |marker: Option<u32>| marker == Some(token);
+        let m = self.markers;
+
+        if is(m.eos) {
+            self.finish(out);
+            self.channel = DeepseekV41Channel::Done;
+            return;
+        }
+
+        if self.channel == DeepseekV41Channel::DsmlBlock {
+            self.pending.push(token);
+            let piece = self.tokenizer.decode(&self.pending);
+            if piece.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+                return;
+            }
+            self.pending.clear();
+            self.process_dsml_chunk(&piece, out);
+            return;
+        }
+
+        if is(m.think_close) {
+            if let Some(text) = self.drain_pending_text() {
+                if self.channel == DeepseekV41Channel::Thinking {
+                    out.push(Delta::Reasoning(text));
+                } else {
+                    self.emit_text_chunk(&text, out);
+                }
+            }
+            if self.channel == DeepseekV41Channel::Thinking {
+                self.channel = DeepseekV41Channel::Text;
+            }
+            return;
+        }
+        if is(m.think_open) {
+            return;
+        }
+
+        if self.channel == DeepseekV41Channel::Thinking {
+            self.reasoning_tokens += 1;
+        }
+        self.pending.push(token);
+        let text = self.tokenizer.decode(&self.pending);
+        if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+            return;
+        }
+        self.pending.clear();
+        match self.channel {
+            DeepseekV41Channel::Thinking => out.push(Delta::Reasoning(text)),
+            DeepseekV41Channel::Text => self.emit_text_chunk(&text, out),
+            DeepseekV41Channel::DsmlBlock | DeepseekV41Channel::Done => {}
+        }
+    }
+
+    /// Flushes any held-back bytes or unclosed DSML block at the end of the reply.
+    pub fn finish(&mut self, out: &mut Vec<Delta>) {
+        if let Some(text) = self.drain_pending_text() {
+            match self.channel {
+                DeepseekV41Channel::Thinking => out.push(Delta::Reasoning(text)),
+                DeepseekV41Channel::Text => self.emit_text_chunk(&text, out),
+                DeepseekV41Channel::DsmlBlock => self.process_dsml_chunk(&text, out),
+                DeepseekV41Channel::Done => {}
+            }
+        }
+        self.flush_held_text(out);
+        self.flush_dsml_as_text(out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,5 +1113,84 @@ mod tests {
         ] {
             assert!(parse_qwen4_tool_call(bad_body, &tools).is_none(), "should reject {bad_body:?}");
         }
+    }
+
+    #[test]
+    fn deepseek_v41_reader_streams_thinking_content_and_parallel_dsml_tool_calls() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let markers = DeepseekV41Markers::of(&tok);
+        let raw = "plan</think>Checking.\n\n\
+            <｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"lookup\">\n\
+            <｜DSML｜ parameter name=\"q\" string=\"true\">abc</｜DSML｜ parameter>\n\
+            <｜DSML｜ parameter name=\"n\" string=\"false\">2</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"ping\">\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let ids = tok.encode(raw).unwrap();
+        let mut reader = DeepseekV41ReplyReader::new(&tok, markers, true, true, "call_1");
+        let mut deltas = Vec::new();
+        for &id in &ids {
+            reader.push(id, &mut deltas);
+        }
+        reader.finish(&mut deltas);
+        let reasoning: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let calls: Vec<(usize, &ToolCall)> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCall { index, call } => Some((*index, call)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "Checking.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].0, calls[0].1.id.as_str(), calls[0].1.name.as_str()), (0, "call_1_0", "lookup"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].1.arguments).unwrap(),
+            serde_json::json!({"q": "abc", "n": 2})
+        );
+        assert_eq!((calls[1].0, calls[1].1.id.as_str(), calls[1].1.name.as_str()), (1, "call_1_1", "ping"));
+        assert_eq!(calls[1].1.arguments, "{}");
+        assert!(reader.reasoning_tokens() > 0);
+    }
+
+    #[test]
+    fn deepseek_v41_reader_flushes_unclosed_or_malformed_dsml_as_content() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let markers = DeepseekV41Markers::of(&tok);
+        let raw = "hi\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"broken\">";
+        let ids = tok.encode(raw).unwrap();
+        let mut reader = DeepseekV41ReplyReader::new(&tok, markers, false, true, "call_2");
+        let mut deltas = Vec::new();
+        for &id in &ids {
+            reader.push(id, &mut deltas);
+        }
+        reader.finish(&mut deltas);
+        let content: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, raw);
+        assert!(!deltas.iter().any(|d| matches!(d, Delta::ToolCall { .. })));
     }
 }

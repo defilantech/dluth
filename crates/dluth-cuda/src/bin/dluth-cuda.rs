@@ -6,22 +6,28 @@
 //! through the model, which copies every layer's weights to the device, so that the first
 //! request does not pay for that.
 
+use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes, DeepseekV41Cuda};
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
+use dluth_cuda::rdma::{RdmaComm, RdmaConfig};
 use dluth_cuda::vision::CudaQwen4Vision;
 use dluth_cuda::wide::{WideOps, WideVec, MAX_SWEEP};
 use dluth_cuda::{CudaDevice, Module};
+use dluth_model::comm::{Comm, SingleRankComm, TcpComm};
+use dluth_model::deepseek_v41::{self, DeepseekV41Model, DeepseekV41Snapshot, EngramOpts};
 use dluth_model::inkling::mtp::load_mtp_config;
 use dluth_model::inkling::{load_config, model_kind, Drafter, Inkling, ModelKind};
 use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
+use dluth_model::ModelError;
 use dluth_serve::cli;
-use dluth_serve::engine::Qwen4Engine;
+use dluth_serve::engine::{DeepseekV41Engine, Qwen4Engine};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
@@ -35,6 +41,9 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     }
     if args.max_batch_given && args.max_batch > 1 {
         return Err("--max-batch above 1 is only supported with Qwen4 models".into());
+    }
+    if args.world_size > 1 {
+        return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
@@ -110,6 +119,9 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
 }
 
 fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.world_size > 1 {
+        return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
+    }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     if !args.prompt_batch_given {
         args.options.prompt_batch = 512;
@@ -241,6 +253,285 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     cli::serve_engine(&mut engine, &args, &summary)
 }
 
+const OP_STEP: u32 = 1;
+const OP_RESET: u32 = 2;
+const OP_SHUTDOWN: u32 = 3;
+const OP_PREFILL: u32 = 4;
+const OP_DSPARK_DRAFT: u32 = 5;
+const OP_VERIFY: u32 = 6;
+const OP_COMMIT: u32 = 7;
+const OP_PREFILL_IMAGE: u32 = 8;
+
+/// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
+/// before invoking the local GPU forward pass.
+struct CoordinatedDeepseekV41<M> {
+    inner: M,
+    comm: Arc<dyn Comm>,
+}
+
+impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    fn next_position(&self) -> usize {
+        self.inner.next_position()
+    }
+
+    fn reset(&mut self) {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_RESET, 0];
+            let _ = self.comm.broadcast_u32(0, &mut cmd);
+        }
+        self.inner.reset();
+    }
+
+    fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_STEP, token];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.step_token(token)
+    }
+
+    fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.comm.world_size() > 1 {
+            let packed = ((tokens.len() as u32) << 1) | u32::from(compute_logits);
+            let mut cmd = [OP_PREFILL, packed];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut buf)?;
+        }
+        self.inner.prefill_tokens(tokens, compute_logits)
+    }
+
+    fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        if embeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.comm.world_size() > 1 {
+            let packed = ((embeds.len() as u32) << 1) | u32::from(compute_logits);
+            let mut cmd = [OP_PREFILL_IMAGE, packed];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut bits: Vec<u32> = embeds.iter().map(|&v| v.to_bits()).collect();
+            self.comm.broadcast_u32(0, &mut bits)?;
+        }
+        self.inner.prefill_image_embeddings(embeds, compute_logits)
+    }
+
+    fn dspark_block_size(&self) -> usize {
+        self.inner.dspark_block_size()
+    }
+
+    fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_DSPARK_DRAFT, last_token];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut md = [max_drafts as u32];
+            self.comm.broadcast_u32(0, &mut md)?;
+        }
+        self.inner.dspark_draft(last_token, max_drafts)
+    }
+
+    fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_VERIFY, tokens.len() as u32];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut buf)?;
+        }
+        self.inner.verify_tokens(tokens)
+    }
+
+    fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_COMMIT, keep as u32];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.commit_verified(keep)
+    }
+
+    fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+        self.inner.snapshot()
+    }
+
+    fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+        self.inner.restore(snap)
+    }
+}
+
+fn build_comm(args: &cli::ServeArgs) -> Result<(Arc<dyn Comm>, String), String> {
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    if args.world_size == 1 {
+        return Ok((Arc::new(SingleRankComm), "single-rank".into()));
+    }
+    let master =
+        args.master_addr.as_deref().ok_or_else(|| "--master-addr is needed when --world-size > 1".to_string())?;
+    let timeout = Duration::from_secs(120);
+    match args.comm {
+        cli::CommKind::Tcp => {
+            let tcp = TcpComm::connect(args.rank, args.world_size, master, timeout).map_err(|e| text(&e))?;
+            Ok((Arc::new(tcp), format!("EP={} tcp", args.world_size)))
+        }
+        cli::CommKind::Rdma => {
+            let rdma_cfg = RdmaConfig::from_env().map_err(|e| text(&e))?;
+            let rdma =
+                RdmaComm::connect(args.rank, args.world_size, master, timeout, rdma_cfg).map_err(|e| text(&e))?;
+            let desc = format!("EP={} rdma({})", args.world_size, rdma.hca_name());
+            Ok((Arc::new(rdma), desc))
+        }
+        cli::CommKind::Auto => {
+            let rdma_cfg = RdmaConfig::from_env().map_err(|e| text(&e))?;
+            match RdmaComm::connect(args.rank, args.world_size, master, timeout, rdma_cfg) {
+                Ok(rdma) => {
+                    let desc = format!("EP={} rdma({})", args.world_size, rdma.hca_name());
+                    Ok((Arc::new(rdma), desc))
+                }
+                Err(e) => {
+                    eprintln!("rank {}: RoCE RDMA unavailable ({e}); falling back to TCP collectives", args.rank);
+                    let tcp = TcpComm::connect(args.rank, args.world_size, master, timeout).map_err(|e| text(&e))?;
+                    Ok((Arc::new(tcp), format!("EP={} tcp", args.world_size)))
+                }
+            }
+        }
+    }
+}
+
+fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
+    if args.draft.is_some() {
+        return Err("--draft is not supported for DeepSeek-V4.1 models".into());
+    }
+    if args.max_image_pixels_given || args.max_video_frames_given {
+        return Err("DeepSeek-V4.1 vision serving is not yet implemented".into());
+    }
+    if args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for DeepSeek-V4.1 models".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = deepseek_v41::load_config(&args.model).map_err(|e| text(&e))?;
+    let eos = cfg.eos_token_id;
+    let context = if args.context_given {
+        args.context
+    } else {
+        cfg.max_position_embeddings.min(cli::DEEPSEEK_V41_DEFAULT_CONTEXT)
+    };
+    let est_gb = estimate_deepseek_bytes(&cfg, context, args.world_size) as f64 / (1024.0 * 1024.0 * 1024.0);
+    eprintln!(
+        "rank {}/{}: estimated device footprint {:.2} GiB (Engram stays on disk)",
+        args.rank, args.world_size, est_gb
+    );
+
+    let (comm, comm_desc) = build_comm(&args)?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+
+    let started = Instant::now();
+    // Drop `Weights` immediately after device upload so all 48 safetensors mmaps are unmapped
+    // before serving starts, freeing unified memory page-cache headroom on GB10.
+    let mut model = {
+        let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+        DeepseekV41Cuda::load_with_comm(
+            &dev,
+            &module,
+            &args.model,
+            cfg,
+            &weights,
+            &tokenizer,
+            context,
+            Arc::clone(&comm),
+            EngramOpts::default(),
+        )
+        .map_err(|e| text(&e))?
+    };
+    comm.barrier().map_err(|e| text(&e))?;
+    eprintln!(
+        "rank {}/{}: DeepSeek-V4.1 ready on GB10 after {:.1} s ({comm_desc})",
+        args.rank,
+        args.world_size,
+        started.elapsed().as_secs_f64()
+    );
+
+    if args.rank > 0 {
+        // Worker rank loop: follow rank 0's lockstep commands until shutdown.
+        let mut cmd = [0u32; 2];
+        loop {
+            comm.broadcast_u32(0, &mut cmd).map_err(|e| text(&e))?;
+            match cmd[0] {
+                OP_STEP => {
+                    let _ = model.step_token(cmd[1]).map_err(|e| text(&e))?;
+                }
+                OP_PREFILL => {
+                    let count = (cmd[1] >> 1) as usize;
+                    let compute_logits = (cmd[1] & 1) != 0;
+                    let mut buf = vec![0u32; count];
+                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                    let _ = model.prefill_tokens(&buf, compute_logits).map_err(|e| text(&e))?;
+                }
+                OP_DSPARK_DRAFT => {
+                    let mut md = [0u32];
+                    comm.broadcast_u32(0, &mut md).map_err(|e| text(&e))?;
+                    let _ = model.dspark_draft(cmd[1], md[0] as usize).map_err(|e| text(&e))?;
+                }
+                OP_VERIFY => {
+                    let mut buf = vec![0u32; cmd[1] as usize];
+                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                    let _ = model.verify_tokens(&buf).map_err(|e| text(&e))?;
+                }
+                OP_COMMIT => {
+                    model.commit_verified(cmd[1] as usize).map_err(|e| text(&e))?;
+                }
+                OP_PREFILL_IMAGE => {
+                    let count = (cmd[1] >> 1) as usize;
+                    let compute_logits = (cmd[1] & 1) != 0;
+                    let mut bits = vec![0u32; count];
+                    comm.broadcast_u32(0, &mut bits).map_err(|e| text(&e))?;
+                    let embeds: Vec<f32> = bits.into_iter().map(f32::from_bits).collect();
+                    let _ = model.prefill_image_embeddings(&embeds, compute_logits).map_err(|e| text(&e))?;
+                }
+                OP_RESET => model.reset(),
+                OP_SHUTDOWN => break,
+                other => return Err(format!("rank {}: unknown coordinator opcode {other}", args.rank)),
+            }
+        }
+        return Ok(());
+    }
+
+    let mut options = args.options.clone();
+    let dspark_block = model.dspark_block_size();
+    if !args.head || dspark_block == 0 {
+        options.guesses = 0;
+    } else if !args.guesses_given {
+        options.guesses = dspark_block;
+    } else {
+        options.guesses = options.guesses.min(dspark_block);
+    }
+    if args.world_size > 1 {
+        // Live prefix reuse remains active; host LRU snapshots stay disabled across multi-node ranks.
+        options.cache_bytes = 0;
+    }
+    let summary = if options.guesses > 0 {
+        format!("context {context} tokens, {} DSpark guesses per sweep, {comm_desc}", options.guesses)
+    } else {
+        format!("context {context} tokens, {comm_desc}")
+    };
+    let coordinated = CoordinatedDeepseekV41 { inner: model, comm: Arc::clone(&comm) };
+    let mut engine = DeepseekV41Engine::new(coordinated, &tokenizer, eos, options);
+    let result = cli::serve_engine(&mut engine, &args, &summary);
+    if args.world_size > 1 {
+        let mut cmd = [OP_SHUTDOWN, 0];
+        let _ = comm.broadcast_u32(0, &mut cmd);
+    }
+    result
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -259,7 +550,8 @@ fn run(args: &[String]) -> Result<(), String> {
     match model_kind(&args.model).map_err(|e| text(&e))? {
         ModelKind::Inkling2Loop => serve_inkling(args),
         ModelKind::Qwen4Moe => serve_qwen4(args),
-        ModelKind::Qwen3 => Err("serve takes an Inkling 2 or Qwen4 model".into()),
+        ModelKind::Qwen3 => Err("serve takes an Inkling 2, Qwen4 or DeepSeek-V4.1 model".into()),
+        ModelKind::DeepseekV41 => serve_deepseek_v41(args),
     }
 }
 

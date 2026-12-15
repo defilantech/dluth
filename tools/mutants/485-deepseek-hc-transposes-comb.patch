@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-kernels hc_post_comb_uses_src_row_and_dst_col
+# Bug: hc_post indexes comb as [dst, src] instead of [src, dst].
+diff --git a/crates/dluth-kernels/src/deepseek_hc.rs b/crates/dluth-kernels/src/deepseek_hc.rs
+--- a/crates/dluth-kernels/src/deepseek_hc.rs
++++ b/crates/dluth-kernels/src/deepseek_hc.rs
+@@ -195,7 +195,7 @@ pub fn hc_post(y: &[f32], residual: &[f32], post: &[f32], comb: &[f32], hidden:
+         for src in 0..hc_mult {
+             // Note indexing: comb is [src, dst] because `model.py:967` sums over dim=2 (src)
+             // of `comb[b, s, src, dst, 1] * residual[b, s, src, 1, d]`.
+-            let c = comb[src * hc_mult + dst];
++            let c = comb[dst * hc_mult + src];
+             let src_slice = &residual[src * hidden..(src + 1) * hidden];
+             for (o, &rv) in dst_slice.iter_mut().zip(src_slice) {
+                 *o += c * rv;

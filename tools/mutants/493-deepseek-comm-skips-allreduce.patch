@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_deepseek_v41_golden tiny_deepseek_v41_three_threads_in_process_ep3_matches_reference
+# Bug: skip the MoE allreduce_sum_f32 across EP ranks.
+diff --git a/crates/dluth-model/src/deepseek_v41/model.rs b/crates/dluth-model/src/deepseek_v41/model.rs
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -877,7 +877,6 @@ impl<'a> DeepseekV41Cpu<'a> {
+                             *o += dv;
+                         }
+                     }
+-                    self.comm.allreduce_sum_f32(&mut out)?;
+                     return Ok(out);
+                 }
+                 if ep_size == 1 {

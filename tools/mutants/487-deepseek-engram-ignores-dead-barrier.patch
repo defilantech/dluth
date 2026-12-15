@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-kernels dead_token_blocks_ngram_lookback_and_inactive_inject_is_identity
+# Bug: EngramLayout::hash_at ignores DEAD_TOKEN barriers and hashes across image spans.
+diff --git a/crates/dluth-kernels/src/deepseek_engram.rs b/crates/dluth-kernels/src/deepseek_engram.rs
+--- a/crates/dluth-kernels/src/deepseek_engram.rs
++++ b/crates/dluth-kernels/src/deepseek_engram.rs
+@@ -287,9 +287,6 @@ impl EngramLayout {
+                 blocked = true;
+             } else {
+                 let src = history[pos - shift];
+-                if src == DEAD_TOKEN {
+-                    blocked = true;
+-                }
+                 if !blocked {
+                     *slot = src;
+                 }

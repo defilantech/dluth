@@ -754,8 +754,10 @@ fn dtype_str(d: DType) -> &'static str {
         DType::BF16 => "BF16",
         DType::I64 => "I64",
         DType::I32 => "I32",
+        DType::I8 => "I8",
         DType::U8 => "U8",
         DType::F8E4M3 => "F8_E4M3",
+        DType::F8E8M0 => "F8_E8M0",
         DType::F16 => "F16",
     }
 }
@@ -1738,8 +1740,10 @@ fn build_tiny_mtp_cuda_dir(tag: &str) -> MtpTempDir {
             dluth_core::DType::BF16 => "BF16",
             dluth_core::DType::I64 => "I64",
             dluth_core::DType::F32 => "F32",
+            dluth_core::DType::I8 => "I8",
             dluth_core::DType::U8 => "U8",
             dluth_core::DType::F8E4M3 => "F8_E4M3",
+            dluth_core::DType::F8E8M0 => "F8_E8M0",
             dluth_core::DType::F16 => "F16",
             dluth_core::DType::I32 => "I32",
         };

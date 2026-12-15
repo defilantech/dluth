@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_dspark_single_and_ep3_match_cpu_oracle_and_rollback
+# needs: gpu
+--- a/crates/dluth-cuda/src/deepseek_v41.rs
++++ b/crates/dluth-cuda/src/deepseek_v41.rs
+@@ -4275,7 +4275,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+                     handle: ds.draft_logits.handle + (b * self.vocab_count * 4) as u64,
+                     bytes: self.vocab_count * 4,
+                 };
+-                self.launch_bf16_matvec(mh, &ds.markov_emb_tmp, &logits_b, self.vocab_count, mrank, true)?;
++                let _ = mh;
+                 {
+                     let mut lptr = logits_b.handle;
+                     let mut pptr = ds.argmax_pair.handle;

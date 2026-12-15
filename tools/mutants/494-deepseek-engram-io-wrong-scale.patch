@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model deepseek_v41::engram_io::tests::positional_mxfp8_engram_reader_matches_mapped_gather_bit_for_bit
+# Bug: ignore UE8M0 scales when decoding MXFP8 Engram rows read positionally from disk.
+diff --git a/crates/dluth-model/src/deepseek_v41/engram_io.rs b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+--- a/crates/dluth-model/src/deepseek_v41/engram_io.rs
++++ b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+@@ -466,7 +466,7 @@ fn read_mxfp8_row(
+         .read_exact_at(scale_buf, s_off)
+         .map_err(|e| ModelError::Device(format!("engram pread scales row {row}: {e}")))?;
+     for (g, &sb) in scale_buf.iter().enumerate() {
+-        let scale = e8m0_to_f32(sb);
++        let scale = 1.0f32;
+         let base = g * 32;
+         for j in 0..32 {
+             dst[base + j] = e4m3_to_f32(val_buf[base + j]) * scale;

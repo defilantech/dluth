@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-kernels fp8_block2d_decode_and_matvec_agree_with_dequantized_reference
+# Bug: decode_fp8_block2d always reads row-block 0 scales instead of r / FP8_BLOCK2D.
+diff --git a/crates/dluth-kernels/src/blockfloat.rs b/crates/dluth-kernels/src/blockfloat.rs
+--- a/crates/dluth-kernels/src/blockfloat.rs
++++ b/crates/dluth-kernels/src/blockfloat.rs
+@@ -331,7 +331,7 @@ pub fn decode_fp8_block2d(values: &[u8], scales: &[u8], rows: usize, cols: usize
+     );
+     let col_blocks = cols / FP8_BLOCK2D;
+     for r in 0..rows {
+-        let scale_row = &scales[(r / FP8_BLOCK2D) * col_blocks..(r / FP8_BLOCK2D + 1) * col_blocks];
++        let scale_row = &scales[0..col_blocks];
+         let val_row = &values[r * cols..(r + 1) * cols];
+         let out_row = &mut out[r * cols..(r + 1) * cols];
+         for ((ob, vb), &sc) in out_row

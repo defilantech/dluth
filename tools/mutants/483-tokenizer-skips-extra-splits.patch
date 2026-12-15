@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model empty_sequence_normalizer_and_chained_splits_match_deepseek_v41_layout
+# Bug: encode_plain_into stops after the first pre-tokenizer Split pattern.
+diff --git a/crates/dluth-model/src/tokenizer.rs b/crates/dluth-model/src/tokenizer.rs
+--- a/crates/dluth-model/src/tokenizer.rs
++++ b/crates/dluth-model/src/tokenizer.rs
+@@ -342,6 +342,7 @@ impl Tokenizer {
+                 }
+             }
+             pieces = next;
++            break;
+         }
+         for piece in pieces {
+             self.merge_piece(piece, out);

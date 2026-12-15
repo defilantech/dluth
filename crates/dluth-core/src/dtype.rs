@@ -7,9 +7,13 @@ pub enum DType {
     F16,
     BF16,
     F8E4M3,
+    /// Power-of-two block scale stored as an unsigned 8-bit biased exponent (`2^(code - 127)`).
+    F8E8M0,
     I32,
     /// 64-bit signed integers, used by safetensors files for index and offset metadata.
     I64,
+    /// 8-bit signed integers, used by DeepSeek checkpoints to pack pairs of 4-bit E2M1 weights.
+    I8,
     U8,
 }
 
@@ -20,7 +24,7 @@ impl DType {
             DType::F32 | DType::I32 => 4,
             DType::F16 | DType::BF16 => 2,
             DType::I64 => 8,
-            DType::F8E4M3 | DType::U8 => 1,
+            DType::F8E4M3 | DType::F8E8M0 | DType::I8 | DType::U8 => 1,
         }
     }
 
@@ -31,8 +35,10 @@ impl DType {
             "F16" => DType::F16,
             "BF16" => DType::BF16,
             "F8_E4M3" => DType::F8E4M3,
+            "F8_E8M0" => DType::F8E8M0,
             "I32" => DType::I32,
             "I64" => DType::I64,
+            "I8" => DType::I8,
             "U8" => DType::U8,
             _ => return None,
         })
@@ -108,6 +114,89 @@ pub fn e8m0_to_f32(code: u8) -> f32 {
         // An f32 stores its exponent with the same offset of 127.
         _ => f32::from_bits((code as u32) << 23),
     }
+}
+
+/// Rounds a positive `f32` upward to the nearest power-of-two `E8M0` scale code (`ceil(log2(x)) + 127`).
+///
+/// Matches `fast_round_scale` in DeepSeek's reference kernels: values at or below `2^-127` clamp
+/// to code `0` (`2^-127`), and finite values above `2^127` clamp to code `254` (`2^127`).
+pub fn f32_to_ue8m0_ceil(x: f32) -> u8 {
+    if !x.is_finite() || x <= 0.0 {
+        return if x.is_infinite() && x.is_sign_positive() { 254 } else { 0 };
+    }
+    let bits = x.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    let man = bits & 0x7F_FFFF;
+    if exp == 0 {
+        // Subnormal f32: value is strictly below 2^-126. If <= 2^-127 (man <= 1 << 22),
+        // ceil is 2^-127 (code 0); otherwise ceil is 2^-126 (code 1).
+        return u8::from(man > (1 << 22));
+    }
+    let code = exp + u32::from(man != 0);
+    code.min(254) as u8
+}
+
+/// Rounds an `f32` to the nearest `F8_E4M3` (E4M3FN) code, ties to even.
+///
+/// Finite values beyond `±448.0` saturate to `±448.0` (`0x7E` / `0xFE`). NaN maps to `0x7F`/`0xFF`.
+pub fn f32_to_e4m3(x: f32) -> u8 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    if x.is_nan() {
+        return sign | 0x7F;
+    }
+    let mag = x.abs();
+    if mag >= 448.0 {
+        return sign | 0x7E;
+    }
+    let mag_bits = mag.to_bits();
+    let stored = ((mag_bits >> 23) & 0xFF) as i32;
+    let fraction = mag_bits & 0x7F_FFFF;
+    let exponent = stored - 127;
+    // Keeps `kept` and rounds on the `dropped` low bits of `all`, ties to even.
+    let round = |all: u32, dropped: u32| -> u32 {
+        let (kept, rest, middle) = (all >> dropped, all & ((1 << dropped) - 1), 1 << (dropped - 1));
+        kept + u32::from(rest > middle || (rest == middle && kept & 1 == 1))
+    };
+    let code = if exponent >= -6 {
+        // Normal E4M3: 4-bit biased exponent (1..=15) and 3-bit mantissa.
+        round((((exponent + 7) as u32) << 23) | fraction, 20)
+    } else if exponent >= -10 {
+        // Subnormal E4M3: units of 2^-9.
+        round(fraction | 0x80_0000, (14 - exponent) as u32)
+    } else {
+        0
+    };
+    // Rounding up from 448's neighborhood can produce 0x7F (NaN code); saturate to 0x7E.
+    sign | (code.min(0x7E) as u8)
+}
+
+/// Rounds an `f32` to the nearest 4-bit `E2M1` code (low 4 bits), ties to even.
+///
+/// Finite values beyond `±6.0` saturate to `±6.0` (`0x7` / `0xF`).
+pub fn f32_to_e2m1(x: f32) -> u8 {
+    let sign = u8::from(x.is_sign_negative()) << 3;
+    let mag = x.abs();
+    // Exact ties between consecutive codes sit at 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0.
+    // Even codes (0, 2, 4, 6) win every exact tie.
+    let code = if mag <= 0.25 {
+        0
+    } else if mag < 0.75 {
+        1
+    } else if mag <= 1.25 {
+        2
+    } else if mag < 1.75 {
+        3
+    } else if mag <= 2.5 {
+        4
+    } else if mag < 3.5 {
+        5
+    } else if mag <= 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | code
 }
 
 /// Widens an IEEE half-precision value. Every half is exactly representable as `f32`.
@@ -301,11 +390,67 @@ mod tests {
     fn safetensors_names() {
         assert_eq!(DType::from_safetensors("BF16"), Some(DType::BF16));
         assert_eq!(DType::from_safetensors("F8_E4M3"), Some(DType::F8E4M3));
+        assert_eq!(DType::from_safetensors("F8_E8M0"), Some(DType::F8E8M0));
+        assert_eq!(DType::from_safetensors("I8"), Some(DType::I8));
         assert_eq!(DType::from_safetensors("I64"), Some(DType::I64));
         assert_eq!(DType::from_safetensors("Q4"), None);
         assert_eq!(DType::BF16.size_bytes(), 2);
         assert_eq!(DType::F32.size_bytes(), 4);
+        assert_eq!(DType::F8E8M0.size_bytes(), 1);
+        assert_eq!(DType::I8.size_bytes(), 1);
         assert_eq!(DType::U8.size_bytes(), 1);
+    }
+
+    #[test]
+    fn every_e4m3_survives_the_round_trip_and_ties_go_to_even() {
+        for b in 0..=u8::MAX {
+            let v = e4m3_to_f32(b);
+            if v.is_nan() {
+                assert_eq!(f32_to_e4m3(v) & 0x7F, 0x7F, "{b:#04x}");
+            } else {
+                assert_eq!(f32_to_e4m3(v), b, "{b:#04x}");
+            }
+        }
+        // Midpoints between adjacent positive E4M3 codes (normal and subnormal) round to even.
+        for b in 0u8..0x7E {
+            let (low, high) = (e4m3_to_f32(b), e4m3_to_f32(b + 1));
+            let mid = 0.5 * (low + high);
+            let want = if b & 1 == 0 { b } else { b + 1 };
+            assert_eq!(f32_to_e4m3(mid), want, "mid above {b:#04x}");
+            assert_eq!(f32_to_e4m3(-mid), 0x80 | want, "mid below -{b:#04x}");
+        }
+        // Saturation at ±448.0.
+        assert_eq!(f32_to_e4m3(464.0), 0x7E);
+        assert_eq!(f32_to_e4m3(-1000.0), 0xFE);
+    }
+
+    #[test]
+    fn every_e2m1_survives_the_round_trip_and_ties_go_to_even() {
+        for code in 0..16u8 {
+            assert_eq!(f32_to_e2m1(e2m1_to_f32(code)), code, "code {code}");
+        }
+        // Exact midpoints round to the even code (0, 2, 4, 6).
+        for (mid, want) in [(0.25, 0), (0.75, 2), (1.25, 2), (1.75, 4), (2.5, 4), (3.5, 6), (5.0, 6)] {
+            assert_eq!(f32_to_e2m1(mid), want, "mid {mid}");
+            assert_eq!(f32_to_e2m1(-mid), 8 | want, "mid -{mid}");
+        }
+        assert_eq!(f32_to_e2m1(5.01), 7);
+        assert_eq!(f32_to_e2m1(100.0), 7);
+        assert_eq!(f32_to_e2m1(-100.0), 15);
+    }
+
+    #[test]
+    fn ue8m0_ceil_rounds_up_to_power_of_two() {
+        assert_eq!(f32_to_ue8m0_ceil(1.0), 127);
+        assert_eq!(f32_to_ue8m0_ceil(1.0001), 128);
+        assert_eq!(f32_to_ue8m0_ceil(2.0), 128);
+        assert_eq!(f32_to_ue8m0_ceil(0.5), 126);
+        assert_eq!(f32_to_ue8m0_ceil(0.5001), 127);
+        assert_eq!(f32_to_ue8m0_ceil(2.0f32.powi(-126)), 1);
+        assert_eq!(f32_to_ue8m0_ceil(f32::from_bits(1 << 22)), 0);
+        assert_eq!(f32_to_ue8m0_ceil(f32::from_bits((1 << 22) + 1)), 1);
+        assert_eq!(f32_to_ue8m0_ceil(0.0), 0);
+        assert_eq!(f32_to_ue8m0_ceil(f32::MAX), 254);
     }
 
     #[test]

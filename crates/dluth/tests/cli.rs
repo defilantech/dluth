@@ -393,3 +393,17 @@ fn video_flag_is_refused_for_models_without_vision() {
     );
     let _ = std::fs::remove_dir_all(&frame_dir);
 }
+
+#[test]
+fn generates_from_the_tiny_deepseek_v41_model_end_to_end() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-deepseek-v41")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let out =
+        dluth(&["generate", "--model", &dir, "--prompt", "hi", "--effort", "off", "--max-new", "4", "--max-seq", "64"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.contains("generated: 4 tokens"), "stderr: {stderr}");
+}

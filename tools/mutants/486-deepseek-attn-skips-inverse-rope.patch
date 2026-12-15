@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-kernels forward_and_inverse_interleaved_rope_cancel_exactly
+# Bug: apply_interleaved_rope_inplace ignores the inverse flag and applies forward RoPE twice.
+diff --git a/crates/dluth-kernels/src/deepseek_attn.rs b/crates/dluth-kernels/src/deepseek_attn.rs
+--- a/crates/dluth-kernels/src/deepseek_attn.rs
++++ b/crates/dluth-kernels/src/deepseek_attn.rs
+@@ -73,7 +73,7 @@ pub fn apply_interleaved_rope_inplace(
+         let tail = &mut x[h * head_dim + start..(h + 1) * head_dim];
+         for (i, &freq) in inv_freqs.iter().enumerate() {
+             let (s, c) = (pos_f * freq).sin_cos();
+-            let s = if inverse { -s } else { s };
++            let _ = inverse;
+             let a = tail[2 * i];
+             let b = tail[2 * i + 1];
+             tail[2 * i] = a * c - b * s;

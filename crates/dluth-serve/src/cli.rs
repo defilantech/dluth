@@ -13,12 +13,27 @@ use std::sync::Arc;
 /// Default context length for Qwen4 when `--context` is not given.
 pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 
+/// Default context length for DeepSeek-V4.1 when `--context` is not given.
+pub const DEEPSEEK_V41_DEFAULT_CONTEXT: usize = 163_840;
+
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] [--max-batch <requests>] \
 [--head on|off] [--draft <directory>] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
-[--max-video-frames <frames>]";
+[--max-video-frames <frames>] [--rank <rank>] [--world-size <ranks>] [--master-addr <host:port>] \
+[--comm auto|rdma|tcp]";
+
+/// Collective transport selection for multi-node serving (`--world-size > 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommKind {
+    /// Prefer pure-Rust `libibverbs` RoCE v2 RDMA when available, falling back to TCP.
+    Auto,
+    /// Require pure-Rust `libibverbs` RoCE v2 RDMA (fail if no active HCA is present).
+    Rdma,
+    /// Pure-Rust TCP collectives over `--master-addr`.
+    Tcp,
+}
 
 /// The environment variable that, when set, is the key clients must send.
 pub const KEY_VARIABLE: &str = "DLUTH_API_KEY";
@@ -69,6 +84,14 @@ pub struct ServeArgs {
     pub max_batch: usize,
     /// Whether `--max-batch` was explicitly passed on the command line.
     pub max_batch_given: bool,
+    /// Multi-node rank (`0..world_size`). Rank 0 serves HTTP; ranks `1..world_size` run workers.
+    pub rank: usize,
+    /// Number of participating EP ranks (default `1`).
+    pub world_size: usize,
+    /// Rank 0 TCP rendezvous address (`host:port`) required when `world_size > 1`.
+    pub master_addr: Option<String>,
+    /// Multi-node collective transport (`auto`, `rdma`, or `tcp`).
+    pub comm: CommKind,
 }
 
 /// Reads the arguments after `serve`. The error is a sentence for the person who typed them.
@@ -93,6 +116,10 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         max_video_frames_given: false,
         max_batch: 1,
         max_batch_given: false,
+        rank: 0,
+        world_size: 1,
+        master_addr: None,
+        comm: CommKind::Auto,
     };
     let mut name = None;
     let mut it = args.iter();
@@ -178,11 +205,28 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.max_batch = count(1)?;
                 out.max_batch_given = true;
             }
+            "--rank" => out.rank = count(0)?,
+            "--world-size" => out.world_size = count(1)?,
+            "--master-addr" => out.master_addr = Some(value.clone()),
+            "--comm" => {
+                out.comm = match value.as_str() {
+                    "auto" => CommKind::Auto,
+                    "rdma" => CommKind::Rdma,
+                    "tcp" => CommKind::Tcp,
+                    other => return Err(format!("--comm {other}: auto, rdma or tcp is needed")),
+                };
+            }
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
     if out.model.as_os_str().is_empty() {
         return Err(format!("--model is needed; {USAGE}"));
+    }
+    if out.rank >= out.world_size {
+        return Err(format!("--rank {} must be less than --world-size {}", out.rank, out.world_size));
+    }
+    if out.world_size > 1 && out.master_addr.is_none() {
+        return Err(format!("--master-addr is needed when --world-size > 1; {USAGE}"));
     }
     // Listed under the directory's name unless told otherwise.
     out.options.name = name
@@ -319,6 +363,11 @@ mod tests {
         let custom_batch = parse(&args("--model m --max-batch 4")).unwrap();
         assert_eq!(custom_batch.max_batch, 4);
         assert!(custom_batch.max_batch_given);
+
+        let ep =
+            parse(&args("--model m --rank 1 --world-size 3 --master-addr 192.168.1.28:29500 --comm rdma")).unwrap();
+        assert_eq!((ep.rank, ep.world_size, ep.comm), (1, 3, CommKind::Rdma));
+        assert_eq!(ep.master_addr.as_deref(), Some("192.168.1.28:29500"));
     }
 
     #[test]
@@ -343,6 +392,10 @@ mod tests {
             ("--model m --max-batch 0", "at least 1"),
             ("--model m --port 80", "unknown argument --port"),
             ("--model m --head maybe", "on or off"),
+            ("--model m --world-size 0", "at least 1"),
+            ("--model m --rank 2 --world-size 2 --master-addr 127.0.0.1:29500", "less than --world-size"),
+            ("--model m --world-size 3", "--master-addr is needed"),
+            ("--model m --comm nccl", "auto, rdma or tcp"),
         ] {
             let e = parse(&args(text)).unwrap_err();
             assert!(e.contains(word), "{text}: {e}");

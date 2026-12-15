@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model deepseek_v41::prompt::tests::tool_results_are_sorted_by_preceding_tool_call_order_and_keep_current_turn_thinking
+# Bug: skip sorting tool_result blocks by preceding assistant tool_calls order.
+diff --git a/crates/dluth-model/src/deepseek_v41/prompt.rs b/crates/dluth-model/src/deepseek_v41/prompt.rs
+--- a/crates/dluth-model/src/deepseek_v41/prompt.rs
++++ b/crates/dluth-model/src/deepseek_v41/prompt.rs
+@@ -303,7 +303,7 @@ fn merge_and_sort<'a>(
+                     .enumerate()
+                     .filter_map(|(i, b)| matches!(b, UserBlock::ToolResult { .. }).then_some(i))
+                     .collect();
+-                if tool_positions.len() > 1 {
++                if false && tool_positions.len() > 1 {
+                     let mut tool_blocks: Vec<UserBlock> = Vec::with_capacity(tool_positions.len());
+                     for &pos in tool_positions.iter().rev() {
+                         tool_blocks.push(blocks.remove(pos));

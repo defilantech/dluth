@@ -19,6 +19,8 @@ pub enum ModelKind {
     Inkling2Loop,
     /// Qwen4 mixture-of-experts (text part), computed by the CPU forward pass.
     Qwen4Moe,
+    /// DeepSeek-V4.1-Flash mixture-of-experts checkpoint (`model_type = "deepseek_v41"`).
+    DeepseekV41,
 }
 
 /// Reads only the model type, so the caller can pick the right loader.
@@ -32,8 +34,9 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
         "qwen3" => Ok(ModelKind::Qwen3),
         "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
         "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
+        "deepseek_v41" => Ok(ModelKind::DeepseekV41),
         other => Err(ModelError::Unsupported(format!(
-            "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\" and \"qwen4_moe\""
+            "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\" and \"deepseek_v41\""
         ))),
     }
 }

@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model deepseek_v41::config::tests::rejects_unsupported_fields
+# Bug: DeepSeek-V4.1 config loader accepts num_key_value_heads != 1 instead of refusing it.
+diff --git a/crates/dluth-model/src/deepseek_v41/config.rs b/crates/dluth-model/src/deepseek_v41/config.rs
+--- a/crates/dluth-model/src/deepseek_v41/config.rs
++++ b/crates/dluth-model/src/deepseek_v41/config.rs
+@@ -396,9 +396,6 @@ pub fn load_config(dir: &Path) -> Result<DeepseekV41Config, ModelError> {
+     if t.tie_word_embeddings {
+         return Err(unsupported("tie_word_embeddings = true is not supported"));
+     }
+-    if t.num_key_value_heads != 1 {
+-        return Err(unsupported(format!("num_key_value_heads is {}, expected 1 (latent KV)", t.num_key_value_heads)));
+-    }
+     if t.n_shared_experts != 1 {
+         return Err(unsupported(format!("n_shared_experts is {}, expected 1", t.n_shared_experts)));
+     }

@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_deepseek_v41_golden tiny_deepseek_v41_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: apply forward RoPE instead of inverse RoPE to attention output before wo_a.
+diff --git a/crates/dluth-model/src/deepseek_v41/model.rs b/crates/dluth-model/src/deepseek_v41/model.rs
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -731,7 +731,7 @@ impl<'a> DeepseekV41Cpu<'a> {
+             };
+ 
+             deepseek_attn::sparse_attn_token(&q, kv_slice, &layer.attn_sink, &all_idxs, nh, d, &mut attn_o);
+-            deepseek_attn::apply_interleaved_rope_inplace(&mut attn_o, nh, d, rd, pos, freqs, true);
++            deepseek_attn::apply_interleaved_rope_inplace(&mut attn_o, nh, d, rd, pos, freqs, false);
+             deepseek_attn::grouped_wo_a(
+                 &mut attn_o,
+                 &layer.wo_a_f32,

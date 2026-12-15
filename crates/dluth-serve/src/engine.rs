@@ -8,7 +8,13 @@
 
 use crate::api::{ChatRequest, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
-use crate::reply::{Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter};
+use crate::reply::{
+    DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
+};
+use dluth_model::deepseek_v41::{
+    encode_chat as encode_deepseek_chat, encode_more_turns_after as encode_deepseek_more_turns_after,
+    DeepseekV41Effort, DeepseekV41Model, DeepseekV41Snapshot,
+};
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
@@ -2198,6 +2204,507 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
             prompt_seconds,
             generation_seconds,
         })
+    }
+}
+
+struct DeepseekV41Served {
+    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    effort: DeepseekV41Effort,
+    text: Vec<u32>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+struct DeepseekV41Live {
+    tokens: Vec<u32>,
+    served: Option<DeepseekV41Served>,
+}
+
+struct DeepseekV41Cached {
+    snapshot: DeepseekV41Snapshot,
+    served: Option<DeepseekV41Served>,
+}
+
+/// A DeepSeek-V4.1-Flash model answering chat requests, with prefix caching over the
+/// sliding-window KV, compressed KV, indexer key cache, compressor partial groups, and
+/// Engram token history.
+pub struct DeepseekV41Engine<'t, M: DeepseekV41Model> {
+    model: M,
+    tokenizer: &'t Tokenizer,
+    markers: DeepseekV41Markers,
+    eos: u32,
+    options: Options,
+    live: Option<DeepseekV41Live>,
+    cache: PrefixCache<DeepseekV41Cached>,
+    requests: u64,
+}
+
+impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+    pub fn new(model: M, tokenizer: &'t Tokenizer, eos: u32, options: Options) -> Self {
+        let markers = DeepseekV41Markers::of(tokenizer);
+        let cache = PrefixCache::new(options.cache_bytes);
+        Self { model, tokenizer, markers, eos, options, live: None, cache, requests: 0 }
+    }
+
+    pub fn next_position(&self) -> usize {
+        self.model.next_position()
+    }
+
+    pub fn cached_prefixes(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn matches_served(served: &DeepseekV41Served, request: &ChatRequest, effort: DeepseekV41Effort) -> bool {
+        let n = served.messages.len();
+        served.effort == effort
+            && served.tools == request.tools
+            && request.messages.len() > n
+            && request.messages[..n] == served.messages[..]
+            && request.messages[n].role == Role::Assistant
+            && request.messages[n].content.trim() == served.content.trim()
+            && request.messages[n].tool_calls == served.tool_calls
+            && request.messages[n]
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .is_none_or(|r| r.trim() == served.reasoning.trim())
+    }
+
+    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<DeepseekV41Served>) {
+        if self.cache.budget_bytes() == 0 || tokens.is_empty() {
+            return;
+        }
+        if let Ok(snapshot) = self.model.snapshot() {
+            let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
+            self.cache.insert(tokens, DeepseekV41Cached { snapshot, served }, bytes);
+        }
+    }
+
+    fn flush_live(&mut self) {
+        if let Some(live) = self.live.take() {
+            if self.model.next_position() == live.tokens.len() {
+                self.save_snapshot(live.tokens, live.served);
+            }
+        }
+    }
+
+    fn prepare_prompt(&self, request: &ChatRequest, effort: DeepseekV41Effort) -> Result<Vec<u32>, EngineError> {
+        if request.messages.iter().any(Message::has_media) {
+            return Err(EngineError::Refused(
+                "this DeepSeek-V4.1 model does not yet support image or video inputs".into(),
+            ));
+        }
+
+        let live_served =
+            self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, effort));
+        let cache_served = self
+            .cache
+            .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, effort)))
+            .and_then(|idx| self.cache.get(idx))
+            .and_then(|entry| entry.state.served.as_ref());
+
+        let matched = match (live_served, cache_served) {
+            (Some(l), Some(c)) if l.text.len() >= c.text.len() => Some(l),
+            (Some(_), Some(c)) => Some(c),
+            (Some(l), None) => Some(l),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+
+        if let Some(served) = matched {
+            let n = served.messages.len();
+            let tail = &request.messages[n + 1..];
+            let more =
+                encode_deepseek_more_turns_after(self.tokenizer, tail, &served.tool_calls, effort).map_err(refused)?;
+            let mut tokens = served.text.clone();
+            tokens.extend(more);
+            return Ok(tokens);
+        }
+        encode_deepseek_chat(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
+    }
+
+    /// Feeds `tokens` into the model, reusing a live or cached strict prefix when available,
+    /// and returns `(last_logits, reused, cancelled)`.
+    fn feed(
+        &mut self,
+        tokens: &[u32],
+        on_progress: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<f32>, usize, bool), ModelError> {
+        let live_prefix = self.live.as_ref().and_then(|live| {
+            let k = live.tokens.len();
+            (k > 0 && k < tokens.len() && tokens.starts_with(&live.tokens) && self.model.next_position() == k)
+                .then_some(k)
+        });
+        let cache_idx = self.cache.find_longest_prefix(tokens);
+        let cache_prefix = cache_idx.and_then(|i| self.cache.get(i)).map(|e| e.tokens.len());
+
+        let reused = match (live_prefix, cache_prefix) {
+            (Some(l), Some(c)) if l >= c => {
+                self.live = None;
+                l
+            }
+            (Some(l), None) => {
+                self.live = None;
+                l
+            }
+            (_, Some(_)) => {
+                self.flush_live();
+                let idx = cache_idx.expect("cache_prefix came from cache_idx");
+                let snap = self.cache.touch(idx).state.snapshot.clone();
+                let n = snap.pos;
+                self.model.restore(&snap)?;
+                n
+            }
+            (None, None) => {
+                self.flush_live();
+                self.model.reset();
+                0
+            }
+        };
+
+        const PREFILL_CHUNK: usize = 16;
+        let mut last_logits = Vec::new();
+        let mut fed = reused;
+        while fed < tokens.len() {
+            if !on_progress() {
+                if fed > 0 && self.cache.budget_bytes() > 0 && self.model.next_position() == fed {
+                    self.live = Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), served: None });
+                } else {
+                    self.model.reset();
+                }
+                return Ok((Vec::new(), reused, true));
+            }
+            let end = (fed + PREFILL_CHUNK).min(tokens.len());
+            let is_last = end == tokens.len();
+            last_logits = self.model.prefill_tokens(&tokens[fed..end], is_last)?;
+            fed = end;
+        }
+        Ok((last_logits, reused, false))
+    }
+}
+
+impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
+    fn name(&self) -> &str {
+        &self.options.name
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.requests += 1;
+        let effort = DeepseekV41Effort::from_effort(request.effort.unwrap_or(self.options.effort));
+        let prompt = self.prepare_prompt(request, effort)?;
+        let capacity = self.model.capacity();
+        if prompt.len() >= capacity {
+            return Err(EngineError::Refused(format!(
+                "the conversation is {} tokens long, and the context holds {capacity}",
+                prompt.len()
+            )));
+        }
+        let room = capacity - prompt.len();
+        let max_new = request.max_tokens.unwrap_or(room).min(room);
+        if max_new == 0 {
+            return Err(EngineError::Refused("no new tokens were asked for".into()));
+        }
+
+        let started = Instant::now();
+        let (mut logits, reused, cancelled) = self.feed(&prompt, on_progress).map_err(refused)?;
+        let prompt_seconds = started.elapsed().as_secs_f64();
+        if cancelled {
+            let usage = Usage {
+                prompt_tokens: prompt.len(),
+                completion_tokens: 0,
+                reused_tokens: reused,
+                prompt_seconds,
+                ..Usage::default()
+            };
+            return Ok((Finish::Stop, usage));
+        }
+
+        let mut sampler = Sampler::new(Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(self.options.top_p),
+            top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        });
+        if effort.is_thinking() {
+            sampler.reset_seen_on(self.markers.think_close);
+        }
+
+        let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
+        let tools_enabled = !request.tools.is_empty();
+        let call_prefix = format!("call_{}", self.requests);
+        let mut reader =
+            DeepseekV41ReplyReader::new(self.tokenizer, self.markers, effort.is_thinking(), tools_enabled, call_prefix);
+        let mut stops = StopFilter::new(&request.stop);
+
+        let mut all_tokens = prompt.clone();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
+        let mut deltas_buf = Vec::new();
+        let mut generated = 0usize;
+        let mut sweeps = 0usize;
+        let mut guessed = 0usize;
+        let mut guessed_right = 0usize;
+        let mut stopped = false;
+        let mut listener_gone = false;
+        let mut hit_eos = false;
+        let max_guesses = self.options.guesses.min(self.model.dspark_block_size());
+
+        let gen_started = Instant::now();
+        let mut emit_deltas = |deltas: &mut Vec<Delta>,
+                               content: &mut String,
+                               reasoning: &mut String,
+                               tool_calls: &mut Vec<ToolCall>,
+                               stopped: &mut bool,
+                               listener_gone: &mut bool| {
+            for delta in deltas.drain(..) {
+                if *stopped || *listener_gone {
+                    break;
+                }
+                match delta {
+                    Delta::Reasoning(r) => {
+                        reasoning.push_str(&r);
+                        if !sink(Delta::Reasoning(r)) {
+                            *listener_gone = true;
+                        }
+                    }
+                    Delta::Content(text) => {
+                        let (ready, hit) = stops.push(&text);
+                        *stopped |= hit;
+                        if !ready.is_empty() {
+                            content.push_str(&ready);
+                            if !sink(Delta::Content(ready)) {
+                                *listener_gone = true;
+                            }
+                        }
+                    }
+                    Delta::ToolCall { index, call } => {
+                        tool_calls.push(call.clone());
+                        if !sink(Delta::ToolCall { index, call }) {
+                            *listener_gone = true;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Pick and emit the first token from prefill logits.
+        let mut last_tok = {
+            let forced_think_end = thinking_budget > 0
+                && reader.in_thinking()
+                && reader.reasoning_tokens() >= thinking_budget
+                && self.markers.think_close.is_some();
+            if forced_think_end {
+                self.markers.think_close.expect("checked above")
+            } else {
+                sampler.pick(&logits)
+            }
+        };
+        generated += 1;
+        sweeps += 1;
+        all_tokens.push(last_tok);
+        reader.push(last_tok, &mut deltas_buf);
+        emit_deltas(&mut deltas_buf, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut listener_gone);
+        if last_tok == self.eos {
+            hit_eos = true;
+            if self.model.next_position() < capacity {
+                let _ = self.model.step_token(last_tok);
+            }
+        }
+
+        while generated < max_new && !hit_eos && !stopped && !listener_gone {
+            let forced_think_end = thinking_budget > 0
+                && reader.in_thinking()
+                && reader.reasoning_tokens() >= thinking_budget
+                && self.markers.think_close.is_some();
+            let rem_think = if thinking_budget > 0 && reader.in_thinking() {
+                thinking_budget.saturating_sub(reader.reasoning_tokens())
+            } else {
+                usize::MAX
+            };
+            let room_left = capacity.saturating_sub(self.model.next_position() + 1);
+            let want_drafts = if forced_think_end {
+                0
+            } else {
+                max_guesses.min(max_new.saturating_sub(generated + 1)).min(room_left).min(rem_think.saturating_sub(1))
+            };
+
+            let drafts = if want_drafts > 0 {
+                self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?
+            } else {
+                Vec::new()
+            };
+
+            if drafts.is_empty() {
+                logits = self.model.step_token(last_tok).map_err(refused)?;
+                sweeps += 1;
+                let next = if forced_think_end {
+                    self.markers.think_close.expect("checked above")
+                } else {
+                    sampler.pick(&logits)
+                };
+                generated += 1;
+                all_tokens.push(next);
+                reader.push(next, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next == self.eos {
+                    hit_eos = true;
+                    if self.model.next_position() < capacity {
+                        let _ = self.model.step_token(next);
+                    }
+                    break;
+                }
+                last_tok = next;
+                continue;
+            }
+
+            let mut batch = Vec::with_capacity(1 + drafts.len());
+            batch.push(last_tok);
+            batch.extend_from_slice(&drafts);
+            let v_logits = self.model.verify_tokens(&batch).map_err(refused)?;
+            sweeps += 1;
+            guessed += drafts.len();
+
+            let mut keep = 1usize;
+            let mut next_tok = sampler.pick(&v_logits[0]);
+            let mut all_accepted = true;
+            for (i, &d) in drafts.iter().enumerate() {
+                generated += 1;
+                all_tokens.push(next_tok);
+                reader.push(next_tok, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next_tok == self.eos {
+                    hit_eos = true;
+                }
+                if next_tok == d {
+                    guessed_right += 1;
+                    keep = i + 2;
+                    if hit_eos || stopped || listener_gone || generated >= max_new {
+                        all_accepted = false;
+                        break;
+                    }
+                    next_tok = sampler.pick(&v_logits[i + 1]);
+                } else {
+                    all_accepted = false;
+                    last_tok = next_tok;
+                    break;
+                }
+            }
+            if all_accepted {
+                generated += 1;
+                all_tokens.push(next_tok);
+                reader.push(next_tok, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next_tok == self.eos {
+                    hit_eos = true;
+                }
+                last_tok = next_tok;
+            }
+            self.model.commit_verified(keep).map_err(refused)?;
+            if hit_eos && self.model.next_position() < all_tokens.len() && self.model.next_position() < capacity {
+                let _ = self.model.step_token(self.eos);
+            }
+        }
+
+        if !stopped && !listener_gone {
+            reader.finish(&mut deltas_buf);
+            emit_deltas(
+                &mut deltas_buf,
+                &mut content,
+                &mut reasoning,
+                &mut tool_calls,
+                &mut stopped,
+                &mut listener_gone,
+            );
+            let tail = stops.finish();
+            if !tail.is_empty() && !listener_gone {
+                content.push_str(&tail);
+                let _ = sink(Delta::Content(tail));
+            }
+        }
+        let generation_seconds = gen_started.elapsed().as_secs_f64();
+
+        // Keep live conversation prefix when the model's committed position matches `all_tokens`.
+        if hit_eos && self.model.next_position() == all_tokens.len() {
+            let served = DeepseekV41Served {
+                messages: request.messages.clone(),
+                tools: request.tools.clone(),
+                effort,
+                text: all_tokens.clone(),
+                content,
+                reasoning,
+                tool_calls: tool_calls.clone(),
+            };
+            self.live = Some(DeepseekV41Live { tokens: all_tokens, served: Some(served) });
+        } else if self.model.next_position() > 0 && self.model.next_position() <= all_tokens.len() {
+            let committed = self.model.next_position();
+            self.live = Some(DeepseekV41Live { tokens: all_tokens[..committed].to_vec(), served: None });
+        } else {
+            self.live = None;
+            self.model.reset();
+        }
+
+        let finish = if !tool_calls.is_empty() && (hit_eos || stopped) {
+            Finish::ToolCalls
+        } else if hit_eos || stopped || listener_gone {
+            Finish::Stop
+        } else {
+            Finish::Length
+        };
+        let usage = Usage {
+            prompt_tokens: prompt.len(),
+            completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
+            reused_tokens: reused,
+            sweeps,
+            guessed,
+            guessed_right,
+            prompt_seconds,
+            generation_seconds,
+        };
+        Ok((finish, usage))
     }
 }
 

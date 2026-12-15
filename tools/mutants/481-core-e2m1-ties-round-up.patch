@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-core every_e2m1_survives_the_round_trip_and_ties_go_to_even
+# Bug: f32_to_e2m1 rounds ties at 0.25 up to the odd code (0.5) instead of the even code (0.0).
+diff --git a/crates/dluth-core/src/dtype.rs b/crates/dluth-core/src/dtype.rs
+--- a/crates/dluth-core/src/dtype.rs
++++ b/crates/dluth-core/src/dtype.rs
+@@ -179,7 +179,7 @@ pub fn f32_to_e2m1(x: f32) -> u8 {
+     let mag = x.abs();
+     // Exact ties between consecutive codes sit at 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0.
+     // Even codes (0, 2, 4, 6) win every exact tie.
+-    let code = if mag <= 0.25 {
++    let code = if mag < 0.25 {
+         0
+     } else if mag < 0.75 {
+         1

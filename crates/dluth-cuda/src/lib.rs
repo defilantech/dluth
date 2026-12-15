@@ -10,6 +10,8 @@
 pub mod attention;
 pub mod bf16_tiles;
 pub mod blockmat;
+pub mod deepseek_v41;
+pub mod deepseek_v41_vision;
 mod device;
 pub mod dflash2;
 pub mod draft_head;
@@ -29,6 +31,7 @@ pub mod ple_io;
 pub mod probe;
 pub mod qsa;
 pub mod qwen4;
+pub mod rdma;
 pub mod small;
 pub mod tiles;
 pub mod vision;

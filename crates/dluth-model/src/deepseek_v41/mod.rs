@@ -1,0 +1,25 @@
+//! DeepSeek-V4.1-Flash model family: configuration, weight validation, and (in subsequent
+//! slices) forward pass and prompt formatting.
+
+pub mod config;
+pub mod engram;
+pub mod engram_io;
+pub mod model;
+pub mod prompt;
+pub mod vision;
+
+pub use config::{
+    load_config, validate_dspark_weights, validate_vision_weights, validate_weights, DeepseekV41Config,
+    DeepseekV41VisionConfig, DeepseekV41WeightFormat, RopeScaling, ScoringFunc,
+};
+pub use engram::build_compressed_token_map;
+pub use engram_io::{EngramMode, EngramOpts, EngramTable};
+pub use model::{DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
+pub use prompt::{
+    conversation_segments, encode_chat, encode_more_turns_after, encode_single_turn, parse_completion,
+    parse_dsml_calls_body, single_turn_segments, DeepseekV41Effort, ParsedCompletion,
+};
+pub use vision::{
+    num_image_tokens, plan_image_grid, preprocess_image_bytes, preprocess_rgb_image, vision_cos_sin, DeepseekV41Vision,
+    ImagePlan, PreparedImage,
+};

@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_deepseek_v41_dspark
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -1298,9 +1298,6 @@ impl<'a> DeepseekV41Cpu<'a> {
+                 pending.post_step_snaps.len()
+             )));
+         }
+-        if keep < pending.post_step_snaps.len() {
+-            self.restore(&pending.post_step_snaps[keep - 1])?;
+-        }
+         for (i, mh) in pending.main_hiddens.iter().take(keep).enumerate() {
+             self.seed_mtp_kv(pending.base_pos + i, mh);
+         }

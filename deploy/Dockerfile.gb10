@@ -11,7 +11,7 @@
 
 FROM nvidia/cuda:13.0.3-devel-ubuntu24.04 AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl build-essential libclang-dev \
+    && apt-get install -y --no-install-recommends ca-certificates curl build-essential libclang-dev libibverbs-dev \
     && rm -rf /var/lib/apt/lists/*
 # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -40,7 +40,7 @@ RUN cargo build --release --locked -p dluth-cuda --bin dluth-cuda \
 # running as another user has not been tried.
 FROM ubuntu:24.04
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg libibverbs1 ibverbs-providers \
     && rm -rf /var/lib/apt/lists/*
 # Ask the NVIDIA container runtime for the driver library and nothing more.
 ENV NVIDIA_VISIBLE_DEVICES=all \

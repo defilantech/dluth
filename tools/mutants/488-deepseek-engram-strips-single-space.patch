@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-model deepseek_v41::engram::tests::normalizer_collapses_case_accents_and_outer_whitespace_but_keeps_single_space
+# Bug: normalize_engram_token strips single-space tokens instead of preserving them.
+diff --git a/crates/dluth-model/src/deepseek_v41/engram.rs b/crates/dluth-model/src/deepseek_v41/engram.rs
+--- a/crates/dluth-model/src/deepseek_v41/engram.rs
++++ b/crates/dluth-model/src/deepseek_v41/engram.rs
+@@ -34,10 +34,7 @@ fn normalize_engram_token(text: &str) -> String {
+     // 3. Preserve a single-space token (engram.py uses `\uE000` sentinel before Strip()),
+     //    strip Unicode whitespace from all other tokens.
+-    if collapsed == " " {
+-        return collapsed;
+-    }
+     let stripped = collapsed.trim();
+     if stripped.is_empty() {
+         text.to_string()
+     } else {
+         stripped.to_string()
