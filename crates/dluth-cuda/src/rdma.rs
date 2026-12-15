@@ -64,6 +64,35 @@ impl RdmaConfig {
     }
 }
 
+/// Matches `(local_idx, remote_idx)` between rank 0's active HCA GIDs and a worker's active HCA GIDs.
+///
+/// Prefers an IPv4-mapped RoCE v2 `/24` match (direct point-to-point fiber links such as `10.10.0.1 <-> 10.10.0.2`
+/// and `10.10.4.2 <-> 10.10.4.1` on a 3-node triangle mesh), then `/16`, then `(0, 0)` for switched/routed fabrics.
+fn match_hca_pair(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> (usize, usize) {
+    const V4_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+    for (i, ga) in a_gids.iter().enumerate() {
+        if ga[..12] != V4_PREFIX {
+            continue;
+        }
+        for (j, gb) in b_gids.iter().enumerate() {
+            if gb[..12] == V4_PREFIX && ga[12..15] == gb[12..15] && ga[15] != gb[15] {
+                return (i, j);
+            }
+        }
+    }
+    for (i, ga) in a_gids.iter().enumerate() {
+        if ga[..12] != V4_PREFIX {
+            continue;
+        }
+        for (j, gb) in b_gids.iter().enumerate() {
+            if gb[..12] == V4_PREFIX && ga[12..14] == gb[12..14] {
+                return (i, j);
+            }
+        }
+    }
+    (0, 0)
+}
+
 #[cfg(has_ibverbs)]
 mod imp {
     use super::*;
@@ -77,6 +106,7 @@ mod imp {
 
     const PORT_NUM: u8 = 1;
     const EP_WIRE_LEN: usize = 26;
+    const MAX_ADVERTISED_HCAS: usize = 8;
 
     #[derive(Clone, Copy, Debug, Default)]
     struct QpEndpoint {
@@ -147,18 +177,170 @@ mod imp {
         }
     }
 
-    struct PeerQp {
-        qp: *mut ibv::ibv_qp,
-        recv_buf: RegisteredBuf,
+    struct ActiveHca {
+        name: String,
+        port_attr: ibv::ibv_port_attr,
+        gid: [u8; 16],
     }
 
-    struct RdmaInner {
+    /// Self-contained RC Queue Pair bound to the exact HCA facing one remote peer.
+    struct PeerLink {
+        hca_name: String,
         ctx: *mut ibv::ibv_context,
         pd: *mut ibv::ibv_pd,
         send_cq: *mut ibv::ibv_cq,
         recv_cq: *mut ibv::ibv_cq,
+        qp: *mut ibv::ibv_qp,
         send_buf: RegisteredBuf,
-        peers: Vec<PeerQp>,
+        recv_buf: RegisteredBuf,
+        local_ep: QpEndpoint,
+        active_mtu: u32,
+    }
+
+    impl PeerLink {
+        fn create(hca: &ActiveHca, psn: u32, max_bytes: usize) -> Result<Self, ModelError> {
+            let mut count = 0i32;
+            // SAFETY: `count` is a valid out-pointer for `ibv_get_device_list`.
+            let list = unsafe { ibv::ibv_get_device_list(&mut count) };
+            if list.is_null() || count <= 0 {
+                return Err(ModelError::Device("ibv_get_device_list returned empty".into()));
+            }
+            let mut ctx: *mut ibv::ibv_context = std::ptr::null_mut();
+            for i in 0..count as usize {
+                // SAFETY: `list` has `count` non-null entries returned by `ibv_get_device_list`.
+                let dev = unsafe { *list.add(i) };
+                // SAFETY: `ibv_get_device_name` returns a valid NUL-terminated C string.
+                let name = unsafe { CStr::from_ptr(ibv::ibv_get_device_name(dev)) }.to_string_lossy();
+                if name == hca.name {
+                    // SAFETY: `dev` is valid until `ibv_free_device_list`.
+                    ctx = unsafe { ibv::ibv_open_device(dev) };
+                    break;
+                }
+            }
+            // SAFETY: frees the list returned by `ibv_get_device_list`; open `ctx` stays valid.
+            unsafe {
+                ibv::ibv_free_device_list(list);
+            }
+            if ctx.is_null() {
+                return Err(ModelError::Device(format!("ibv_open_device({}) failed", hca.name)));
+            }
+            // SAFETY: `ctx` is an open libibverbs device context.
+            let pd = unsafe { ibv::ibv_alloc_pd(ctx) };
+            if pd.is_null() {
+                // SAFETY: cleanup on failure.
+                unsafe { ibv::ibv_close_device(ctx) };
+                return Err(ModelError::Device("ibv_alloc_pd failed".into()));
+            }
+            // SAFETY: `ctx` is valid; separate send/recv CQs avoid SEND/RECV polling races.
+            let send_cq = unsafe { ibv::ibv_create_cq(ctx, 32, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, 32, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            if send_cq.is_null() || recv_cq.is_null() {
+                // SAFETY: cleanup on failure.
+                unsafe {
+                    if !send_cq.is_null() {
+                        ibv::ibv_destroy_cq(send_cq);
+                    }
+                    if !recv_cq.is_null() {
+                        ibv::ibv_destroy_cq(recv_cq);
+                    }
+                    ibv::ibv_dealloc_pd(pd);
+                    ibv::ibv_close_device(ctx);
+                }
+                return Err(ModelError::Device("ibv_create_cq failed".into()));
+            }
+            // SAFETY: zero-initializing C struct before populating required fields.
+            let mut init: ibv::ibv_qp_init_attr = unsafe { std::mem::zeroed() };
+            init.send_cq = send_cq;
+            init.recv_cq = recv_cq;
+            init.qp_type = ibv::IBV_QPT_RC;
+            init.cap.max_send_wr = 16;
+            init.cap.max_recv_wr = 16;
+            init.cap.max_send_sge = 1;
+            init.cap.max_recv_sge = 1;
+            // SAFETY: `pd` and CQs are valid and outlive `qp`.
+            let qp = unsafe { ibv::ibv_create_qp(pd, &mut init) };
+            if qp.is_null() {
+                // SAFETY: cleanup on failure.
+                unsafe {
+                    ibv::ibv_destroy_cq(send_cq);
+                    ibv::ibv_destroy_cq(recv_cq);
+                    ibv::ibv_dealloc_pd(pd);
+                    ibv::ibv_close_device(ctx);
+                }
+                return Err(ModelError::Device("ibv_create_qp failed".into()));
+            }
+            let send_buf = RegisteredBuf::new(pd, max_bytes)?;
+            let recv_buf = RegisteredBuf::new(pd, max_bytes)?;
+            // SAFETY: `qp` is non-null and holds its assigned `qp_num`.
+            let qpn = unsafe { (*qp).qp_num };
+            let local_ep = QpEndpoint { lid: hca.port_attr.lid, qpn, psn, gid: hca.gid };
+            Ok(Self {
+                hca_name: hca.name.clone(),
+                ctx,
+                pd,
+                send_cq,
+                recv_cq,
+                qp,
+                send_buf,
+                recv_buf,
+                local_ep,
+                active_mtu: hca.port_attr.active_mtu,
+            })
+        }
+    }
+
+    impl Drop for PeerLink {
+        fn drop(&mut self) {
+            if !self.qp.is_null() {
+                // SAFETY: destroy QP before MRs, CQs, PD, and context.
+                unsafe {
+                    ibv::ibv_destroy_qp(self.qp);
+                }
+                self.qp = std::ptr::null_mut();
+            }
+            if !self.send_buf.mr.is_null() {
+                // SAFETY: deregister MR before deallocating PD.
+                unsafe {
+                    ibv::ibv_dereg_mr(self.send_buf.mr);
+                }
+                self.send_buf.mr = std::ptr::null_mut();
+            }
+            if !self.recv_buf.mr.is_null() {
+                // SAFETY: deregister MR before deallocating PD.
+                unsafe {
+                    ibv::ibv_dereg_mr(self.recv_buf.mr);
+                }
+                self.recv_buf.mr = std::ptr::null_mut();
+            }
+            if !self.send_cq.is_null() {
+                // SAFETY: QP referencing CQ was destroyed above.
+                unsafe {
+                    ibv::ibv_destroy_cq(self.send_cq);
+                }
+            }
+            if !self.recv_cq.is_null() {
+                // SAFETY: QP referencing CQ was destroyed above.
+                unsafe {
+                    ibv::ibv_destroy_cq(self.recv_cq);
+                }
+            }
+            if !self.pd.is_null() {
+                // SAFETY: QP and MRs referencing PD were destroyed above.
+                unsafe {
+                    ibv::ibv_dealloc_pd(self.pd);
+                }
+            }
+            if !self.ctx.is_null() {
+                // SAFETY: all objects belonging to `ctx` were destroyed above.
+                unsafe {
+                    ibv::ibv_close_device(self.ctx);
+                }
+            }
+        }
+    }
+
+    struct RdmaInner {
+        peers: Vec<PeerLink>,
         max_bytes: usize,
         is_master: bool,
     }
@@ -166,53 +348,6 @@ mod imp {
     // SAFETY: `RdmaInner` is exclusively synchronized by a `Mutex` inside `RdmaComm`, and all
     // libibverbs handles (`ctx`, `pd`, `cq`, `qp`, `mr`) are thread-safe under external locking.
     unsafe impl Send for RdmaInner {}
-
-    impl Drop for RdmaInner {
-        fn drop(&mut self) {
-            for p in &mut self.peers {
-                if !p.qp.is_null() {
-                    // SAFETY: `p.qp` was created by `ibv_create_qp` and is destroyed before CQ/PD.
-                    unsafe {
-                        ibv::ibv_destroy_qp(p.qp);
-                    }
-                    p.qp = std::ptr::null_mut();
-                }
-            }
-            // Drop MRs (`recv_buf` inside `peers`, then `send_buf`) before destroying PD/CQ/ctx.
-            self.peers.clear();
-            if !self.send_buf.mr.is_null() {
-                // SAFETY: deregister `send_buf.mr` before `ibv_dealloc_pd`.
-                unsafe {
-                    ibv::ibv_dereg_mr(self.send_buf.mr);
-                }
-                self.send_buf.mr = std::ptr::null_mut();
-            }
-            if !self.send_cq.is_null() {
-                // SAFETY: all QPs referencing `self.send_cq` have been destroyed above.
-                unsafe {
-                    ibv::ibv_destroy_cq(self.send_cq);
-                }
-            }
-            if !self.recv_cq.is_null() {
-                // SAFETY: all QPs referencing `self.recv_cq` have been destroyed above.
-                unsafe {
-                    ibv::ibv_destroy_cq(self.recv_cq);
-                }
-            }
-            if !self.pd.is_null() {
-                // SAFETY: all QPs and MRs referencing `self.pd` have been destroyed above.
-                unsafe {
-                    ibv::ibv_dealloc_pd(self.pd);
-                }
-            }
-            if !self.ctx.is_null() {
-                // SAFETY: all objects belonging to `self.ctx` have been destroyed above.
-                unsafe {
-                    ibv::ibv_close_device(self.ctx);
-                }
-            }
-        }
-    }
 
     fn post_recv(qp: *mut ibv::ibv_qp, buf: &RegisteredBuf, bytes: usize, wr_id: u64) -> Result<(), ModelError> {
         let mut sge = ibv::ibv_sge { addr: buf.addr(), length: bytes as u32, lkey: buf.lkey() };
@@ -344,20 +479,18 @@ mod imp {
         Ok(())
     }
 
-    fn open_active_hca(
-        cfg: &RdmaConfig,
-    ) -> Result<(*mut ibv::ibv_context, String, ibv::ibv_port_attr, [u8; 16]), ModelError> {
+    fn discover_active_hcas(cfg: &RdmaConfig) -> Result<Vec<ActiveHca>, ModelError> {
         let mut count = 0i32;
         // SAFETY: `count` is a valid out-pointer for `ibv_get_device_list`.
         let list = unsafe { ibv::ibv_get_device_list(&mut count) };
         if list.is_null() || count <= 0 {
             return Err(ModelError::Device("no RDMA / InfiniBand HCA devices found by libibverbs".into()));
         }
-        let mut chosen: Option<(*mut ibv::ibv_context, String, ibv::ibv_port_attr, [u8; 16])> = None;
+        let mut found = Vec::new();
         for i in 0..count as usize {
             // SAFETY: `list` has `count` non-null entries returned by `ibv_get_device_list`.
             let dev = unsafe { *list.add(i) };
-            // SAFETY: `dev` is a valid element of `list`; `ibv_get_device_name` returns a NUL-terminated string.
+            // SAFETY: `dev` is valid; `ibv_get_device_name` returns a NUL-terminated string.
             let name = unsafe { CStr::from_ptr(ibv::ibv_get_device_name(dev)) }.to_string_lossy().into_owned();
             if !cfg.devs.is_empty() && !cfg.devs.iter().any(|wanted| wanted == &name) {
                 continue;
@@ -379,25 +512,32 @@ mod imp {
                 if grc == 0 {
                     // SAFETY: `gid.raw` is a `[u8; 16]` union member initialized by `ibv_query_gid`.
                     let raw = unsafe { gid.raw };
-                    chosen = Some((ctx, name, port_attr, raw));
-                    break;
+                    if raw != [0u8; 16] {
+                        found.push(ActiveHca { name, port_attr, gid: raw });
+                    }
                 }
             }
-            // SAFETY: closing unselected context opened in this loop iteration.
+            // SAFETY: closing discovery context.
             unsafe {
                 ibv::ibv_close_device(ctx);
             }
         }
-        // SAFETY: frees the list returned by `ibv_get_device_list`; open `ctx` stays valid.
+        // SAFETY: frees the list returned by `ibv_get_device_list`.
         unsafe {
             ibv::ibv_free_device_list(list);
         }
-        chosen.ok_or_else(|| {
-            ModelError::Device(format!(
+        // Respect user preference order when `DLUTH_RDMA_DEVS` is specified.
+        if !cfg.devs.is_empty() {
+            found.sort_by_key(|h| cfg.devs.iter().position(|d| d == &h.name).unwrap_or(usize::MAX));
+        }
+        if found.is_empty() {
+            return Err(ModelError::Device(format!(
                 "no active RoCE v2 HCA port found (DLUTH_RDMA_DEVS={:?}, gid_index={})",
                 cfg.devs, cfg.gid_index
-            ))
-        })
+            )));
+        }
+        found.truncate(MAX_ADVERTISED_HCAS);
+        Ok(found)
     }
 
     /// Pure-Rust `libibverbs` RoCE v2 collective group.
@@ -408,7 +548,7 @@ mod imp {
     }
 
     impl RdmaComm {
-        /// Connects `world_size` ranks over RoCE v2 using `master_addr` for TCP QP metadata exchange.
+        /// Connects `world_size` ranks over RoCE v2 using `master_addr` for TCP HCA/QP metadata exchange.
         pub fn connect(
             rank: usize,
             world_size: usize,
@@ -420,103 +560,75 @@ mod imp {
             if world_size == 1 {
                 return Err(ModelError::Format("RdmaComm requires world_size > 1".into()));
             }
-            let (ctx, hca_name, port_attr, gid) = open_active_hca(&cfg)?;
-            // SAFETY: `ctx` is an open libibverbs device context.
-            let pd = unsafe { ibv::ibv_alloc_pd(ctx) };
-            if pd.is_null() {
-                // SAFETY: cleanup on allocation failure.
-                unsafe { ibv::ibv_close_device(ctx) };
-                return Err(ModelError::Device("ibv_alloc_pd failed".into()));
+            let hcas = discover_active_hcas(&cfg)?;
+
+            // Phase 1: exchange each rank's active HCA GID list so direct-mesh peers pair on the
+            // exact physical port/subnet facing each other.
+            let mut gid_wire = vec![0u8; 4 + MAX_ADVERTISED_HCAS * 16];
+            gid_wire[0..4].copy_from_slice(&(hcas.len() as u32).to_le_bytes());
+            for (i, h) in hcas.iter().enumerate() {
+                gid_wire[4 + i * 16..4 + (i + 1) * 16].copy_from_slice(&h.gid);
             }
-            let cq_entries = ((world_size * 4).max(32)) as i32;
-            // SAFETY: `ctx` is valid; completion channel is null (polled mode). Separate send/recv
-            // CQs prevent early next-round RECV completions from racing with current-round SEND polls.
-            let send_cq = unsafe { ibv::ibv_create_cq(ctx, cq_entries, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, cq_entries, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            if send_cq.is_null() || recv_cq.is_null() {
-                // SAFETY: cleanup on failure.
-                unsafe {
-                    if !send_cq.is_null() {
-                        ibv::ibv_destroy_cq(send_cq);
-                    }
-                    if !recv_cq.is_null() {
-                        ibv::ibv_destroy_cq(recv_cq);
-                    }
-                    ibv::ibv_dealloc_pd(pd);
-                    ibv::ibv_close_device(ctx);
+            let all_gid_wires = bootstrap.allgather_bytes(&gid_wire)?;
+            let parse_gids = |raw: &[u8]| -> Vec<[u8; 16]> {
+                let n = (u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize).min(MAX_ADVERTISED_HCAS);
+                let mut out = Vec::with_capacity(n);
+                for i in 0..n {
+                    let mut g = [0u8; 16];
+                    g.copy_from_slice(&raw[4 + i * 16..4 + (i + 1) * 16]);
+                    out.push(g);
                 }
-                return Err(ModelError::Device("ibv_create_cq failed".into()));
-            }
+                out
+            };
+            let rank0_gids = parse_gids(&all_gid_wires[0]);
 
             let is_master = rank == 0;
-            let num_peers = if is_master { world_size - 1 } else { 1 };
-            let send_buf = RegisteredBuf::new(pd, cfg.max_bytes)?;
-            let mut peers = Vec::with_capacity(num_peers);
-            let mut local_eps = Vec::with_capacity(num_peers);
-
-            for p in 0..num_peers {
-                // SAFETY: zero-initializing C struct before setting required fields.
-                let mut init: ibv::ibv_qp_init_attr = unsafe { std::mem::zeroed() };
-                init.send_cq = send_cq;
-                init.recv_cq = recv_cq;
-                init.qp_type = ibv::IBV_QPT_RC;
-                init.cap.max_send_wr = 16;
-                init.cap.max_recv_wr = 16;
-                init.cap.max_send_sge = 1;
-                init.cap.max_recv_sge = 1;
-                // SAFETY: `pd` and `cq` are valid and outlive the created QP.
-                let qp = unsafe { ibv::ibv_create_qp(pd, &mut init) };
-                if qp.is_null() {
-                    return Err(ModelError::Device("ibv_create_qp failed".into()));
+            let mut peers = Vec::new();
+            if is_master {
+                for (worker, wwire) in all_gid_wires.iter().enumerate().skip(1) {
+                    let wgids = parse_gids(wwire);
+                    let (local_idx, _) = match_hca_pair(&rank0_gids, &wgids);
+                    let psn = ((rank as u32 + 1) * 1009 + (worker - 1) as u32) & 0x00ff_ffff;
+                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes)?);
                 }
-                let recv_buf = RegisteredBuf::new(pd, cfg.max_bytes)?;
-                // SAFETY: `qp` is non-null and holds its assigned `qp_num`.
-                let qpn = unsafe { (*qp).qp_num };
-                let psn = ((rank as u32 + 1) * 1009 + p as u32) & 0x00ff_ffff;
-                local_eps.push(QpEndpoint { lid: port_attr.lid, qpn, psn, gid });
-                peers.push(PeerQp { qp, recv_buf });
+            } else {
+                let my_gids = parse_gids(&all_gid_wires[rank]);
+                let (_, local_idx) = match_hca_pair(&rank0_gids, &my_gids);
+                let psn = ((rank as u32 + 1) * 1009) & 0x00ff_ffff;
+                peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes)?);
             }
 
-            // Exchange QP endpoints: every rank sends `world_size - 1` slots (`EP_WIRE_LEN` each).
+            // Phase 2: exchange per-peer QP endpoints (`lid`, `qpn`, `psn`, `gid`).
             let slot_count = world_size - 1;
             let mut wire = vec![0u8; slot_count * EP_WIRE_LEN];
             if is_master {
-                for (i, ep) in local_eps.iter().enumerate() {
-                    ep.encode(&mut wire[i * EP_WIRE_LEN..(i + 1) * EP_WIRE_LEN]);
+                for (i, peer) in peers.iter().enumerate() {
+                    peer.local_ep.encode(&mut wire[i * EP_WIRE_LEN..(i + 1) * EP_WIRE_LEN]);
                 }
             } else {
-                local_eps[0].encode(&mut wire[0..EP_WIRE_LEN]);
+                peers[0].local_ep.encode(&mut wire[0..EP_WIRE_LEN]);
             }
             let gathered = bootstrap.allgather_bytes(&wire)?;
 
-            let mtu = port_attr.active_mtu;
             if is_master {
                 for (i, peer) in peers.iter().enumerate() {
                     let remote = QpEndpoint::decode(&gathered[i + 1][0..EP_WIRE_LEN]);
-                    transition_qp_to_rts(peer.qp, local_eps[i].psn, &remote, &cfg, mtu)?;
+                    transition_qp_to_rts(peer.qp, peer.local_ep.psn, &remote, &cfg, peer.active_mtu)?;
                     // Pre-post first round's RECV before barrier so workers never see RNR.
                     post_recv(peer.qp, &peer.recv_buf, cfg.max_bytes, i as u64)?;
                 }
             } else {
                 let off = (rank - 1) * EP_WIRE_LEN;
                 let remote = QpEndpoint::decode(&gathered[0][off..off + EP_WIRE_LEN]);
-                transition_qp_to_rts(peers[0].qp, local_eps[0].psn, &remote, &cfg, mtu)?;
+                transition_qp_to_rts(peers[0].qp, peers[0].local_ep.psn, &remote, &cfg, peers[0].active_mtu)?;
             }
             bootstrap.barrier()?;
 
+            let hca_name = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
             Ok(Self {
                 bootstrap,
                 hca_name,
-                inner: Mutex::new(RdmaInner {
-                    ctx,
-                    pd,
-                    send_cq,
-                    recv_cq,
-                    send_buf,
-                    peers,
-                    max_bytes: cfg.max_bytes,
-                    is_master,
-                }),
+                inner: Mutex::new(RdmaInner { peers, max_bytes: cfg.max_bytes, is_master }),
             })
         }
 
@@ -540,49 +652,47 @@ mod imp {
             }
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
             let max_elems = (inner.max_bytes / 4).max(1);
+            let max_bytes = inner.max_bytes;
             for chunk in buf.chunks_mut(max_elems) {
                 let byte_len = chunk.len() * 4;
                 if inner.is_master {
-                    let n_peers = inner.peers.len();
-                    // 1. Wait for all workers' SEND completions into pre-posted RECV buffers.
-                    poll_completions(inner.recv_cq, n_peers)?;
+                    // 1. Wait for every worker's SEND completion on its dedicated RECV CQ.
+                    for peer in &inner.peers {
+                        poll_completions(peer.recv_cq, 1)?;
+                    }
                     // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
                     for peer in &inner.peers {
                         for (acc, bytes) in chunk.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
                             *acc += f32::from_le_bytes(*bytes);
                         }
                     }
-                    for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
-                    {
-                        *dst = v.to_le_bytes();
-                    }
-                    // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR.
-                    let max_bytes = inner.max_bytes;
-                    for (i, peer) in inner.peers.iter().enumerate() {
+                    // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR, then send in parallel.
+                    for (i, peer) in inner.peers.iter_mut().enumerate() {
+                        for (dst, &v) in
+                            peer.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
+                        {
+                            *dst = v.to_le_bytes();
+                        }
                         post_recv(peer.qp, &peer.recv_buf, max_bytes, i as u64)?;
+                        post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
                     }
-                    // 4. Send reduced vector to every worker and wait for send completions.
-                    for (i, peer) in inner.peers.iter().enumerate() {
-                        post_send(peer.qp, &inner.send_buf, byte_len, 1000 + i as u64)?;
+                    for peer in &inner.peers {
+                        poll_completions(peer.send_cq, 1)?;
                     }
-                    poll_completions(inner.send_cq, n_peers)?;
                 } else {
-                    for (dst, &v) in inner.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
+                    let peer = &mut inner.peers[0];
+                    for (dst, &v) in peer.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
                     {
                         *dst = v.to_le_bytes();
                     }
-                    let qp = inner.peers[0].qp;
-                    let max_bytes = inner.max_bytes;
                     // 1. Pre-post RECV before SEND so rank 0's reply never hits RNR.
-                    post_recv(qp, &inner.peers[0].recv_buf, max_bytes, 1)?;
+                    post_recv(peer.qp, &peer.recv_buf, max_bytes, 1)?;
                     // 2. Send partial to rank 0.
-                    post_send(qp, &inner.send_buf, byte_len, 2)?;
+                    post_send(peer.qp, &peer.send_buf, byte_len, 2)?;
                     // 3. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
-                    poll_completions(inner.send_cq, 1)?;
-                    poll_completions(inner.recv_cq, 1)?;
-                    for (dst, bytes) in
-                        chunk.iter_mut().zip(inner.peers[0].recv_buf.data[..byte_len].as_chunks::<4>().0)
-                    {
+                    poll_completions(peer.send_cq, 1)?;
+                    poll_completions(peer.recv_cq, 1)?;
+                    for (dst, bytes) in chunk.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
                         *dst = f32::from_le_bytes(*bytes);
                     }
                 }
@@ -645,3 +755,21 @@ mod imp {
 }
 
 pub use imp::RdmaComm;
+
+#[cfg(test)]
+mod tests {
+    use super::match_hca_pair;
+
+    fn v4_gid(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d]
+    }
+
+    #[test]
+    fn match_hca_pair_selects_direct_mesh_subnets_on_3_node_triangle() {
+        let dgx1 = [v4_gid(10, 10, 0, 1), v4_gid(10, 10, 4, 2)];
+        let dgx2 = [v4_gid(10, 10, 0, 2), v4_gid(10, 10, 2, 1)];
+        let dgx3 = [v4_gid(10, 10, 2, 2), v4_gid(10, 10, 4, 1)];
+        assert_eq!(match_hca_pair(&dgx1, &dgx2), (0, 0));
+        assert_eq!(match_hca_pair(&dgx1, &dgx3), (1, 1));
+    }
+}
