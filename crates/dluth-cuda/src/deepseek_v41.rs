@@ -345,6 +345,7 @@ struct DevLayer {
     indexer: Option<DevIndexer>,
     gate_weight: Buffer,
     gate_bias: Buffer,
+    gate_bias_vl: Option<Buffer>,
     shared_w1: Option<DevLinear>,
     shared_w2: Option<DevLinear>,
     shared_w3: Option<DevLinear>,
@@ -398,6 +399,7 @@ const MAX_PREFILL_BATCH: usize = 16;
 struct Kernels<'m> {
     embed_replicate: Kernel<'m>,
     embed_replicate_batch: Kernel<'m>,
+    embed_f32_replicate_batch: Kernel<'m>,
     scale_f32: Kernel<'m>,
     act_quant_fp8_ue8m0: Kernel<'m>,
     act_quant_fp8_ue8m0_routed: Kernel<'m>,
@@ -444,6 +446,7 @@ impl<'m> Kernels<'m> {
         Ok(Self {
             embed_replicate: k("ds_embed_replicate")?,
             embed_replicate_batch: k("ds_embed_replicate_batch")?,
+            embed_f32_replicate_batch: k("ds_embed_f32_replicate_batch")?,
             scale_f32: k("ds_scale_f32")?,
             act_quant_fp8_ue8m0: k("ds_act_quant_fp8_ue8m0")?,
             act_quant_fp8_ue8m0_routed: k("ds_act_quant_fp8_ue8m0_routed")?,
@@ -874,6 +877,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 indexer,
                 gate_weight: alloc_upload(dev, weights.bytes(&format!("{p}.ffn.gate.weight"))?)?,
                 gate_bias: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.ffn.gate.bias"))?)?,
+                gate_bias_vl: if cfg.vision.is_some() {
+                    Some(alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.ffn.gate.bias_vl"))?)?)
+                } else {
+                    None
+                },
                 shared_w1: DevLinear::load_row_slice(
                     dev,
                     weights,
@@ -1058,6 +1066,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     indexer: None,
                     gate_weight: alloc_upload(dev, weights.bytes(&format!("{p}.ffn.gate.weight"))?)?,
                     gate_bias: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.ffn.gate.bias"))?)?,
+                    gate_bias_vl: None,
                     shared_w1: DevLinear::load_row_slice(
                         dev,
                         weights,
@@ -2549,7 +2558,39 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         while offset < tokens.len() {
             let end = (offset + MAX_PREFILL_BATCH).min(tokens.len());
             let mode = if compute_logits && end == tokens.len() { LogitsMode::Last } else { LogitsMode::None };
-            let mut out = self.prefill_batch_inner(&tokens[offset..end], mode, true, false)?;
+            let mut out = self.prefill_batch_inner(&tokens[offset..end], None, mode, true, false)?;
+            if let Some(v) = out.pop() {
+                last = v;
+            }
+            offset = end;
+        }
+        Ok(last)
+    }
+
+    /// Batched prefill for a contiguous image span (`image_mask = true`, `engram_mask = false`,
+    /// routing via `gate.bias_vl`).
+    pub fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        let h = self.cfg.hidden_size;
+        if embeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !embeds.len().is_multiple_of(h) {
+            return Err(ModelError::Format(format!(
+                "image embeddings len {} not divisible by hidden_size {h}",
+                embeds.len()
+            )));
+        }
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.pending_verify = None;
+        }
+        let n_tokens = embeds.len() / h;
+        let mut last = Vec::new();
+        let mut offset = 0usize;
+        while offset < n_tokens {
+            let end = (offset + MAX_PREFILL_BATCH).min(n_tokens);
+            let mode = if compute_logits && end == n_tokens { LogitsMode::Last } else { LogitsMode::None };
+            let slice = &embeds[offset * h..end * h];
+            let mut out = self.prefill_batch_inner(&[], Some(slice), mode, true, false)?;
             if let Some(v) = out.pop() {
                 last = v;
             }
@@ -2561,11 +2602,14 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     fn prefill_batch_inner(
         &mut self,
         tokens: &[u32],
+        image_embeds: Option<&[f32]>,
         logits_mode: LogitsMode,
         seed_mtp: bool,
         record_rollback: bool,
     ) -> Result<Vec<Vec<f32>>, ModelError> {
-        let batch = tokens.len();
+        let h = self.cfg.hidden_size;
+        let is_image = image_embeds.is_some();
+        let batch = if let Some(em) = image_embeds { em.len() / h } else { tokens.len() };
         debug_assert!((1..=MAX_PREFILL_BATCH).contains(&batch));
         for &tok in tokens {
             if (tok as usize) >= self.cfg.vocab_size {
@@ -2580,7 +2624,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         }
 
         let pos0 = self.pos;
-        let h = self.cfg.hidden_size;
         let d = self.cfg.head_dim;
         let rd = self.cfg.qk_rope_head_dim;
         let hc = self.cfg.hc_mult;
@@ -2591,18 +2634,46 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let world_size = self.comm.world_size();
 
         let engram_hashes_batch: Option<Vec<Vec<Vec<usize>>>> = if let Some(layout) = &self.engram_layout {
-            let mut per_tok = Vec::with_capacity(batch);
-            for (t, &tok) in tokens.iter().enumerate() {
-                self.history.push(self.token_map[tok as usize]);
-                per_tok.push(layout.hash_at(&self.history, pos0 + t, self.pad_compressed_id));
+            if is_image {
+                for _ in 0..batch {
+                    self.history.push(dluth_kernels::deepseek_engram::DEAD_TOKEN);
+                }
+                None
+            } else {
+                let mut per_tok = Vec::with_capacity(batch);
+                for (t, &tok) in tokens.iter().enumerate() {
+                    self.history.push(self.token_map[tok as usize]);
+                    per_tok.push(layout.hash_at(&self.history, pos0 + t, self.pad_compressed_id));
+                }
+                Some(per_tok)
             }
-            Some(per_tok)
         } else {
             None
         };
 
-        self.dev.upload(&self.scratch.tokens_u32, u32_as_bytes(tokens)).map_err(cuda_err)?;
-        {
+        if let Some(em) = image_embeds {
+            self.dev.upload(&self.scratch.collapsed, f32_as_bytes(em)).map_err(cuda_err)?;
+            let mut emptr = self.scratch.collapsed.handle;
+            let mut idptr = self.identity_pre.handle;
+            let mut sptr = self.scratch.streams.handle;
+            let mut preptr = self.scratch.hc_pre_a.handle;
+            let mut hcu = hc as u32;
+            let mut hu = h as u32;
+            let mut args: [*mut c_void; 6] = [
+                &mut emptr as *mut _ as *mut c_void,
+                &mut idptr as *mut _ as *mut c_void,
+                &mut sptr as *mut _ as *mut c_void,
+                &mut preptr as *mut _ as *mut c_void,
+                &mut hcu as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `collapsed` holds `[batch, h]` f32; `streams` holds `[batch, hc, h]`; `hc_pre_a` holds `[batch, hc]`.
+            unsafe {
+                self.k.embed_f32_replicate_batch.launch((hu.div_ceil(256), batch as u32, 1), (256, 1, 1), &mut args)
+            }
+            .map_err(cuda_err)?;
+        } else {
+            self.dev.upload(&self.scratch.tokens_u32, u32_as_bytes(tokens)).map_err(cuda_err)?;
             let mut eptr = self.embed.handle;
             let mut tptr = self.scratch.tokens_u32.handle;
             let mut idptr = self.identity_pre.handle;
@@ -3250,7 +3321,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             )?;
             {
                 let mut lptr = self.scratch.gate_logits.handle;
-                let mut bptr = self.layers[l].gate_bias.handle;
+                let mut bptr = if is_image {
+                    self.layers[l].gate_bias_vl.as_ref().unwrap_or(&self.layers[l].gate_bias).handle
+                } else {
+                    self.layers[l].gate_bias.handle
+                };
                 let mut iptr = self.scratch.chosen_ids.handle;
                 let mut wptr = self.scratch.chosen_weights.handle;
                 let mut ne = self.cfg.n_routed_experts as u32;
@@ -4339,7 +4414,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ds.pending_verify = None;
         }
         let base_pos = self.pos;
-        let out = self.prefill_batch_inner(tokens, LogitsMode::All, false, true)?;
+        let out = self.prefill_batch_inner(tokens, None, LogitsMode::All, false, true)?;
         if let Some(ds) = self.dspark.as_mut() {
             ds.pending_verify = Some(PendingVerifyGpu { base_pos, batch_len: tokens.len() });
         }
@@ -4438,6 +4513,10 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
 
     fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
         DeepseekV41Cuda::prefill_tokens(self, tokens, compute_logits)
+    }
+
+    fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        DeepseekV41Cuda::prefill_image_embeddings(self, embeds, compute_logits)
     }
 
     fn dspark_block_size(&self) -> usize {
@@ -4612,6 +4691,9 @@ fn free_dev_layer(dev: &CudaDevice, l: DevLayer) {
     }
     let _ = dev.free(l.gate_weight);
     let _ = dev.free(l.gate_bias);
+    if let Some(bvl) = l.gate_bias_vl {
+        let _ = dev.free(bvl);
+    }
     if let Some(sw1) = l.shared_w1 {
         sw1.free(dev);
     }

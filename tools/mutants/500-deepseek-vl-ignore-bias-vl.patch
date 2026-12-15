@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_deepseek_v41_vision
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -1081,8 +1081,8 @@ impl<'a> DeepseekV41Cpu<'a> {
+             cpu::rmsnorm(&collapsed, &layer.ffn_norm, eps, &mut normed);
+ 
+             cpu::matvec_bf16(layer.gate_weight, self.cfg.n_routed_experts, h, &normed, &mut gate_logits);
+-            let gate_bias =
+-                if is_image { layer.gate_bias_vl.as_deref().unwrap_or(&layer.gate_bias) } else { &layer.gate_bias };
++            let _ = is_image;
++            let gate_bias = &layer.gate_bias;
+             let chosen = match self.cfg.scoring_func {
+                 ScoringFunc::SqrtSoftplus => router::choose_sqrtsoftplus(
+                     &gate_logits,

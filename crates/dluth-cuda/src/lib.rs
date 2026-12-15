@@ -11,6 +11,7 @@ pub mod attention;
 pub mod bf16_tiles;
 pub mod blockmat;
 pub mod deepseek_v41;
+pub mod deepseek_v41_vision;
 mod device;
 pub mod dflash2;
 pub mod draft_head;

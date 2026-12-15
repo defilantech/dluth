@@ -2696,3 +2696,270 @@ extern "C" __global__ void ds_argmax_f32(
         out_pair[1] = (float)(vocab_start + fi);
     }
 }
+
+// ---------------------------------------------------------------------------
+// DeepSeek-V4.1 Vision (32-layer ViT + 3x3 Aligner) and VL prefill helpers.
+// ---------------------------------------------------------------------------
+
+// Replicates precomputed f32 image-span embeddings `[batch, hidden]` across `hc_mult` streams
+// and initializes `hc_pre_a` to `identity_pre`.
+// Grid: `(ceil(hidden / 256), batch, 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_embed_f32_replicate_batch(
+    const float* __restrict__ embeds,
+    const float* __restrict__ identity_pre,
+    float* __restrict__ streams,
+    float* __restrict__ hc_pre_a,
+    unsigned int hc_mult,
+    unsigned int hidden
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int tok = blockIdx.y;
+    if (j < hc_mult) {
+        hc_pre_a[(size_t)tok * hc_mult + j] = identity_pre[j];
+    }
+    if (j >= hidden) return;
+    float v = embeds[(size_t)tok * hidden + j];
+    float* dst = streams + (size_t)tok * hc_mult * hidden;
+    for (unsigned int s = 0; s < hc_mult; ++s) {
+        dst[(size_t)s * hidden + j] = v;
+    }
+}
+
+// Tiled general BF16 GEMM for ViT / Aligner: `out[t, r] = (add_res ? out[t, r] : 0) + (bias ? bias[r] : 0) + dot(W[r], x[t])`.
+// Supports arbitrary `rows`, `cols`, and `n_tokens`.
+// Grid: `(ceil(rows / 32), ceil(n_tokens / 16), 1)`, Block: `(16, 16, 1)`.
+extern "C" __global__ void ds_vit_bf16_linear(
+    const unsigned short* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int n_tokens,
+    unsigned int add_residual
+) {
+    __shared__ float smem_w[32][33];
+    __shared__ float smem_x[16][33];
+
+    unsigned int tx = threadIdx.x;
+    unsigned int ty = threadIdx.y;
+    unsigned int tid = ty * 16u + tx;
+    unsigned int row_base = blockIdx.x * 32u;
+    unsigned int tok_base = blockIdx.y * 16u;
+    if (row_base >= rows || tok_base >= n_tokens) return;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (unsigned int c_base = 0; c_base < cols; c_base += 32u) {
+        // Load up to 16 tokens x 32 cols into smem_x (256 threads load 2 elements each).
+        for (unsigned int iter = 0; iter < 2u; ++iter) {
+            unsigned int idx = tid + iter * 256u;
+            unsigned int t_loc = idx >> 5;
+            unsigned int k_loc = idx & 31u;
+            unsigned int t_abs = tok_base + t_loc;
+            unsigned int c_abs = c_base + k_loc;
+            smem_x[t_loc][k_loc] = (t_abs < n_tokens && c_abs < cols) ? __ldg(&x[(size_t)t_abs * cols + c_abs]) : 0.0f;
+        }
+        // Load up to 32 rows x 32 cols into smem_w (256 threads load 4 elements each).
+        for (unsigned int iter = 0; iter < 4u; ++iter) {
+            unsigned int idx = tid + iter * 256u;
+            unsigned int r_loc = idx >> 5;
+            unsigned int k_loc = idx & 31u;
+            unsigned int r_abs = row_base + r_loc;
+            unsigned int c_abs = c_base + k_loc;
+            smem_w[r_loc][k_loc] = (r_abs < rows && c_abs < cols)
+                ? ds_bf16_to_f32(__ldg(&weight[(size_t)r_abs * cols + c_abs]))
+                : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int k = 0; k < 32u; ++k) {
+            float xv = smem_x[tx][k];
+            acc0 = fmaf(smem_w[ty][k], xv, acc0);
+            acc1 = fmaf(smem_w[ty + 16u][k], xv, acc1);
+        }
+        __syncthreads();
+    }
+
+    unsigned int t_abs = tok_base + tx;
+    if (t_abs < n_tokens) {
+        unsigned int r0 = row_base + ty;
+        if (r0 < rows) {
+            float v = acc0 + (bias ? __ldg(&bias[r0]) : 0.0f);
+            size_t off = (size_t)t_abs * rows + r0;
+            out[off] = add_residual ? (out[off] + v) : v;
+        }
+        unsigned int r1 = r0 + 16u;
+        if (r1 < rows) {
+            float v = acc1 + (bias ? __ldg(&bias[r1]) : 0.0f);
+            size_t off = (size_t)t_abs * rows + r1;
+            out[off] = add_residual ? (out[off] + v) : v;
+        }
+    }
+}
+
+// Splits `[n_tokens, 3 * vd]` QKV into `[n_tokens, vd]` Q, K, V and applies 2D split-half RoPE to Q and K.
+// Grid: `(n_heads, n_tokens, 1)`, Block: `(head_dim / 2, 1, 1)`.
+extern "C" __global__ void ds_vit_qkv_rope(
+    const float* __restrict__ qkv,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    unsigned int n_heads,
+    unsigned int head_dim
+) {
+    unsigned int h = blockIdx.x;
+    unsigned int t = blockIdx.y;
+    unsigned int i = threadIdx.x;
+    unsigned int half = head_dim >> 1;
+    if (i >= half) return;
+
+    unsigned int vd = n_heads * head_dim;
+    size_t tok_qkv = (size_t)t * 3u * vd;
+    size_t head_off = (size_t)h * head_dim;
+    size_t dst_base = (size_t)t * vd + head_off;
+
+    float c = __ldg(&cos_tbl[(size_t)t * half + i]);
+    float s = __ldg(&sin_tbl[(size_t)t * half + i]);
+
+    float q1 = __ldg(&qkv[tok_qkv + head_off + i]);
+    float q2 = __ldg(&qkv[tok_qkv + head_off + half + i]);
+    q_out[dst_base + i] = q1 * c - q2 * s;
+    q_out[dst_base + half + i] = q2 * c + q1 * s;
+
+    float k1 = __ldg(&qkv[tok_qkv + vd + head_off + i]);
+    float k2 = __ldg(&qkv[tok_qkv + vd + head_off + half + i]);
+    k_out[dst_base + i] = k1 * c - k2 * s;
+    k_out[dst_base + half + i] = k2 * c + k1 * s;
+
+    v_out[dst_base + i] = __ldg(&qkv[tok_qkv + 2u * vd + head_off + i]);
+    v_out[dst_base + half + i] = __ldg(&qkv[tok_qkv + 2u * vd + head_off + half + i]);
+}
+
+// Warp-per-(head, query_token) full bidirectional FlashAttention for ViT (`head_dim <= 128`).
+// Grid: `(n_heads, n_tokens, 1)`, Block: `(32, 1, 1)`.
+extern "C" __global__ void ds_vit_attn(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    unsigned int n_tokens,
+    unsigned int n_heads,
+    unsigned int head_dim,
+    float scale
+) {
+    unsigned int h = blockIdx.x;
+    unsigned int qi = blockIdx.y;
+    unsigned int lane = threadIdx.x;
+    unsigned int vd = n_heads * head_dim;
+    const float* q_ptr = q + (size_t)qi * vd + (size_t)h * head_dim;
+
+    float qr[4];
+    float acc[4];
+    #pragma unroll
+    for (unsigned int d = 0; d < 4u; ++d) {
+        unsigned int idx = lane + d * 32u;
+        qr[d] = (idx < head_dim) ? __ldg(&q_ptr[idx]) : 0.0f;
+        acc[d] = 0.0f;
+    }
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+
+    for (unsigned int ki = 0; ki < n_tokens; ++ki) {
+        const float* k_ptr = k + (size_t)ki * vd + (size_t)h * head_dim;
+        const float* v_ptr = v + (size_t)ki * vd + (size_t)h * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (unsigned int d = 0; d < 4u; ++d) {
+            unsigned int idx = lane + d * 32u;
+            if (idx < head_dim) dot = fmaf(qr[d], __ldg(&k_ptr[idx]), dot);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        float sc = dot * scale;
+        float m_new = (ki == 0u) ? sc : fmaxf(m, sc);
+        float alpha = (ki == 0u) ? 0.0f : expf(m - m_new);
+        float p = expf(sc - m_new);
+        l = fmaf(l, alpha, p);
+        m = m_new;
+        #pragma unroll
+        for (unsigned int d = 0; d < 4u; ++d) {
+            unsigned int idx = lane + d * 32u;
+            if (idx < head_dim) {
+                acc[d] = fmaf(acc[d], alpha, p * __ldg(&v_ptr[idx]));
+            }
+        }
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* o_ptr = out + (size_t)qi * vd + (size_t)h * head_dim;
+    #pragma unroll
+    for (unsigned int d = 0; d < 4u; ++d) {
+        unsigned int idx = lane + d * 32u;
+        if (idx < head_dim) o_ptr[idx] = acc[d] * inv_l;
+    }
+}
+
+// SwiGLU activation for ViT MLP: `gate_up` is `[n_tokens, 2 * inter]`, writes `act[n_tokens, inter]`.
+// Grid: `(ceil(inter / 256), n_tokens, 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_vit_swiglu(
+    const float* __restrict__ gate_up,
+    float* __restrict__ act,
+    unsigned int inter
+) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (i >= inter) return;
+    const float* row = gate_up + (size_t)t * (2u * inter);
+    float g = row[i];
+    float u = row[inter + i];
+    act[(size_t)t * inter + i] = (g / (1.0f + expf(-g))) * u;
+}
+
+// Aligner zero-padded `r x r` spatial unfold in `(c, dr, dc)` order matching `F.unfold(x.permute(2,0,1))`.
+// Grid: `(ceil((vd * r * r) / 256), n_llm_h * n_llm_w, 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_vit_aligner_unfold(
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int n_vit_h,
+    unsigned int n_vit_w,
+    unsigned int n_llm_w,
+    unsigned int vd,
+    unsigned int r
+) {
+    unsigned int rr = r * r;
+    unsigned int total_cols = vd * rr;
+    unsigned int col = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int blk = blockIdx.y;
+    if (col >= total_cols) return;
+
+    unsigned int bh = blk / n_llm_w;
+    unsigned int bw = blk % n_llm_w;
+    unsigned int c = col / rr;
+    unsigned int rem = col % rr;
+    unsigned int dr = rem / r;
+    unsigned int dc = rem % r;
+
+    unsigned int ih = bh * r + dr;
+    unsigned int iw = bw * r + dc;
+    float val = 0.0f;
+    if (ih < n_vit_h && iw < n_vit_w) {
+        val = x[((size_t)ih * n_vit_w + iw) * vd + c];
+    }
+    out[(size_t)blk * total_cols + col] = val;
+}
+
+// In-place exact GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`).
+// Grid: `(ceil(n / 256), 1, 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_vit_gelu_exact_inplace(float* x, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    x[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+}

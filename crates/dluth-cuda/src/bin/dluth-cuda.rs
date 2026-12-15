@@ -260,6 +260,7 @@ const OP_PREFILL: u32 = 4;
 const OP_DSPARK_DRAFT: u32 = 5;
 const OP_VERIFY: u32 = 6;
 const OP_COMMIT: u32 = 7;
+const OP_PREFILL_IMAGE: u32 = 8;
 
 /// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
 /// before invoking the local GPU forward pass.
@@ -309,6 +310,20 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             self.comm.broadcast_u32(0, &mut buf)?;
         }
         self.inner.prefill_tokens(tokens, compute_logits)
+    }
+
+    fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        if embeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.comm.world_size() > 1 {
+            let packed = ((embeds.len() as u32) << 1) | u32::from(compute_logits);
+            let mut cmd = [OP_PREFILL_IMAGE, packed];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut bits: Vec<u32> = embeds.iter().map(|&v| v.to_bits()).collect();
+            self.comm.broadcast_u32(0, &mut bits)?;
+        }
+        self.inner.prefill_image_embeddings(embeds, compute_logits)
     }
 
     fn dspark_block_size(&self) -> usize {
@@ -468,6 +483,14 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
                 }
                 OP_COMMIT => {
                     model.commit_verified(cmd[1] as usize).map_err(|e| text(&e))?;
+                }
+                OP_PREFILL_IMAGE => {
+                    let count = (cmd[1] >> 1) as usize;
+                    let compute_logits = (cmd[1] & 1) != 0;
+                    let mut bits = vec![0u32; count];
+                    comm.broadcast_u32(0, &mut bits).map_err(|e| text(&e))?;
+                    let embeds: Vec<f32> = bits.into_iter().map(f32::from_bits).collect();
+                    let _ = model.prefill_image_embeddings(&embeds, compute_logits).map_err(|e| text(&e))?;
                 }
                 OP_RESET => model.reset(),
                 OP_SHUTDOWN => break,

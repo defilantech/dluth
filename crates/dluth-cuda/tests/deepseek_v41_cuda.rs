@@ -571,3 +571,200 @@ fn gpu_dspark_single_and_ep3_match_cpu_oracle_and_rollback() {
         assert!(max_diff < 5e-4, "EP=3+TP=3 rank {r} verify logits max_diff {max_diff}");
     }
 }
+
+fn make_gpu_vision_fixture(tag: &str) -> TempDir {
+    use dluth_core::f32_to_bf16;
+    use serde_json::json;
+
+    let base = fixture_dir();
+    let dst = TempDir::new(tag);
+
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+    cfg["image_token_id"] = json!(262);
+    cfg["vision_config"] = json!({
+        "model_type": "deepseek_v41_vision",
+        "num_hidden_layers": 2,
+        "hidden_size": 32,
+        "num_attention_heads": 4,
+        "intermediate_size": 64,
+        "patch_size": 2,
+        "rope_theta": 10000,
+        "downsample_ratio": 2,
+        "max_image_tokens": 32,
+        "min_pixels": 16,
+        "max_wh_ratio": null
+    });
+    std::fs::write(dst.path().join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    std::fs::copy(base.join("tokenizer.json"), dst.path().join("tokenizer.json")).unwrap();
+    std::fs::copy(base.join("model.safetensors"), dst.path().join("model-00001-of-00002.safetensors")).unwrap();
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            let u = (self.next_u32() as f32) / (u32::MAX as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+    }
+    struct Builder {
+        rng: Rng,
+        header: serde_json::Map<String, Value>,
+        data: Vec<u8>,
+    }
+    impl Builder {
+        fn push_raw(&mut self, name: String, dt: &str, shape: Vec<usize>, bytes: &[u8]) {
+            let start = self.data.len();
+            self.data.extend_from_slice(bytes);
+            let end = self.data.len();
+            self.header.insert(name, json!({"dtype": dt, "shape": shape, "data_offsets": [start, end]}));
+        }
+        fn push_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let mut buf = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                buf.extend_from_slice(&f32_to_bf16(bias + self.rng.next_f32(scale)).to_le_bytes());
+            }
+            self.push_raw(name, "BF16", shape, &buf);
+        }
+        fn push_f32_const(&mut self, name: String, shape: Vec<usize>, vals: &[f32]) {
+            let mut buf = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            self.push_raw(name, "F32", shape, &buf);
+        }
+    }
+
+    let mut b = Builder { rng: Rng(0x56_49_53_49_4F_4E_34_31), header: serde_json::Map::new(), data: Vec::new() };
+    for l in 0..5 {
+        let vals = [3.5f32, -3.5, 0.25, -0.25, 0.1, -0.1];
+        b.push_f32_const(format!("layers.{l}.ffn.gate.bias_vl"), vec![6], &vals);
+    }
+    b.push_bf16("vision.patch_embed.proj.weight".into(), vec![32, 12], 0.15, 0.0);
+    b.push_bf16("vision.patch_embed.proj.bias".into(), vec![32], 0.05, 0.0);
+    for l in 0..2 {
+        let p = format!("vision.blocks.{l}");
+        b.push_bf16(format!("{p}.norm1.weight"), vec![32], 0.05, 1.0);
+        b.push_bf16(format!("{p}.norm2.weight"), vec![32], 0.05, 1.0);
+        b.push_bf16(format!("{p}.attn.wqkv.weight"), vec![96, 32], 0.15, 0.0);
+        b.push_bf16(format!("{p}.attn.wqkv.bias"), vec![96], 0.05, 0.0);
+        b.push_bf16(format!("{p}.attn.wo.weight"), vec![32, 32], 0.15, 0.0);
+        b.push_bf16(format!("{p}.attn.wo.bias"), vec![32], 0.05, 0.0);
+        b.push_bf16(format!("{p}.mlp.w1.weight"), vec![128, 32], 0.15, 0.0);
+        b.push_bf16(format!("{p}.mlp.w2.weight"), vec![32, 64], 0.15, 0.0);
+    }
+    b.push_bf16("vision.norm.weight".into(), vec![32], 0.05, 1.0);
+    b.push_bf16("aligner.w1.weight".into(), vec![32, 128], 0.15, 0.0);
+    b.push_bf16("aligner.w1.bias".into(), vec![32], 0.05, 0.0);
+    b.push_bf16("aligner.w2.weight".into(), vec![32, 32], 0.15, 0.0);
+    b.push_bf16("aligner.w2.bias".into(), vec![32], 0.05, 0.0);
+    b.push_bf16("image_start".into(), vec![32], 0.2, 0.0);
+    b.push_bf16("image_end".into(), vec![32], 0.2, 0.0);
+    b.push_bf16("image_newline".into(), vec![32], 0.2, 0.0);
+
+    let hbytes = serde_json::to_vec(&Value::Object(b.header.clone())).unwrap();
+    let mut st = Vec::with_capacity(8 + hbytes.len() + b.data.len());
+    st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hbytes);
+    st.extend_from_slice(&b.data);
+    std::fs::write(dst.path().join("model-00002-of-00002.safetensors"), st).unwrap();
+
+    let w1 = Weights::open_dir(&base).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for name in w1.names() {
+        weight_map.insert(name.to_string(), json!("model-00001-of-00002.safetensors"));
+    }
+    for name in b.header.keys() {
+        weight_map.insert(name.clone(), json!("model-00002-of-00002.safetensors"));
+    }
+    std::fs::write(
+        dst.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "metadata": {}, "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    dst
+}
+
+#[test]
+fn gpu_vision_and_vl_prefill_match_cpu_oracle() {
+    use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
+    use dluth_model::deepseek_v41::DeepseekV41Vision;
+
+    let dir = make_gpu_vision_fixture("oracle");
+    let cfg = load_config(dir.path()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+
+    // Deterministic 3x3 patch grid (odd dimensions to exercise Aligner padding).
+    let n_vit_h = 3usize;
+    let n_vit_w = 3usize;
+    let patch_dim = 3 * 2 * 2;
+    let patches: Vec<f32> = (0..n_vit_h * n_vit_w * patch_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+
+    let cpu_vis = DeepseekV41Vision::load(&cfg, &weights).unwrap();
+    let cpu_span = cpu_vis.encode_image_span(&patches, n_vit_h, n_vit_w).unwrap();
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let gpu_vis = DeepseekV41VisionCuda::load(&dev, &module, &cfg, &weights).unwrap();
+    let gpu_span = gpu_vis.encode_image_span(&patches, n_vit_h, n_vit_w).unwrap();
+
+    assert_eq!(gpu_span.len(), cpu_span.len());
+    let vis_diff = cpu_span.iter().zip(&gpu_span).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(vis_diff < 1e-4, "GPU ViT+Aligner span max_diff {vis_diff}");
+
+    // Multimodal prefill: [text, image_span, text] on CPU vs single-rank GPU vs 3-rank EP=3+TP=3 GPU.
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+    cpu.prefill_tokens(&[0, 12], false).unwrap();
+    cpu.prefill_image_embeddings(&cpu_span, false).unwrap();
+    let cpu_logits = cpu.prefill_tokens(&[34, 56], true).unwrap();
+
+    let mut gpu = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg.clone(), &weights, &tok, 64).unwrap();
+    gpu.prefill_tokens(&[0, 12], false).unwrap();
+    gpu.prefill_image_embeddings(&gpu_span, false).unwrap();
+    let gpu_logits = gpu.prefill_tokens(&[34, 56], true).unwrap();
+    let single_diff = cpu_logits.iter().zip(&gpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(single_diff < 5e-4, "GPU single-rank VL prefill max_diff {single_diff}");
+
+    let group = InProcessComm::new_group(3).unwrap();
+    let rank_logits: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|comm| {
+                let cfg = cfg.clone();
+                let weights = &weights;
+                let tok = &tok;
+                let dir_path = dir.path();
+                let span = &gpu_span;
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let comm_dyn: Arc<dyn Comm> = comm;
+                    let mut g = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        dir_path,
+                        cfg,
+                        weights,
+                        tok,
+                        64,
+                        comm_dyn,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    g.prefill_tokens(&[0, 12], false).unwrap();
+                    g.prefill_image_embeddings(span, false).unwrap();
+                    g.prefill_tokens(&[34, 56], true).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (r, rl) in rank_logits.iter().enumerate() {
+        let diff = cpu_logits.iter().zip(rl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 5e-4, "GPU EP=3+TP=3 rank {r} VL prefill max_diff {diff}");
+    }
+}

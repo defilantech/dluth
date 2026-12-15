@@ -103,6 +103,7 @@ struct LayerWeights<'a> {
     indexer: Option<IndexerWeights<'a>>,
     gate_weight: &'a [u8],
     gate_bias: Vec<f32>,
+    gate_bias_vl: Option<Vec<f32>>,
     shared_w1: LinearRef<'a>,
     shared_w2: LinearRef<'a>,
     shared_w3: LinearRef<'a>,
@@ -197,6 +198,13 @@ pub trait DeepseekV41Model {
             last.clear();
         }
         Ok(last)
+    }
+    /// Prefills a contiguous image span of `embeds.len() / hidden_size` precomputed image-span
+    /// embeddings (`image_mask = true`: pushes `DEAD_TOKEN` into Engram history, skips Engram
+    /// injection, and routes using `gate.bias_vl`), returning the final token's logits when
+    /// `compute_logits` is true.
+    fn prefill_image_embeddings(&mut self, _embeds: &[f32], _compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::Unsupported("image embeddings are not supported by this backend".into()))
     }
     /// Number of tokens the checkpoint's DSpark draft stack proposes per cycle (`0` when absent).
     fn dspark_block_size(&self) -> usize {
@@ -445,6 +453,11 @@ impl<'a> DeepseekV41Cpu<'a> {
                 indexer,
                 gate_weight: weights.bytes(&format!("{p}.ffn.gate.weight"))?,
                 gate_bias: load_f32_vec(weights, &format!("{p}.ffn.gate.bias"))?,
+                gate_bias_vl: if cfg.vision.is_some() {
+                    Some(load_f32_vec(weights, &format!("{p}.ffn.gate.bias_vl"))?)
+                } else {
+                    None
+                },
                 shared_w1: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w1"), fmt)?,
                 shared_w2: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w2"), fmt)?,
                 shared_w3: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w3"), fmt)?,
@@ -551,6 +564,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                     indexer: None,
                     gate_weight: weights.bytes(&format!("{p}.ffn.gate.weight"))?,
                     gate_bias: load_f32_vec(weights, &format!("{p}.ffn.gate.bias"))?,
+                    gate_bias_vl: None,
                     shared_w1: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w1"), fmt)?,
                     shared_w2: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w2"), fmt)?,
                     shared_w3: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w3"), fmt)?,
@@ -751,18 +765,61 @@ impl<'a> DeepseekV41Cpu<'a> {
     /// mirrors the `ahazidgx1/2/3` `EP=3` partitioning.
     pub fn step_with_ep(&mut self, token: u32, ep_size: usize) -> Result<Vec<f32>, ModelError> {
         self.state.pending_verify = None;
-        let (logits, _) = self.step_inner(token, ep_size, true)?;
+        let (logits, _) = self.step_inner(Some(token), None, ep_size, true)?;
         Ok(logits)
+    }
+
+    /// Runs one image-span token (`image_mask = true`, `engram_mask = false`) using its precomputed
+    /// `[hidden_size]` embedding and `gate.bias_vl` for MoE routing.
+    pub fn step_image_embedding(&mut self, embed: &[f32]) -> Result<Vec<f32>, ModelError> {
+        self.state.pending_verify = None;
+        let (logits, _) = self.step_inner(None, Some(embed), 1, true)?;
+        Ok(logits)
+    }
+
+    /// Prefills a contiguous image span of `embeds.len() / hidden_size` embeddings.
+    pub fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        let h = self.cfg.hidden_size;
+        if embeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !embeds.len().is_multiple_of(h) {
+            return Err(ModelError::Format(format!(
+                "image embeddings len {} not divisible by hidden_size {h}",
+                embeds.len()
+            )));
+        }
+        let mut last = Vec::new();
+        for chunk in embeds.chunks_exact(h) {
+            last = self.step_image_embedding(chunk)?;
+        }
+        if !compute_logits {
+            last.clear();
+        }
+        Ok(last)
     }
 
     fn step_inner(
         &mut self,
-        token: u32,
+        token: Option<u32>,
+        image_embed: Option<&[f32]>,
         ep_size: usize,
         seed_mtp: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        if (token as usize) >= self.cfg.vocab_size {
-            return Err(ModelError::Format(format!("token id {token} >= vocab_size {}", self.cfg.vocab_size)));
+        let is_image = image_embed.is_some();
+        if let Some(tok) = token {
+            if (tok as usize) >= self.cfg.vocab_size {
+                return Err(ModelError::Format(format!("token id {tok} >= vocab_size {}", self.cfg.vocab_size)));
+            }
+        }
+        if let Some(emb) = image_embed {
+            if emb.len() != self.cfg.hidden_size {
+                return Err(ModelError::Format(format!(
+                    "image embed len {} != hidden_size {}",
+                    emb.len(),
+                    self.cfg.hidden_size
+                )));
+            }
         }
         if self.state.pos >= self.max_seq {
             return Err(ModelError::Capacity(format!(
@@ -787,18 +844,32 @@ impl<'a> DeepseekV41Cpu<'a> {
         let win = self.cfg.sliding_window;
 
         let engram_hashes = if let Some(layout) = &self.engram_layout {
-            self.state.history.push(self.token_map[token as usize]);
-            Some(layout.hash_at(&self.state.history, pos, self.pad_compressed_id))
+            if is_image {
+                self.state.history.push(deepseek_engram::DEAD_TOKEN);
+                None
+            } else {
+                let tok = token.expect("text step has token");
+                self.state.history.push(self.token_map[tok as usize]);
+                Some(layout.hash_at(&self.state.history, pos, self.pad_compressed_id))
+            }
         } else {
             None
         };
 
-        // Token embedding replicated across `hc_mult` streams.
-        let emb_bytes = &self.embed[token as usize * h * 2..(token as usize + 1) * h * 2];
-        let emb: Vec<f32> = emb_bytes.as_chunks::<2>().0.iter().map(|&c| bf16_to_f32(u16::from_le_bytes(c))).collect();
+        // Token or image-span embedding replicated across `hc_mult` streams.
         let mut streams = vec![0.0f32; hc * h];
-        for s in 0..hc {
-            streams[s * h..(s + 1) * h].copy_from_slice(&emb);
+        if let Some(emb) = image_embed {
+            for s in 0..hc {
+                streams[s * h..(s + 1) * h].copy_from_slice(emb);
+            }
+        } else {
+            let tok = token.expect("text step has token") as usize;
+            let emb_bytes = &self.embed[tok * h * 2..(tok + 1) * h * 2];
+            let emb: Vec<f32> =
+                emb_bytes.as_chunks::<2>().0.iter().map(|&c| bf16_to_f32(u16::from_le_bytes(c))).collect();
+            for s in 0..hc {
+                streams[s * h..(s + 1) * h].copy_from_slice(&emb);
+            }
         }
         let mut pre_mix = deepseek_hc::identity_pre_mix(hc);
 
@@ -1010,17 +1081,19 @@ impl<'a> DeepseekV41Cpu<'a> {
             cpu::rmsnorm(&collapsed, &layer.ffn_norm, eps, &mut normed);
 
             cpu::matvec_bf16(layer.gate_weight, self.cfg.n_routed_experts, h, &normed, &mut gate_logits);
+            let gate_bias =
+                if is_image { layer.gate_bias_vl.as_deref().unwrap_or(&layer.gate_bias) } else { &layer.gate_bias };
             let chosen = match self.cfg.scoring_func {
                 ScoringFunc::SqrtSoftplus => router::choose_sqrtsoftplus(
                     &gate_logits,
-                    &layer.gate_bias,
+                    gate_bias,
                     self.cfg.num_experts_per_tok,
                     self.cfg.norm_topk_prob,
                     self.cfg.routed_scaling_factor,
                 ),
                 ScoringFunc::Sigmoid => router::choose(
                     &gate_logits,
-                    &layer.gate_bias,
+                    gate_bias,
                     self.cfg.num_experts_per_tok,
                     self.cfg.routed_scaling_factor,
                 ),
@@ -1275,7 +1348,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         let mut post_step_snaps = Vec::with_capacity(tokens.len());
         let mut main_hiddens = Vec::with_capacity(tokens.len());
         for &tok in tokens {
-            let (logits, mh) = self.step_inner(tok, 1, false)?;
+            let (logits, mh) = self.step_inner(Some(tok), None, 1, false)?;
             out.push(logits);
             post_step_snaps.push(self.snapshot()?);
             if let Some(m) = mh {
@@ -1502,6 +1575,10 @@ impl DeepseekV41Model for DeepseekV41Cpu<'_> {
 
     fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
         self.step(token)
+    }
+
+    fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        DeepseekV41Cpu::prefill_image_embeddings(self, embeds, compute_logits)
     }
 
     fn dspark_block_size(&self) -> usize {
