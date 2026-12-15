@@ -1533,7 +1533,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     let mut nsu = n_slots as u32;
                     let head_groups = nhu.div_ceil(16);
                     let target_splits = (96 / head_groups).min(48);
-                    let mut num_splits = if nsu <= 128 { 1u32 } else { (nsu / 64).min(target_splits).max(1) };
+                    let mut num_splits = if nsu <= 64 { 1u32 } else { (nsu / 24).min(target_splits).max(1) };
                     let mut inv_sd = (d as f32).powf(-0.5);
                     let mut args: [*mut c_void; 15] = [
                         &mut qptr as *mut _ as *mut c_void,
@@ -1976,7 +1976,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     &mut acc as *mut _ as *mut c_void,
                 ];
                 // SAFETY: `values` is `[rows, cols]`, `scales` is `[rows/32, cols/32]`, `quant_tmp` is `[batch, cols]`, `out` is `[batch, rows]`.
-                unsafe { self.k.fp8_block2d_gemm.launch((r.div_ceil(32), 1, 1), (16, 16, 1), &mut args) }
+                unsafe { self.k.fp8_block2d_gemm.launch((r.div_ceil(64), 1, 1), (128, 1, 1), &mut args) }
                     .map_err(cuda_err)
             }
             DevLinear::Bf16(w) => self.launch_bf16_gemm(w, x, out, rows, cols, batch, accumulate),
@@ -2657,7 +2657,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     let mut nsu = n_slots as u32;
                     let head_groups = nhu.div_ceil(16);
                     let target_splits = (96 / head_groups).min(48);
-                    let mut num_splits = if nsu <= 128 { 1u32 } else { (nsu / 64).min(target_splits).max(1) };
+                    let mut num_splits = if nsu <= 64 { 1u32 } else { (nsu / 24).min(target_splits).max(1) };
                     let mut inv_sd = (d as f32).powf(-0.5);
                     let mut args: [*mut c_void; 15] = [
                         &mut qptr as *mut _ as *mut c_void,
@@ -2737,7 +2737,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             unsafe {
                                 self.k.grouped_wo_a_fp8_batch.launch(
                                     (total_rows.div_ceil(32), 1, 1),
-                                    (16, 16, 1),
+                                    (64, 1, 1),
                                     &mut args,
                                 )
                             }
@@ -3034,7 +3034,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         ];
                         // SAFETY: `quant_tmp` holds `[batch, h]`, `moe_act` holds at least `[batch, shared_count]`.
                         unsafe {
-                            self.k.fp8_gate_up_silu_batch.launch((sh_u.div_ceil(32), 1, 1), (16, 16, 1), &mut args)
+                            self.k.fp8_gate_up_silu_batch.launch((sh_u.div_ceil(32), 1, 1), (64, 1, 1), &mut args)
                         }
                         .map_err(cuda_err)?;
                     }

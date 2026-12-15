@@ -597,8 +597,8 @@ fn bench_1214_shapes_on_gb10() {
             &mut b as *mut _ as *mut c_void,
             &mut acc as *mut _ as *mut c_void,
         ];
-        // SAFETY: benchmark buffers sized for `[16, 32768]` x `[32768, 1280]` FP8 GEMM.
-        unsafe { k_fp8_gemm.launch((r.div_ceil(32), 1, 1), (16, 16, 1), &mut args) }.unwrap();
+        // SAFETY: benchmark buffers sized for `[16, 32768]` x `[32768, 1280]` FP8 Tensor Core GEMM.
+        unsafe { k_fp8_gemm.launch((r.div_ceil(64), 1, 1), (128, 1, 1), &mut args) }.unwrap();
     });
     let us_woa_b16 = bench_kernel(&dev, 3, 20, || {
         let mut o = out_q_b.handle;
@@ -619,8 +619,60 @@ fn bench_1214_shapes_on_gb10() {
             &mut olr as *mut _ as *mut c_void,
             &mut b as *mut _ as *mut c_void,
         ];
-        // SAFETY: benchmark buffers sized for `[16, 8*4096]` FP8 grouped wo_a.
-        unsafe { k_woa_batch.launch((woa_rows.div_ceil(32), 1, 1), (16, 16, 1), &mut args) }.unwrap();
+        // SAFETY: benchmark buffers sized for `[16, 8*4096]` FP8 Tensor Core grouped wo_a.
+        unsafe { k_woa_batch.launch((woa_rows.div_ceil(32), 1, 1), (64, 1, 1), &mut args) }.unwrap();
+    });
+
+    // 10. Real 1214/1017 sparse attention slot count (`sliding_window=128 + index_topk=512 = 640` slots) at TP=3 (24h).
+    let real_slots = 640u32;
+    let real_splits = 24u32;
+    let us_attn_real_tp3 = bench_kernel(&dev, 5, 50, || {
+        let mut q = out_q.handle;
+        let mut wk = win_kv.handle;
+        let mut ck = comp_kv.handle;
+        let mut sk = sink.handle;
+        let mut ix = idxs_buf.handle;
+        let mut o = attn_o_sk.handle;
+        let mut po = partial_o_tp.handle;
+        let mut pm = partial_m_tp.handle;
+        let mut pl = partial_l_tp.handle;
+        let mut nhu = tp_nh;
+        let mut du = d;
+        let mut winu = 128u32;
+        let mut nsu = real_slots;
+        let mut sp = real_splits;
+        let mut inv_sd = (d as f32).powf(-0.5);
+        let mut args: [*mut c_void; 15] = [
+            &mut q as *mut _ as *mut c_void,
+            &mut wk as *mut _ as *mut c_void,
+            &mut ck as *mut _ as *mut c_void,
+            &mut sk as *mut _ as *mut c_void,
+            &mut ix as *mut _ as *mut c_void,
+            &mut o as *mut _ as *mut c_void,
+            &mut po as *mut _ as *mut c_void,
+            &mut pm as *mut _ as *mut c_void,
+            &mut pl as *mut _ as *mut c_void,
+            &mut nhu as *mut _ as *mut c_void,
+            &mut du as *mut _ as *mut c_void,
+            &mut winu as *mut _ as *mut c_void,
+            &mut nsu as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut inv_sd as *mut _ as *mut c_void,
+        ];
+        // SAFETY: benchmark buffers sized for `[24, 512]` Split-K FlashMQA on 640 real slots.
+        unsafe { k_splitk.launch((tp_nh.div_ceil(16), real_splits, 1), (32, 8, 1), &mut args) }.unwrap();
+        let mut cargs: [*mut c_void; 8] = [
+            &mut po as *mut _ as *mut c_void,
+            &mut pm as *mut _ as *mut c_void,
+            &mut pl as *mut _ as *mut c_void,
+            &mut sk as *mut _ as *mut c_void,
+            &mut o as *mut _ as *mut c_void,
+            &mut nhu as *mut _ as *mut c_void,
+            &mut du as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+        ];
+        // SAFETY: benchmark buffers sized for 24-split combine on 24 heads.
+        unsafe { k_combine.launch((tp_nh, 1, 1), (128, 1, 1), &mut cargs) }.unwrap();
     });
 
     println!("=== DeepSeek-V4.1-Flash-1214 GB10 Optimized Kernel Benchmark ===");
@@ -657,10 +709,11 @@ fn bench_1214_shapes_on_gb10() {
     println!("--- Stage B EP=3 + TP=3 (rank 0: 24h / 3 o_groups / 768 shared / 43094 vocab) ---");
     println!("FP8   wq_b TP3 [12288 x 1280]: {us_wqb_tp3:8.1} us");
     println!("FP8   wo_a TP3 [3x1024x4096] : {us_woa_tp3:8.1} us");
-    println!("SparseAttn TP3 [24h, SK48]   : {us_attn_tp3:8.1} us");
+    println!("SparseAttn TP3 [24h, SK48]   : {us_attn_tp3:8.1} us (4096 slots)");
+    println!("SparseAttn TP3 [24h, SK24]   : {us_attn_real_tp3:8.1} us (640 real 1214 slots)");
     println!("BF16  head TP3 [43094 x 5120]: {us_head_tp3:8.1} us");
 
-    // Cold-DRAM 40L EP=3+TP=3 decode projection using measured cold GB/s (avoids L2 cache optimism):
+    // Cold-DRAM 40L EP=3+TP=3 decode projection using measured cold GB/s (real 640-slot 1214 config):
     let cold_fp8_gbps = wqb_gbps.min(woa_gbps);
     let cold_mxfp4_gbps = 2.0 * mxfp4_bytes / (us_fused_2exp_down * 1e-6) / 1e9;
     let dense_tp3_bytes: f64 = 12288.0 * 1280.0
@@ -673,8 +726,8 @@ fn bench_1214_shapes_on_gb10() {
     let routed_2exp_bytes = 6.0 * mxfp4_bytes;
     let cold_layer_us = (dense_tp3_bytes / (cold_fp8_gbps * 1e9)) * 1e6
         + (routed_2exp_bytes / (cold_mxfp4_gbps * 1e9)) * 1e6
-        + us_attn_tp3
-        + us_indexer * 0.25
+        + us_attn_real_tp3
+        + us_indexer * 0.2
         + 30.0; // ~2x 20 KiB RoCE v2 AllReduces
     let cold_tp3_ms = (cold_layer_us * 40.0 + us_head_tp3) / 1000.0;
     println!("Cold-DRAM 40L EP=3+TP=3 dec  : {cold_tp3_ms:.1} ms/tok ({:.1} tok/s)", 1000.0 / cold_tp3_ms);

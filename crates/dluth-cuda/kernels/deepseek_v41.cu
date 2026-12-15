@@ -14,8 +14,10 @@
 // All helpers are prefixed with `ds_` because `build.rs` includes every `kernels/*.cu`
 // into a single translation unit.
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
+#include <mma.h>
 #include <stdint.h>
 
 __device__ __forceinline__ float ds_bf16_to_f32(unsigned short bits) {
@@ -2050,10 +2052,11 @@ extern "C" __global__ void ds_engram_inject(
     }
 }
 
-// Shared-memory 32x16 tiled 2D [32, 32] FP8 + UE8M0 GEMM for prefill (`1 <= batch <= 16`).
-// 100% coalesced loads for both W (1 uint32/thread) and X (1 float4/thread), 1 scale byte per tile,
-// zero register spills (`2` FMAs/thread per `smem_x` load).
-// Grid: `((rows + 31) / 32, 1, 1)`, Block: `(16, 16, 1)`.
+// Blackwell (sm_121a) BF16 Tensor Core (`nvcuda::wmma` 16x16x16) 2D [32, 32] FP8 + UE8M0 GEMM
+// for prefill (`1 <= batch <= 16`). Both FP8 E4M3 * UE8M0 weights and FP8 E4M3 * UE8M0 activations
+// have <= 3 mantissa bits, so BF16 (7 mantissa bits, identical 8-bit exponent) is 100% lossless!
+// Covers 64 rows (2 FP8 row-blocks) x 16 tokens per CTA using 4 warps (128 threads).
+// Grid: `((rows + 63) / 64, 1, 1)`, Block: `(128, 1, 1)`.
 extern "C" __global__ void ds_fp8_block2d_gemm(
     const unsigned char* values,
     const unsigned char* scales,
@@ -2064,79 +2067,98 @@ extern "C" __global__ void ds_fp8_block2d_gemm(
     unsigned int batch,
     unsigned int accumulate
 ) {
-    __shared__ float smem_w[32][33];
-    __shared__ float smem_x[16][33];
+    using namespace nvcuda;
+    __shared__ __align__(32) __nv_bfloat16 smem_w[64][40];
+    __shared__ __align__(32) __nv_bfloat16 smem_x[16][40];
+    __shared__ __align__(32) float smem_c[4][256];
 
-    unsigned int tx = threadIdx.x; // token 0..15
-    unsigned int ty = threadIdx.y; // row_off 0..15 (handles ty and ty + 16)
-    unsigned int tid = ty * 16u + tx;
-    unsigned int row_block = blockIdx.x;
-    unsigned int row_base = row_block * 32u;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int row_base = blockIdx.x * 64u;
     unsigned int col_blocks = cols >> 5;
 
-    unsigned int rw = tid >> 3;        // 0..31
-    unsigned int w_word = tid & 7u;    // 0..7 (4 FP8 bytes each -> 32 cols)
-    unsigned int tx_ld = tid >> 3;     // 0..15 when tid < 128
-    unsigned int x_vec = tid & 7u;     // 0..7 (float4 each -> 32 cols)
+    unsigned int tx_ld = tid >> 3;  // 0..15
+    unsigned int x_vec = tid & 7u;  // 0..7 (float4 each -> 32 cols)
 
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
 
     for (unsigned int b = 0; b < col_blocks; ++b) {
-        if (tid < 128u) {
+        // 1. Coalesced 1-float4/thread load of X[16][32] -> BF16 (exact for FP8 E4M3*UE8M0).
+        {
+            unsigned int c0 = x_vec << 2;
             if (tx_ld < batch) {
                 const float4* xp = reinterpret_cast<const float4*>(x_q + (size_t)tx_ld * cols + (size_t)b * 32u);
                 float4 v = __ldg(&xp[x_vec]);
-                unsigned int c0 = x_vec << 2;
-                smem_x[tx_ld][c0 + 0u] = v.x;
-                smem_x[tx_ld][c0 + 1u] = v.y;
-                smem_x[tx_ld][c0 + 2u] = v.z;
-                smem_x[tx_ld][c0 + 3u] = v.w;
+                smem_x[tx_ld][c0 + 0u] = __float2bfloat16(v.x);
+                smem_x[tx_ld][c0 + 1u] = __float2bfloat16(v.y);
+                smem_x[tx_ld][c0 + 2u] = __float2bfloat16(v.z);
+                smem_x[tx_ld][c0 + 3u] = __float2bfloat16(v.w);
             } else {
-                unsigned int c0 = x_vec << 2;
-                smem_x[tx_ld][c0 + 0u] = 0.0f;
-                smem_x[tx_ld][c0 + 1u] = 0.0f;
-                smem_x[tx_ld][c0 + 2u] = 0.0f;
-                smem_x[tx_ld][c0 + 3u] = 0.0f;
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_x[tx_ld][c0 + 0u] = z;
+                smem_x[tx_ld][c0 + 1u] = z;
+                smem_x[tx_ld][c0 + 2u] = z;
+                smem_x[tx_ld][c0 + 3u] = z;
             }
         }
-        unsigned int r_abs = row_base + rw;
-        if (r_abs < rows) {
-            float ws = ds_e8m0_to_f32(__ldg(&scales[(size_t)row_block * col_blocks + b]));
-            const unsigned int* wp = reinterpret_cast<const unsigned int*>(
-                values + (size_t)r_abs * cols + (size_t)b * 32u
-            );
-            float2 p0, p1;
-            ds_decode_e4m3x4(__ldg(&wp[w_word]), p0, p1);
+        // 2. Coalesced 4-uint32/thread load + decode of W[64][32] FP8 -> BF16 (exact).
+        #pragma unroll
+        for (unsigned int iter = 0; iter < 4u; ++iter) {
+            unsigned int idx = tid + iter * 128u; // 0..511 (64 rows * 8 uint32 words)
+            unsigned int rw = idx >> 3;           // 0..63
+            unsigned int w_word = idx & 7u;       // 0..7
+            unsigned int r_abs = row_base + rw;
             unsigned int c0 = w_word << 2;
-            smem_w[rw][c0 + 0u] = p0.x * ws;
-            smem_w[rw][c0 + 1u] = p0.y * ws;
-            smem_w[rw][c0 + 2u] = p1.x * ws;
-            smem_w[rw][c0 + 3u] = p1.y * ws;
+            if (r_abs < rows) {
+                unsigned int rb = r_abs >> 5;
+                float ws = ds_e8m0_to_f32(__ldg(&scales[(size_t)rb * col_blocks + b]));
+                const unsigned int* wp = reinterpret_cast<const unsigned int*>(
+                    values + (size_t)r_abs * cols + (size_t)b * 32u
+                );
+                float2 p0, p1;
+                ds_decode_e4m3x4(__ldg(&wp[w_word]), p0, p1);
+                smem_w[rw][c0 + 0u] = __float2bfloat16(p0.x * ws);
+                smem_w[rw][c0 + 1u] = __float2bfloat16(p0.y * ws);
+                smem_w[rw][c0 + 2u] = __float2bfloat16(p1.x * ws);
+                smem_w[rw][c0 + 3u] = __float2bfloat16(p1.y * ws);
+            } else {
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_w[rw][c0 + 0u] = z;
+                smem_w[rw][c0 + 1u] = z;
+                smem_w[rw][c0 + 2u] = z;
+                smem_w[rw][c0 + 3u] = z;
+            }
         }
         __syncthreads();
 
+        // 3. Two Tensor Core m16n16k16 ops (k = 0..15 and k = 16..31).
+        // `smem_x[tok][k]` is `B[k, tok]` in col-major with ldm = 40 (zero transpose!).
         #pragma unroll
-        for (int k = 0; k < 32; ++k) {
-            float xv = smem_x[tx][k];
-            acc0 = fmaf(smem_w[ty][k], xv, acc0);
-            acc1 = fmaf(smem_w[ty + 16u][k], xv, acc1);
+        for (unsigned int k = 0; k < 32u; k += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+            wmma::load_matrix_sync(a_frag, &smem_w[warp * 16u][k], 40);
+            wmma::load_matrix_sync(b_frag, &smem_x[0][k], 40);
+            wmma::mma_sync(acc, a_frag, b_frag, acc);
         }
         __syncthreads();
     }
 
-    if (tx < batch) {
-        unsigned int r0 = row_base + ty;
-        unsigned int r1 = r0 + 16u;
-        if (r0 < rows) {
-            size_t idx = (size_t)tx * rows + r0;
-            if (accumulate) out[idx] += acc0;
-            else out[idx] = acc0;
-        }
-        if (r1 < rows) {
-            size_t idx = (size_t)tx * rows + r1;
-            if (accumulate) out[idx] += acc1;
-            else out[idx] = acc1;
+    // Store col-major [16 rows x 16 toks] so `smem_c[warp][tok * 16 + r]` writes coalesced to `out[tok, row]`.
+    wmma::store_matrix_sync(smem_c[warp], acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    #pragma unroll
+    for (unsigned int i = 0; i < 8u; ++i) {
+        unsigned int at = lane + i * 32u; // 0..255
+        unsigned int tok = at >> 4;       // 0..15
+        unsigned int r_off = at & 15u;    // 0..15
+        unsigned int r_abs = row_base + warp * 16u + r_off;
+        if (tok < batch && r_abs < rows) {
+            size_t idx = (size_t)tok * rows + r_abs;
+            if (accumulate) out[idx] += smem_c[warp][at];
+            else out[idx] = smem_c[warp][at];
         }
     }
 }
@@ -2232,8 +2254,9 @@ extern "C" __global__ void ds_bf16_gemm(
     }
 }
 
-// Shared-memory 32x16 tiled fused 2D FP8 `w1` (gate) + `w3` (up) + clamped SwiGLU (`batch <= 16`).
-// Grid: `((rows + 31) / 32, 1, 1)`, Block: `(16, 16, 1)`.
+// Blackwell BF16 Tensor Core (`nvcuda::wmma` 16x16x16) fused 2D FP8 `w1` (gate) + `w3` (up) + clamped SwiGLU.
+// Covers 32 rows x 16 tokens per CTA using 2 warps (64 threads).
+// Grid: `((rows + 31) / 32, 1, 1)`, Block: `(64, 1, 1)`.
 extern "C" __global__ void ds_fp8_gate_up_silu_batch(
     const unsigned char* w1_vals,
     const unsigned char* w1_scales,
@@ -2246,95 +2269,121 @@ extern "C" __global__ void ds_fp8_gate_up_silu_batch(
     unsigned int batch,
     float limit
 ) {
-    __shared__ float smem_w1[32][33];
-    __shared__ float smem_w3[32][33];
-    __shared__ float smem_x[16][33];
+    using namespace nvcuda;
+    __shared__ __align__(32) __nv_bfloat16 smem_w1[32][40];
+    __shared__ __align__(32) __nv_bfloat16 smem_w3[32][40];
+    __shared__ __align__(32) __nv_bfloat16 smem_x[16][40];
+    __shared__ __align__(32) float smem_g[2][256];
+    __shared__ __align__(32) float smem_u[2][256];
 
-    unsigned int tx = threadIdx.x;
-    unsigned int ty = threadIdx.y;
-    unsigned int tid = ty * 16u + tx;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
     unsigned int row_block = blockIdx.x;
     unsigned int row_base = row_block * 32u;
     unsigned int col_blocks = cols >> 5;
 
-    unsigned int rw = tid >> 3;
-    unsigned int w_word = tid & 7u;
-    unsigned int tx_ld = tid >> 3;
-    unsigned int x_vec = tid & 7u;
-
-    float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc_g, acc_u;
+    wmma::fill_fragment(acc_g, 0.0f);
+    wmma::fill_fragment(acc_u, 0.0f);
 
     for (unsigned int b = 0; b < col_blocks; ++b) {
-        if (tid < 128u) {
+        #pragma unroll
+        for (unsigned int iter = 0; iter < 2u; ++iter) {
+            unsigned int idx = tid + iter * 64u;
+            unsigned int tx_ld = idx >> 3;
+            unsigned int x_vec = idx & 7u;
             unsigned int c0 = x_vec << 2;
             if (tx_ld < batch) {
                 const float4* xp = reinterpret_cast<const float4*>(x_q + (size_t)tx_ld * cols + (size_t)b * 32u);
                 float4 v = __ldg(&xp[x_vec]);
-                smem_x[tx_ld][c0 + 0u] = v.x;
-                smem_x[tx_ld][c0 + 1u] = v.y;
-                smem_x[tx_ld][c0 + 2u] = v.z;
-                smem_x[tx_ld][c0 + 3u] = v.w;
+                smem_x[tx_ld][c0 + 0u] = __float2bfloat16(v.x);
+                smem_x[tx_ld][c0 + 1u] = __float2bfloat16(v.y);
+                smem_x[tx_ld][c0 + 2u] = __float2bfloat16(v.z);
+                smem_x[tx_ld][c0 + 3u] = __float2bfloat16(v.w);
             } else {
-                smem_x[tx_ld][c0 + 0u] = 0.0f;
-                smem_x[tx_ld][c0 + 1u] = 0.0f;
-                smem_x[tx_ld][c0 + 2u] = 0.0f;
-                smem_x[tx_ld][c0 + 3u] = 0.0f;
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_x[tx_ld][c0 + 0u] = z;
+                smem_x[tx_ld][c0 + 1u] = z;
+                smem_x[tx_ld][c0 + 2u] = z;
+                smem_x[tx_ld][c0 + 3u] = z;
             }
         }
-        unsigned int r_abs = row_base + rw;
-        if (r_abs < rows) {
-            float ws1 = ds_e8m0_to_f32(__ldg(&w1_scales[(size_t)row_block * col_blocks + b]));
-            float ws3 = ds_e8m0_to_f32(__ldg(&w3_scales[(size_t)row_block * col_blocks + b]));
-            const unsigned int* p1 = reinterpret_cast<const unsigned int*>(
-                w1_vals + (size_t)r_abs * cols + (size_t)b * 32u
-            );
-            const unsigned int* p3 = reinterpret_cast<const unsigned int*>(
-                w3_vals + (size_t)r_abs * cols + (size_t)b * 32u
-            );
-            float2 a0, a1, b0, b1;
-            ds_decode_e4m3x4(__ldg(&p1[w_word]), a0, a1);
-            ds_decode_e4m3x4(__ldg(&p3[w_word]), b0, b1);
+        float ws1 = ds_e8m0_to_f32(__ldg(&w1_scales[(size_t)row_block * col_blocks + b]));
+        float ws3 = ds_e8m0_to_f32(__ldg(&w3_scales[(size_t)row_block * col_blocks + b]));
+        #pragma unroll
+        for (unsigned int iter = 0; iter < 4u; ++iter) {
+            unsigned int idx = tid + iter * 64u;
+            unsigned int rw = idx >> 3;
+            unsigned int w_word = idx & 7u;
+            unsigned int r_abs = row_base + rw;
             unsigned int c0 = w_word << 2;
-            smem_w1[rw][c0 + 0u] = a0.x * ws1;
-            smem_w1[rw][c0 + 1u] = a0.y * ws1;
-            smem_w1[rw][c0 + 2u] = a1.x * ws1;
-            smem_w1[rw][c0 + 3u] = a1.y * ws1;
-            smem_w3[rw][c0 + 0u] = b0.x * ws3;
-            smem_w3[rw][c0 + 1u] = b0.y * ws3;
-            smem_w3[rw][c0 + 2u] = b1.x * ws3;
-            smem_w3[rw][c0 + 3u] = b1.y * ws3;
+            if (r_abs < rows) {
+                const unsigned int* p1 = reinterpret_cast<const unsigned int*>(
+                    w1_vals + (size_t)r_abs * cols + (size_t)b * 32u
+                );
+                const unsigned int* p3 = reinterpret_cast<const unsigned int*>(
+                    w3_vals + (size_t)r_abs * cols + (size_t)b * 32u
+                );
+                float2 a0, a1, b0, b1;
+                ds_decode_e4m3x4(__ldg(&p1[w_word]), a0, a1);
+                ds_decode_e4m3x4(__ldg(&p3[w_word]), b0, b1);
+                smem_w1[rw][c0 + 0u] = __float2bfloat16(a0.x * ws1);
+                smem_w1[rw][c0 + 1u] = __float2bfloat16(a0.y * ws1);
+                smem_w1[rw][c0 + 2u] = __float2bfloat16(a1.x * ws1);
+                smem_w1[rw][c0 + 3u] = __float2bfloat16(a1.y * ws1);
+                smem_w3[rw][c0 + 0u] = __float2bfloat16(b0.x * ws3);
+                smem_w3[rw][c0 + 1u] = __float2bfloat16(b0.y * ws3);
+                smem_w3[rw][c0 + 2u] = __float2bfloat16(b1.x * ws3);
+                smem_w3[rw][c0 + 3u] = __float2bfloat16(b1.y * ws3);
+            } else {
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_w1[rw][c0 + 0u] = z;
+                smem_w1[rw][c0 + 1u] = z;
+                smem_w1[rw][c0 + 2u] = z;
+                smem_w1[rw][c0 + 3u] = z;
+                smem_w3[rw][c0 + 0u] = z;
+                smem_w3[rw][c0 + 1u] = z;
+                smem_w3[rw][c0 + 2u] = z;
+                smem_w3[rw][c0 + 3u] = z;
+            }
         }
         __syncthreads();
 
         #pragma unroll
-        for (int k = 0; k < 32; ++k) {
-            float xv = smem_x[tx][k];
-            g0 = fmaf(smem_w1[ty][k], xv, g0);
-            g1 = fmaf(smem_w1[ty + 16u][k], xv, g1);
-            u0 = fmaf(smem_w3[ty][k], xv, u0);
-            u1 = fmaf(smem_w3[ty + 16u][k], xv, u1);
+        for (unsigned int k = 0; k < 32u; k += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a1_frag, a3_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+            wmma::load_matrix_sync(b_frag, &smem_x[0][k], 40);
+            wmma::load_matrix_sync(a1_frag, &smem_w1[warp * 16u][k], 40);
+            wmma::load_matrix_sync(a3_frag, &smem_w3[warp * 16u][k], 40);
+            wmma::mma_sync(acc_g, a1_frag, b_frag, acc_g);
+            wmma::mma_sync(acc_u, a3_frag, b_frag, acc_u);
         }
         __syncthreads();
     }
 
-    if (tx < batch) {
-        unsigned int r0 = row_base + ty;
-        unsigned int r1 = r0 + 16u;
-        if (r0 < rows) {
-            float gc = fminf(g0, limit);
-            float uc = fmaxf(-limit, fminf(u0, limit));
-            out[(size_t)tx * rows + r0] = (gc / (1.0f + expf(-gc))) * uc;
-        }
-        if (r1 < rows) {
-            float gc = fminf(g1, limit);
-            float uc = fmaxf(-limit, fminf(u1, limit));
-            out[(size_t)tx * rows + r1] = (gc / (1.0f + expf(-gc))) * uc;
+    wmma::store_matrix_sync(smem_g[warp], acc_g, 16, wmma::mem_col_major);
+    wmma::store_matrix_sync(smem_u[warp], acc_u, 16, wmma::mem_col_major);
+    __syncwarp();
+    #pragma unroll
+    for (unsigned int i = 0; i < 8u; ++i) {
+        unsigned int at = lane + i * 32u;
+        unsigned int tok = at >> 4;
+        unsigned int r_off = at & 15u;
+        unsigned int r_abs = row_base + warp * 16u + r_off;
+        if (tok < batch && r_abs < rows) {
+            float gc = fminf(smem_g[warp][at], limit);
+            float uc = fmaxf(-limit, fminf(smem_u[warp][at], limit));
+            out[(size_t)tok * rows + r_abs] = (gc / (1.0f + expf(-gc))) * uc;
         }
     }
 }
 
-// Shared-memory 32x16 tiled 2D FP8 block-diagonal `wo_a` (`batch <= 16`, `o_lora_rank % 32 == 0`).
-// Grid: `((o_groups * o_lora_rank + 31) / 32, 1, 1)`, Block: `(16, 16, 1)`.
+// Blackwell BF16 Tensor Core (`nvcuda::wmma` 16x16x16) 2D FP8 block-diagonal `wo_a` (`batch <= 16`).
+// Matches exact BF16-rounded `wo_a` weights and lossless FP8 E4M3*UE8M0 `attn_o_q` activations!
+// Covers 32 rows (one `row_block` within a single `o_group`) x 16 tokens using 2 warps (64 threads).
+// Grid: `((o_groups * o_lora_rank + 31) / 32, 1, 1)`, Block: `(64, 1, 1)`.
 extern "C" __global__ void ds_grouped_wo_a_fp8_batch(
     const float* attn_o_q,
     const unsigned char* wo_a_vals,
@@ -2345,12 +2394,14 @@ extern "C" __global__ void ds_grouped_wo_a_fp8_batch(
     unsigned int o_lora_rank,
     unsigned int batch
 ) {
-    __shared__ float smem_w[32][33];
-    __shared__ float smem_x[16][33];
+    using namespace nvcuda;
+    __shared__ __align__(32) __nv_bfloat16 smem_w[32][40];
+    __shared__ __align__(32) __nv_bfloat16 smem_x[16][40];
+    __shared__ __align__(32) float smem_c[2][256];
 
-    unsigned int tx = threadIdx.x;
-    unsigned int ty = threadIdx.y;
-    unsigned int tid = ty * 16u + tx;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
     unsigned int row_block = blockIdx.x;
     unsigned int row_base = row_block * 32u;
     unsigned int total_rows = o_groups * o_lora_rank;
@@ -2359,63 +2410,83 @@ extern "C" __global__ void ds_grouped_wo_a_fp8_batch(
     unsigned int col_blocks = group_in >> 5;
     unsigned int tok_in_stride = o_groups * group_in;
 
-    unsigned int rw = tid >> 3;
-    unsigned int w_word = tid & 7u;
-    unsigned int tx_ld = tid >> 3;
-    unsigned int x_vec = tid & 7u;
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
 
     for (unsigned int b = 0; b < col_blocks; ++b) {
-        if (tid < 128u) {
+        #pragma unroll
+        for (unsigned int iter = 0; iter < 2u; ++iter) {
+            unsigned int idx = tid + iter * 64u;
+            unsigned int tx_ld = idx >> 3;
+            unsigned int x_vec = idx & 7u;
             unsigned int c0 = x_vec << 2;
             if (tx_ld < batch) {
                 const float4* xp = reinterpret_cast<const float4*>(
                     attn_o_q + (size_t)tx_ld * tok_in_stride + (size_t)g * group_in + (size_t)b * 32u
                 );
                 float4 v = __ldg(&xp[x_vec]);
-                smem_x[tx_ld][c0 + 0u] = v.x;
-                smem_x[tx_ld][c0 + 1u] = v.y;
-                smem_x[tx_ld][c0 + 2u] = v.z;
-                smem_x[tx_ld][c0 + 3u] = v.w;
+                smem_x[tx_ld][c0 + 0u] = __float2bfloat16(v.x);
+                smem_x[tx_ld][c0 + 1u] = __float2bfloat16(v.y);
+                smem_x[tx_ld][c0 + 2u] = __float2bfloat16(v.z);
+                smem_x[tx_ld][c0 + 3u] = __float2bfloat16(v.w);
             } else {
-                smem_x[tx_ld][c0 + 0u] = 0.0f;
-                smem_x[tx_ld][c0 + 1u] = 0.0f;
-                smem_x[tx_ld][c0 + 2u] = 0.0f;
-                smem_x[tx_ld][c0 + 3u] = 0.0f;
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_x[tx_ld][c0 + 0u] = z;
+                smem_x[tx_ld][c0 + 1u] = z;
+                smem_x[tx_ld][c0 + 2u] = z;
+                smem_x[tx_ld][c0 + 3u] = z;
             }
         }
-        unsigned int r_abs = row_base + rw;
-        if (r_abs < total_rows) {
-            float ws = ds_e8m0_to_f32(__ldg(&wo_a_scales[(size_t)row_block * col_blocks + b]));
-            const unsigned int* wp = reinterpret_cast<const unsigned int*>(
-                wo_a_vals + (size_t)r_abs * group_in + (size_t)b * 32u
-            );
-            float2 p0, p1;
-            ds_decode_e4m3x4(__ldg(&wp[w_word]), p0, p1);
+        float ws = ds_e8m0_to_f32(__ldg(&wo_a_scales[(size_t)row_block * col_blocks + b]));
+        #pragma unroll
+        for (unsigned int iter = 0; iter < 4u; ++iter) {
+            unsigned int idx = tid + iter * 64u;
+            unsigned int rw = idx >> 3;
+            unsigned int w_word = idx & 7u;
+            unsigned int r_abs = row_base + rw;
             unsigned int c0 = w_word << 2;
-            smem_w[rw][c0 + 0u] = ds_bf16_round_f32(p0.x * ws);
-            smem_w[rw][c0 + 1u] = ds_bf16_round_f32(p0.y * ws);
-            smem_w[rw][c0 + 2u] = ds_bf16_round_f32(p1.x * ws);
-            smem_w[rw][c0 + 3u] = ds_bf16_round_f32(p1.y * ws);
+            if (r_abs < total_rows) {
+                const unsigned int* wp = reinterpret_cast<const unsigned int*>(
+                    wo_a_vals + (size_t)r_abs * group_in + (size_t)b * 32u
+                );
+                float2 p0, p1;
+                ds_decode_e4m3x4(__ldg(&wp[w_word]), p0, p1);
+                smem_w[rw][c0 + 0u] = __float2bfloat16(p0.x * ws);
+                smem_w[rw][c0 + 1u] = __float2bfloat16(p0.y * ws);
+                smem_w[rw][c0 + 2u] = __float2bfloat16(p1.x * ws);
+                smem_w[rw][c0 + 3u] = __float2bfloat16(p1.y * ws);
+            } else {
+                __nv_bfloat16 z = __float2bfloat16(0.0f);
+                smem_w[rw][c0 + 0u] = z;
+                smem_w[rw][c0 + 1u] = z;
+                smem_w[rw][c0 + 2u] = z;
+                smem_w[rw][c0 + 3u] = z;
+            }
         }
         __syncthreads();
 
         #pragma unroll
-        for (int k = 0; k < 32; ++k) {
-            float xv = smem_x[tx][k];
-            acc0 = fmaf(smem_w[ty][k], xv, acc0);
-            acc1 = fmaf(smem_w[ty + 16u][k], xv, acc1);
+        for (unsigned int k = 0; k < 32u; k += 16u) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a_frag;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
+            wmma::load_matrix_sync(a_frag, &smem_w[warp * 16u][k], 40);
+            wmma::load_matrix_sync(b_frag, &smem_x[0][k], 40);
+            wmma::mma_sync(acc, a_frag, b_frag, acc);
         }
         __syncthreads();
     }
 
-    if (tx < batch) {
-        unsigned int r0 = row_base + ty;
-        unsigned int r1 = r0 + 16u;
-        if (r0 < total_rows) wo_mid[(size_t)tx * total_rows + r0] = acc0;
-        if (r1 < total_rows) wo_mid[(size_t)tx * total_rows + r1] = acc1;
+    wmma::store_matrix_sync(smem_c[warp], acc, 16, wmma::mem_col_major);
+    __syncwarp();
+    #pragma unroll
+    for (unsigned int i = 0; i < 8u; ++i) {
+        unsigned int at = lane + i * 32u;
+        unsigned int tok = at >> 4;
+        unsigned int r_off = at & 15u;
+        unsigned int r_abs = row_base + warp * 16u + r_off;
+        if (tok < batch && r_abs < total_rows) {
+            wo_mid[(size_t)tok * total_rows + r_abs] = smem_c[warp][at];
+        }
     }
 }
 
