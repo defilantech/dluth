@@ -645,6 +645,8 @@ mod tests {
     #[test]
     fn empty_sequence_normalizer_and_chained_splits_match_deepseek_v41_layout() {
         let mut v = tiny_json();
+        v["model"]["vocab"]["hello!"] = json!(261);
+        v["model"]["merges"].as_array_mut().unwrap().push(json!("hello !"));
         v["normalizer"] = json!({"type": "Sequence", "normalizers": []});
         v["added_tokens"][0]["normalized"] = json!(true);
         v["pre_tokenizer"] = json!({
@@ -656,10 +658,11 @@ mod tests {
             ]
         });
         let tok = load(&v).unwrap();
-        // Digits split into groups of at most 3, separate from letters; "hello" still merges.
-        let ids = tok.encode("hello1234<|x|>").unwrap();
-        assert_eq!(ids, vec![259, b'1' as u32, b'2' as u32, b'3' as u32, b'4' as u32, 300]);
-        assert_eq!(tok.decode(&ids), "hello1234<|x|>");
+        // Split 1 isolates digits; Split 2 isolates `[A-Za-z]+` so `"hello"` and `"!"` stay separate
+        // and cannot merge into `261` ("hello!").
+        let ids = tok.encode("hello!1234<|x|>").unwrap();
+        assert_eq!(ids, vec![259, b'!' as u32, b'1' as u32, b'2' as u32, b'3' as u32, b'4' as u32, 300]);
+        assert_eq!(tok.decode(&ids), "hello!1234<|x|>");
 
         // Non-empty Sequence normalizers are still refused.
         v["normalizer"] = json!({"type": "Sequence", "normalizers": [{"type": "Lowercase"}]});
