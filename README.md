@@ -30,15 +30,17 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   PLE and BF16 core and vision weights) on the CPU and on the GB10 with a paged BF16 key and value store,
   FP8-E4M3 indexer keys, 3D interleaved mRoPE, chunked WY Gated DeltaNet prefill, batched prompt sweeps,
   media-hashed prefix caching, device-side top-k routing, and a bounded-RSS or resident PLE reader.
-- **DeepSeek-V4.1-Flash** (`deepseek_v41`, text backbone + Engram): a 40-layer mixture-of-experts model
-  with lagged 4-stream manifold hyper-connections (Sinkhorn-Knopp), compressed sparse latent attention
-  with two-level indexer selection and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear
-  weights, and disk-backed MXFP8 Engram n-gram tables. Runs on the CPU reference oracle (`dluth generate`
-  and `dluth serve`, verified against the PyTorch reference fixture in single-rank and 3-rank `EP=3` modes)
-  and on NVIDIA GB10 clusters via `dluth-cuda serve` with Split-K multi-head sparse attention, GPU-resident
-  mHC/compressor/indexer/radix top-k, 32x16 shared-memory tiled batched prefill, and pure-Rust expert +
-  attention + shared-expert + `lm_head` sharding (`--world-size`) over `libibverbs` RoCE v2 or TCP
-  collectives (no NCCL).
+- **DeepSeek-V4.1-Flash** (`deepseek_v41`, text backbone, Engram, DSpark MTP, and 32-layer ViT vision
+  encoder with 3x3 Aligner): a 40-layer mixture-of-experts model with lagged 4-stream manifold
+  hyper-connections (Sinkhorn-Knopp), compressed sparse latent attention with two-level indexer selection
+  and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear weights, disk-backed MXFP8 Engram
+  n-gram tables, and a 3-layer DSpark speculative draft head. Runs on the CPU reference oracle
+  (`dluth generate` and `dluth serve`, verified against the PyTorch reference fixture in single-rank and
+  3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with Split-K multi-head sparse
+  attention, GPU-resident mHC/compressor/indexer/radix top-k, K=64 `uint4` Tensor Core and 4-warp small-batch
+  GEMMs, grouped MXFP4 MoE expert deduplication, parallel positional Engram reads, and pure-Rust expert +
+  attention + shared-expert + `lm_head` sharding (`--world-size`) over direct-mesh `libibverbs` RoCE v2
+  or TCP collectives (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -63,7 +65,13 @@ reusing the visual prefix in 0.12 s to 0.21 s and decoding at 38 to 54 tokens pe
 enabled (`--max-batch`), concurrent Qwen4-35B-A3B NVFP4 decode on the same GB10 scales from 37.0 aggregate tokens
 per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2 per slot), and 166.7 at batch 8
 (20.8 per slot) while matching solo greedy output token for token and resuming DFlash2 or MTP speculation whenever
-only one request is active.
+only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 200GbE direct-mesh RoCE v2,
+`EP=3` with TP attention/shared/`lm_head`, 96.34 GiB device weights per node with Engram on disk),
+DeepSeek-V4.1-Flash (476 GB FP8+MXFP4 checkpoint) loads in 298 s and serves with 5 DSpark guesses per sweep
+at 55.8 to 64.7 prompt tokens per second (521-token prompt in 8.05 s) and 31.5 to 39.5 generated tokens per
+second on code and concise replies (116 to 120 ms per draft-plus-verify sweep, 58% to 80% draft acceptance),
+or 19.4 generated tokens per second on open-ended reasoning (`reasoning_effort: "high"`), with zero RoCE v2
+RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -85,7 +93,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 7 with Qwen4 `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
