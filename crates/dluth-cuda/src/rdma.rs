@@ -137,20 +137,22 @@ mod imp {
     }
 
     struct RegisteredBuf {
-        data: Vec<u8>,
+        data: Vec<f32>,
         mr: *mut ibv::ibv_mr,
     }
 
     impl RegisteredBuf {
-        fn new(pd: *mut ibv::ibv_pd, len: usize) -> Result<Self, ModelError> {
-            let mut data = vec![0u8; len];
+        fn new(pd: *mut ibv::ibv_pd, max_bytes: usize) -> Result<Self, ModelError> {
+            let n_elems = max_bytes.div_ceil(4).max(1);
+            let byte_len = n_elems * 4;
+            let mut data = vec![0.0f32; n_elems];
             let access =
                 (ibv::IBV_ACCESS_LOCAL_WRITE | ibv::IBV_ACCESS_REMOTE_WRITE | ibv::IBV_ACCESS_REMOTE_READ) as i32;
             // SAFETY: `pd` is a valid Protection Domain, `data` lives inside `RegisteredBuf` and
             // is never reallocated before `ibv_dereg_mr` runs in `Drop`.
-            let mr = unsafe { ibv::dluth_ibv_reg_mr(pd, data.as_mut_ptr() as *mut c_void, len, access) };
+            let mr = unsafe { ibv::dluth_ibv_reg_mr(pd, data.as_mut_ptr() as *mut c_void, byte_len, access) };
             if mr.is_null() {
-                return Err(ModelError::Device(format!("ibv_reg_mr failed for {len} bytes")));
+                return Err(ModelError::Device(format!("ibv_reg_mr failed for {byte_len} bytes")));
             }
             Ok(Self { data, mr })
         }
@@ -257,6 +259,7 @@ mod imp {
             init.cap.max_recv_wr = 16;
             init.cap.max_send_sge = 1;
             init.cap.max_recv_sge = 1;
+            init.cap.max_inline_data = 64;
             // SAFETY: `pd` and CQs are valid and outlive `qp`.
             let qp = unsafe { ibv::ibv_create_qp(pd, &mut init) };
             if qp.is_null() {
@@ -370,7 +373,7 @@ mod imp {
         wr.sg_list = &mut sge;
         wr.num_sge = 1;
         wr.opcode = ibv::IBV_WR_SEND;
-        wr.send_flags = ibv::IBV_SEND_SIGNALED;
+        wr.send_flags = ibv::IBV_SEND_SIGNALED | if bytes <= 64 { ibv::IBV_SEND_INLINE } else { 0 };
         let mut bad: *mut ibv::ibv_send_wr = std::ptr::null_mut();
         // SAFETY: `qp` is a valid RTS RC QP, `wr` and `sge` point to live registered memory `buf`.
         let rc = unsafe { ibv::dluth_ibv_post_send(qp, &mut wr, &mut bad) };
@@ -654,7 +657,8 @@ mod imp {
             let max_elems = (inner.max_bytes / 4).max(1);
             let max_bytes = inner.max_bytes;
             for chunk in buf.chunks_mut(max_elems) {
-                let byte_len = chunk.len() * 4;
+                let n = chunk.len();
+                let byte_len = n * 4;
                 if inner.is_master {
                     // 1. Wait for every worker's SEND completion on its dedicated RECV CQ.
                     for peer in &inner.peers {
@@ -662,17 +666,13 @@ mod imp {
                     }
                     // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
                     for peer in &inner.peers {
-                        for (acc, bytes) in chunk.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
-                            *acc += f32::from_le_bytes(*bytes);
+                        for (acc, &v) in chunk.iter_mut().zip(&peer.recv_buf.data[..n]) {
+                            *acc += v;
                         }
                     }
                     // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR, then send in parallel.
                     for (i, peer) in inner.peers.iter_mut().enumerate() {
-                        for (dst, &v) in
-                            peer.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
-                        {
-                            *dst = v.to_le_bytes();
-                        }
+                        peer.send_buf.data[..n].copy_from_slice(chunk);
                         post_recv(peer.qp, &peer.recv_buf, max_bytes, i as u64)?;
                         post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
                     }
@@ -681,10 +681,7 @@ mod imp {
                     }
                 } else {
                     let peer = &mut inner.peers[0];
-                    for (dst, &v) in peer.send_buf.data[..byte_len].as_chunks_mut::<4>().0.iter_mut().zip(chunk.iter())
-                    {
-                        *dst = v.to_le_bytes();
-                    }
+                    peer.send_buf.data[..n].copy_from_slice(chunk);
                     // 1. Pre-post RECV before SEND so rank 0's reply never hits RNR.
                     post_recv(peer.qp, &peer.recv_buf, max_bytes, 1)?;
                     // 2. Send partial to rank 0.
@@ -692,9 +689,7 @@ mod imp {
                     // 3. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
                     poll_completions(peer.send_cq, 1)?;
                     poll_completions(peer.recv_cq, 1)?;
-                    for (dst, bytes) in chunk.iter_mut().zip(peer.recv_buf.data[..byte_len].as_chunks::<4>().0) {
-                        *dst = f32::from_le_bytes(*bytes);
-                    }
+                    chunk.copy_from_slice(&peer.recv_buf.data[..n]);
                 }
             }
             Ok(())

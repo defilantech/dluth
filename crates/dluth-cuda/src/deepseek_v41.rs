@@ -415,13 +415,17 @@ struct Kernels<'m> {
     bf16_down_routed: Kernel<'m>,
     fp8_block2d_matvec: Kernel<'m>,
     fp8_block2d_gemm: Kernel<'m>,
+    fp8_block2d_small_batch: Kernel<'m>,
     fp8_gate_up_silu: Kernel<'m>,
     fp8_gate_up_silu_batch: Kernel<'m>,
+    fp8_gate_up_silu_small_batch: Kernel<'m>,
     bf16_matvec: Kernel<'m>,
     bf16_gemm: Kernel<'m>,
+    bf16_small_batch: Kernel<'m>,
     rmsnorm: Kernel<'m>,
     silu_mul_clamped_scale: Kernel<'m>,
-    hc_mixes: Kernel<'m>,
+    hc_mixes_proj: Kernel<'m>,
+    hc_mixes_sinkhorn: Kernel<'m>,
     router_choose: Kernel<'m>,
     rope_interleaved: Kernel<'m>,
     hc_pre: Kernel<'m>,
@@ -466,13 +470,17 @@ impl<'m> Kernels<'m> {
             bf16_down_routed: k("ds_bf16_down_routed")?,
             fp8_block2d_matvec: k("ds_fp8_block2d_matvec")?,
             fp8_block2d_gemm: k("ds_fp8_block2d_gemm")?,
+            fp8_block2d_small_batch: k("ds_fp8_block2d_small_batch")?,
             fp8_gate_up_silu: k("ds_fp8_gate_up_silu")?,
             fp8_gate_up_silu_batch: k("ds_fp8_gate_up_silu_batch")?,
+            fp8_gate_up_silu_small_batch: k("ds_fp8_gate_up_silu_small_batch")?,
             bf16_matvec: k("ds_bf16_matvec")?,
             bf16_gemm: k("ds_bf16_gemm")?,
+            bf16_small_batch: k("ds_bf16_small_batch")?,
             rmsnorm: k("ds_rmsnorm")?,
             silu_mul_clamped_scale: k("ds_silu_mul_clamped_scale")?,
-            hc_mixes: k("ds_hc_mixes")?,
+            hc_mixes_proj: k("ds_hc_mixes_proj")?,
+            hc_mixes_sinkhorn: k("ds_hc_mixes_sinkhorn")?,
             router_choose: k("ds_router_choose")?,
             rope_interleaved: k("ds_rope_interleaved")?,
             hc_pre: k("ds_hc_pre")?,
@@ -532,6 +540,7 @@ struct Scratch {
     hc_pre_b: Buffer,
     hc_post_w: Buffer,
     hc_comb_w: Buffer,
+    hc_mixes_raw: Buffer,
     iq: Buffer,
     iw: Buffer,
     ik_tmp: Buffer,
@@ -1218,6 +1227,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             hc_pre_b: alloc_zeroed(dev, mb * hc * 4)?,
             hc_post_w: alloc_zeroed(dev, mb * hc * 4)?,
             hc_comb_w: alloc_zeroed(dev, mb * hc * hc * 4)?,
+            hc_mixes_raw: alloc_zeroed(dev, mb * (2 + hc) * hc * 4)?,
             iq: alloc_zeroed(dev, mb * cfg.index_n_heads * cfg.index_head_dim * 4)?,
             iw: alloc_zeroed(dev, mb * cfg.index_n_heads * 4)?,
             ik_tmp: alloc_zeroed(dev, cfg.index_head_dim * 4)?,
@@ -1391,39 +1401,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         hc_scale: [f32; 3],
         out_pre: &Buffer,
     ) -> Result<(), ModelError> {
-        let mut sptr = self.scratch.streams.handle;
-        let mut fptr = hc_fn.handle;
-        let mut bptr = hc_base.handle;
-        let mut s0 = hc_scale[0];
-        let mut s1 = hc_scale[1];
-        let mut s2 = hc_scale[2];
-        let mut pre_ptr = out_pre.handle;
-        let mut post_ptr = self.scratch.hc_post_w.handle;
-        let mut comb_ptr = self.scratch.hc_comb_w.handle;
-        let mut hc = self.cfg.hc_mult as u32;
-        let mut h = self.cfg.hidden_size as u32;
-        let mut neps = self.cfg.rms_norm_eps;
-        let mut iters = self.cfg.hc_sinkhorn_iters as u32;
-        let mut heps = self.cfg.hc_eps;
-        let mut args: [*mut c_void; 14] = [
-            &mut sptr as *mut _ as *mut c_void,
-            &mut fptr as *mut _ as *mut c_void,
-            &mut bptr as *mut _ as *mut c_void,
-            &mut s0 as *mut _ as *mut c_void,
-            &mut s1 as *mut _ as *mut c_void,
-            &mut s2 as *mut _ as *mut c_void,
-            &mut pre_ptr as *mut _ as *mut c_void,
-            &mut post_ptr as *mut _ as *mut c_void,
-            &mut comb_ptr as *mut _ as *mut c_void,
-            &mut hc as *mut _ as *mut c_void,
-            &mut h as *mut _ as *mut c_void,
-            &mut neps as *mut _ as *mut c_void,
-            &mut iters as *mut _ as *mut c_void,
-            &mut heps as *mut _ as *mut c_void,
-        ];
-        // SAFETY: `streams` holds `[hc, h]`, `hc_fn` holds `[mix_hc, hc*h]`, `hc_base` holds `[mix_hc]`,
-        // `out_pre` and `hc_post_w` hold `[hc]`, `hc_comb_w` holds `[hc, hc]`.
-        unsafe { self.k.hc_mixes.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)
+        self.launch_hc_mixes_batch(hc_fn, hc_base, hc_scale, out_pre, 1)
     }
 
     fn launch_hc_pre(&self, pre: &Buffer) -> Result<(), ModelError> {
@@ -2319,8 +2297,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     &mut acc as *mut _ as *mut c_void,
                 ];
                 // SAFETY: `values` is `[rows, cols]`, `scales` is `[rows/32, cols/32]`, `quant_tmp` is `[batch, cols]`, `out` is `[batch, rows]`.
-                unsafe { self.k.fp8_block2d_gemm.launch((r.div_ceil(64), 1, 1), (128, 1, 1), &mut args) }
-                    .map_err(cuda_err)
+                if batch <= 8 && rows <= 2048 {
+                    unsafe { self.k.fp8_block2d_small_batch.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }
+                        .map_err(cuda_err)
+                } else {
+                    unsafe { self.k.fp8_block2d_gemm.launch((r.div_ceil(64), 1, 1), (128, 1, 1), &mut args) }
+                        .map_err(cuda_err)
+                }
             }
             DevLinear::Bf16(w) => self.launch_bf16_gemm(w, x, out, rows, cols, batch, accumulate),
         }
@@ -2354,7 +2337,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             &mut acc as *mut _ as *mut c_void,
         ];
         // SAFETY: `w` holds `[rows, cols]` BF16, `x` holds `[batch, cols]` f32, `out` holds `[batch, rows]` f32.
-        unsafe { self.k.bf16_gemm.launch((r.div_ceil(32), 1, 1), (16, 16, 1), &mut args) }.map_err(cuda_err)
+        if batch <= 8 && cols.is_multiple_of(8) {
+            unsafe { self.k.bf16_small_batch.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }.map_err(cuda_err)
+        } else {
+            unsafe { self.k.bf16_gemm.launch((r.div_ceil(32), 1, 1), (16, 16, 1), &mut args) }.map_err(cuda_err)
+        }
     }
 
     fn launch_rmsnorm_batch(
@@ -2424,6 +2411,22 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     ) -> Result<(), ModelError> {
         let mut sptr = self.scratch.streams.handle;
         let mut fptr = hc_fn.handle;
+        let mut mptr = self.scratch.hc_mixes_raw.handle;
+        let mut hc = self.cfg.hc_mult as u32;
+        let mut h = self.cfg.hidden_size as u32;
+        let mut bu = batch as u32;
+        let mix_hc = (2 + self.cfg.hc_mult) * self.cfg.hc_mult;
+        let mut proj_args: [*mut c_void; 6] = [
+            &mut sptr as *mut _ as *mut c_void,
+            &mut fptr as *mut _ as *mut c_void,
+            &mut mptr as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+            &mut bu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `streams` holds `[batch, hc, h]`, `hc_fn` holds `[mix_hc, hc*h]`, `hc_mixes_raw` holds `[batch, mix_hc]`.
+        unsafe { self.k.hc_mixes_proj.launch((mix_hc as u32, 1, 1), (256, 1, 1), &mut proj_args) }.map_err(cuda_err)?;
+
         let mut bptr = hc_base.handle;
         let mut s0 = scale[0];
         let mut s1 = scale[1];
@@ -2431,14 +2434,12 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut pre_ptr = out_pre.handle;
         let mut post_ptr = self.scratch.hc_post_w.handle;
         let mut comb_ptr = self.scratch.hc_comb_w.handle;
-        let mut hc = self.cfg.hc_mult as u32;
-        let mut h = self.cfg.hidden_size as u32;
         let mut neps = self.cfg.rms_norm_eps;
         let mut iters = self.cfg.hc_sinkhorn_iters as u32;
         let mut heps = self.cfg.hc_eps;
-        let mut args: [*mut c_void; 14] = [
+        let mut sink_args: [*mut c_void; 14] = [
             &mut sptr as *mut _ as *mut c_void,
-            &mut fptr as *mut _ as *mut c_void,
+            &mut mptr as *mut _ as *mut c_void,
             &mut bptr as *mut _ as *mut c_void,
             &mut s0 as *mut _ as *mut c_void,
             &mut s1 as *mut _ as *mut c_void,
@@ -2452,8 +2453,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             &mut iters as *mut _ as *mut c_void,
             &mut heps as *mut _ as *mut c_void,
         ];
-        // SAFETY: `streams` holds `[batch, hc, h]`, `out_pre`/`hc_post_w` hold `[batch, hc]`, `hc_comb_w` holds `[batch, hc, hc]`.
-        unsafe { self.k.hc_mixes.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)
+        // SAFETY: `hc_mixes_raw` holds `[batch, mix_hc]`, `out_pre`/`hc_post_w` hold `[batch, hc]`, `hc_comb_w` holds `[batch, hc, hc]`.
+        unsafe { self.k.hc_mixes_sinkhorn.launch((bu, 1, 1), (256, 1, 1), &mut sink_args) }.map_err(cuda_err)
     }
 
     fn launch_hc_pre_batch(&self, pre: &Buffer, batch: usize) -> Result<(), ModelError> {
@@ -2891,9 +2892,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ScoringFunc::Sigmoid => 1,
             ScoringFunc::Softmax => 2,
         };
-
         for l in 0..self.cfg.num_hidden_layers {
-            // 1. Optional disk-backed Engram injection (batched across `batch` tokens).
+            // 1. Optional disk-backed Engram injection (batched parallel pread across `batch` tokens).
             if self.layers[l].engram.is_some() {
                 if let Some(per_tok_hashes) = &engram_hashes_batch {
                     let (in_dim, gathered) = {
@@ -2901,11 +2901,12 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let e_dim = self.cfg.engram_head_dim;
                         let ids_len = per_tok_hashes[0][eg.layer_hash_idx].len();
                         let in_dim = ids_len * e_dim;
-                        let mut g = vec![0.0f32; batch * in_dim];
-                        for (t, hashes) in per_tok_hashes.iter().enumerate() {
-                            let ids = &hashes[eg.layer_hash_idx];
-                            eg.table.gather_rows(ids, &mut g[t * in_dim..(t + 1) * in_dim])?;
+                        let mut all_ids = Vec::with_capacity(batch * ids_len);
+                        for hashes in per_tok_hashes {
+                            all_ids.extend_from_slice(&hashes[eg.layer_hash_idx]);
                         }
+                        let mut g = vec![0.0f32; batch * in_dim];
+                        eg.table.gather_rows(&all_ids, &mut g)?;
                         (in_dim, g)
                     };
                     self.dev.upload(&self.scratch.engram_in, f32_as_bytes(&gathered)).map_err(cuda_err)?;
@@ -3726,10 +3727,21 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             &mut limit as *mut _ as *mut c_void,
                         ];
                         // SAFETY: `quant_tmp` holds `[batch, h]`, `moe_act` holds at least `[batch, shared_count]`.
-                        unsafe {
-                            self.k.fp8_gate_up_silu_batch.launch((sh_u.div_ceil(32), 1, 1), (64, 1, 1), &mut args)
+                        if batch <= 8 && self.shared_count <= 2048 {
+                            unsafe {
+                                self.k.fp8_gate_up_silu_small_batch.launch(
+                                    (sh_u.div_ceil(4), 1, 1),
+                                    (32, 4, 1),
+                                    &mut args,
+                                )
+                            }
+                            .map_err(cuda_err)?;
+                        } else {
+                            unsafe {
+                                self.k.fp8_gate_up_silu_batch.launch((sh_u.div_ceil(32), 1, 1), (64, 1, 1), &mut args)
+                            }
+                            .map_err(cuda_err)?;
                         }
-                        .map_err(cuda_err)?;
                     }
                     _ => {
                         self.launch_linear_batch(
@@ -4455,10 +4467,25 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                                 &mut limit as *mut _ as *mut c_void,
                             ];
                             // SAFETY: `quant_tmp` holds `[block, h]`, `moe_act` holds at least `[block, shared_count]`.
-                            unsafe {
-                                self.k.fp8_gate_up_silu_batch.launch((sh_u.div_ceil(32), 1, 1), (64, 1, 1), &mut args)
+                            if block <= 8 && self.shared_count <= 2048 {
+                                unsafe {
+                                    self.k.fp8_gate_up_silu_small_batch.launch(
+                                        (sh_u.div_ceil(4), 1, 1),
+                                        (32, 4, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            } else {
+                                unsafe {
+                                    self.k.fp8_gate_up_silu_batch.launch(
+                                        (sh_u.div_ceil(32), 1, 1),
+                                        (64, 1, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
                             }
-                            .map_err(cuda_err)?;
                         }
                         _ => {
                             self.launch_linear_batch(

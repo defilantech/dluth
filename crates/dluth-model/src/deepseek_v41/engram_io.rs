@@ -354,24 +354,57 @@ impl EngramTable {
                 advise_every,
             } => {
                 let groups = dim / 32;
-                for (slot, &row) in row_ids.iter().enumerate() {
-                    let v_off = *val_start + (row as u64) * (dim as u64);
-                    let s_off = *scale_start + (row as u64) * (groups as u64);
-                    val_file
-                        .read_exact_at(val_buf, v_off)
-                        .map_err(|e| ModelError::Device(format!("engram pread values row {row}: {e}")))?;
-                    scale_file
-                        .read_exact_at(scale_buf, s_off)
-                        .map_err(|e| ModelError::Device(format!("engram pread scales row {row}: {e}")))?;
-                    let dst = &mut out[slot * dim..(slot + 1) * dim];
-                    for (g, &sb) in scale_buf.iter().enumerate() {
-                        let scale = e8m0_to_f32(sb);
-                        let base = g * 32;
-                        for j in 0..32 {
-                            dst[base + j] = e4m3_to_f32(val_buf[base + j]) * scale;
+                let n_rows = row_ids.len();
+                if n_rows >= 16 {
+                    let threads = n_rows.min(16);
+                    let chunk_rows = n_rows.div_ceil(threads);
+                    let vs = *val_start;
+                    let ss = *scale_start;
+                    let vf: &File = val_file;
+                    let sf: &File = scale_file;
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::with_capacity(threads);
+                        for (id_chunk, out_chunk) in row_ids.chunks(chunk_rows).zip(out.chunks_mut(chunk_rows * dim)) {
+                            handles.push(s.spawn(move || -> Result<(), ModelError> {
+                                let mut vb = vec![0u8; dim];
+                                let mut sb = vec![0u8; groups];
+                                for (slot, &row) in id_chunk.iter().enumerate() {
+                                    read_mxfp8_row(
+                                        vf,
+                                        vs,
+                                        sf,
+                                        ss,
+                                        row,
+                                        dim,
+                                        &mut vb,
+                                        &mut sb,
+                                        &mut out_chunk[slot * dim..(slot + 1) * dim],
+                                    )?;
+                                }
+                                Ok(())
+                            }));
                         }
+                        for h in handles {
+                            h.join().expect("engram pread worker panicked")?;
+                        }
+                        Ok::<(), ModelError>(())
+                    })?;
+                    *faulted_bytes += (n_rows as u64) * 2 * PAGE_BYTES;
+                } else {
+                    for (slot, &row) in row_ids.iter().enumerate() {
+                        read_mxfp8_row(
+                            val_file,
+                            *val_start,
+                            scale_file,
+                            *scale_start,
+                            row,
+                            dim,
+                            val_buf,
+                            scale_buf,
+                            &mut out[slot * dim..(slot + 1) * dim],
+                        )?;
+                        *faulted_bytes += 2 * PAGE_BYTES;
                     }
-                    *faulted_bytes += 2 * PAGE_BYTES;
                 }
                 if *advise_every > 0 && *faulted_bytes >= *advise_every {
                     fadvise::drop_page_cache(val_file);
@@ -412,6 +445,37 @@ impl EngramTable {
         }
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_mxfp8_row(
+    val_file: &File,
+    val_start: u64,
+    scale_file: &File,
+    scale_start: u64,
+    row: usize,
+    dim: usize,
+    val_buf: &mut [u8],
+    scale_buf: &mut [u8],
+    dst: &mut [f32],
+) -> Result<(), ModelError> {
+    let groups = dim / 32;
+    let v_off = val_start + (row as u64) * (dim as u64);
+    let s_off = scale_start + (row as u64) * (groups as u64);
+    val_file
+        .read_exact_at(val_buf, v_off)
+        .map_err(|e| ModelError::Device(format!("engram pread values row {row}: {e}")))?;
+    scale_file
+        .read_exact_at(scale_buf, s_off)
+        .map_err(|e| ModelError::Device(format!("engram pread scales row {row}: {e}")))?;
+    for (g, &sb) in scale_buf.iter().enumerate() {
+        let scale = e8m0_to_f32(sb);
+        let base = g * 32;
+        for j in 0..32 {
+            dst[base + j] = e4m3_to_f32(val_buf[base + j]) * scale;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,5 +521,20 @@ mod tests {
         );
         assert_eq!(got_pos, want);
         assert_eq!(got_res, want);
+
+        // Also exercise the parallel pread path (`n_rows >= 16`).
+        let n_emb = cfg.engram_num_embeddings[0];
+        let batch_ids: Vec<usize> = (0..24).map(|i| (i * 13) % n_emb).collect();
+        let mut got_par = vec![0.0f32; batch_ids.len() * cfg.engram_head_dim];
+        let mut want_par = vec![0.0f32; batch_ids.len() * cfg.engram_head_dim];
+        pos_table.gather_rows(&batch_ids, &mut got_par).unwrap();
+        dluth_kernels::deepseek_engram::gather_mxfp8_rows(
+            weights.bytes(&format!("layers.{layer_id}.engram.embed.weight")).unwrap(),
+            weights.bytes(&format!("layers.{layer_id}.engram.embed.scale")).unwrap(),
+            cfg.engram_head_dim,
+            &batch_ids,
+            &mut want_par,
+        );
+        assert_eq!(got_par, want_par);
     }
 }

@@ -429,24 +429,28 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     );
 
     let (comm, comm_desc) = build_comm(&args)?;
-    let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
     let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
 
     let started = Instant::now();
-    let mut model = DeepseekV41Cuda::load_with_comm(
-        &dev,
-        &module,
-        &args.model,
-        cfg,
-        &weights,
-        &tokenizer,
-        context,
-        Arc::clone(&comm),
-        EngramOpts::default(),
-    )
-    .map_err(|e| text(&e))?;
+    // Drop `Weights` immediately after device upload so all 48 safetensors mmaps are unmapped
+    // before serving starts, freeing unified memory page-cache headroom on GB10.
+    let mut model = {
+        let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+        DeepseekV41Cuda::load_with_comm(
+            &dev,
+            &module,
+            &args.model,
+            cfg,
+            &weights,
+            &tokenizer,
+            context,
+            Arc::clone(&comm),
+            EngramOpts::default(),
+        )
+        .map_err(|e| text(&e))?
+    };
     comm.barrier().map_err(|e| text(&e))?;
     eprintln!(
         "rank {}/{}: DeepSeek-V4.1 ready on GB10 after {:.1} s ({comm_desc})",
