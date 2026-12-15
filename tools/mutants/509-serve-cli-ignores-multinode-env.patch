@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve cli::tests::multinode_env_fills_only_unset_cli_flags
+# Bug: return early from apply_multinode_env without reading RANK/WORLD_SIZE/MASTER_ADDR.
+diff --git a/crates/dluth-serve/src/cli.rs b/crates/dluth-serve/src/cli.rs
+--- a/crates/dluth-serve/src/cli.rs
++++ b/crates/dluth-serve/src/cli.rs
+@@ -248,6 +248,7 @@ pub fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
+ /// Applies multi-node environment defaults (`DLUTH_RANK`/`RANK`, `DLUTH_WORLD_SIZE`/`WORLD_SIZE`,
+ /// `DLUTH_MASTER_ADDR` or `MASTER_ADDR` + `MASTER_PORT`) for any flag not passed on the command line.
+ pub fn apply_multinode_env(args: &mut ServeArgs, env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
++    return Ok(());
+     let pick = |primary: &str, fallback: &str| {
+         env(primary).filter(|s| !s.trim().is_empty()).or_else(|| env(fallback).filter(|s| !s.trim().is_empty()))
+     };

@@ -86,8 +86,10 @@ pub struct ServeArgs {
     pub max_batch_given: bool,
     /// Multi-node rank (`0..world_size`). Rank 0 serves HTTP; ranks `1..world_size` run workers.
     pub rank: usize,
+    pub rank_given: bool,
     /// Number of participating EP ranks (default `1`).
     pub world_size: usize,
+    pub world_size_given: bool,
     /// Rank 0 TCP rendezvous address (`host:port`) required when `world_size > 1`.
     pub master_addr: Option<String>,
     /// Multi-node collective transport (`auto`, `rdma`, or `tcp`).
@@ -117,7 +119,9 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         max_batch: 1,
         max_batch_given: false,
         rank: 0,
+        rank_given: false,
         world_size: 1,
+        world_size_given: false,
         master_addr: None,
         comm: CommKind::Auto,
     };
@@ -205,8 +209,14 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.max_batch = count(1)?;
                 out.max_batch_given = true;
             }
-            "--rank" => out.rank = count(0)?,
-            "--world-size" => out.world_size = count(1)?,
+            "--rank" => {
+                out.rank = count(0)?;
+                out.rank_given = true;
+            }
+            "--world-size" => {
+                out.world_size = count(1)?;
+                out.world_size_given = true;
+            }
             "--master-addr" => out.master_addr = Some(value.clone()),
             "--comm" => {
                 out.comm = match value.as_str() {
@@ -233,6 +243,54 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         .or_else(|| out.model.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_else(|| "dluth".into());
     Ok(out)
+}
+
+/// Applies multi-node environment defaults (`DLUTH_RANK`/`RANK`, `DLUTH_WORLD_SIZE`/`WORLD_SIZE`,
+/// `DLUTH_MASTER_ADDR` or `MASTER_ADDR` + `MASTER_PORT`) for any flag not passed on the command line.
+pub fn apply_multinode_env(args: &mut ServeArgs, env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let pick = |primary: &str, fallback: &str| {
+        env(primary).filter(|s| !s.trim().is_empty()).or_else(|| env(fallback).filter(|s| !s.trim().is_empty()))
+    };
+    if !args.world_size_given {
+        if let Some(raw) = pick("DLUTH_WORLD_SIZE", "WORLD_SIZE") {
+            let n = raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("WORLD_SIZE={raw:?}: a whole number at least 1 is needed"))?;
+            args.world_size = n;
+        }
+    }
+    if !args.rank_given {
+        if let Some(raw) = pick("DLUTH_RANK", "RANK") {
+            let n = raw
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("RANK={raw:?}: a non-negative whole number is needed"))?;
+            args.rank = n;
+        }
+    }
+    if args.master_addr.is_none() {
+        if let Some(raw) = env("DLUTH_MASTER_ADDR").filter(|s| !s.trim().is_empty()) {
+            args.master_addr = Some(raw.trim().to_string());
+        } else if let Some(host) = env("MASTER_ADDR").filter(|s| !s.trim().is_empty()) {
+            let host = host.trim();
+            if host.contains(':') {
+                args.master_addr = Some(host.to_string());
+            } else {
+                let port = env("MASTER_PORT").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "29500".into());
+                args.master_addr = Some(format!("{host}:{}", port.trim()));
+            }
+        }
+    }
+    if args.rank >= args.world_size {
+        return Err(format!("--rank {} must be less than --world-size {}", args.rank, args.world_size));
+    }
+    if args.world_size > 1 && args.master_addr.is_none() {
+        return Err(format!("--master-addr is needed when --world-size > 1; {USAGE}"));
+    }
+    Ok(())
 }
 
 /// Applies sampling defaults from a Qwen4 checkpoint's `generation_config.json` for any
@@ -413,6 +471,32 @@ mod tests {
         let mut b = parse(&args("--model m --temperature 0 --top-p 1.0 --top-k 0")).unwrap();
         apply_qwen4_generation_defaults(&mut b, defaults);
         assert_eq!((b.options.temperature, b.options.top_p, b.options.top_k), (0.0, 1.0, 0));
+    }
+
+    #[test]
+    fn multinode_env_fills_only_unset_cli_flags() {
+        let mut a = parse(&args("--model m")).unwrap();
+        apply_multinode_env(&mut a, |k| match k {
+            "RANK" => Some("2".into()),
+            "WORLD_SIZE" => Some("3".into()),
+            "MASTER_ADDR" => Some("192.168.1.28".into()),
+            "MASTER_PORT" => Some("29500".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((a.rank, a.world_size), (2, 3));
+        assert_eq!(a.master_addr.as_deref(), Some("192.168.1.28:29500"));
+
+        let mut b = parse(&args("--model m --rank 0 --world-size 2 --master-addr 10.0.0.1:29501")).unwrap();
+        apply_multinode_env(&mut b, |k| match k {
+            "DLUTH_RANK" => Some("1".into()),
+            "DLUTH_WORLD_SIZE" => Some("4".into()),
+            "DLUTH_MASTER_ADDR" => Some("192.168.1.28:29500".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((b.rank, b.world_size), (0, 2));
+        assert_eq!(b.master_addr.as_deref(), Some("10.0.0.1:29501"));
     }
 
     #[test]

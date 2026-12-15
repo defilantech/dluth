@@ -78,12 +78,16 @@ and no CUDA libraries: the NVIDIA container runtime supplies the driver's librar
 
 ## 2. Apply the Model and the InferenceService
 
-Two sample manifests live under `deploy/llmkube/`:
+Sample manifests live under `deploy/llmkube/`:
 
 - [`deploy/llmkube/qwen4-35b-a3b.yaml`](../deploy/llmkube/qwen4-35b-a3b.yaml) serves Qwen4-35B-A3B NVFP4
   with optional DFlash2 drafting, continuous batching (`--max-batch`), and `--cache-mb 4096` from a pre-staged PVC.
 - [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) stages Inkling 2 Mini from
   Hugging Face via `stageModel: true`.
+- [`deploy/llmkube/deepseek-v41-flash-1214.yaml`](../deploy/llmkube/deepseek-v41-flash-1214.yaml) deploys
+  DeepSeek-V4.1-Flash-1214 across 3 GB10 nodes as a `StatefulSet` with `--context 524288`, `--comm rdma`,
+  and `RANK`/`WORLD_SIZE`/`MASTER_ADDR`/`MASTER_PORT` environment variables (LLMKube's `generic` runtime does
+  not yet implement `MultiNodeArgsBuilder` for `spec.multiNode`).
 
 Replace the `REPLACE_` placeholders (and the image reference, if you built your own), then:
 

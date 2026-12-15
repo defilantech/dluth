@@ -609,7 +609,8 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("serve") => {}
         _ => return Err(format!("usage: dluth-cuda {}", cli::USAGE)),
     }
-    let args = cli::parse(&args[1..])?;
+    let mut args = cli::parse(&args[1..])?;
+    cli::apply_multinode_env(&mut args, |k| std::env::var(k).ok())?;
     let text = |e: &dyn std::fmt::Display| e.to_string();
     match model_kind(&args.model).map_err(|e| text(&e))? {
         ModelKind::Inkling2Loop => serve_inkling(args),

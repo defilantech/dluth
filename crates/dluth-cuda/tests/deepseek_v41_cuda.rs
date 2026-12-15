@@ -1197,3 +1197,242 @@ fn gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle() {
     let silu_diff = want_silu.iter().zip(&got_silu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(silu_diff < 1e-4, "ds_fp8_tc_gate_up_silu_b8 max_diff {silu_diff}");
 }
+
+#[test]
+fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16};
+    use dluth_kernels::deepseek_attn;
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // Real DeepSeek-V4.1-Flash indexer head shape (`ih = 32`, `idim = 128`), non-multiple-of-16
+    // `max_comp = 1031`, `sub = 6`, `block_size = 8`, `topk_blocks = 32` (`cand_cap = 256`), `topk = 64`.
+    let ih = 32usize;
+    let idim = 128usize;
+    let sub = 6usize;
+    let pos0 = 1025usize;
+    let ratio = 1usize;
+    let max_comp = (pos0 + sub) / ratio; // 1031
+    let block_size = 8usize;
+    let topk_blocks = 32usize;
+    let cand_cap = topk_blocks * block_size;
+    let topk = 64usize;
+    let offset = 134usize;
+    let pad_to = topk;
+    let block_stride = max_comp / block_size + 2;
+
+    let mut state: u64 = 0x517C_C1B7_2722_0A95;
+    let mut next_f32 = || -> f32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0
+    };
+
+    let iq_raw: Vec<f32> = (0..sub * ih * idim).map(|_| next_f32() * 2.0).collect();
+    let ik_raw: Vec<f32> = (0..max_comp * idim).map(|_| next_f32() * 2.0).collect();
+    let iw_host: Vec<f32> = (0..sub * ih).map(|_| next_f32().abs() + 0.1).collect();
+
+    let d_iq_f32 = dev.alloc(iq_raw.len() * 4).unwrap();
+    let d_iq_bf16 = dev.alloc(iq_raw.len() * 2).unwrap();
+    let d_ik_f32 = dev.alloc(ik_raw.len() * 4).unwrap();
+    let d_ik_bf16 = dev.alloc(ik_raw.len() * 2).unwrap();
+    let d_iw = dev.alloc(iw_host.len() * 4).unwrap();
+    let d_scores = dev.alloc(sub * max_comp * 4).unwrap();
+    let d_bscores = dev.alloc(sub * block_stride * 4).unwrap();
+    let d_cands = dev.alloc(sub * cand_cap * 4).unwrap();
+    let d_ccounts = dev.alloc(sub * 4).unwrap();
+    let d_out = dev.alloc(sub * topk * 4).unwrap();
+
+    // SAFETY: contiguous f32 slices have valid byte views of length `len * 4`.
+    unsafe {
+        dev.upload(&d_iq_f32, std::slice::from_raw_parts(iq_raw.as_ptr().cast::<u8>(), iq_raw.len() * 4)).unwrap();
+        dev.upload(&d_ik_f32, std::slice::from_raw_parts(ik_raw.as_ptr().cast::<u8>(), ik_raw.len() * 4)).unwrap();
+        dev.upload(&d_iw, std::slice::from_raw_parts(iw_host.as_ptr().cast::<u8>(), iw_host.len() * 4)).unwrap();
+    }
+
+    // 1. Quantize `iq` and `ik` directly to lossless BF16 via `ds_act_quant_fp4_ue8m0_bf16`.
+    let k_qbf16 = module.kernel("ds_act_quant_fp4_ue8m0_bf16").unwrap();
+    for (src, dst, n) in [(&d_iq_f32, &d_iq_bf16, iq_raw.len()), (&d_ik_f32, &d_ik_bf16, ik_raw.len())] {
+        let mut s = src.handle;
+        let mut d = dst.handle;
+        let mut nu = n as u32;
+        let mut args: [*mut c_void; 3] =
+            [&mut s as *mut _ as *mut c_void, &mut d as *mut _ as *mut c_void, &mut nu as *mut _ as *mut c_void];
+        // SAFETY: buffers sized for `n` elements (`n % 32 == 0`).
+        unsafe { k_qbf16.launch((nu / 32, 1, 1), (32, 1, 1), &mut args) }.unwrap();
+    }
+
+    // Download quantized BF16 `iq`/`ik` and verify roundtrip exactness for CPU oracle.
+    let mut iq_u16_b = vec![0u8; iq_raw.len() * 2];
+    let mut ik_u16_b = vec![0u8; ik_raw.len() * 2];
+    dev.download(&d_iq_bf16, &mut iq_u16_b).unwrap();
+    dev.download(&d_ik_bf16, &mut ik_u16_b).unwrap();
+    let iq_cpu: Vec<f32> = iq_u16_b.as_chunks::<2>().0.iter().map(|&c| bf16_to_f32(u16::from_le_bytes(c))).collect();
+    let ik_cpu: Vec<f32> = ik_u16_b.as_chunks::<2>().0.iter().map(|&c| bf16_to_f32(u16::from_le_bytes(c))).collect();
+    for &v in iq_cpu.iter().chain(&ik_cpu) {
+        assert_eq!(bf16_to_f32(f32_to_bf16(v)).to_bits(), v.to_bits());
+    }
+
+    // 2. Full BF16 TC batched scoring (`ds_indexer_scores_bf16_tc`).
+    let k_tc = module.kernel("ds_indexer_scores_bf16_tc").unwrap();
+    {
+        let mut iqp = d_iq_bf16.handle;
+        let mut ikp = d_ik_bf16.handle;
+        let mut iwp = d_iw.handle;
+        let mut scp = d_scores.handle;
+        let mut ihu = ih as u32;
+        let mut idu = idim as u32;
+        let mut subu = sub as u32;
+        let mut ssu = max_comp as u32;
+        let mut p0u = pos0 as u32;
+        let mut ratu = ratio as u32;
+        let mut args: [*mut c_void; 10] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut ikp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut ihu as *mut _ as *mut c_void,
+            &mut idu as *mut _ as *mut c_void,
+            &mut subu as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+            &mut p0u as *mut _ as *mut c_void,
+            &mut ratu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `[sub, ih, 128]`, `[max_comp, 128]`, and `[sub, max_comp]`.
+        unsafe { k_tc.launch(((max_comp as u32).div_ceil(16), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+    }
+
+    let mut gpu_scores_b = vec![0u8; sub * max_comp * 4];
+    dev.download(&d_scores, &mut gpu_scores_b).unwrap();
+    let gpu_scores: Vec<f32> = gpu_scores_b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+
+    let mut cpu_scores_all = Vec::with_capacity(sub);
+    let mut cpu_cands_all = Vec::with_capacity(sub);
+    for b in 0..sub {
+        let comp_b = (pos0 + b + 1) / ratio;
+        let mut sc = vec![0.0f32; comp_b];
+        deepseek_attn::indexer_scores(
+            &iq_cpu[b * ih * idim..(b + 1) * ih * idim],
+            &ik_cpu[..comp_b * idim],
+            &iw_host[b * ih..(b + 1) * ih],
+            ih,
+            idim,
+            comp_b,
+            &mut sc,
+        );
+        let max_diff = sc
+            .iter()
+            .zip(&gpu_scores[b * max_comp..b * max_comp + comp_b])
+            .map(|(a, g)| (a - g).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "ds_indexer_scores_bf16_tc tok {b} max_diff {max_diff}");
+        cpu_cands_all.push(deepseek_attn::select_candidate_blocks(&sc, comp_b, topk_blocks, block_size));
+        cpu_scores_all.push(sc);
+    }
+
+    // 3. Compact candidate selection (`ds_select_candidate_blocks_batch`) + compact TC scoring + batched radix top-k.
+    let k_cands = module.kernel("ds_select_candidate_blocks_batch").unwrap();
+    {
+        let mut scp = d_scores.handle;
+        let mut bsp = d_bscores.handle;
+        let mut cip = d_cands.handle;
+        let mut ccp = d_ccounts.handle;
+        let mut ssu = max_comp as u32;
+        let mut bsu = block_stride as u32;
+        let mut ccap = cand_cap as u32;
+        let mut p0u = pos0 as u32;
+        let mut ratu = ratio as u32;
+        let mut tkb = topk_blocks as u32;
+        let mut bsz = block_size as u32;
+        let mut args: [*mut c_void; 11] = [
+            &mut scp as *mut _ as *mut c_void,
+            &mut bsp as *mut _ as *mut c_void,
+            &mut cip as *mut _ as *mut c_void,
+            &mut ccp as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+            &mut bsu as *mut _ as *mut c_void,
+            &mut ccap as *mut _ as *mut c_void,
+            &mut p0u as *mut _ as *mut c_void,
+            &mut ratu as *mut _ as *mut c_void,
+            &mut tkb as *mut _ as *mut c_void,
+            &mut bsz as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `sub` batches and `cand_cap` candidates.
+        unsafe { k_cands.launch((sub as u32, 1, 1), (512, 1, 1), &mut args) }.unwrap();
+    }
+
+    let k_tc_cands = module.kernel("ds_indexer_scores_bf16_tc_cands").unwrap();
+    {
+        let mut iqp = d_iq_bf16.handle;
+        let mut ikp = d_ik_bf16.handle;
+        let mut iwp = d_iw.handle;
+        let mut cip = d_cands.handle;
+        let mut ccp = d_ccounts.handle;
+        let mut scp = d_scores.handle;
+        let mut ihu = ih as u32;
+        let mut idu = idim as u32;
+        let mut ccap = cand_cap as u32;
+        let mut ssu = max_comp as u32;
+        let mut args: [*mut c_void; 10] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut ikp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut cip as *mut _ as *mut c_void,
+            &mut ccp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut ihu as *mut _ as *mut c_void,
+            &mut idu as *mut _ as *mut c_void,
+            &mut ccap as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_cands`/`d_ccounts` hold valid indices into `d_ik_bf16`.
+        unsafe { k_tc_cands.launch(((cand_cap as u32).div_ceil(16), sub as u32, 1), (128, 1, 1), &mut args) }.unwrap();
+    }
+
+    let k_topk = module.kernel("ds_select_topk_compressed_batch").unwrap();
+    {
+        let mut scp = d_scores.handle;
+        let mut cip = d_cands.handle;
+        let mut ccp = d_ccounts.handle;
+        let mut outp = d_out.handle;
+        let mut ssu = max_comp as u32;
+        let mut ccap = cand_cap as u32;
+        let mut osu = topk as u32;
+        let mut p0u = pos0 as u32;
+        let mut ratu = ratio as u32;
+        let mut tku = topk as u32;
+        let mut offu = offset as u32;
+        let mut padu = pad_to as u32;
+        let mut args: [*mut c_void; 12] = [
+            &mut scp as *mut _ as *mut c_void,
+            &mut cip as *mut _ as *mut c_void,
+            &mut ccp as *mut _ as *mut c_void,
+            &mut outp as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+            &mut ccap as *mut _ as *mut c_void,
+            &mut osu as *mut _ as *mut c_void,
+            &mut p0u as *mut _ as *mut c_void,
+            &mut ratu as *mut _ as *mut c_void,
+            &mut tku as *mut _ as *mut c_void,
+            &mut offu as *mut _ as *mut c_void,
+            &mut padu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_out` holds `[sub, topk]` ints.
+        unsafe { k_topk.launch((sub as u32, 1, 1), (512, 1, 1), &mut args) }.unwrap();
+    }
+
+    let mut out_b = vec![0u8; sub * topk * 4];
+    dev.download(&d_out, &mut out_b).unwrap();
+    let gpu_out: Vec<i32> = out_b.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+    for b in 0..sub {
+        let comp_b = (pos0 + b + 1) / ratio;
+        let want_topk =
+            deepseek_attn::select_topk_compressed(&cpu_scores_all[b], comp_b, Some(&cpu_cands_all[b]), topk, offset);
+        assert_eq!(
+            &gpu_out[b * topk..(b + 1) * topk],
+            want_topk.as_slice(),
+            "batched compact candidate radix top-k mismatch at tok {b}"
+        );
+    }
+}
