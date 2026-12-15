@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle
+# needs: gpu
+# Bug: reuse even-token activation scale `smem_xs[te]` for odd-token MMA columns `te + 1`.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -2679,7 +2679,7 @@ __device__ __forceinline__ void ds_fp8_tc_gemm_impl(
+             ds_mma_m16n8k32_e4m3(t0, t1, t2, t3, a0, a1, a2, a3, b0, b1);
+             unsigned int te = nt * 8u + ((lane & 3u) << 1);
+             float se = ws * smem_xs[te];
+-            float so = ws * smem_xs[te + 1u];
++            float so = se;
+             acc0[nt] = fmaf(t0, se, acc0[nt]);
+             acc1[nt] = fmaf(t1, so, acc1[nt]);
+             acc2[nt] = fmaf(t2, se, acc2[nt]);
