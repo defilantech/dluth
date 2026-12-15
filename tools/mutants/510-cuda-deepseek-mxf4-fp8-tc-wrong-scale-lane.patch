@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave5_mxf4_fp8_tc_moe_fp8_b64_bf16_tc_and_flash_mqa_match_cpu_oracle
+# needs: gpu
+# Bug: ignore lane parity (t & 1) for r1's UE8M0 block scale in ds_mxfp4_fp8_tc_gate_up_silu_grouped.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -5755,7 +5755,7 @@ extern "C" __global__ void ds_mxfp4_fp8_tc_gate_up_silu_grouped(
+                 unsigned int a3_3 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w3_1_hi : w3_1_tp) >> sh);
+ 
+                 unsigned int bshift = sub << 3;
+-                unsigned int sfa1 = (((t & 1u) ? s1_1_4 : s1_0_4) >> bshift) & 0xffu;
++                unsigned int sfa1 = (s1_0_4 >> bshift) & 0xffu;
+                 unsigned int sfa3 = (((t & 1u) ? s3_1_4 : s3_0_4) >> bshift) & 0xffu;
+ 
+                 unsigned int b0 = v0 ? __ldg(reinterpret_cast<const unsigned int*>(x0_ptr + k_off + k4)) : 0u;

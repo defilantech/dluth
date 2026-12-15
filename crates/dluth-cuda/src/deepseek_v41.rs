@@ -662,8 +662,8 @@ enum LogitsMode {
     All,
 }
 
-const MAX_PREFILL_BATCH: usize = 64;
-const MAX_MOE_GROUP_SLOTS: usize = 512;
+const MAX_PREFILL_BATCH: usize = 512;
+const MAX_MOE_GROUP_SLOTS: usize = 4096;
 const MAX_ATTN_PARTIAL_SLOTS: usize = 256;
 const INDEX_SCORE_SUB_BATCH: usize = 8;
 
@@ -675,26 +675,33 @@ struct Kernels<'m> {
     act_quant_fp8_ue8m0: Kernel<'m>,
     act_quant_fp8_pack: Kernel<'m>,
     act_quant_fp8_ue8m0_routed: Kernel<'m>,
+    act_quant_fp8_pack_routed: Kernel<'m>,
     act_quant_fp4_ue8m0_bf16: Kernel<'m>,
     act_quant_fp4_e4m3_bf16: Kernel<'m>,
     mxfp4_gate_up_silu_routed: Kernel<'m>,
     mxfp4_down_routed: Kernel<'m>,
     moe_group_tokens: Kernel<'m>,
+    moe_group_tokens_par: Kernel<'m>,
     mxfp4_gate_up_silu_grouped: Kernel<'m>,
     mxfp4_down_grouped: Kernel<'m>,
     mxfp4_down_grouped_8lane: Kernel<'m>,
+    mxfp4_fp8_tc_gate_up_silu_grouped: Kernel<'m>,
+    mxfp4_fp8_tc_down_grouped: Kernel<'m>,
     moe_sum_partials: Kernel<'m>,
     bf16_gate_up_silu_routed: Kernel<'m>,
     bf16_down_routed: Kernel<'m>,
     fp8_block2d_matvec: Kernel<'m>,
     fp8_tc_gemm_b8: Kernel<'m>,
     fp8_tc_gemm_b16: Kernel<'m>,
+    fp8_tc_gemm_b64: Kernel<'m>,
     fp8_tc_gate_up_silu_b8: Kernel<'m>,
     fp8_tc_gate_up_silu_b16: Kernel<'m>,
+    fp8_tc_gate_up_silu_b64: Kernel<'m>,
     fp8_gate_up_silu: Kernel<'m>,
     bf16_matvec: Kernel<'m>,
     bf16_gemm: Kernel<'m>,
     bf16_small_batch: Kernel<'m>,
+    bf16_tc_gemm_b64: Kernel<'m>,
     rmsnorm: Kernel<'m>,
     silu_mul_clamped_scale: Kernel<'m>,
     hc_mixes_proj: Kernel<'m>,
@@ -715,10 +722,12 @@ struct Kernels<'m> {
     sparse_attn_splitk: Kernel<'m>,
     sparse_attn_combine: Kernel<'m>,
     sparse_attn_splitk_batch: Kernel<'m>,
+    sparse_flash_mqa_tc_d512: Kernel<'m>,
     sparse_attn_combine_batch: Kernel<'m>,
     grouped_wo_a_fp8: Kernel<'m>,
     grouped_wo_a_fp8_tc_b8: Kernel<'m>,
     grouped_wo_a_fp8_tc_b16: Kernel<'m>,
+    grouped_wo_a_fp8_tc_b64: Kernel<'m>,
     grouped_wo_a_bf16: Kernel<'m>,
     grouped_wo_a_bf16_batch: Kernel<'m>,
     engram_inject: Kernel<'m>,
@@ -740,26 +749,33 @@ impl<'m> Kernels<'m> {
             act_quant_fp8_ue8m0: k("ds_act_quant_fp8_ue8m0")?,
             act_quant_fp8_pack: k("ds_act_quant_fp8_pack")?,
             act_quant_fp8_ue8m0_routed: k("ds_act_quant_fp8_ue8m0_routed")?,
+            act_quant_fp8_pack_routed: k("ds_act_quant_fp8_pack_routed")?,
             act_quant_fp4_ue8m0_bf16: k("ds_act_quant_fp4_ue8m0_bf16")?,
             act_quant_fp4_e4m3_bf16: k("ds_act_quant_fp4_e4m3_bf16")?,
             mxfp4_gate_up_silu_routed: k("ds_mxfp4_gate_up_silu_routed")?,
             mxfp4_down_routed: k("ds_mxfp4_down_routed")?,
             moe_group_tokens: k("ds_moe_group_tokens")?,
+            moe_group_tokens_par: k("ds_moe_group_tokens_par")?,
             mxfp4_gate_up_silu_grouped: k("ds_mxfp4_gate_up_silu_grouped")?,
             mxfp4_down_grouped: k("ds_mxfp4_down_grouped")?,
             mxfp4_down_grouped_8lane: k("ds_mxfp4_down_grouped_8lane")?,
+            mxfp4_fp8_tc_gate_up_silu_grouped: k("ds_mxfp4_fp8_tc_gate_up_silu_grouped")?,
+            mxfp4_fp8_tc_down_grouped: k("ds_mxfp4_fp8_tc_down_grouped")?,
             moe_sum_partials: k("ds_moe_sum_partials")?,
             bf16_gate_up_silu_routed: k("ds_bf16_gate_up_silu_routed")?,
             bf16_down_routed: k("ds_bf16_down_routed")?,
             fp8_block2d_matvec: k("ds_fp8_block2d_matvec")?,
             fp8_tc_gemm_b8: k("ds_fp8_tc_gemm_b8")?,
             fp8_tc_gemm_b16: k("ds_fp8_tc_gemm_b16")?,
+            fp8_tc_gemm_b64: k("ds_fp8_tc_gemm_b64")?,
             fp8_tc_gate_up_silu_b8: k("ds_fp8_tc_gate_up_silu_b8")?,
             fp8_tc_gate_up_silu_b16: k("ds_fp8_tc_gate_up_silu_b16")?,
+            fp8_tc_gate_up_silu_b64: k("ds_fp8_tc_gate_up_silu_b64")?,
             fp8_gate_up_silu: k("ds_fp8_gate_up_silu")?,
             bf16_matvec: k("ds_bf16_matvec")?,
             bf16_gemm: k("ds_bf16_gemm")?,
             bf16_small_batch: k("ds_bf16_small_batch")?,
+            bf16_tc_gemm_b64: k("ds_bf16_tc_gemm_b64")?,
             rmsnorm: k("ds_rmsnorm")?,
             silu_mul_clamped_scale: k("ds_silu_mul_clamped_scale")?,
             hc_mixes_proj: k("ds_hc_mixes_proj")?,
@@ -780,10 +796,12 @@ impl<'m> Kernels<'m> {
             sparse_attn_splitk: k("ds_sparse_attn_splitk")?,
             sparse_attn_combine: k("ds_sparse_attn_combine")?,
             sparse_attn_splitk_batch: k("ds_sparse_attn_splitk_batch")?,
+            sparse_flash_mqa_tc_d512: k("ds_sparse_flash_mqa_tc_d512")?,
             sparse_attn_combine_batch: k("ds_sparse_attn_combine_batch")?,
             grouped_wo_a_fp8: k("ds_grouped_wo_a_fp8")?,
             grouped_wo_a_fp8_tc_b8: k("ds_grouped_wo_a_fp8_tc_b8")?,
             grouped_wo_a_fp8_tc_b16: k("ds_grouped_wo_a_fp8_tc_b16")?,
+            grouped_wo_a_fp8_tc_b64: k("ds_grouped_wo_a_fp8_tc_b64")?,
             grouped_wo_a_bf16: k("ds_grouped_wo_a_bf16")?,
             grouped_wo_a_bf16_batch: k("ds_grouped_wo_a_bf16_batch")?,
             engram_inject: k("ds_engram_inject")?,
@@ -822,6 +840,8 @@ struct Scratch {
     moe_g: Buffer,
     moe_u: Buffer,
     moe_act: Buffer,
+    moe_act_e4m3: Buffer,
+    moe_act_scales: Buffer,
     moe_out: Buffer,
     moe_partials: Buffer,
     moe_grp_expert: Buffer,
@@ -1429,6 +1449,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             moe_g: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
             moe_u: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
             moe_act: alloc_zeroed(dev, mb * top_k * routed_local_inter.max(shared_count).max(1) * 4)?,
+            moe_act_e4m3: alloc_zeroed(dev, mb * top_k * routed_local_inter.max(shared_count).max(1))?,
+            moe_act_scales: alloc_zeroed(dev, (mb * top_k * routed_local_inter.max(shared_count).max(1) / 32).max(1))?,
             moe_out: alloc_zeroed(dev, mb * h * 4)?,
             moe_partials: alloc_zeroed(dev, mb * top_k * h * 4)?,
             moe_grp_expert: alloc_zeroed(dev, MAX_MOE_GROUP_SLOTS * 4)?,
@@ -2489,6 +2511,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 if batch <= 8 {
                     unsafe { self.k.fp8_tc_gemm_b8.launch((r.div_ceil(16), 1, 1), (128, 1, 1), &mut args) }
                         .map_err(cuda_err)
+                } else if batch > 64 && rows.is_multiple_of(32) && cols.is_multiple_of(64) {
+                    unsafe {
+                        self.k.fp8_tc_gemm_b64.launch((r.div_ceil(64), b.div_ceil(64), 1), (128, 1, 1), &mut args)
+                    }
+                    .map_err(cuda_err)
                 } else {
                     unsafe { self.k.fp8_tc_gemm_b16.launch((r.div_ceil(32), b.div_ceil(16), 1), (64, 1, 1), &mut args) }
                         .map_err(cuda_err)
@@ -2572,9 +2599,33 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             &mut inv_sd as *mut _ as *mut c_void,
         ];
         // SAFETY: `q`/`attn_o` hold `[batch, local_heads, d]`, `partial_{o,m,l}` hold `>= batch * num_splits`
-        // entries per head (`batch * num_splits <= 128`), and `all_idxs` addresses valid `(win_kv, batch_kv, comp_kv)`.
-        unsafe { self.k.sparse_attn_splitk_batch.launch((head_groups, num_splits, bu), (32, 8, 1), &mut args) }
-            .map_err(cuda_err)?;
+        // entries per head, and `all_idxs` addresses valid `(win_kv, batch_kv, comp_kv)`.
+        if d == 512 {
+            let mut tc_args: [*mut c_void; 17] = [
+                &mut qptr as *mut _ as *mut c_void,
+                &mut wkv_ptr as *mut _ as *mut c_void,
+                &mut bkv_ptr as *mut _ as *mut c_void,
+                &mut ckv_ptr as *mut _ as *mut c_void,
+                &mut sink_ptr as *mut _ as *mut c_void,
+                &mut idx_ptr as *mut _ as *mut c_void,
+                &mut optr as *mut _ as *mut c_void,
+                &mut po_ptr as *mut _ as *mut c_void,
+                &mut pm_ptr as *mut _ as *mut c_void,
+                &mut pl_ptr as *mut _ as *mut c_void,
+                &mut nhu as *mut _ as *mut c_void,
+                &mut winu as *mut _ as *mut c_void,
+                &mut bkvu as *mut _ as *mut c_void,
+                &mut strideu as *mut _ as *mut c_void,
+                &mut nsu as *mut _ as *mut c_void,
+                &mut num_splits as *mut _ as *mut c_void,
+                &mut inv_sd as *mut _ as *mut c_void,
+            ];
+            unsafe { self.k.sparse_flash_mqa_tc_d512.launch((head_groups, num_splits, bu), (128, 1, 1), &mut tc_args) }
+                .map_err(cuda_err)?;
+        } else {
+            unsafe { self.k.sparse_attn_splitk_batch.launch((head_groups, num_splits, bu), (32, 8, 1), &mut args) }
+                .map_err(cuda_err)?;
+        }
         if num_splits > 1 {
             let mut cargs: [*mut c_void; 8] = [
                 &mut po_ptr as *mut _ as *mut c_void,
@@ -2914,6 +2965,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         self.k.grouped_wo_a_fp8_tc_b8.launch((total_rows.div_ceil(16), 1, 1), (128, 1, 1), &mut args)
                     }
                     .map_err(cuda_err)
+                } else if batch > 64 && olr.is_multiple_of(32) && gin.is_multiple_of(64) {
+                    unsafe {
+                        self.k.grouped_wo_a_fp8_tc_b64.launch(
+                            (olr.div_ceil(64), bu.div_ceil(64), og),
+                            (128, 1, 1),
+                            &mut args,
+                        )
+                    }
+                    .map_err(cuda_err)
                 } else {
                     unsafe {
                         self.k.grouped_wo_a_fp8_tc_b16.launch(
@@ -2989,6 +3049,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         // SAFETY: `w` holds `[rows, cols]` BF16, `x` holds `[batch, cols]` f32, `out` holds `[batch, rows]` f32.
         if batch <= 8 && cols.is_multiple_of(8) {
             unsafe { self.k.bf16_small_batch.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }.map_err(cuda_err)
+        } else if batch >= 32 && cols.is_multiple_of(32) {
+            unsafe { self.k.bf16_tc_gemm_b64.launch((r.div_ceil(64), b.div_ceil(64), 1), (128, 1, 1), &mut args) }
+                .map_err(cuda_err)
         } else {
             unsafe { self.k.bf16_gemm.launch((r.div_ceil(32), b.div_ceil(16), 1), (16, 16, 1), &mut args) }
                 .map_err(cuda_err)
@@ -3174,9 +3237,10 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut off_u = expert_offset as u32;
         let mut loc_u = local_experts as u32;
         let mut limit = self.cfg.swiglu_limit;
-        let max_groups = (batch * top_k) as u32;
+        let max_groups = (batch * top_k).min(local_experts).max(1) as u32;
+        let use_mxf4_tc = h.is_multiple_of(128) && inter.is_multiple_of(128);
 
-        // 1. Group active local `(tok, slot)` hits by `local_e` on GPU (< 0.5 us).
+        // 1. Group active local `(tok, slot)` hits by `local_e` on GPU (512-thread parallel counting sort).
         {
             let mut ids = self.scratch.chosen_ids.handle;
             let mut ge = self.scratch.moe_grp_expert.handle;
@@ -3197,98 +3261,214 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 &mut gn as *mut _ as *mut c_void,
             ];
             // SAFETY: `batch * top_k <= MAX_MOE_GROUP_SLOTS` and group scratch arrays each hold `MAX_MOE_GROUP_SLOTS` u32s.
-            unsafe { self.k.moe_group_tokens.launch((1, 1, 1), (1, 1, 1), &mut args) }.map_err(cuda_err)?;
-        }
-
-        // 2. Grouped MXFP4 gate+up+SwiGLU (streams each unique hit expert's `w1`/`w3` ONCE).
-        {
-            let mut p1c = w1_codes_ptrs.handle;
-            let mut p1s = w1_scales_ptrs.handle;
-            let mut p3c = w3_codes_ptrs.handle;
-            let mut p3s = w3_scales_ptrs.handle;
-            let mut xptr = self.scratch.quant_tmp.handle;
-            let mut wts = self.scratch.chosen_weights.handle;
-            let mut ge = self.scratch.moe_grp_expert.handle;
-            let mut gs = self.scratch.moe_grp_start.handle;
-            let mut gc = self.scratch.moe_grp_count.handle;
-            let mut gsl = self.scratch.moe_grp_slots.handle;
-            let mut gn = self.scratch.moe_grp_num.handle;
-            let mut act = self.scratch.moe_act.handle;
-            let mut args: [*mut c_void; 16] = [
-                &mut p1c as *mut _ as *mut c_void,
-                &mut p1s as *mut _ as *mut c_void,
-                &mut p3c as *mut _ as *mut c_void,
-                &mut p3s as *mut _ as *mut c_void,
-                &mut xptr as *mut _ as *mut c_void,
-                &mut wts as *mut _ as *mut c_void,
-                &mut ge as *mut _ as *mut c_void,
-                &mut gs as *mut _ as *mut c_void,
-                &mut gc as *mut _ as *mut c_void,
-                &mut gsl as *mut _ as *mut c_void,
-                &mut gn as *mut _ as *mut c_void,
-                &mut act as *mut _ as *mut c_void,
-                &mut inter_u as *mut _ as *mut c_void,
-                &mut h_u as *mut _ as *mut c_void,
-                &mut tk_u as *mut _ as *mut c_void,
-                &mut limit as *mut _ as *mut c_void,
-            ];
-            // SAFETY: `moe_act` holds `[batch, top_k, inter]`, `quant_tmp` holds `[batch, h]`.
-            unsafe {
-                self.k.mxfp4_gate_up_silu_grouped.launch((inter_u.div_ceil(4), max_groups, 1), (32, 4, 1), &mut args)
+            if local_experts <= 512 {
+                unsafe { self.k.moe_group_tokens_par.launch((1, 1, 1), (512, 1, 1), &mut args) }.map_err(cuda_err)?;
+            } else {
+                unsafe { self.k.moe_group_tokens.launch((1, 1, 1), (1, 1, 1), &mut args) }.map_err(cuda_err)?;
             }
-            .map_err(cuda_err)?;
         }
 
-        // 3. Quantize active local `moe_act` slots in-place (FP8 UE8M0).
-        {
-            let mut act = self.scratch.moe_act.handle;
-            let mut ids = self.scratch.chosen_ids.handle;
-            let mut args: [*mut c_void; 5] = [
-                &mut act as *mut _ as *mut c_void,
-                &mut ids as *mut _ as *mut c_void,
-                &mut inter_u as *mut _ as *mut c_void,
-                &mut off_u as *mut _ as *mut c_void,
-                &mut loc_u as *mut _ as *mut c_void,
-            ];
-            // SAFETY: `moe_act` holds `[batch, top_k, inter]` f32s (`inter` divisible by 32).
-            unsafe { self.k.act_quant_fp8_ue8m0_routed.launch((inter_u / 32, tk_u, batch_u), (32, 1, 1), &mut args) }
-                .map_err(cuda_err)?;
-        }
-
-        // 4. Grouped MXFP4 down-projection (streams each unique hit expert's `w2` ONCE) + deterministic slot sum.
-        {
-            let mut p2c = w2_codes_ptrs.handle;
-            let mut p2s = w2_scales_ptrs.handle;
-            let mut act = self.scratch.moe_act.handle;
-            let mut ge = self.scratch.moe_grp_expert.handle;
-            let mut gs = self.scratch.moe_grp_start.handle;
-            let mut gc = self.scratch.moe_grp_count.handle;
-            let mut gsl = self.scratch.moe_grp_slots.handle;
-            let mut gn = self.scratch.moe_grp_num.handle;
-            let mut part = self.scratch.moe_partials.handle;
-            let mut args: [*mut c_void; 12] = [
-                &mut p2c as *mut _ as *mut c_void,
-                &mut p2s as *mut _ as *mut c_void,
-                &mut act as *mut _ as *mut c_void,
-                &mut ge as *mut _ as *mut c_void,
-                &mut gs as *mut _ as *mut c_void,
-                &mut gc as *mut _ as *mut c_void,
-                &mut gsl as *mut _ as *mut c_void,
-                &mut gn as *mut _ as *mut c_void,
-                &mut part as *mut _ as *mut c_void,
-                &mut h_u as *mut _ as *mut c_void,
-                &mut inter_u as *mut _ as *mut c_void,
-                &mut tk_u as *mut _ as *mut c_void,
-            ];
-            // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `moe_act` holds `[batch, top_k, inter]`.
-            if inter <= 1024 {
+        if use_mxf4_tc {
+            // 2. Hardware `sm_121a` block-scaled MXFP4 x FP8 TC gate+up+SwiGLU (streams each active expert ONCE).
+            {
+                let mut p1c = w1_codes_ptrs.handle;
+                let mut p1s = w1_scales_ptrs.handle;
+                let mut p3c = w3_codes_ptrs.handle;
+                let mut p3s = w3_scales_ptrs.handle;
+                let mut xe = self.scratch.quant_e4m3.handle;
+                let mut xs = self.scratch.quant_scales.handle;
+                let mut wts = self.scratch.chosen_weights.handle;
+                let mut ge = self.scratch.moe_grp_expert.handle;
+                let mut gs = self.scratch.moe_grp_start.handle;
+                let mut gc = self.scratch.moe_grp_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut gn = self.scratch.moe_grp_num.handle;
+                let mut act = self.scratch.moe_act.handle;
+                let mut args: [*mut c_void; 17] = [
+                    &mut p1c as *mut _ as *mut c_void,
+                    &mut p1s as *mut _ as *mut c_void,
+                    &mut p3c as *mut _ as *mut c_void,
+                    &mut p3s as *mut _ as *mut c_void,
+                    &mut xe as *mut _ as *mut c_void,
+                    &mut xs as *mut _ as *mut c_void,
+                    &mut wts as *mut _ as *mut c_void,
+                    &mut ge as *mut _ as *mut c_void,
+                    &mut gs as *mut _ as *mut c_void,
+                    &mut gc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut gn as *mut _ as *mut c_void,
+                    &mut act as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                    &mut limit as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `quant_e4m3`/`quant_scales` hold packed FP8 `[batch, h]`, `moe_act` holds `[batch, top_k, inter]`.
                 unsafe {
-                    self.k.mxfp4_down_grouped_8lane.launch((h_u.div_ceil(16), max_groups, 1), (32, 4, 1), &mut args)
+                    self.k.mxfp4_fp8_tc_gate_up_silu_grouped.launch(
+                        (inter_u.div_ceil(64), max_groups, 1),
+                        (128, 1, 1),
+                        &mut args,
+                    )
                 }
                 .map_err(cuda_err)?;
-            } else {
-                unsafe { self.k.mxfp4_down_grouped.launch((h_u.div_ceil(4), max_groups, 1), (32, 4, 1), &mut args) }
+            }
+
+            // 3. Pack active local `moe_act` slots into FP8 E4M3 + UE8M0 byte scales.
+            {
+                let mut act = self.scratch.moe_act.handle;
+                let mut ids = self.scratch.chosen_ids.handle;
+                let mut ae = self.scratch.moe_act_e4m3.handle;
+                let mut asc = self.scratch.moe_act_scales.handle;
+                let mut args: [*mut c_void; 8] = [
+                    &mut act as *mut _ as *mut c_void,
+                    &mut ids as *mut _ as *mut c_void,
+                    &mut ae as *mut _ as *mut c_void,
+                    &mut asc as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                    &mut off_u as *mut _ as *mut c_void,
+                    &mut loc_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_act_e4m3`/`moe_act_scales` cover `[batch, top_k, inter]` and `[batch, top_k, inter/32]`.
+                unsafe {
+                    self.k.act_quant_fp8_pack_routed.launch((inter_u / 32, tk_u, batch_u), (32, 1, 1), &mut args)
+                }
+                .map_err(cuda_err)?;
+            }
+
+            // 4. Hardware `sm_121a` block-scaled MXFP4 x FP8 TC down-projection.
+            {
+                let mut p2c = w2_codes_ptrs.handle;
+                let mut p2s = w2_scales_ptrs.handle;
+                let mut ae = self.scratch.moe_act_e4m3.handle;
+                let mut asc = self.scratch.moe_act_scales.handle;
+                let mut ge = self.scratch.moe_grp_expert.handle;
+                let mut gs = self.scratch.moe_grp_start.handle;
+                let mut gc = self.scratch.moe_grp_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut gn = self.scratch.moe_grp_num.handle;
+                let mut part = self.scratch.moe_partials.handle;
+                let mut args: [*mut c_void; 13] = [
+                    &mut p2c as *mut _ as *mut c_void,
+                    &mut p2s as *mut _ as *mut c_void,
+                    &mut ae as *mut _ as *mut c_void,
+                    &mut asc as *mut _ as *mut c_void,
+                    &mut ge as *mut _ as *mut c_void,
+                    &mut gs as *mut _ as *mut c_void,
+                    &mut gc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut gn as *mut _ as *mut c_void,
+                    &mut part as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `moe_act_{e4m3,scales}` hold `[batch, top_k, inter]`.
+                unsafe {
+                    self.k.mxfp4_fp8_tc_down_grouped.launch((h_u.div_ceil(64), max_groups, 1), (128, 1, 1), &mut args)
+                }
+                .map_err(cuda_err)?;
+            }
+        } else {
+            // 2. Scalar fallback grouped MXFP4 gate+up+SwiGLU for small test shapes (`h`/`inter` not divisible by 128).
+            {
+                let mut p1c = w1_codes_ptrs.handle;
+                let mut p1s = w1_scales_ptrs.handle;
+                let mut p3c = w3_codes_ptrs.handle;
+                let mut p3s = w3_scales_ptrs.handle;
+                let mut xptr = self.scratch.quant_tmp.handle;
+                let mut wts = self.scratch.chosen_weights.handle;
+                let mut ge = self.scratch.moe_grp_expert.handle;
+                let mut gs = self.scratch.moe_grp_start.handle;
+                let mut gc = self.scratch.moe_grp_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut gn = self.scratch.moe_grp_num.handle;
+                let mut act = self.scratch.moe_act.handle;
+                let mut args: [*mut c_void; 16] = [
+                    &mut p1c as *mut _ as *mut c_void,
+                    &mut p1s as *mut _ as *mut c_void,
+                    &mut p3c as *mut _ as *mut c_void,
+                    &mut p3s as *mut _ as *mut c_void,
+                    &mut xptr as *mut _ as *mut c_void,
+                    &mut wts as *mut _ as *mut c_void,
+                    &mut ge as *mut _ as *mut c_void,
+                    &mut gs as *mut _ as *mut c_void,
+                    &mut gc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut gn as *mut _ as *mut c_void,
+                    &mut act as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                    &mut limit as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_act` holds `[batch, top_k, inter]`, `quant_tmp` holds `[batch, h]`.
+                unsafe {
+                    self.k.mxfp4_gate_up_silu_grouped.launch(
+                        (inter_u.div_ceil(4), max_groups, 1),
+                        (32, 4, 1),
+                        &mut args,
+                    )
+                }
+                .map_err(cuda_err)?;
+            }
+
+            // 3. Quantize active local `moe_act` slots in-place (FP8 UE8M0).
+            {
+                let mut act = self.scratch.moe_act.handle;
+                let mut ids = self.scratch.chosen_ids.handle;
+                let mut args: [*mut c_void; 5] = [
+                    &mut act as *mut _ as *mut c_void,
+                    &mut ids as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut off_u as *mut _ as *mut c_void,
+                    &mut loc_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_act` holds `[batch, top_k, inter]` f32s (`inter` divisible by 32).
+                unsafe {
+                    self.k.act_quant_fp8_ue8m0_routed.launch((inter_u / 32, tk_u, batch_u), (32, 1, 1), &mut args)
+                }
+                .map_err(cuda_err)?;
+            }
+
+            // 4. Scalar fallback grouped MXFP4 down-projection.
+            {
+                let mut p2c = w2_codes_ptrs.handle;
+                let mut p2s = w2_scales_ptrs.handle;
+                let mut act = self.scratch.moe_act.handle;
+                let mut ge = self.scratch.moe_grp_expert.handle;
+                let mut gs = self.scratch.moe_grp_start.handle;
+                let mut gc = self.scratch.moe_grp_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut gn = self.scratch.moe_grp_num.handle;
+                let mut part = self.scratch.moe_partials.handle;
+                let mut args: [*mut c_void; 12] = [
+                    &mut p2c as *mut _ as *mut c_void,
+                    &mut p2s as *mut _ as *mut c_void,
+                    &mut act as *mut _ as *mut c_void,
+                    &mut ge as *mut _ as *mut c_void,
+                    &mut gs as *mut _ as *mut c_void,
+                    &mut gc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut gn as *mut _ as *mut c_void,
+                    &mut part as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `moe_act` holds `[batch, top_k, inter]`.
+                if inter <= 1024 {
+                    unsafe {
+                        self.k.mxfp4_down_grouped_8lane.launch((h_u.div_ceil(16), max_groups, 1), (32, 4, 1), &mut args)
+                    }
                     .map_err(cuda_err)?;
+                } else {
+                    unsafe {
+                        self.k.mxfp4_down_grouped.launch((h_u.div_ceil(4), max_groups, 1), (32, 4, 1), &mut args)
+                    }
+                    .map_err(cuda_err)?;
+                }
             }
         }
         {
@@ -4045,7 +4225,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     w3_scales_ptrs,
                     ..
                 } => {
-                    self.launch_quantize_fp8_pack(&self.scratch.normed, h, batch, true)?;
+                    let use_mxf4_tc = batch > 1
+                        && batch * top_k <= MAX_MOE_GROUP_SLOTS
+                        && h.is_multiple_of(128)
+                        && self.routed_local_inter.is_multiple_of(128);
+                    self.launch_quantize_fp8_pack(&self.scratch.normed, h, batch, !use_mxf4_tc)?;
                     if batch > 1 && batch * top_k <= MAX_MOE_GROUP_SLOTS {
                         self.launch_mxfp4_moe_grouped(
                             w1_codes_ptrs,
@@ -4229,6 +4413,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         if batch <= 8 {
                             unsafe {
                                 self.k.fp8_tc_gate_up_silu_b8.launch((sh_u.div_ceil(16), 1, 1), (128, 1, 1), &mut args)
+                            }
+                            .map_err(cuda_err)?;
+                        } else if batch > 64 && self.shared_count.is_multiple_of(32) && h.is_multiple_of(64) {
+                            unsafe {
+                                self.k.fp8_tc_gate_up_silu_b64.launch(
+                                    (sh_u.div_ceil(64), bu.div_ceil(64), 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                )
                             }
                             .map_err(cuda_err)?;
                         } else {
@@ -5573,6 +5766,8 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
             s.moe_g,
             s.moe_u,
             s.moe_act,
+            s.moe_act_e4m3,
+            s.moe_act_scales,
             s.moe_out,
             s.moe_partials,
             s.moe_grp_expert,
