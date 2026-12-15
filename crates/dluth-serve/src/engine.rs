@@ -2364,7 +2364,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             }
         };
 
-        const PREFILL_CHUNK: usize = 16;
+        let prefill_chunk = self.options.prompt_batch.max(1);
         let mut last_logits = Vec::new();
         let mut fed = reused;
         while fed < tokens.len() {
@@ -2376,7 +2376,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 }
                 return Ok((Vec::new(), reused, true));
             }
-            let end = (fed + PREFILL_CHUNK).min(tokens.len());
+            let end = (fed + prefill_chunk).min(tokens.len());
             let is_last = end == tokens.len();
             last_logits = self.model.prefill_tokens(&tokens[fed..end], is_last)?;
             fed = end;
@@ -2589,12 +2589,22 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             let mut batch = Vec::with_capacity(1 + drafts.len());
             batch.push(last_tok);
             batch.extend_from_slice(&drafts);
-            let v_logits = self.model.verify_tokens(&batch).map_err(refused)?;
+            let greedy_picks = if sampler.is_greedy_no_penalty() {
+                Some(self.model.verify_tokens_greedy(&batch).map_err(refused)?)
+            } else {
+                None
+            };
+            let v_logits =
+                if greedy_picks.is_none() { Some(self.model.verify_tokens(&batch).map_err(refused)?) } else { None };
             sweeps += 1;
             guessed += drafts.len();
 
             let mut keep = 1usize;
-            let mut next_tok = sampler.pick(&v_logits[0]);
+            let mut next_tok = if let Some(picks) = &greedy_picks {
+                picks[0]
+            } else {
+                sampler.pick(&v_logits.as_ref().expect("checked")[0])
+            };
             let mut all_accepted = true;
             for (i, &d) in drafts.iter().enumerate() {
                 generated += 1;
@@ -2618,7 +2628,11 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                         all_accepted = false;
                         break;
                     }
-                    next_tok = sampler.pick(&v_logits[i + 1]);
+                    next_tok = if let Some(picks) = &greedy_picks {
+                        picks[i + 1]
+                    } else {
+                        sampler.pick(&v_logits.as_ref().expect("checked")[i + 1])
+                    };
                 } else {
                     all_accepted = false;
                     last_tok = next_tok;

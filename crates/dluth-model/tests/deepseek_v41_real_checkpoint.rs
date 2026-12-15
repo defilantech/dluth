@@ -103,7 +103,7 @@ fn the_released_checkpoint_passes_validation() {
 
     // Exercise real positional pread off the two 95 GiB MXFP8 Engram shards (shards 47 & 48).
     for (idx, &layer_id) in cfg.engram_layer_ids.iter().enumerate() {
-        let mut table = EngramTable::open(
+        let table = EngramTable::open(
             &dir,
             layer_id,
             &cfg,

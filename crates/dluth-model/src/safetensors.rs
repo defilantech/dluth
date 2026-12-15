@@ -147,6 +147,17 @@ impl SafetensorsFile {
         let t = self.tensors.get(name).ok_or_else(|| ModelError::MissingTensor(name.to_string()))?;
         Ok(&self.mmap[self.data_start + t.start..self.data_start + t.end])
     }
+
+    /// Advises the OS to drop clean file-backed pages for this shard mapping (`MADV_DONTNEED` on
+    /// Unix), keeping unified-memory systems from thrashing page cache against GPU allocations.
+    pub fn advise_dontneed(&self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: `self.mmap` is a read-only mapping of an immutable file, so `MADV_DONTNEED`
+            // only evicts clean page-cache pages that re-fault identically from disk if read again.
+            let _ = unsafe { self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+    }
 }
 
 #[cfg(test)]

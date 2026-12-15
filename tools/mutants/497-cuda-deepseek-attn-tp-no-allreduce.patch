@@ -4,7 +4,7 @@
 diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -2783,7 +2783,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+@@ -3818,7 +3818,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                  } else {
                      reduce_host.fill(0.0);
                  }

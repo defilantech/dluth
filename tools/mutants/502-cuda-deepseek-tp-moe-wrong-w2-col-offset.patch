@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_tp3_routed_moe_and_8lane_down_match_cpu_oracle
+# Bug: slice TP-sharded routed MoE w2 codes from column offset 0 instead of inter_offset / 2.
+diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
+--- a/crates/dluth-cuda/src/deepseek_v41.rs
++++ b/crates/dluth-cuda/src/deepseek_v41.rs
+@@ -452,7 +452,7 @@ fn load_routed_experts(
+                                     w2c_all,
+                                     h,
+                                     inter / 2,
+-                                    inter_offset / 2,
++                                    0,
+                                     local_inter / 2,
+                                     &mut c2[i * w2c_sz..(i + 1) * w2c_sz],
+                                 );

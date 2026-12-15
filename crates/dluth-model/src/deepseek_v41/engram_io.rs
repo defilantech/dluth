@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const INDEX_FILE: &str = "model.safetensors.index.json";
 const SINGLE_FILE: &str = "model.safetensors";
@@ -171,16 +172,13 @@ enum Storage {
         val_start: u64,
         scale_file: File,
         scale_start: u64,
-        val_buf: Vec<u8>,
-        scale_buf: Vec<u8>,
-        faulted_bytes: u64,
+        faulted_bytes: AtomicU64,
         advise_every: u64,
     },
     PositionalBf16 {
         val_file: File,
         val_start: u64,
-        val_buf: Vec<u8>,
-        faulted_bytes: u64,
+        faulted_bytes: AtomicU64,
         advise_every: u64,
     },
     ResidentMxfp8 {
@@ -275,9 +273,7 @@ impl EngramTable {
                             val_start: val_loc.abs_start,
                             scale_file,
                             scale_start: scale_loc.abs_start,
-                            val_buf: vec![0u8; dim],
-                            scale_buf: vec![0u8; groups],
-                            faulted_bytes: 0,
+                            faulted_bytes: AtomicU64::new(0),
                             advise_every: opts.advise_every,
                         },
                     })
@@ -312,8 +308,7 @@ impl EngramTable {
                         storage: Storage::PositionalBf16 {
                             val_file,
                             val_start: val_loc.abs_start,
-                            val_buf: vec![0u8; dim * 2],
-                            faulted_bytes: 0,
+                            faulted_bytes: AtomicU64::new(0),
                             advise_every: opts.advise_every,
                         },
                     })
@@ -327,8 +322,8 @@ impl EngramTable {
     }
 
     /// Gathers `row_ids.len()` rows into `out` (`[row_ids.len() * head_dim]`), dequantizing MXFP8
-    /// (or widening BF16) to `f32`.
-    pub fn gather_rows(&mut self, row_ids: &[usize], out: &mut [f32]) -> Result<(), ModelError> {
+    /// (or widening BF16) to `f32`. Safe to call concurrently from a background prefetch thread.
+    pub fn gather_rows(&self, row_ids: &[usize], out: &mut [f32]) -> Result<(), ModelError> {
         let dim = self.head_dim;
         if out.len() != row_ids.len() * dim {
             return Err(ModelError::Format(format!(
@@ -342,17 +337,8 @@ impl EngramTable {
                 return Err(ModelError::Format(format!("engram row id {r} out of range 0..{}", self.num_embeddings)));
             }
         }
-        match &mut self.storage {
-            Storage::PositionalMxfp8 {
-                val_file,
-                val_start,
-                scale_file,
-                scale_start,
-                val_buf,
-                scale_buf,
-                faulted_bytes,
-                advise_every,
-            } => {
+        match &self.storage {
+            Storage::PositionalMxfp8 { val_file, val_start, scale_file, scale_start, faulted_bytes, advise_every } => {
                 let groups = dim / 32;
                 let n_rows = row_ids.len();
                 if n_rows >= 16 {
@@ -389,8 +375,9 @@ impl EngramTable {
                         }
                         Ok::<(), ModelError>(())
                     })?;
-                    *faulted_bytes += (n_rows as u64) * 2 * PAGE_BYTES;
                 } else {
+                    let mut vb = vec![0u8; dim];
+                    let mut sb = vec![0u8; groups];
                     for (slot, &row) in row_ids.iter().enumerate() {
                         read_mxfp8_row(
                             val_file,
@@ -399,35 +386,36 @@ impl EngramTable {
                             *scale_start,
                             row,
                             dim,
-                            val_buf,
-                            scale_buf,
+                            &mut vb,
+                            &mut sb,
                             &mut out[slot * dim..(slot + 1) * dim],
                         )?;
-                        *faulted_bytes += 2 * PAGE_BYTES;
                     }
                 }
-                if *advise_every > 0 && *faulted_bytes >= *advise_every {
+                let added = (n_rows as u64) * 2 * PAGE_BYTES;
+                if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
+                    faulted_bytes.store(0, Ordering::Relaxed);
                     fadvise::drop_page_cache(val_file);
                     fadvise::drop_page_cache(scale_file);
-                    *faulted_bytes = 0;
                 }
             }
-            Storage::PositionalBf16 { val_file, val_start, val_buf, faulted_bytes, advise_every } => {
+            Storage::PositionalBf16 { val_file, val_start, faulted_bytes, advise_every } => {
                 let row_bytes = (dim * 2) as u64;
+                let mut val_buf = vec![0u8; dim * 2];
                 for (slot, &row) in row_ids.iter().enumerate() {
                     let v_off = *val_start + (row as u64) * row_bytes;
                     val_file
-                        .read_exact_at(val_buf, v_off)
+                        .read_exact_at(&mut val_buf, v_off)
                         .map_err(|e| ModelError::Device(format!("engram pread bf16 row {row}: {e}")))?;
                     let dst = &mut out[slot * dim..(slot + 1) * dim];
                     for (o, &chunk) in dst.iter_mut().zip(val_buf.as_chunks::<2>().0) {
                         *o = bf16_to_f32(u16::from_le_bytes(chunk));
                     }
-                    *faulted_bytes += PAGE_BYTES;
                 }
-                if *advise_every > 0 && *faulted_bytes >= *advise_every {
+                let added = (row_ids.len() as u64) * PAGE_BYTES;
+                if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
+                    faulted_bytes.store(0, Ordering::Relaxed);
                     fadvise::drop_page_cache(val_file);
-                    *faulted_bytes = 0;
                 }
             }
             Storage::ResidentMxfp8 { values, scales } => {
@@ -491,7 +479,7 @@ mod tests {
         let weights = Weights::open_dir(&dir).unwrap();
         let layer_id = cfg.engram_layer_ids[0];
 
-        let mut pos_table = EngramTable::open(
+        let pos_table = EngramTable::open(
             &dir,
             layer_id,
             &cfg,
@@ -500,7 +488,7 @@ mod tests {
         .unwrap();
         assert!(pos_table.is_positional());
 
-        let mut res_table =
+        let res_table =
             EngramTable::open(&dir, layer_id, &cfg, EngramOpts { mode: EngramMode::Resident, ..EngramOpts::default() })
                 .unwrap();
         assert!(!res_table.is_positional());
@@ -536,5 +524,19 @@ mod tests {
             &mut want_par,
         );
         assert_eq!(got_par, want_par);
+
+        // Verify shared `&EngramTable` works safely from a background thread (overlapped prefetch).
+        let shared = std::sync::Arc::new(pos_table);
+        let shared_bg = std::sync::Arc::clone(&shared);
+        let bg_ids = batch_ids.clone();
+        let bg_dim = cfg.engram_head_dim;
+        let bg_got = std::thread::spawn(move || {
+            let mut buf = vec![0.0f32; bg_ids.len() * bg_dim];
+            shared_bg.gather_rows(&bg_ids, &mut buf).unwrap();
+            buf
+        })
+        .join()
+        .unwrap();
+        assert_eq!(bg_got, want_par);
     }
 }

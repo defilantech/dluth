@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle
+# needs: gpu
+# Bug: ignore `blockIdx.y` token-tile offset in multi-tile FP8 TC GEMM (`batch > 16`).
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -2630,7 +2630,7 @@ __device__ __forceinline__ void ds_fp8_tc_gemm_impl(
+     unsigned int k_q = (lane & 3u) << 2;
+     unsigned int row_block = blockIdx.x;
+     unsigned int row_base = row_block * 32u;
+-    unsigned int tok_base = blockIdx.y * (NTILES * 8u);
++    unsigned int tok_base = 0u;
+     unsigned int col_blocks = cols >> 5;
+     unsigned int rw = tid >> 1;
+     unsigned int wh = tid & 1u;

@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle
+# needs: gpu
+# Bug: address current-batch positions (`p >= pos0`) into untouched `win_kv` instead of `batch_kv`.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -1421,7 +1421,7 @@ extern "C" __global__ void ds_fill_window_idxs_batch(
+     int code = -1;
+     if (j >= pad) {
+         unsigned int p = pos_t + 1u + j - win_size;
+-        code = (p < pos0) ? (int)(p % win_size) : (int)(win_size + (p - pos0));
++        code = (int)(p % win_size);
+     }
+     all_idxs[(size_t)tok * stride + j] = code;
+ }

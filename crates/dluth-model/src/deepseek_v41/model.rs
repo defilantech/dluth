@@ -224,6 +224,24 @@ pub trait DeepseekV41Model {
         }
         Ok(out)
     }
+    /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` in one pass and returns the greedy
+    /// argmax token (lowest token id on tie) for each input token. Must be followed by
+    /// `commit_verified(keep)`.
+    fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        let logits = self.verify_tokens(tokens)?;
+        Ok(logits
+            .iter()
+            .map(|row| {
+                let mut best = 0usize;
+                for (i, &v) in row.iter().enumerate() {
+                    if v > row[best] {
+                        best = i;
+                    }
+                }
+                best as u32
+            })
+            .collect())
+    }
     /// Commits the first `keep` tokens (`1 <= keep <= tokens.len()`) from the preceding
     /// `verify_tokens` call and rolls back any rejected trailing tokens.
     fn commit_verified(&mut self, _keep: usize) -> Result<(), ModelError> {

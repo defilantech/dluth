@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch
+# Bug: hardcode DeepSeek-V4.1 prefill chunk size to 16 instead of using options.prompt_batch.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2364,7 +2364,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+             }
+         };
+ 
+-        let prefill_chunk = self.options.prompt_batch.max(1);
++        let prefill_chunk = 16;
+         let mut last_logits = Vec::new();
+         let mut fed = reused;
+         while fed < tokens.len() {

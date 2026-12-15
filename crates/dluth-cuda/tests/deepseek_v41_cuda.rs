@@ -286,15 +286,17 @@ fn gpu_indexer_and_radix_topk_match_cpu_oracle() {
         let mut clu = comp_len as u32;
         let mut tku = topk as u32;
         let mut offu = offset as u32;
-        let mut args: [*mut c_void; 6] = [
+        let mut padu = topk as u32;
+        let mut args: [*mut c_void; 7] = [
             &mut p_sc as *mut _ as *mut c_void,
             &mut p_cm as *mut _ as *mut c_void,
             &mut p_out as *mut _ as *mut c_void,
             &mut clu as *mut _ as *mut c_void,
             &mut tku as *mut _ as *mut c_void,
             &mut offu as *mut _ as *mut c_void,
+            &mut padu as *mut _ as *mut c_void,
         ];
-        // SAFETY: test buffers sized for `comp_len` and `topk`.
+        // SAFETY: test buffers sized for `comp_len` and `topk` (`pad_to = topk`).
         unsafe { k_topk.launch((1, 1, 1), (256, 1, 1), &mut args) }.unwrap();
         let mut gpu_out_b = vec![0u8; topk * 4];
         dev.download(&d_out, &mut gpu_out_b).unwrap();
@@ -570,6 +572,65 @@ fn gpu_dspark_single_and_ep3_match_cpu_oracle_and_rollback() {
         let max_diff = want_v[1].iter().zip(v1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 5e-4, "EP=3+TP=3 rank {r} verify logits max_diff {max_diff}");
     }
+
+    // 4. Verify `verify_tokens_greedy` (GPU lowest-id argmax + tiny distributed merge) matches
+    //    CPU `verify_tokens` argmax bit-for-bit on both single-rank and 3-rank distributed paths.
+    let want_greedy: Vec<u32> = want_v
+        .iter()
+        .map(|row| {
+            let mut best = 0usize;
+            for (i, &v) in row.iter().enumerate() {
+                if v > row[best] {
+                    best = i;
+                }
+            }
+            best as u32
+        })
+        .collect();
+    let cfg_g = load_config(dir.path()).unwrap();
+    let mut gpu_g1 = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg_g.clone(), &weights, &tok, 64).unwrap();
+    gpu_g1.prefill_tokens(&prompt, true).unwrap();
+    let got_g1 = gpu_g1.verify_tokens_greedy(&candidate).unwrap();
+    gpu_g1.commit_verified(2).unwrap();
+    assert_eq!(got_g1, want_greedy, "single-rank verify_tokens_greedy != CPU argmax");
+
+    let group_g = InProcessComm::new_group(3).unwrap();
+    let greedy_ranks: Vec<Vec<u32>> = std::thread::scope(|s| {
+        let handles: Vec<_> = group_g
+            .into_iter()
+            .map(|comm| {
+                let cfg = cfg_g.clone();
+                let weights = &weights;
+                let tok = &tok;
+                let dir_path = dir.path();
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let comm_dyn: Arc<dyn Comm> = comm;
+                    let mut gpu = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        dir_path,
+                        cfg,
+                        weights,
+                        tok,
+                        64,
+                        comm_dyn,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    gpu.prefill_tokens(&prompt, true).unwrap();
+                    let picks = gpu.verify_tokens_greedy(&candidate).unwrap();
+                    gpu.commit_verified(2).unwrap();
+                    picks
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (r, picks) in greedy_ranks.iter().enumerate() {
+        assert_eq!(picks, &want_greedy, "EP=3+TP=3 rank {r} verify_tokens_greedy != CPU argmax");
+    }
 }
 
 fn make_gpu_vision_fixture(tag: &str) -> TempDir {
@@ -767,4 +828,372 @@ fn gpu_vision_and_vl_prefill_match_cpu_oracle() {
         let diff = cpu_logits.iter().zip(rl).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(diff < 5e-4, "GPU EP=3+TP=3 rank {r} VL prefill max_diff {diff}");
     }
+}
+
+/// Clones `tiny-deepseek-v41` with `moe_intermediate_size = 96` (`96 / 32 = 3 >= world_size = 3`)
+/// and distinct per-block MXFP4/FP8 expert weights so 3-rank GPU execution takes the zero-skew
+/// TP-sharded routed MoE (`32` inter/rank) and 8-lane grouped down-projection paths.
+fn make_gpu_tp_moe_fixture(tag: &str) -> TempDir {
+    use serde_json::{json, Value};
+
+    let base = fixture_dir();
+    let dst = TempDir::new(&format!("gpu_tp_moe_{tag}"));
+    std::fs::copy(base.join("tokenizer.json"), dst.path().join("tokenizer.json")).unwrap();
+    let mut cfg_val: Value = serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+    cfg_val["text_config"]["moe_intermediate_size"] = json!(96);
+    std::fs::write(dst.path().join("config.json"), serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let w1 = Weights::open_dir(&base).unwrap();
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut push = |name: String, dt: &str, shape: Vec<usize>, bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let end = data.len();
+        header.insert(name, json!({"dtype": dt, "shape": shape, "data_offsets": [start, end]}));
+    };
+
+    // Deterministic non-repeating bytes per slice so wrong row/col offsets never alias.
+    let mut rng_state: u64 = 0x54_50_33_4D_4F_45_41;
+    let mut next_u8 = || -> u8 {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng_state >> 32) as u8
+    };
+
+    let base_names: Vec<String> = w1.names().map(str::to_string).collect();
+    for name in &base_names {
+        let is_routed_or_shared = name.contains(".ffn.experts.") || name.contains(".ffn.shared_experts.");
+        if is_routed_or_shared {
+            continue;
+        }
+        let info = w1.info(name).unwrap();
+        let dt = match info.dtype {
+            dluth_core::DType::F32 => "F32",
+            dluth_core::DType::F16 => "F16",
+            dluth_core::DType::BF16 => "BF16",
+            dluth_core::DType::F8E4M3 => "F8_E4M3",
+            dluth_core::DType::F8E8M0 => "F8_E8M0",
+            dluth_core::DType::I32 => "I32",
+            dluth_core::DType::I64 => "I64",
+            dluth_core::DType::I8 => "I8",
+            dluth_core::DType::U8 => "U8",
+        };
+        let bytes = w1.bytes(name).unwrap();
+        push(name.clone(), dt, info.shape.clone(), bytes);
+    }
+
+    let h = 32usize;
+    let inter = 96usize;
+    for l in 0..5 {
+        let p = format!("layers.{l}");
+        // Routed MXFP4 experts (6 experts, [96, 32] w1/w3, [32, 96] w2).
+        for e in 0..6 {
+            let ep = format!("{p}.ffn.experts.{e}");
+            for (proj, rows, cols) in [("w1", inter, h), ("w2", h, inter), ("w3", inter, h)] {
+                let codes: Vec<u8> = (0..rows * (cols / 2)).map(|_| next_u8()).collect();
+                // UE8M0 scales around 2^-3..2^-1 (`124..=126`) keep activations well-conditioned.
+                let scales: Vec<u8> = (0..rows * (cols / 32)).map(|_| 124 + (next_u8() % 3)).collect();
+                push(format!("{ep}.{proj}.weight"), "I8", vec![rows, cols / 2], &codes);
+                push(format!("{ep}.{proj}.scale"), "F8_E8M0", vec![rows, cols / 32], &scales);
+            }
+        }
+        // Shared FP8 expert ([96, 32] w1/w3, [32, 96] w2).
+        for (proj, rows, cols) in [("w1", inter, h), ("w2", h, inter), ("w3", inter, h)] {
+            // Keep E4M3 codes finite (exponent < 15 -> avoid 0x7f/0xff NaNs).
+            let vals: Vec<u8> = (0..rows * cols).map(|_| next_u8() & 0xbf).collect();
+            let scales: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| 124 + (next_u8() % 3)).collect();
+            push(format!("{p}.ffn.shared_experts.{proj}.weight"), "F8_E4M3", vec![rows, cols], &vals);
+            push(format!("{p}.ffn.shared_experts.{proj}.scale"), "F8_E8M0", vec![rows / 32, cols / 32], &scales);
+        }
+    }
+
+    let hbytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut st = Vec::with_capacity(8 + hbytes.len() + data.len());
+    st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hbytes);
+    st.extend_from_slice(&data);
+    std::fs::write(dst.path().join("model.safetensors"), st).unwrap();
+    dst
+}
+
+#[test]
+fn gpu_tp3_routed_moe_and_8lane_down_match_cpu_oracle() {
+    let dir = make_gpu_tp_moe_fixture("oracle");
+    let cfg = load_config(dir.path()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+    let prompt = [0u32, 12, 34, 56, 78, 90];
+    let step_tok = 42u32;
+
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+    let cpu_prefill = cpu.prefill_tokens(&prompt, true).unwrap();
+    let cpu_step = cpu.step(step_tok).unwrap();
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let mut gpu1 = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg.clone(), &weights, &tok, 64).unwrap();
+    let gpu1_prefill = gpu1.prefill_tokens(&prompt, true).unwrap();
+    let gpu1_step = gpu1.step(step_tok).unwrap();
+    let d1p = cpu_prefill.iter().zip(&gpu1_prefill).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let d1s = cpu_step.iter().zip(&gpu1_step).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d1p < 5e-4, "single-rank GPU TP-MoE fixture prefill max_diff {d1p}");
+    assert!(d1s < 5e-4, "single-rank GPU TP-MoE fixture step max_diff {d1s}");
+
+    // 3-rank TP=3 routed MoE (32 inter/rank, 8-lane grouped down kernel, overlapped Engram).
+    let group = InProcessComm::new_group(3).unwrap();
+    let results: Vec<(Vec<f32>, Vec<f32>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|comm| {
+                let cfg = cfg.clone();
+                let weights = &weights;
+                let tok = &tok;
+                let dir_path = dir.path();
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let comm_dyn: Arc<dyn Comm> = comm;
+                    let mut g = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        dir_path,
+                        cfg,
+                        weights,
+                        tok,
+                        64,
+                        comm_dyn,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    let lp = g.prefill_tokens(&prompt, true).unwrap();
+                    let ls = g.step(step_tok).unwrap();
+                    (lp, ls)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for (r, (lp, ls)) in results.iter().enumerate() {
+        let dp = cpu_prefill.iter().zip(lp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let ds = cpu_step.iter().zip(ls).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(dp < 5e-4, "TP=3 rank {r} GPU prefill max_diff {dp}");
+        assert!(ds < 5e-4, "TP=3 rank {r} GPU step max_diff {ds}");
+    }
+}
+
+#[test]
+fn gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle() {
+    use dluth_core::{e4m3_to_f32, e8m0_to_f32, f32_to_e4m3, f32_to_ue8m0_ceil};
+    use std::ffi::c_void;
+
+    // 1. Batched FlashMQA wrap-around (`win = 8`), `b8` (`batch = 6`) & `b16` (`batch = 12`) FP8 TC,
+    //    both `batch <= win` (`ds_kv_scatter_batch`) and `batch > win` scatter paths vs CPU oracle.
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    let mut gpu = DeepseekV41Cuda::load(&dev, &module, &dir, cfg, &weights, &tok, 64).unwrap();
+
+    // Chunk 1: `pos = 0..6` (crosses `compress_ratio = 2` boundary while `< win = 8`).
+    let c1 = [0u32, 12, 34, 56, 78, 90];
+    let cpu1 = cpu.prefill_tokens(&c1, true).unwrap();
+    let gpu1 = gpu.prefill_tokens(&c1, true).unwrap();
+    let d1 = cpu1.iter().zip(&gpu1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d1 < 5e-4, "chunk1 (pos 0..6) max_diff {d1}");
+
+    // Chunk 2: `pos = 6..12` (`batch = 6 <= win = 8`, wraps past `win = 8` -> exercises `ds_fill_window_idxs_batch`
+    // mixing pre-batch `window_kv` + current-batch `wkv` + `compress_kv` and `ds_kv_scatter_batch`!).
+    let c2 = [21u32, 43, 65, 87, 109, 131];
+    let cpu2 = cpu.prefill_tokens(&c2, true).unwrap();
+    let gpu2 = gpu.prefill_tokens(&c2, true).unwrap();
+    let d2 = cpu2.iter().zip(&gpu2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d2 < 5e-4, "chunk2 (pos 6..12, sliding-window wrap) max_diff {d2}");
+
+    // Chunk 3: `pos = 12..24` (`batch = 12 > 8` -> exercises `ds_fp8_tc_gemm_b16` and `ds_grouped_wo_a_fp8_tc_b16`).
+    let c3 = [5u32, 15, 25, 35, 45, 55, 65, 75, 85, 95, 105, 115];
+    let cpu3 = cpu.prefill_tokens(&c3, true).unwrap();
+    let gpu3 = gpu.prefill_tokens(&c3, true).unwrap();
+    let d3 = cpu3.iter().zip(&gpu3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d3 < 5e-4, "chunk3 (pos 12..24, b16 FP8 TC) max_diff {d3}");
+
+    // Chunk 4: `pos = 24..48` (`batch = 24 > 16` -> exercises multi-tile `grid.y = 2` across
+    // `ds_fp8_tc_gemm_b16`, `ds_grouped_wo_a_fp8_tc_b16`, `ds_bf16_gemm`, and `ds_fp8_gate_up_silu_batch`).
+    let c4: Vec<u32> = (0u32..24).map(|i| (i * 7 + 3) % 200).collect();
+    let cpu4_mt = cpu.prefill_tokens(&c4, true).unwrap();
+    let gpu4_mt = gpu.prefill_tokens(&c4, true).unwrap();
+    let d4_mt = cpu4_mt.iter().zip(&gpu4_mt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d4_mt < 5e-4, "chunk4 (pos 24..48, multi-tile batch=24) max_diff {d4_mt}");
+
+    // Follow-up single-token decode verifies `window_kv` state left behind by batched scatter is exact.
+    let cpu4 = cpu.step(77).unwrap();
+    let gpu4 = gpu.step(77).unwrap();
+    let d4 = cpu4.iter().zip(&gpu4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(d4 < 5e-4, "post-wrap step max_diff {d4}");
+
+    // 2. Direct kernel oracle check for `ds_act_quant_fp8_pack` + `ds_fp8_tc_gemm_b8` +
+    // `ds_fp8_tc_gate_up_silu_b8` (`rows = 1280, cols = 384` exercises both the 2x-unrolled loop and tail).
+    let rows = 1280usize;
+    let cols = 384usize;
+    let batch = 6usize;
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u32 = || -> u32 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 32) as u32
+    };
+    let w_vals: Vec<u8> =
+        (0..rows * cols).map(|_| ((next_u32() & 0x3f) as u8) | (((next_u32() & 1) as u8) << 7)).collect();
+    let w_scales: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| 124 + (next_u32() % 4) as u8).collect();
+    let x_host: Vec<f32> =
+        (0..batch * cols).map(|_| ((next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0) * 3.0).collect();
+
+    // CPU reference with block-32 UE8M0 FP8 dynamic activation quantization.
+    let mut x_q_cpu = vec![0.0f32; batch * cols];
+    for g in 0..(batch * cols) / 32 {
+        let slice = &x_host[g * 32..(g + 1) * 32];
+        let amax = slice.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let sc = e8m0_to_f32(f32_to_ue8m0_ceil(amax.max(1e-4) / 448.0));
+        for i in 0..32 {
+            x_q_cpu[g * 32 + i] = e4m3_to_f32(f32_to_e4m3(slice[i] / sc)) * sc;
+        }
+    }
+    let mut want = vec![0.0f32; batch * rows];
+    for t in 0..batch {
+        for r in 0..rows {
+            let mut acc = 0.0f32;
+            for b in 0..cols / 32 {
+                let ws = e8m0_to_f32(w_scales[(r / 32) * (cols / 32) + b]);
+                let mut sub = 0.0f32;
+                for k in 0..32 {
+                    sub += e4m3_to_f32(w_vals[r * cols + b * 32 + k]) * x_q_cpu[t * cols + b * 32 + k];
+                }
+                acc += sub * ws;
+            }
+            want[t * rows + r] = acc;
+        }
+    }
+
+    let d_w = dev.alloc(w_vals.len()).unwrap();
+    let d_ws = dev.alloc(w_scales.len()).unwrap();
+    let d_x = dev.alloc(x_host.len() * 4).unwrap();
+    let d_xe = dev.alloc(batch * cols).unwrap();
+    let d_xs = dev.alloc(batch * (cols / 32) * 4).unwrap();
+    let d_out = dev.alloc(batch * rows * 4).unwrap();
+    dev.upload(&d_w, &w_vals).unwrap();
+    dev.upload(&d_ws, &w_scales).unwrap();
+    // SAFETY: `x_host` is a contiguous f32 slice whose byte length is `x_host.len() * 4`.
+    let x_bytes = unsafe { std::slice::from_raw_parts(x_host.as_ptr().cast::<u8>(), x_host.len() * 4) };
+    dev.upload(&d_x, x_bytes).unwrap();
+
+    let k_pack = module.kernel("ds_act_quant_fp8_pack").unwrap();
+    let k_tc = module.kernel("ds_fp8_tc_gemm_b8").unwrap();
+    {
+        let mut xptr = d_x.handle;
+        let mut eptr = d_xe.handle;
+        let mut sptr = d_xs.handle;
+        let mut fptr = 0u64;
+        let mut n = (batch * cols) as u32;
+        let mut args: [*mut c_void; 5] = [
+            &mut xptr as *mut _ as *mut c_void,
+            &mut eptr as *mut _ as *mut c_void,
+            &mut sptr as *mut _ as *mut c_void,
+            &mut fptr as *mut _ as *mut c_void,
+            &mut n as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_x`, `d_xe`, and `d_xs` are allocated for `batch * cols` elements.
+        unsafe { k_pack.launch((n / 32, 1, 1), (32, 1, 1), &mut args) }.unwrap();
+    }
+    {
+        let mut wptr = d_w.handle;
+        let mut wsptr = d_ws.handle;
+        let mut xeptr = d_xe.handle;
+        let mut xsptr = d_xs.handle;
+        let mut optr = d_out.handle;
+        let mut r = rows as u32;
+        let mut c = cols as u32;
+        let mut b = batch as u32;
+        let mut acc = 0u32;
+        let mut args: [*mut c_void; 9] = [
+            &mut wptr as *mut _ as *mut c_void,
+            &mut wsptr as *mut _ as *mut c_void,
+            &mut xeptr as *mut _ as *mut c_void,
+            &mut xsptr as *mut _ as *mut c_void,
+            &mut optr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut acc as *mut _ as *mut c_void,
+        ];
+        // SAFETY: all device buffers match `[rows, cols]` weights, `[batch, cols]` packed x, `[batch, rows]` output.
+        unsafe { k_tc.launch((r.div_ceil(16), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+    }
+    let mut got_bytes = vec![0u8; batch * rows * 4];
+    dev.download(&d_out, &mut got_bytes).unwrap();
+    let got: Vec<f32> = got_bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    let max_diff = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-4, "ds_fp8_tc_gemm_b8 max_diff {max_diff}");
+
+    // 3. Direct kernel oracle check for `ds_fp8_tc_gate_up_silu_b8` (fused gate + up + clamped SwiGLU).
+    let w3_vals: Vec<u8> =
+        (0..rows * cols).map(|_| ((next_u32() & 0x3f) as u8) | (((next_u32() & 1) as u8) << 7)).collect();
+    let w3_scales: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| 124 + (next_u32() % 4) as u8).collect();
+    let limit = 7.0f32;
+    let mut want_silu = vec![0.0f32; batch * rows];
+    for t in 0..batch {
+        for r in 0..rows {
+            let mut acc_u = 0.0f32;
+            for b in 0..cols / 32 {
+                let ws = e8m0_to_f32(w3_scales[(r / 32) * (cols / 32) + b]);
+                let mut sub = 0.0f32;
+                for k in 0..32 {
+                    sub += e4m3_to_f32(w3_vals[r * cols + b * 32 + k]) * x_q_cpu[t * cols + b * 32 + k];
+                }
+                acc_u += sub * ws;
+            }
+            let gv = want[t * rows + r].min(limit);
+            let uv = acc_u.clamp(-limit, limit);
+            want_silu[t * rows + r] = (gv / (1.0 + (-gv).exp())) * uv;
+        }
+    }
+    let d_w3 = dev.alloc(w3_vals.len()).unwrap();
+    let d_w3s = dev.alloc(w3_scales.len()).unwrap();
+    dev.upload(&d_w3, &w3_vals).unwrap();
+    dev.upload(&d_w3s, &w3_scales).unwrap();
+    let k_gu = module.kernel("ds_fp8_tc_gate_up_silu_b8").unwrap();
+    {
+        let mut w1p = d_w.handle;
+        let mut w1sp = d_ws.handle;
+        let mut w3p = d_w3.handle;
+        let mut w3sp = d_w3s.handle;
+        let mut xeptr = d_xe.handle;
+        let mut xsptr = d_xs.handle;
+        let mut optr = d_out.handle;
+        let mut r = rows as u32;
+        let mut c = cols as u32;
+        let mut b = batch as u32;
+        let mut lim = limit;
+        let mut args: [*mut c_void; 11] = [
+            &mut w1p as *mut _ as *mut c_void,
+            &mut w1sp as *mut _ as *mut c_void,
+            &mut w3p as *mut _ as *mut c_void,
+            &mut w3sp as *mut _ as *mut c_void,
+            &mut xeptr as *mut _ as *mut c_void,
+            &mut xsptr as *mut _ as *mut c_void,
+            &mut optr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut b as *mut _ as *mut c_void,
+            &mut lim as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_w`/`d_w3` hold `[rows, cols]` FP8, `d_xe`/`d_xs` hold `[batch, cols]` packed FP8, `d_out` holds `[batch, rows]`.
+        unsafe { k_gu.launch((r.div_ceil(16), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+    }
+    dev.download(&d_out, &mut got_bytes).unwrap();
+    let got_silu: Vec<f32> = got_bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+    let silu_diff = want_silu.iter().zip(&got_silu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(silu_diff < 1e-4, "ds_fp8_tc_gate_up_silu_b8 max_diff {silu_diff}");
 }

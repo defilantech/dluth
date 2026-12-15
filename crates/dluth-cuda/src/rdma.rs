@@ -107,6 +107,7 @@ mod imp {
     const PORT_NUM: u8 = 1;
     const EP_WIRE_LEN: usize = 26;
     const MAX_ADVERTISED_HCAS: usize = 8;
+    const RECV_RING: usize = 4;
 
     #[derive(Clone, Copy, Debug, Default)]
     struct QpEndpoint {
@@ -194,7 +195,8 @@ mod imp {
         recv_cq: *mut ibv::ibv_cq,
         qp: *mut ibv::ibv_qp,
         send_buf: RegisteredBuf,
-        recv_buf: RegisteredBuf,
+        recv_bufs: Vec<RegisteredBuf>,
+        recv_idx: usize,
         local_ep: QpEndpoint,
         active_mtu: u32,
     }
@@ -273,7 +275,10 @@ mod imp {
                 return Err(ModelError::Device("ibv_create_qp failed".into()));
             }
             let send_buf = RegisteredBuf::new(pd, max_bytes)?;
-            let recv_buf = RegisteredBuf::new(pd, max_bytes)?;
+            let mut recv_bufs = Vec::with_capacity(RECV_RING);
+            for _ in 0..RECV_RING {
+                recv_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
+            }
             // SAFETY: `qp` is non-null and holds its assigned `qp_num`.
             let qpn = unsafe { (*qp).qp_num };
             let local_ep = QpEndpoint { lid: hca.port_attr.lid, qpn, psn, gid: hca.gid };
@@ -285,7 +290,8 @@ mod imp {
                 recv_cq,
                 qp,
                 send_buf,
-                recv_buf,
+                recv_bufs,
+                recv_idx: 0,
                 local_ep,
                 active_mtu: hca.port_attr.active_mtu,
             })
@@ -308,12 +314,14 @@ mod imp {
                 }
                 self.send_buf.mr = std::ptr::null_mut();
             }
-            if !self.recv_buf.mr.is_null() {
-                // SAFETY: deregister MR before deallocating PD.
-                unsafe {
-                    ibv::ibv_dereg_mr(self.recv_buf.mr);
+            for rb in &mut self.recv_bufs {
+                if !rb.mr.is_null() {
+                    // SAFETY: deregister MR before deallocating PD.
+                    unsafe {
+                        ibv::ibv_dereg_mr(rb.mr);
+                    }
+                    rb.mr = std::ptr::null_mut();
                 }
-                self.recv_buf.mr = std::ptr::null_mut();
             }
             if !self.send_cq.is_null() {
                 // SAFETY: QP referencing CQ was destroyed above.
@@ -385,6 +393,7 @@ mod imp {
 
     fn poll_completions(cq: *mut ibv::ibv_cq, expected: usize) -> Result<(), ModelError> {
         let mut done = 0usize;
+        let mut empty_spins = 0u32;
         // SAFETY: `ibv_wc` is a POD C struct initialized by `dluth_ibv_poll_cq`.
         let mut wcs: [ibv::ibv_wc; 8] = unsafe { std::mem::zeroed() };
         while done < expected {
@@ -394,6 +403,16 @@ mod imp {
             if n < 0 {
                 return Err(ModelError::Device(format!("ibv_poll_cq failed with {n}")));
             }
+            if n == 0 {
+                empty_spins = empty_spins.saturating_add(1);
+                if empty_spins > 200_000 {
+                    std::thread::sleep(Duration::from_micros(50));
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+            empty_spins = 0;
             for wc in &wcs[..n as usize] {
                 if wc.status != ibv::IBV_WC_SUCCESS {
                     return Err(ModelError::Device(format!(
@@ -436,7 +455,7 @@ mod imp {
         attr.dest_qp_num = remote.qpn;
         attr.rq_psn = remote.psn;
         attr.max_dest_rd_atomic = 1;
-        attr.min_rnr_timer = 12;
+        attr.min_rnr_timer = 1;
         attr.ah_attr.is_global = 1;
         attr.ah_attr.dlid = remote.lid;
         attr.ah_attr.sl = cfg.service_level;
@@ -617,13 +636,18 @@ mod imp {
                 for (i, peer) in peers.iter().enumerate() {
                     let remote = QpEndpoint::decode(&gathered[i + 1][0..EP_WIRE_LEN]);
                     transition_qp_to_rts(peer.qp, peer.local_ep.psn, &remote, &cfg, peer.active_mtu)?;
-                    // Pre-post first round's RECV before barrier so workers never see RNR.
-                    post_recv(peer.qp, &peer.recv_buf, cfg.max_bytes, i as u64)?;
+                    // Pre-post the full RECV ring before barrier so neither AllReduce nor broadcast hits RNR.
+                    for (slot, rb) in peer.recv_bufs.iter().enumerate() {
+                        post_recv(peer.qp, rb, cfg.max_bytes, ((i << 4) | slot) as u64)?;
+                    }
                 }
             } else {
                 let off = (rank - 1) * EP_WIRE_LEN;
                 let remote = QpEndpoint::decode(&gathered[0][off..off + EP_WIRE_LEN]);
                 transition_qp_to_rts(peers[0].qp, peers[0].local_ep.psn, &remote, &cfg, peers[0].active_mtu)?;
+                for (slot, rb) in peers[0].recv_bufs.iter().enumerate() {
+                    post_recv(peers[0].qp, rb, cfg.max_bytes, slot as u64)?;
+                }
             }
             bootstrap.barrier()?;
 
@@ -666,14 +690,17 @@ mod imp {
                     }
                     // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
                     for peer in &inner.peers {
-                        for (acc, &v) in chunk.iter_mut().zip(&peer.recv_buf.data[..n]) {
+                        let slot = peer.recv_idx;
+                        for (acc, &v) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
                             *acc += v;
                         }
                     }
-                    // 3. Re-post next round's RECVs BEFORE replying so workers never hit RNR, then send in parallel.
+                    // 3. Re-post consumed RECV slot and send reduced result in parallel.
                     for (i, peer) in inner.peers.iter_mut().enumerate() {
+                        let slot = peer.recv_idx;
+                        post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
+                        peer.recv_idx = (slot + 1) % RECV_RING;
                         peer.send_buf.data[..n].copy_from_slice(chunk);
-                        post_recv(peer.qp, &peer.recv_buf, max_bytes, i as u64)?;
                         post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
                     }
                     for peer in &inner.peers {
@@ -682,21 +709,55 @@ mod imp {
                 } else {
                     let peer = &mut inner.peers[0];
                     peer.send_buf.data[..n].copy_from_slice(chunk);
-                    // 1. Pre-post RECV before SEND so rank 0's reply never hits RNR.
-                    post_recv(peer.qp, &peer.recv_buf, max_bytes, 1)?;
-                    // 2. Send partial to rank 0.
+                    // 1. Send partial to rank 0 (rank 0 already has RECV_RING pre-posted).
                     post_send(peer.qp, &peer.send_buf, byte_len, 2)?;
-                    // 3. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
+                    // 2. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
                     poll_completions(peer.send_cq, 1)?;
                     poll_completions(peer.recv_cq, 1)?;
-                    chunk.copy_from_slice(&peer.recv_buf.data[..n]);
+                    let slot = peer.recv_idx;
+                    chunk.copy_from_slice(&peer.recv_bufs[slot].data[..n]);
+                    post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
+                    peer.recv_idx = (slot + 1) % RECV_RING;
                 }
             }
             Ok(())
         }
 
         fn broadcast_u32(&self, root: usize, buf: &mut [u32]) -> Result<(), ModelError> {
-            self.bootstrap.broadcast_u32(root, buf)
+            if buf.is_empty() {
+                return Ok(());
+            }
+            if root != 0 {
+                return self.bootstrap.broadcast_u32(root, buf);
+            }
+            let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            let max_elems = (inner.max_bytes / 4).max(1);
+            let max_bytes = inner.max_bytes;
+            for chunk in buf.chunks_mut(max_elems) {
+                let n = chunk.len();
+                let byte_len = n * 4;
+                if inner.is_master {
+                    for (i, peer) in inner.peers.iter_mut().enumerate() {
+                        for (dst, &src) in peer.send_buf.data[..n].iter_mut().zip(chunk.iter()) {
+                            *dst = f32::from_bits(src);
+                        }
+                        post_send(peer.qp, &peer.send_buf, byte_len, 2000 + i as u64)?;
+                    }
+                    for peer in &inner.peers {
+                        poll_completions(peer.send_cq, 1)?;
+                    }
+                } else {
+                    let peer = &mut inner.peers[0];
+                    poll_completions(peer.recv_cq, 1)?;
+                    let slot = peer.recv_idx;
+                    for (dst, &src) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
+                        *dst = src.to_bits();
+                    }
+                    post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
+                    peer.recv_idx = (slot + 1) % RECV_RING;
+                }
+            }
+            Ok(())
         }
 
         fn barrier(&self) -> Result<(), ModelError> {
