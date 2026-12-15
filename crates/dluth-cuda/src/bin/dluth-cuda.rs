@@ -261,6 +261,9 @@ const OP_DSPARK_DRAFT: u32 = 5;
 const OP_VERIFY: u32 = 6;
 const OP_COMMIT: u32 = 7;
 const OP_PREFILL_IMAGE: u32 = 8;
+const OP_VERIFY_GREEDY: u32 = 9;
+const CMD_LEN: usize = 10; // 40 bytes -> single inline RoCE v2 RDMA send (<= 64 B)
+const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
 
 /// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
 /// before invoking the local GPU forward pass.
@@ -284,7 +287,8 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
 
     fn reset(&mut self) {
         if self.comm.world_size() > 1 {
-            let mut cmd = [OP_RESET, 0];
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_RESET;
             let _ = self.comm.broadcast_u32(0, &mut cmd);
         }
         self.inner.reset();
@@ -292,7 +296,9 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
 
     fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
         if self.comm.world_size() > 1 {
-            let mut cmd = [OP_STEP, token];
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_STEP;
+            cmd[1] = token;
             self.comm.broadcast_u32(0, &mut cmd)?;
         }
         self.inner.step_token(token)
@@ -304,10 +310,17 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
         }
         if self.comm.world_size() > 1 {
             let packed = ((tokens.len() as u32) << 1) | u32::from(compute_logits);
-            let mut cmd = [OP_PREFILL, packed];
-            self.comm.broadcast_u32(0, &mut cmd)?;
-            let mut buf = tokens.to_vec();
-            self.comm.broadcast_u32(0, &mut buf)?;
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_PREFILL;
+            cmd[1] = packed;
+            if tokens.len() <= CMD_INLINE_TOKS {
+                cmd[2..2 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
         }
         self.inner.prefill_tokens(tokens, compute_logits)
     }
@@ -318,7 +331,9 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
         }
         if self.comm.world_size() > 1 {
             let packed = ((embeds.len() as u32) << 1) | u32::from(compute_logits);
-            let mut cmd = [OP_PREFILL_IMAGE, packed];
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_PREFILL_IMAGE;
+            cmd[1] = packed;
             self.comm.broadcast_u32(0, &mut cmd)?;
             let mut bits: Vec<u32> = embeds.iter().map(|&v| v.to_bits()).collect();
             self.comm.broadcast_u32(0, &mut bits)?;
@@ -332,27 +347,54 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
 
     fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
         if self.comm.world_size() > 1 {
-            let mut cmd = [OP_DSPARK_DRAFT, last_token];
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_DSPARK_DRAFT;
+            cmd[1] = last_token;
+            cmd[2] = max_drafts as u32;
             self.comm.broadcast_u32(0, &mut cmd)?;
-            let mut md = [max_drafts as u32];
-            self.comm.broadcast_u32(0, &mut md)?;
         }
         self.inner.dspark_draft(last_token, max_drafts)
     }
 
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         if self.comm.world_size() > 1 {
-            let mut cmd = [OP_VERIFY, tokens.len() as u32];
-            self.comm.broadcast_u32(0, &mut cmd)?;
-            let mut buf = tokens.to_vec();
-            self.comm.broadcast_u32(0, &mut buf)?;
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_VERIFY;
+            cmd[1] = tokens.len() as u32;
+            if tokens.len() <= CMD_INLINE_TOKS {
+                cmd[2..2 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
         }
         self.inner.verify_tokens(tokens)
     }
 
+    fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_VERIFY_GREEDY;
+            cmd[1] = tokens.len() as u32;
+            if tokens.len() <= CMD_INLINE_TOKS {
+                cmd[2..2 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
+        }
+        self.inner.verify_tokens_greedy(tokens)
+    }
+
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
         if self.comm.world_size() > 1 {
-            let mut cmd = [OP_COMMIT, keep as u32];
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_COMMIT;
+            cmd[1] = keep as u32;
             self.comm.broadcast_u32(0, &mut cmd)?;
         }
         self.inner.commit_verified(keep)
@@ -461,7 +503,7 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
 
     if args.rank > 0 {
         // Worker rank loop: follow rank 0's lockstep commands until shutdown.
-        let mut cmd = [0u32; 2];
+        let mut cmd = [0u32; CMD_LEN];
         loop {
             comm.broadcast_u32(0, &mut cmd).map_err(|e| text(&e))?;
             match cmd[0] {
@@ -471,19 +513,36 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
                 OP_PREFILL => {
                     let count = (cmd[1] >> 1) as usize;
                     let compute_logits = (cmd[1] & 1) != 0;
-                    let mut buf = vec![0u32; count];
-                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
-                    let _ = model.prefill_tokens(&buf, compute_logits).map_err(|e| text(&e))?;
+                    if count <= CMD_INLINE_TOKS {
+                        let _ = model.prefill_tokens(&cmd[2..2 + count], compute_logits).map_err(|e| text(&e))?;
+                    } else {
+                        let mut buf = vec![0u32; count];
+                        comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                        let _ = model.prefill_tokens(&buf, compute_logits).map_err(|e| text(&e))?;
+                    }
                 }
                 OP_DSPARK_DRAFT => {
-                    let mut md = [0u32];
-                    comm.broadcast_u32(0, &mut md).map_err(|e| text(&e))?;
-                    let _ = model.dspark_draft(cmd[1], md[0] as usize).map_err(|e| text(&e))?;
+                    let _ = model.dspark_draft(cmd[1], cmd[2] as usize).map_err(|e| text(&e))?;
                 }
                 OP_VERIFY => {
-                    let mut buf = vec![0u32; cmd[1] as usize];
-                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
-                    let _ = model.verify_tokens(&buf).map_err(|e| text(&e))?;
+                    let count = cmd[1] as usize;
+                    if count <= CMD_INLINE_TOKS {
+                        let _ = model.verify_tokens(&cmd[2..2 + count]).map_err(|e| text(&e))?;
+                    } else {
+                        let mut buf = vec![0u32; count];
+                        comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                        let _ = model.verify_tokens(&buf).map_err(|e| text(&e))?;
+                    }
+                }
+                OP_VERIFY_GREEDY => {
+                    let count = cmd[1] as usize;
+                    if count <= CMD_INLINE_TOKS {
+                        let _ = model.verify_tokens_greedy(&cmd[2..2 + count]).map_err(|e| text(&e))?;
+                    } else {
+                        let mut buf = vec![0u32; count];
+                        comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                        let _ = model.verify_tokens_greedy(&buf).map_err(|e| text(&e))?;
+                    }
                 }
                 OP_COMMIT => {
                     model.commit_verified(cmd[1] as usize).map_err(|e| text(&e))?;
@@ -505,6 +564,10 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     }
 
     let mut options = args.options.clone();
+    if !args.prompt_batch_given {
+        // Matches `MAX_PREFILL_BATCH` in `deepseek_v41.rs` so long prompts use full FP8 TC / grouped MoE batches.
+        options.prompt_batch = 64;
+    }
     let dspark_block = model.dspark_block_size();
     if !args.head || dspark_block == 0 {
         options.guesses = 0;
@@ -526,7 +589,8 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     let mut engine = DeepseekV41Engine::new(coordinated, &tokenizer, eos, options);
     let result = cli::serve_engine(&mut engine, &args, &summary);
     if args.world_size > 1 {
-        let mut cmd = [OP_SHUTDOWN, 0];
+        let mut cmd = [0u32; CMD_LEN];
+        cmd[0] = OP_SHUTDOWN;
         let _ = comm.broadcast_u32(0, &mut cmd);
     }
     result

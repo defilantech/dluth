@@ -235,6 +235,11 @@ impl Sampler {
         near[near.len() - 1].0
     }
 
+    /// True when `pick` reduces to deterministic lowest-id argmax with no presence penalty.
+    pub fn is_greedy_no_penalty(&self) -> bool {
+        self.temperature == 0.0 && self.presence_penalty == 0.0
+    }
+
     /// The token chosen from `scores` (one per token, not empty). Ties for the highest
     /// score go to the lowest token id, as in greedy generation everywhere else.
     pub fn pick(&mut self, scores: &[f32]) -> u32 {

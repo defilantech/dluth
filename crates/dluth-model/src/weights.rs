@@ -86,6 +86,13 @@ impl Weights {
     pub fn bytes(&self, name: &str) -> Result<&[u8], ModelError> {
         self.shard_of(name)?.bytes(name)
     }
+
+    /// Advises the OS to drop clean page-cache pages across all mapped shards.
+    pub fn advise_dontneed_all(&self) {
+        for shard in &self.shards {
+            shard.advise_dontneed();
+        }
+    }
 }
 
 #[cfg(test)]

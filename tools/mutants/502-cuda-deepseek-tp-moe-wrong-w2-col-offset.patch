@@ -4,12 +4,12 @@
 diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -387,7 +387,7 @@ fn load_routed_experts(
-                 let w3c_all = weights.bytes(&format!("{ep}.w3.weight"))?;
-                 let w3s_all = weights.bytes(&format!("{ep}.w3.scale"))?;
-                 let (w1_codes, w1_scales, w2_codes, w2_scales, w3_codes, w3_scales) = if sliced {
--                    slice_cols_into(w2c_all, h, inter / 2, inter_offset / 2, local_inter / 2, tmp_w2_codes);
-+                    slice_cols_into(w2c_all, h, inter / 2, 0, local_inter / 2, tmp_w2_codes);
-                     slice_cols_into(w2s_all, h, inter / 32, inter_offset / 32, local_inter / 32, tmp_w2_scales);
-                     (
-                         alloc_upload(dev, &w1c_all[c_start..c_end])?,
+@@ -452,7 +452,7 @@ fn load_routed_experts(
+                                     w2c_all,
+                                     h,
+                                     inter / 2,
+-                                    inter_offset / 2,
++                                    0,
+                                     local_inter / 2,
+                                     &mut c2[i * w2c_sz..(i + 1) * w2c_sz],
+                                 );

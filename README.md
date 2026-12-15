@@ -36,11 +36,12 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear weights, disk-backed MXFP8 Engram
   n-gram tables, and a 3-layer DSpark speculative draft head. Runs on the CPU reference oracle
   (`dluth generate` and `dluth serve`, verified against the PyTorch reference fixture in single-rank and
-  3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with Split-K multi-head sparse
-  attention, GPU-resident mHC/compressor/indexer/radix top-k, K=64 `uint4` Tensor Core and 4-warp small-batch
-  GEMMs, grouped MXFP4 MoE expert deduplication, parallel positional Engram reads, and pure-Rust expert +
-  attention + shared-expert + `lm_head` sharding (`--world-size`) over direct-mesh `libibverbs` RoCE v2
-  or TCP collectives (no NCCL).
+  3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with batched Split-K multi-head
+  sparse attention, GPU-resident mHC/compressor/indexer/radix top-k, zero-barrier direct Split-K `sm_121a`
+  `m16n8k32` FP8 Tensor Core GEMMs and fused gate+up+SwiGLU, zero-skew TP-sharded MXFP4 routed MoE with
+  8-lane grouped down-projection, overlapped background Engram prefetch, 8-thread slab weight loading,
+  GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over direct-mesh `libibverbs`
+  RoCE v2 inline control and collective RDMA or TCP (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -66,12 +67,12 @@ enabled (`--max-batch`), concurrent Qwen4-35B-A3B NVFP4 decode on the same GB10 
 per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2 per slot), and 166.7 at batch 8
 (20.8 per slot) while matching solo greedy output token for token and resuming DFlash2 or MTP speculation whenever
 only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 200GbE direct-mesh RoCE v2,
-`EP=3` with TP attention/shared/`lm_head`, 96.34 GiB device weights per node with Engram on disk),
-DeepSeek-V4.1-Flash (476 GB FP8+MXFP4 checkpoint) loads in 298 s and serves with 5 DSpark guesses per sweep
-at 55.8 to 64.7 prompt tokens per second (521-token prompt in 8.05 s) and 31.5 to 39.5 generated tokens per
-second on code and concise replies (116 to 120 ms per draft-plus-verify sweep, 58% to 80% draft acceptance),
-or 19.4 generated tokens per second on open-ended reasoning (`reasoning_effort: "high"`), with zero RoCE v2
-RNR or sequence errors.
+`TP=3` across attention, routed MoE, shared expert, and `lm_head`, 96.37 GiB device weights per node with
+Engram on disk), DeepSeek-V4.1-Flash (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s and serves with 5 DSpark
+guesses per sweep at 125.0 to 129.7 prompt tokens per second (1,414-token prompt in 10.90 s) and 47.5 to 59.0
+generated tokens per second on code and concise replies (87.7 to 88.6 ms per draft-plus-verify sweep, 69% to
+89% draft acceptance), or 35.5 to 37.6 generated tokens per second on open-ended reasoning
+(`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -97,7 +98,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 (Inkling) or 512 (Qwen4) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 64 (DeepSeek-V4.1), 256 (Inkling), or 512 (Qwen4) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |

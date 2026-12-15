@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave2_batched_attn_wrap_and_fp8_tc_match_cpu_oracle
+# needs: gpu
+# Bug: drop warp 3's K-split partial sum in ds_fp8_tc_gemm_b8 direct Split-K reduction.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -2820,7 +2820,7 @@ extern "C" __global__ void ds_fp8_tc_gemm_b8(
+     unsigned int t = tid & 7u;
+     unsigned int r_abs = row_base + r;
+     if (t < batch && r_abs < rows) {
+-        float sum = smem_red[0][r][t] + smem_red[1][r][t] + smem_red[2][r][t] + smem_red[3][r][t];
++        float sum = smem_red[0][r][t] + smem_red[1][r][t] + smem_red[2][r][t];
+         size_t idx = (size_t)t * rows + r_abs;
+         if (accumulate) out[idx] += sum; else out[idx] = sum;
+     }

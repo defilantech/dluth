@@ -2531,3 +2531,117 @@ fn deepseek_v41_engine_answers_and_reuses_live_and_cached_prefixes_bit_identical
     let img_req = make_req(vec![user_with_image("look", vec![1, 2, 3])], 2, Effort::None);
     assert!(matches!(eng.chat(&img_req, &mut |_| true), Err(EngineError::Refused(_))));
 }
+
+#[test]
+fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
+    use dluth_model::deepseek_v41::{load_config, DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
+    use dluth_model::ModelError;
+    use dluth_serve::engine::DeepseekV41Engine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct SpyLog {
+        prefill_lens: Vec<usize>,
+        verify_greedy_calls: usize,
+        verify_logits_calls: usize,
+    }
+
+    struct SpyModel<'a> {
+        inner: DeepseekV41Cpu<'a>,
+        log: Rc<RefCell<SpyLog>>,
+    }
+
+    impl DeepseekV41Model for SpyModel<'_> {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+        fn next_position(&self) -> usize {
+            self.inner.next_position()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+            self.inner.step_token(token)
+        }
+        fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+            self.log.borrow_mut().prefill_lens.push(tokens.len());
+            self.inner.prefill_tokens(tokens, compute_logits)
+        }
+        fn dspark_block_size(&self) -> usize {
+            2
+        }
+        fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+            let n = max_drafts.min(2);
+            Ok(vec![last_token % (self.vocab_size() as u32); n])
+        }
+        fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+            self.log.borrow_mut().verify_logits_calls += 1;
+            self.inner.verify_tokens(tokens)
+        }
+        fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+            self.log.borrow_mut().verify_greedy_calls += 1;
+            self.inner.verify_tokens_greedy(tokens)
+        }
+        fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+            self.inner.commit_verified(keep)
+        }
+        fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snapshot: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+            self.inner.restore(snapshot)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+    let log = Rc::new(RefCell::new(SpyLog::default()));
+    let spy = SpyModel { inner: DeepseekV41Cpu::new(cfg, &weights, &tokenizer, 128).unwrap(), log: Rc::clone(&log) };
+
+    let mut eng = DeepseekV41Engine::new(
+        spy,
+        &tokenizer,
+        eos,
+        Options { prompt_batch: 64, guesses: 2, cache_bytes: 0, ..Options::default() },
+    );
+    let long_prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi";
+    let make_req = |presence_penalty: Option<f32>| ChatRequest {
+        model: None,
+        messages: vec![user(long_prompt)],
+        tools: Vec::new(),
+        max_tokens: Some(4),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    // 1. Greedy without presence penalty: honors `prompt_batch = 64` (chunk > 16) + `verify_tokens_greedy`.
+    let (_, usage_g) = eng.chat(&make_req(None), &mut |_| true).unwrap();
+    assert!(usage_g.prompt_tokens > 64, "prompt must exceed 64 tokens to verify chunking");
+    assert_eq!(
+        log.borrow().prefill_lens,
+        vec![64, usage_g.prompt_tokens - 64],
+        "prompt_batch=64 must feed prompt in 64-token chunks"
+    );
+    assert!(log.borrow().verify_greedy_calls > 0, "greedy without penalty must call verify_tokens_greedy");
+    assert_eq!(log.borrow().verify_logits_calls, 0);
+
+    // 2. Non-zero presence penalty: must fall back to full-logit `verify_tokens`.
+    let _ = eng.chat(&make_req(Some(0.5)), &mut |_| true).unwrap();
+    assert!(log.borrow().verify_logits_calls > 0, "presence_penalty != 0 must use full-logit verify_tokens");
+}
