@@ -2578,3 +2578,121 @@ extern "C" __global__ void ds_grouped_wo_a_bf16_batch(
         if (r1 < total_rows) wo_mid[(size_t)tx * total_rows + r1] = acc1;
     }
 }
+
+// ---------------------------------------------------------------------------
+// DSpark MTP helpers: target-layer stream mean, bidirectional index builder,
+// BF16 Markov embedding lookup, and single-CTA argmax for row-sharded logits.
+// ---------------------------------------------------------------------------
+
+// Averages `hc_mult` residual streams for each token `t in 0..batch` into
+// `dst[t * stride_out + slot_offset .. + h]`.
+// Grid: (ceil(h / 256), batch, 1), Block: (256, 1, 1).
+extern "C" __global__ void ds_mean_streams(
+    const float* __restrict__ streams,
+    float* __restrict__ dst,
+    unsigned int hc_mult,
+    unsigned int h,
+    unsigned int stride_out,
+    unsigned int slot_offset
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int t = blockIdx.y;
+    if (j >= h) return;
+    const float* s = streams + (size_t)t * hc_mult * h;
+    float acc = 0.0f;
+    for (unsigned int c = 0; c < hc_mult; ++c) {
+        acc += s[(size_t)c * h + j];
+    }
+    dst[(size_t)t * stride_out + slot_offset + j] = acc * (1.0f / (float)hc_mult);
+}
+
+// Fills DSpark bidirectional attention slot indices:
+// `[0, 1, ..., valid_win - 1, win_size, win_size + 1, ..., win_size + block_size - 1]`.
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void ds_dspark_fill_idxs(
+    int* __restrict__ out,
+    unsigned int valid_win,
+    unsigned int win_size,
+    unsigned int block_size
+) {
+    unsigned int total = valid_win + block_size;
+    for (unsigned int i = threadIdx.x; i < total; i += blockDim.x) {
+        out[i] = (i < valid_win) ? (int)i : (int)(win_size + (i - valid_win));
+    }
+}
+
+// Decodes one BF16 row `table[token_id, 0..dim]` into f32 `out[0..dim]`.
+// Grid: (ceil(dim / 256), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void ds_bf16_embed_row(
+    const unsigned short* __restrict__ table,
+    float* __restrict__ out,
+    unsigned int token_id,
+    unsigned int dim
+) {
+    unsigned int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= dim) return;
+    unsigned short bits = table[(size_t)token_id * dim + j];
+    out[j] = __uint_as_float((unsigned int)bits << 16);
+}
+
+// Single-CTA argmax over `logits[0..n]`, writing `(best_val, (float)(vocab_start + best_idx))`
+// into `out_pair[0..2]`. Ties break toward the larger index to match Rust `Iterator::max_by`.
+// Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void ds_argmax_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ out_pair,
+    unsigned int n,
+    unsigned int vocab_start
+) {
+    __shared__ float smem_val[8];
+    __shared__ unsigned int smem_idx[8];
+
+    unsigned int tid = threadIdx.x;
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0u;
+    int has_any = 0;
+
+    for (unsigned int i = tid; i < n; i += blockDim.x) {
+        float v = __ldg(&logits[i]);
+        if (!has_any || v > best_v || (v == best_v && i > best_i)) {
+            best_v = v;
+            best_i = i;
+            has_any = 1;
+        }
+    }
+
+    // Warp reduction.
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        int ohas = __shfl_xor_sync(0xffffffffu, has_any, off);
+        if (ohas && (!has_any || ov > best_v || (ov == best_v && oi > best_i))) {
+            best_v = ov;
+            best_i = oi;
+            has_any = 1;
+        }
+    }
+
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    if (lane == 0u) {
+        smem_val[warp] = has_any ? best_v : -3.402823466e+38f;
+        smem_idx[warp] = has_any ? best_i : 0u;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float fv = smem_val[0];
+        unsigned int fi = smem_idx[0];
+        for (unsigned int w = 1u; w < 8u; ++w) {
+            float wv = smem_val[w];
+            unsigned int wi = smem_idx[w];
+            if (wv > fv || (wv == fv && wi > fi)) {
+                fv = wv;
+                fi = wi;
+            }
+        }
+        out_pair[0] = fv;
+        out_pair[1] = (float)(vocab_start + fi);
+    }
+}

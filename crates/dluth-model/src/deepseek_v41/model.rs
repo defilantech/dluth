@@ -6,7 +6,9 @@
 //! verified directly on the CPU.
 
 use crate::comm::{Comm, SingleRankComm};
-use crate::deepseek_v41::config::{validate_weights, DeepseekV41Config, DeepseekV41WeightFormat, ScoringFunc};
+use crate::deepseek_v41::config::{
+    validate_dspark_weights, validate_weights, DeepseekV41Config, DeepseekV41WeightFormat, ScoringFunc,
+};
 use crate::deepseek_v41::engram::build_compressed_token_map;
 use crate::error::ModelError;
 use crate::tokenizer::Tokenizer;
@@ -114,9 +116,30 @@ struct LayerWeights<'a> {
     engram: Option<EngramLayerWeights<'a>>,
 }
 
+struct DsparkWeights<'a> {
+    main_proj: LinearRef<'a>,
+    main_norm: Vec<f32>,
+    layers: Vec<LayerWeights<'a>>,
+    expert_offset: usize,
+    norm: Vec<f32>,
+    markov_embed: &'a [u8],
+    markov_head: &'a [u8],
+    confidence_proj: Vec<f32>,
+}
+
+struct PendingVerify {
+    base_pos: usize,
+    /// Snapshot captured after each verified token `0..n` so `commit_verified(keep)` restores `keep - 1`.
+    post_step_snaps: Vec<DeepseekV41Snapshot>,
+    /// Captured `main_hidden` per verified token `0..n` for seeding `mtp_window_kv` on commit.
+    main_hiddens: Vec<Vec<f32>>,
+}
+
 struct KvState {
     /// `[window_size * head_dim]` sliding-window ring buffer per layer.
     window_kv: Vec<Vec<f32>>,
+    /// `[window_size * head_dim]` sliding-window ring buffer per DSpark stage.
+    mtp_window_kv: Vec<Vec<f32>>,
     /// Per `kv_source_layer`: compressor group state, compressed KV cache, and indexer key cache.
     compressors: HashMap<usize, CompressorState>,
     compress_kv: HashMap<usize, Vec<f32>>,
@@ -124,14 +147,17 @@ struct KvState {
     /// Compressed token id history for Engram n-gram hashing.
     history: Vec<i64>,
     pos: usize,
+    pending_verify: Option<PendingVerify>,
 }
 
 /// Host-side snapshot of a DeepSeek-V4.1 conversation prefix (sliding-window KV ring buffers,
-/// compressed KV caches, indexer key caches, compressor partial groups, and Engram token history).
+/// DSpark MTP window buffers, compressed KV caches, indexer key caches, compressor partial groups,
+/// and Engram token history).
 #[derive(Clone, Debug)]
 pub struct DeepseekV41Snapshot {
     pub pos: usize,
     pub window_kv: Vec<Vec<f32>>,
+    pub mtp_window_kv: Vec<Vec<f32>>,
     pub compressors: HashMap<usize, CompressorState>,
     pub compress_kv: HashMap<usize, Vec<f32>>,
     pub index_k: HashMap<usize, Vec<f32>>,
@@ -143,11 +169,12 @@ impl DeepseekV41Snapshot {
     pub fn byte_size(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
         let win: usize = self.window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+        let mtp: usize = self.mtp_window_kv.iter().map(|v| v.len() * f32_bytes).sum();
         let comp: usize = self.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * f32_bytes).sum();
         let ckv: usize = self.compress_kv.values().map(|v| v.len() * f32_bytes).sum();
         let ik: usize = self.index_k.values().map(|v| v.len() * f32_bytes).sum();
         let hist = self.history.len() * std::mem::size_of::<i64>();
-        win + comp + ckv + ik + hist
+        win + mtp + comp + ckv + ik + hist
     }
 }
 
@@ -171,11 +198,34 @@ pub trait DeepseekV41Model {
         }
         Ok(last)
     }
+    /// Number of tokens the checkpoint's DSpark draft stack proposes per cycle (`0` when absent).
+    fn dspark_block_size(&self) -> usize {
+        0
+    }
+    /// Proposes up to `max_drafts` greedy draft tokens from the DSpark MTP stack conditioned on
+    /// `last_token` and the already-seeded DSpark window KV cache.
+    fn dspark_draft(&mut self, _last_token: u32, _max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        Ok(Vec::new())
+    }
+    /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` in one pass, returning one
+    /// `[vocab_size]` logit vector per input token. Must be followed by `commit_verified(keep)`.
+    fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            out.push(self.step_token(tok)?);
+        }
+        Ok(out)
+    }
+    /// Commits the first `keep` tokens (`1 <= keep <= tokens.len()`) from the preceding
+    /// `verify_tokens` call and rolls back any rejected trailing tokens.
+    fn commit_verified(&mut self, _keep: usize) -> Result<(), ModelError> {
+        Ok(())
+    }
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError>;
     fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError>;
 }
 
-/// CPU reference implementation of DeepSeek-V4.1-Flash (text backbone + Engram).
+/// CPU reference implementation of DeepSeek-V4.1-Flash (text backbone + Engram + DSpark MTP).
 pub struct DeepseekV41Cpu<'a> {
     cfg: DeepseekV41Config,
     max_seq: usize,
@@ -185,6 +235,7 @@ pub struct DeepseekV41Cpu<'a> {
     norm: Vec<f32>,
     head: &'a [u8],
     layers: Vec<LayerWeights<'a>>,
+    dspark: Option<DsparkWeights<'a>>,
     freqs_base: Vec<f32>,
     freqs_compress: Vec<f32>,
     engram_layout: Option<EngramLayout>,
@@ -423,11 +474,120 @@ impl<'a> DeepseekV41Cpu<'a> {
 
         let window_kv = (0..cfg.num_hidden_layers).map(|_| vec![0.0f32; cfg.sliding_window * d]).collect();
 
+        // Load optional 3-layer DSpark speculative draft stack (`mtp.0..num_nextn_predict_layers`).
+        let dspark = if cfg.num_nextn_predict_layers > 0 && cfg.dspark_block_size > 0 {
+            validate_dspark_weights(weights, &cfg)?;
+            let base_e = cfg.dspark_n_routed_experts / world_size;
+            let rem_e = cfg.dspark_n_routed_experts % world_size;
+            let mtp_expert_offset = rank * base_e + rank.min(rem_e);
+            let mtp_per_rank = base_e + usize::from(rank < rem_e);
+            let mut mtp_layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
+            for m in 0..cfg.num_nextn_predict_layers {
+                let p = format!("mtp.{m}");
+                let wo_a_f32 = match fmt {
+                    DeepseekV41WeightFormat::Fp8Mxfp4 => {
+                        let mut raw = vec![0.0f32; wo_a_rows * wo_a_cols];
+                        blockfloat::decode_fp8_block2d(
+                            weights.bytes(&format!("{p}.attn.wo_a.weight"))?,
+                            weights.bytes(&format!("{p}.attn.wo_a.scale"))?,
+                            wo_a_rows,
+                            wo_a_cols,
+                            &mut raw,
+                        );
+                        for v in &mut raw {
+                            *v = bf16_to_f32(f32_to_bf16(*v));
+                        }
+                        raw
+                    }
+                    DeepseekV41WeightFormat::Bf16 => load_f32_vec(weights, &format!("{p}.attn.wo_a.weight"))?,
+                };
+                let routed = match fmt {
+                    DeepseekV41WeightFormat::Fp8Mxfp4 => {
+                        let mut exps = Vec::with_capacity(mtp_per_rank);
+                        for e in mtp_expert_offset..mtp_expert_offset + mtp_per_rank {
+                            let ep = format!("{p}.ffn.experts.{e}");
+                            exps.push(DeepseekMxfp4Expert {
+                                w1_codes: weights.bytes(&format!("{ep}.w1.weight"))?,
+                                w1_scales: weights.bytes(&format!("{ep}.w1.scale"))?,
+                                w2_codes: weights.bytes(&format!("{ep}.w2.weight"))?,
+                                w2_scales: weights.bytes(&format!("{ep}.w2.scale"))?,
+                                w3_codes: weights.bytes(&format!("{ep}.w3.weight"))?,
+                                w3_scales: weights.bytes(&format!("{ep}.w3.scale"))?,
+                            });
+                        }
+                        RoutedExperts::Mxfp4(exps)
+                    }
+                    DeepseekV41WeightFormat::Bf16 => {
+                        let mut exps = Vec::with_capacity(mtp_per_rank);
+                        for e in mtp_expert_offset..mtp_expert_offset + mtp_per_rank {
+                            let ep = format!("{p}.ffn.experts.{e}");
+                            exps.push((
+                                weights.bytes(&format!("{ep}.w1.weight"))?,
+                                weights.bytes(&format!("{ep}.w2.weight"))?,
+                                weights.bytes(&format!("{ep}.w3.weight"))?,
+                            ));
+                        }
+                        RoutedExperts::Bf16(exps)
+                    }
+                };
+                let attn_scale: [f32; 3] = load_f32_vec(weights, &format!("{p}.hc_attn_scale"))?
+                    .try_into()
+                    .map_err(|_| ModelError::Format(format!("{p}.hc_attn_scale len")))?;
+                let ffn_scale: [f32; 3] = load_f32_vec(weights, &format!("{p}.hc_ffn_scale"))?
+                    .try_into()
+                    .map_err(|_| ModelError::Format(format!("{p}.hc_ffn_scale len")))?;
+                mtp_layers.push(LayerWeights {
+                    attn_norm: load_f32_vec(weights, &format!("{p}.attn_norm.weight"))?,
+                    ffn_norm: load_f32_vec(weights, &format!("{p}.ffn_norm.weight"))?,
+                    attn_sink: load_f32_vec(weights, &format!("{p}.attn.attn_sink"))?,
+                    q_norm: load_f32_vec(weights, &format!("{p}.attn.q_norm.weight"))?,
+                    kv_norm: load_f32_vec(weights, &format!("{p}.attn.kv_norm.weight"))?,
+                    wq_a: LinearRef::load(weights, &format!("{p}.attn.wq_a"), fmt)?,
+                    wq_b: LinearRef::load(weights, &format!("{p}.attn.wq_b"), fmt)?,
+                    wkv: LinearRef::load(weights, &format!("{p}.attn.wkv"), fmt)?,
+                    wo_a_f32,
+                    wo_b: LinearRef::load(weights, &format!("{p}.attn.wo_b"), fmt)?,
+                    compressor: None,
+                    indexer: None,
+                    gate_weight: weights.bytes(&format!("{p}.ffn.gate.weight"))?,
+                    gate_bias: load_f32_vec(weights, &format!("{p}.ffn.gate.bias"))?,
+                    shared_w1: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w1"), fmt)?,
+                    shared_w2: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w2"), fmt)?,
+                    shared_w3: LinearRef::load(weights, &format!("{p}.ffn.shared_experts.w3"), fmt)?,
+                    routed,
+                    hc_attn_fn: load_f32_vec(weights, &format!("{p}.hc_attn_fn"))?,
+                    hc_attn_base: load_f32_vec(weights, &format!("{p}.hc_attn_base"))?,
+                    hc_attn_scale: attn_scale,
+                    hc_ffn_fn: load_f32_vec(weights, &format!("{p}.hc_ffn_fn"))?,
+                    hc_ffn_base: load_f32_vec(weights, &format!("{p}.hc_ffn_base"))?,
+                    hc_ffn_scale: ffn_scale,
+                    engram: None,
+                });
+            }
+            let lp = format!("mtp.{}", cfg.num_nextn_predict_layers - 1);
+            Some(DsparkWeights {
+                main_proj: LinearRef::load(weights, "mtp.0.main_proj", fmt)?,
+                main_norm: load_f32_vec(weights, "mtp.0.main_norm.weight")?,
+                layers: mtp_layers,
+                expert_offset: mtp_expert_offset,
+                norm: load_f32_vec(weights, &format!("{lp}.norm.weight"))?,
+                markov_embed: weights.bytes(&format!("{lp}.markov_head.embed.weight"))?,
+                markov_head: weights.bytes(&format!("{lp}.markov_head.head.weight"))?,
+                confidence_proj: load_f32_vec(weights, &format!("{lp}.confidence_head.proj.weight"))?,
+            })
+        } else {
+            None
+        };
+        let mtp_window_kv = (0..dspark.as_ref().map_or(0, |ds| ds.layers.len()))
+            .map(|_| vec![0.0f32; cfg.sliding_window * d])
+            .collect();
+
         Ok(Self {
             embed: weights.bytes("embed.weight")?,
             norm: load_f32_vec(weights, "norm.weight")?,
             head: weights.bytes("head.weight")?,
             layers,
+            dspark,
             freqs_base,
             freqs_compress,
             engram_layout,
@@ -435,11 +595,13 @@ impl<'a> DeepseekV41Cpu<'a> {
             pad_compressed_id,
             state: KvState {
                 window_kv,
+                mtp_window_kv,
                 compressors,
                 compress_kv,
                 index_k,
                 history: Vec::with_capacity(max_seq),
                 pos: 0,
+                pending_verify: None,
             },
             cfg,
             max_seq,
@@ -459,7 +621,11 @@ impl<'a> DeepseekV41Cpu<'a> {
     pub fn reset(&mut self) {
         self.state.pos = 0;
         self.state.history.clear();
+        self.state.pending_verify = None;
         for w in &mut self.state.window_kv {
+            w.fill(0.0);
+        }
+        for w in &mut self.state.mtp_window_kv {
             w.fill(0.0);
         }
         for c in self.state.compressors.values_mut() {
@@ -506,6 +672,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         Ok(DeepseekV41Snapshot {
             pos,
             window_kv: self.state.window_kv.clone(),
+            mtp_window_kv: self.state.mtp_window_kv.clone(),
             compressors: self.state.compressors.clone(),
             compress_kv,
             index_k,
@@ -529,6 +696,17 @@ impl<'a> DeepseekV41Cpu<'a> {
                 return Err(ModelError::Format("snapshot window_kv length mismatch".into()));
             }
             dst.copy_from_slice(src);
+        }
+        if !snap.mtp_window_kv.is_empty() {
+            if snap.mtp_window_kv.len() != self.state.mtp_window_kv.len() {
+                return Err(ModelError::Format("snapshot mtp_window_kv layer count mismatch".into()));
+            }
+            for (dst, src) in self.state.mtp_window_kv.iter_mut().zip(&snap.mtp_window_kv) {
+                if dst.len() != src.len() {
+                    return Err(ModelError::Format("snapshot mtp_window_kv length mismatch".into()));
+                }
+                dst.copy_from_slice(src);
+            }
         }
         for (&owner, src) in &snap.compressors {
             let dst = self
@@ -572,6 +750,17 @@ impl<'a> DeepseekV41Cpu<'a> {
     /// rank partials per layer). `ep_size == 1` is plain single-rank execution; `ep_size == 3`
     /// mirrors the `ahazidgx1/2/3` `EP=3` partitioning.
     pub fn step_with_ep(&mut self, token: u32, ep_size: usize) -> Result<Vec<f32>, ModelError> {
+        self.state.pending_verify = None;
+        let (logits, _) = self.step_inner(token, ep_size, true)?;
+        Ok(logits)
+    }
+
+    fn step_inner(
+        &mut self,
+        token: u32,
+        ep_size: usize,
+        seed_mtp: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         if (token as usize) >= self.cfg.vocab_size {
             return Err(ModelError::Format(format!("token id {token} >= vocab_size {}", self.cfg.vocab_size)));
         }
@@ -629,6 +818,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         let mut attn_out = vec![0.0f32; h];
         let mut next_streams = vec![0.0f32; hc * h];
         let mut gate_logits = vec![0.0f32; self.cfg.n_routed_experts];
+        let mut main_hidden = self.dspark.as_ref().map(|_| vec![0.0f32; self.cfg.dspark_target_layer_ids.len() * h]);
 
         for l in 0..self.cfg.num_hidden_layers {
             let layer = &self.layers[l];
@@ -654,6 +844,21 @@ impl<'a> DeepseekV41Cpu<'a> {
                 eg.wkv.matvec(self.cfg.engram_out_dim(), self.cfg.engram_in_dim(), &gathered, &mut kv);
                 deepseek_engram::inject(&streams, &kv, &eg.q_weight, &eg.k_weight, hc, h, eps, true, &mut next_streams);
                 std::mem::swap(&mut streams, &mut next_streams);
+            }
+
+            // DSpark reads the attention input of its target layers (`h.mean(dim=2)` before the block).
+            if let Some(mh) = main_hidden.as_mut() {
+                if let Some(slot) = self.cfg.dspark_target_layer_ids.iter().position(|&id| id == l) {
+                    let inv_hc = 1.0 / (hc as f32);
+                    let dst = &mut mh[slot * h..(slot + 1) * h];
+                    for (j, out_v) in dst.iter_mut().enumerate() {
+                        let mut acc = 0.0f32;
+                        for s in 0..hc {
+                            acc += streams[s * h + j];
+                        }
+                        *out_v = acc * inv_hc;
+                    }
+                }
             }
 
             // 2. Attention sub-block with lagged mHC.
@@ -822,19 +1027,284 @@ impl<'a> DeepseekV41Cpu<'a> {
                 ScoringFunc::Softmax => router::softmax_topk(&gate_logits, self.cfg.num_experts_per_tok),
             };
 
-            let ffn_out = self.run_moe_layer(layer, &normed, &chosen, ep_size)?;
+            let ffn_out = self.run_moe_layer(layer, &normed, &chosen, ep_size, self.expert_offset)?;
             deepseek_hc::hc_post(&ffn_out, &streams, &ffn_mix.post, &ffn_mix.comb, h, &mut next_streams);
             std::mem::swap(&mut streams, &mut next_streams);
             pre_mix = ffn_mix.pre;
         }
 
         self.state.pos += 1;
+        if seed_mtp {
+            if let Some(mh) = main_hidden.as_deref() {
+                self.seed_mtp_kv(pos, mh);
+            }
+        }
 
         deepseek_hc::hc_pre(&streams, &pre_mix, h, &mut collapsed);
         cpu::rmsnorm(&collapsed, &self.norm, eps, &mut normed);
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
         cpu::matvec_bf16(self.head, self.cfg.vocab_size, h, &normed, &mut logits);
-        Ok(logits)
+        Ok((logits, main_hidden))
+    }
+
+    /// Projects `main_hidden` at position `pos` through `mtp.0.main_proj` + `main_norm` and seeds
+    /// every DSpark stage's sliding-window KV ring buffer at `pos % sliding_window`.
+    fn seed_mtp_kv(&mut self, pos: usize, main_hidden: &[f32]) {
+        let Some(ds) = &self.dspark else { return };
+        let h = self.cfg.hidden_size;
+        let d = self.cfg.head_dim;
+        let rd = self.cfg.qk_rope_head_dim;
+        let eps = self.cfg.rms_norm_eps;
+        let win = self.cfg.sliding_window;
+
+        let mut main_raw = vec![0.0f32; h];
+        let mut main_x = vec![0.0f32; h];
+        ds.main_proj.matvec(h, main_hidden.len(), main_hidden, &mut main_raw);
+        cpu::rmsnorm(&main_raw, &ds.main_norm, eps, &mut main_x);
+
+        let mut wkv_raw = vec![0.0f32; d];
+        let mut wkv = vec![0.0f32; d];
+        let win_slot = pos % win;
+        for (m, layer) in ds.layers.iter().enumerate() {
+            layer.wkv.matvec(d, h, &main_x, &mut wkv_raw);
+            cpu::rmsnorm(&wkv_raw, &layer.kv_norm, eps, &mut wkv);
+            deepseek_attn::apply_interleaved_rope_inplace(&mut wkv, 1, d, rd, pos, &self.freqs_base, false);
+            blockfloat::act_quant_fp8_ue8m0_inplace(&mut wkv);
+            self.state.mtp_window_kv[m][win_slot * d..(win_slot + 1) * d].copy_from_slice(&wkv);
+        }
+    }
+
+    /// Runs the 3-layer DSpark speculative draft stack conditioned on `last_token` and the
+    /// already-seeded `mtp_window_kv`, returning `(draft_tokens, confidence_scores)`.
+    pub fn dspark_draft_with_confidence(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        let Some(ds) = &self.dspark else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let block = self.cfg.dspark_block_size;
+        let pos = self.state.pos;
+        if block == 0 || max_drafts == 0 || pos == 0 || pos + block > self.max_seq {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if (last_token as usize) >= self.cfg.vocab_size {
+            return Err(ModelError::Format(format!("draft token {last_token} >= vocab_size {}", self.cfg.vocab_size)));
+        }
+
+        let h = self.cfg.hidden_size;
+        let d = self.cfg.head_dim;
+        let rd = self.cfg.qk_rope_head_dim;
+        let nh = self.cfg.num_attention_heads;
+        let hc = self.cfg.hc_mult;
+        let eps = self.cfg.rms_norm_eps;
+        let win = self.cfg.sliding_window;
+        let noise = self.cfg.dspark_noise_token_id;
+
+        // Build [last_token, noise, ..., noise] embeddings expanded across `hc_mult` streams.
+        let mut streams: Vec<Vec<f32>> = Vec::with_capacity(block);
+        for b in 0..block {
+            let tok = if b == 0 { last_token } else { noise } as usize;
+            let emb_bytes = &self.embed[tok * h * 2..(tok + 1) * h * 2];
+            let emb: Vec<f32> =
+                emb_bytes.as_chunks::<2>().0.iter().map(|&c| bf16_to_f32(u16::from_le_bytes(c))).collect();
+            let mut sbuf = vec![0.0f32; hc * h];
+            for s in 0..hc {
+                sbuf[s * h..(s + 1) * h].copy_from_slice(&emb);
+            }
+            streams.push(sbuf);
+        }
+        let mut pre_mixes: Vec<Vec<f32>> = (0..block).map(|_| deepseek_hc::identity_pre_mix(hc)).collect();
+
+        // Bidirectional DSpark attention index list: committed window slots + all `block` draft slots.
+        let mut topk_idxs: Vec<i32> = Vec::with_capacity(win.min(pos) + block);
+        for i in 0..win.min(pos) {
+            topk_idxs.push(i as i32);
+        }
+        for b in 0..block {
+            topk_idxs.push((win + b) as i32);
+        }
+
+        let mut collapsed = vec![0.0f32; h];
+        let mut normed = vec![0.0f32; h];
+        let mut qr_raw = vec![0.0f32; self.cfg.q_lora_rank];
+        let mut qr = vec![0.0f32; self.cfg.q_lora_rank];
+        let mut qs = vec![vec![0.0f32; nh * d]; block];
+        let mut wkv_raw = vec![0.0f32; d];
+        let mut draft_kv = vec![0.0f32; block * d];
+        let mut attn_o = vec![0.0f32; nh * d];
+        let mut wo_mid = vec![0.0f32; self.cfg.o_groups * self.cfg.o_lora_rank];
+        let mut attn_out = vec![0.0f32; h];
+        let mut next_streams = vec![0.0f32; hc * h];
+        let mut gate_logits = vec![0.0f32; self.cfg.dspark_n_routed_experts];
+
+        for (m, layer) in ds.layers.iter().enumerate() {
+            let mut attn_mixes = Vec::with_capacity(block);
+            for b in 0..block {
+                let mix = deepseek_hc::hc_mixes(
+                    &streams[b],
+                    &layer.hc_attn_fn,
+                    &layer.hc_attn_scale,
+                    &layer.hc_attn_base,
+                    hc,
+                    h,
+                    eps,
+                    self.cfg.hc_sinkhorn_iters,
+                    self.cfg.hc_eps,
+                );
+                deepseek_hc::hc_pre(&streams[b], &pre_mixes[b], h, &mut collapsed);
+                cpu::rmsnorm(&collapsed, &layer.attn_norm, eps, &mut normed);
+
+                layer.wq_a.matvec(self.cfg.q_lora_rank, h, &normed, &mut qr_raw);
+                cpu::rmsnorm(&qr_raw, &layer.q_norm, eps, &mut qr);
+                layer.wq_b.matvec(nh * d, self.cfg.q_lora_rank, &qr, &mut qs[b]);
+                deepseek_attn::apply_interleaved_rope_inplace(&mut qs[b], nh, d, rd, pos + b, &self.freqs_base, false);
+
+                layer.wkv.matvec(d, h, &normed, &mut wkv_raw);
+                let kv_slot = &mut draft_kv[b * d..(b + 1) * d];
+                cpu::rmsnorm(&wkv_raw, &layer.kv_norm, eps, kv_slot);
+                deepseek_attn::apply_interleaved_rope_inplace(kv_slot, 1, d, rd, pos + b, &self.freqs_base, false);
+                blockfloat::act_quant_fp8_ue8m0_inplace(kv_slot);
+                attn_mixes.push(mix);
+            }
+
+            let kv_buf = [self.state.mtp_window_kv[m].as_slice(), draft_kv.as_slice()].concat();
+            for b in 0..block {
+                deepseek_attn::sparse_attn_token(&qs[b], &kv_buf, &layer.attn_sink, &topk_idxs, nh, d, &mut attn_o);
+                deepseek_attn::apply_interleaved_rope_inplace(&mut attn_o, nh, d, rd, pos + b, &self.freqs_base, true);
+                deepseek_attn::grouped_wo_a(
+                    &mut attn_o,
+                    &layer.wo_a_f32,
+                    self.cfg.o_groups,
+                    self.cfg.heads_per_o_group() * d,
+                    self.cfg.o_lora_rank,
+                    &mut wo_mid,
+                );
+                layer.wo_b.matvec(h, self.cfg.o_groups * self.cfg.o_lora_rank, &wo_mid, &mut attn_out);
+                deepseek_hc::hc_post(
+                    &attn_out,
+                    &streams[b],
+                    &attn_mixes[b].post,
+                    &attn_mixes[b].comb,
+                    h,
+                    &mut next_streams,
+                );
+                std::mem::swap(&mut streams[b], &mut next_streams);
+
+                let ffn_mix = deepseek_hc::hc_mixes(
+                    &streams[b],
+                    &layer.hc_ffn_fn,
+                    &layer.hc_ffn_scale,
+                    &layer.hc_ffn_base,
+                    hc,
+                    h,
+                    eps,
+                    self.cfg.hc_sinkhorn_iters,
+                    self.cfg.hc_eps,
+                );
+                deepseek_hc::hc_pre(&streams[b], &attn_mixes[b].pre, h, &mut collapsed);
+                cpu::rmsnorm(&collapsed, &layer.ffn_norm, eps, &mut normed);
+
+                cpu::matvec_bf16(layer.gate_weight, self.cfg.dspark_n_routed_experts, h, &normed, &mut gate_logits);
+                let chosen = match self.cfg.scoring_func {
+                    ScoringFunc::SqrtSoftplus => router::choose_sqrtsoftplus(
+                        &gate_logits,
+                        &layer.gate_bias,
+                        self.cfg.dspark_num_experts_per_tok,
+                        self.cfg.norm_topk_prob,
+                        self.cfg.routed_scaling_factor,
+                    ),
+                    ScoringFunc::Sigmoid => router::choose(
+                        &gate_logits,
+                        &layer.gate_bias,
+                        self.cfg.dspark_num_experts_per_tok,
+                        self.cfg.routed_scaling_factor,
+                    ),
+                    ScoringFunc::Softmax => router::softmax_topk(&gate_logits, self.cfg.dspark_num_experts_per_tok),
+                };
+
+                let ffn_out = self.run_moe_layer(layer, &normed, &chosen, 1, ds.expert_offset)?;
+                deepseek_hc::hc_post(&ffn_out, &streams[b], &ffn_mix.post, &ffn_mix.comb, h, &mut next_streams);
+                std::mem::swap(&mut streams[b], &mut next_streams);
+                pre_mixes[b] = ffn_mix.pre;
+            }
+        }
+
+        // Markov head + confidence head (matches `DSparkBlock.forward_head`).
+        let vocab = self.cfg.vocab_size;
+        let rank_m = self.cfg.dspark_markov_rank;
+        let mut logits = vec![0.0f32; vocab];
+        let mut bias = vec![0.0f32; vocab];
+        let mut markov_emb = vec![0.0f32; rank_m];
+        let mut drafts = Vec::with_capacity(block);
+        let mut confs = Vec::with_capacity(block);
+        let mut prev_tok = last_token as usize;
+        let keep = max_drafts.min(block);
+        for b in 0..keep {
+            deepseek_hc::hc_pre(&streams[b], &pre_mixes[b], h, &mut collapsed);
+            cpu::rmsnorm(&collapsed, &ds.norm, eps, &mut normed);
+            cpu::matvec_bf16(self.head, vocab, h, &normed, &mut logits);
+
+            let me_bytes = &ds.markov_embed[prev_tok * rank_m * 2..(prev_tok + 1) * rank_m * 2];
+            for (dst, &c) in markov_emb.iter_mut().zip(me_bytes.as_chunks::<2>().0) {
+                *dst = bf16_to_f32(u16::from_le_bytes(c));
+            }
+            cpu::matvec_bf16(ds.markov_head, vocab, rank_m, &markov_emb, &mut bias);
+            for (l, &bi) in logits.iter_mut().zip(&bias) {
+                *l += bi;
+            }
+            let next_tok =
+                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0);
+            let conf: f32 =
+                collapsed.iter().chain(markov_emb.iter()).zip(&ds.confidence_proj).map(|(&a, &w)| a * w).sum();
+            drafts.push(next_tok);
+            confs.push(conf);
+            prev_tok = next_tok as usize;
+        }
+        Ok((drafts, confs))
+    }
+
+    pub fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("verify_tokens called with empty slice".into()));
+        }
+        self.state.pending_verify = None;
+        let base_pos = self.state.pos;
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut post_step_snaps = Vec::with_capacity(tokens.len());
+        let mut main_hiddens = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            let (logits, mh) = self.step_inner(tok, 1, false)?;
+            out.push(logits);
+            post_step_snaps.push(self.snapshot()?);
+            if let Some(m) = mh {
+                main_hiddens.push(m);
+            }
+        }
+        self.state.pending_verify = Some(PendingVerify { base_pos, post_step_snaps, main_hiddens });
+        Ok(out)
+    }
+
+    pub fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        let pending = self
+            .state
+            .pending_verify
+            .take()
+            .ok_or_else(|| ModelError::Format("commit_verified called without pending verify_tokens".into()))?;
+        if keep == 0 || keep > pending.post_step_snaps.len() {
+            return Err(ModelError::Format(format!(
+                "commit_verified keep {keep} out of range 1..={}",
+                pending.post_step_snaps.len()
+            )));
+        }
+        if keep < pending.post_step_snaps.len() {
+            self.restore(&pending.post_step_snaps[keep - 1])?;
+        }
+        for (i, mh) in pending.main_hiddens.iter().take(keep).enumerate() {
+            self.seed_mtp_kv(pending.base_pos + i, mh);
+        }
+        Ok(())
     }
 
     fn run_moe_layer(
@@ -843,6 +1313,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         x: &[f32],
         chosen: &[(usize, f32)],
         ep_size: usize,
+        expert_offset: usize,
     ) -> Result<Vec<f32>, ModelError> {
         let h = self.cfg.hidden_size;
         let inter = self.cfg.moe_intermediate_size;
@@ -865,10 +1336,10 @@ impl<'a> DeepseekV41Cpu<'a> {
                     let mut act = vec![0.0f32; inter];
                     let mut down = vec![0.0f32; h];
                     for &(ei, weight) in chosen {
-                        if ei < self.expert_offset || ei >= self.expert_offset + exps.len() {
+                        if ei < expert_offset || ei >= expert_offset + exps.len() {
                             continue;
                         }
-                        let exp = &exps[ei - self.expert_offset];
+                        let exp = &exps[ei - expert_offset];
                         blockfloat::matvec_mxfp4_quant_act(exp.w1_codes, exp.w1_scales, inter, h, x, &mut g);
                         blockfloat::matvec_mxfp4_quant_act(exp.w3_codes, exp.w3_scales, inter, h, x, &mut u);
                         moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
@@ -940,10 +1411,10 @@ impl<'a> DeepseekV41Cpu<'a> {
                 let mut act = vec![0.0f32; inter];
                 let mut down = vec![0.0f32; h];
                 for &(ei, weight) in chosen {
-                    if ei < self.expert_offset || ei >= self.expert_offset + exps.len() {
+                    if ei < expert_offset || ei >= expert_offset + exps.len() {
                         continue;
                     }
-                    let (w1, w2, w3) = exps[ei - self.expert_offset];
+                    let (w1, w2, w3) = exps[ei - expert_offset];
                     cpu::matvec_bf16(w1, inter, h, x, &mut g);
                     cpu::matvec_bf16(w3, inter, h, x, &mut u);
                     moe::silu_mul_clamped(&g, &u, self.cfg.swiglu_limit, &mut act);
@@ -1031,6 +1502,26 @@ impl DeepseekV41Model for DeepseekV41Cpu<'_> {
 
     fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
         self.step(token)
+    }
+
+    fn dspark_block_size(&self) -> usize {
+        if self.dspark.is_some() {
+            self.cfg.dspark_block_size
+        } else {
+            0
+        }
+    }
+
+    fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        Ok(self.dspark_draft_with_confidence(last_token, max_drafts)?.0)
+    }
+
+    fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        DeepseekV41Cpu::verify_tokens(self, tokens)
+    }
+
+    fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        DeepseekV41Cpu::commit_verified(self, keep)
     }
 
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {

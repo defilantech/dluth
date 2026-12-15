@@ -257,6 +257,9 @@ const OP_STEP: u32 = 1;
 const OP_RESET: u32 = 2;
 const OP_SHUTDOWN: u32 = 3;
 const OP_PREFILL: u32 = 4;
+const OP_DSPARK_DRAFT: u32 = 5;
+const OP_VERIFY: u32 = 6;
+const OP_COMMIT: u32 = 7;
 
 /// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
 /// before invoking the local GPU forward pass.
@@ -306,6 +309,38 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             self.comm.broadcast_u32(0, &mut buf)?;
         }
         self.inner.prefill_tokens(tokens, compute_logits)
+    }
+
+    fn dspark_block_size(&self) -> usize {
+        self.inner.dspark_block_size()
+    }
+
+    fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_DSPARK_DRAFT, last_token];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut md = [max_drafts as u32];
+            self.comm.broadcast_u32(0, &mut md)?;
+        }
+        self.inner.dspark_draft(last_token, max_drafts)
+    }
+
+    fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_VERIFY, tokens.len() as u32];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut buf)?;
+        }
+        self.inner.verify_tokens(tokens)
+    }
+
+    fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [OP_COMMIT, keep as u32];
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.commit_verified(keep)
     }
 
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
@@ -421,6 +456,19 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
                     comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
                     let _ = model.prefill_tokens(&buf, compute_logits).map_err(|e| text(&e))?;
                 }
+                OP_DSPARK_DRAFT => {
+                    let mut md = [0u32];
+                    comm.broadcast_u32(0, &mut md).map_err(|e| text(&e))?;
+                    let _ = model.dspark_draft(cmd[1], md[0] as usize).map_err(|e| text(&e))?;
+                }
+                OP_VERIFY => {
+                    let mut buf = vec![0u32; cmd[1] as usize];
+                    comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                    let _ = model.verify_tokens(&buf).map_err(|e| text(&e))?;
+                }
+                OP_COMMIT => {
+                    model.commit_verified(cmd[1] as usize).map_err(|e| text(&e))?;
+                }
                 OP_RESET => model.reset(),
                 OP_SHUTDOWN => break,
                 other => return Err(format!("rank {}: unknown coordinator opcode {other}", args.rank)),
@@ -430,12 +478,23 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     }
 
     let mut options = args.options.clone();
-    options.guesses = 0;
+    let dspark_block = model.dspark_block_size();
+    if !args.head || dspark_block == 0 {
+        options.guesses = 0;
+    } else if !args.guesses_given {
+        options.guesses = dspark_block;
+    } else {
+        options.guesses = options.guesses.min(dspark_block);
+    }
     if args.world_size > 1 {
         // Live prefix reuse remains active; host LRU snapshots stay disabled across multi-node ranks.
         options.cache_bytes = 0;
     }
-    let summary = format!("context {context} tokens, {comm_desc}");
+    let summary = if options.guesses > 0 {
+        format!("context {context} tokens, {} DSpark guesses per sweep, {comm_desc}", options.guesses)
+    } else {
+        format!("context {context} tokens, {comm_desc}")
+    };
     let coordinated = CoordinatedDeepseekV41 { inner: model, comm: Arc::clone(&comm) };
     let mut engine = DeepseekV41Engine::new(coordinated, &tokenizer, eos, options);
     let result = cli::serve_engine(&mut engine, &args, &summary);

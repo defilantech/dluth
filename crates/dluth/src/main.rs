@@ -1,7 +1,7 @@
 //! The `dluth` command-line program.
 
 use dluth_model::config::load_config;
-use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort};
+use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort, DeepseekV41Model};
 use dluth_model::inkling::prompt::{single_turn, Effort};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
 use dluth_model::qwen3::Qwen3Cpu;
@@ -509,8 +509,19 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
             let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, context).map_err(refused)?;
             let mut options = args.options.clone();
-            options.guesses = 0;
-            let summary = format!("context {context} tokens");
+            let dspark_block = model.dspark_block_size();
+            if !args.head || dspark_block == 0 {
+                options.guesses = 0;
+            } else if !args.guesses_given {
+                options.guesses = dspark_block;
+            } else {
+                options.guesses = options.guesses.min(dspark_block);
+            }
+            let summary = if options.guesses > 0 {
+                format!("context {context} tokens, {} DSpark guesses per sweep", options.guesses)
+            } else {
+                format!("context {context} tokens")
+            };
             let mut engine = dluth_serve::engine::DeepseekV41Engine::new(model, &tokenizer, eos, options);
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }

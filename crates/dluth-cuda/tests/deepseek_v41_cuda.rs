@@ -302,3 +302,272 @@ fn gpu_indexer_and_radix_topk_match_cpu_oracle() {
         assert_eq!(gpu_topk, cpu_topk, "ds_select_topk_compressed mismatch (use_mask={use_mask})");
     }
 }
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let mut p = std::env::temp_dir();
+        let pid = std::process::id();
+        static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        p.push(format!("dluth-dsv41-cuda-dspark-{tag}-{pid}-{n}"));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_gpu_dspark_fixture(tag: &str) -> TempDir {
+    use dluth_core::f32_to_bf16;
+    use serde_json::json;
+
+    let base = fixture_dir();
+    let dst = TempDir::new(tag);
+
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+    cfg["text_config"]["compress_ratios"] = json!([0, 2, 2, 1, 1, 0, 0]);
+    cfg["text_config"]["num_nextn_predict_layers"] = json!(2);
+    cfg["text_config"]["dspark_block_size"] = json!(3);
+    cfg["text_config"]["dspark_noise_token_id"] = json!(263);
+    cfg["text_config"]["dspark_target_layer_ids"] = json!([3, 4]);
+    cfg["text_config"]["dspark_markov_rank"] = json!(16);
+    cfg["text_config"]["dspark_n_routed_experts"] = json!(5);
+    cfg["text_config"]["dspark_num_experts_per_tok"] = json!(2);
+    std::fs::write(dst.path().join("config.json"), serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    std::fs::copy(base.join("tokenizer.json"), dst.path().join("tokenizer.json")).unwrap();
+    std::fs::copy(base.join("model.safetensors"), dst.path().join("model-00001-of-00002.safetensors")).unwrap();
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn next_f32(&mut self, scale: f32) -> f32 {
+            let u = (self.next_u32() as f32) / (u32::MAX as f32);
+            (u * 2.0 - 1.0) * scale
+        }
+    }
+    struct Builder {
+        rng: Rng,
+        header: serde_json::Map<String, Value>,
+        data: Vec<u8>,
+    }
+    impl Builder {
+        fn push_raw(&mut self, name: String, dt: &str, shape: Vec<usize>, bytes: &[u8]) {
+            let start = self.data.len();
+            self.data.extend_from_slice(bytes);
+            let end = self.data.len();
+            self.header.insert(name, json!({"dtype": dt, "shape": shape, "data_offsets": [start, end]}));
+        }
+        fn push_bf16(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let mut buf = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                buf.extend_from_slice(&f32_to_bf16(bias + self.rng.next_f32(scale)).to_le_bytes());
+            }
+            self.push_raw(name, "BF16", shape, &buf);
+        }
+        fn push_f32(&mut self, name: String, shape: Vec<usize>, scale: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let mut buf = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                buf.extend_from_slice(&(bias + self.rng.next_f32(scale)).to_le_bytes());
+            }
+            self.push_raw(name, "F32", shape, &buf);
+        }
+        fn push_fp8_lin(&mut self, prefix: &str, rows: usize, cols: usize) {
+            let mut w = Vec::with_capacity(rows * cols);
+            for _ in 0..rows * cols {
+                let r = self.rng.next_u32();
+                w.push((((r >> 31) as u8) << 7) | ((r & 0x3F) as u8));
+            }
+            let s = vec![123u8; (rows / 32) * (cols / 32)];
+            self.push_raw(format!("{prefix}.weight"), "F8_E4M3", vec![rows, cols], &w);
+            self.push_raw(format!("{prefix}.scale"), "F8_E8M0", vec![rows / 32, cols / 32], &s);
+        }
+        fn push_mxfp4_lin(&mut self, prefix: &str, rows: usize, cols: usize) {
+            let mut w = Vec::with_capacity(rows * (cols / 2));
+            for _ in 0..rows * (cols / 2) {
+                w.push((self.rng.next_u32() & 0xFF) as u8);
+            }
+            let s = vec![123u8; rows * (cols / 32)];
+            self.push_raw(format!("{prefix}.weight"), "I8", vec![rows, cols / 2], &w);
+            self.push_raw(format!("{prefix}.scale"), "F8_E8M0", vec![rows, cols / 32], &s);
+        }
+    }
+
+    let mut b = Builder { rng: Rng(0xD5_0A_12_34_56_78_9A_BC), header: serde_json::Map::new(), data: Vec::new() };
+    b.push_fp8_lin("mtp.0.main_proj", 32, 64);
+    b.push_bf16("mtp.0.main_norm.weight".into(), vec![32], 0.05, 1.0);
+    for m in 0..2 {
+        let p = format!("mtp.{m}");
+        b.push_bf16(format!("{p}.attn_norm.weight"), vec![32], 0.05, 1.0);
+        b.push_bf16(format!("{p}.ffn_norm.weight"), vec![32], 0.05, 1.0);
+        b.push_f32(format!("{p}.attn.attn_sink"), vec![4], 0.2, 0.0);
+        b.push_bf16(format!("{p}.attn.q_norm.weight"), vec![32], 0.05, 1.0);
+        b.push_bf16(format!("{p}.attn.kv_norm.weight"), vec![32], 0.05, 1.0);
+        b.push_fp8_lin(&format!("{p}.attn.wq_a"), 32, 32);
+        b.push_fp8_lin(&format!("{p}.attn.wq_b"), 128, 32);
+        b.push_fp8_lin(&format!("{p}.attn.wkv"), 32, 32);
+        b.push_fp8_lin(&format!("{p}.attn.wo_a"), 64, 64);
+        b.push_fp8_lin(&format!("{p}.attn.wo_b"), 32, 64);
+        b.push_bf16(format!("{p}.ffn.gate.weight"), vec![5, 32], 0.1, 0.0);
+        b.push_f32(format!("{p}.ffn.gate.bias"), vec![5], 0.05, 0.0);
+        b.push_fp8_lin(&format!("{p}.ffn.shared_experts.w1"), 32, 32);
+        b.push_fp8_lin(&format!("{p}.ffn.shared_experts.w2"), 32, 32);
+        b.push_fp8_lin(&format!("{p}.ffn.shared_experts.w3"), 32, 32);
+        for e in 0..5 {
+            b.push_mxfp4_lin(&format!("{p}.ffn.experts.{e}.w1"), 32, 32);
+            b.push_mxfp4_lin(&format!("{p}.ffn.experts.{e}.w2"), 32, 32);
+            b.push_mxfp4_lin(&format!("{p}.ffn.experts.{e}.w3"), 32, 32);
+        }
+        for sub in ["attn", "ffn"] {
+            b.push_f32(format!("{p}.hc_{sub}_fn"), vec![24, 128], 0.05, 0.0);
+            b.push_f32(format!("{p}.hc_{sub}_base"), vec![24], 0.05, 0.0);
+            b.push_f32(format!("{p}.hc_{sub}_scale"), vec![3], 0.02, 0.1);
+        }
+    }
+    b.push_bf16("mtp.1.norm.weight".into(), vec![32], 0.05, 1.0);
+    b.push_bf16("mtp.1.markov_head.embed.weight".into(), vec![264, 16], 1.0, 0.0);
+    b.push_bf16("mtp.1.markov_head.head.weight".into(), vec![264, 16], 1.0, 0.0);
+    b.push_bf16("mtp.1.confidence_head.proj.weight".into(), vec![1, 48], 0.1, 0.0);
+
+    let hbytes = serde_json::to_vec(&Value::Object(b.header.clone())).unwrap();
+    let mut st = Vec::with_capacity(8 + hbytes.len() + b.data.len());
+    st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hbytes);
+    st.extend_from_slice(&b.data);
+    std::fs::write(dst.path().join("model-00002-of-00002.safetensors"), st).unwrap();
+
+    let w1 = Weights::open_dir(&base).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for name in w1.names() {
+        weight_map.insert(name.to_string(), json!("model-00001-of-00002.safetensors"));
+    }
+    for name in b.header.keys() {
+        weight_map.insert(name.clone(), json!("model-00002-of-00002.safetensors"));
+    }
+    std::fs::write(
+        dst.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "metadata": {}, "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    dst
+}
+
+#[test]
+fn gpu_dspark_single_and_ep3_match_cpu_oracle_and_rollback() {
+    let dir = make_gpu_dspark_fixture("oracle");
+    let cfg = load_config(dir.path()).unwrap();
+    let tok = Tokenizer::from_dir(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+
+    let prompt = [0u32, 12, 34, 56, 78, 90];
+    let candidate = [11u32, 22, 33, 44];
+    let follow = 55u32;
+
+    // 1. CPU oracle baseline.
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+    for &t in &prompt {
+        cpu.step(t).unwrap();
+    }
+    let cpu_drafts = cpu.dspark_draft(11, 3).unwrap();
+    assert_eq!(cpu_drafts.len(), 3);
+
+    // 2. Single-rank GPU vs CPU oracle across all rollback `keep = 1..=4`.
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+    for keep in 1..=candidate.len() {
+        let mut cpu_k = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+        let mut gpu = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg.clone(), &weights, &tok, 64).unwrap();
+
+        cpu_k.prefill_tokens(&prompt, true).unwrap();
+        gpu.prefill_tokens(&prompt, true).unwrap();
+        assert_eq!(gpu.dspark_block_size(), 3);
+        assert_eq!(gpu.dspark_draft(11, 3).unwrap(), cpu_drafts, "keep={keep}: pre-verify GPU draft != CPU");
+
+        let c_v = cpu_k.verify_tokens(&candidate).unwrap();
+        let g_v = gpu.verify_tokens(&candidate).unwrap();
+        cpu_k.commit_verified(keep).unwrap();
+        gpu.commit_verified(keep).unwrap();
+        assert_eq!(gpu.next_position(), cpu_k.next_position());
+
+        for i in 0..keep {
+            let max_diff = c_v[i].iter().zip(&g_v[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 5e-4, "keep={keep} step {i}: verify logits max_diff {max_diff}");
+        }
+
+        let c_d2 = cpu_k.dspark_draft(follow, 3).unwrap();
+        let g_d2 = gpu.dspark_draft(follow, 3).unwrap();
+        assert_eq!(g_d2, c_d2, "keep={keep}: post-rollback GPU DSpark draft != CPU");
+
+        let c_next = cpu_k.step(follow).unwrap();
+        let g_next = gpu.step(follow).unwrap();
+        let max_diff = c_next.iter().zip(&g_next).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 5e-4, "keep={keep}: post-rollback GPU step max_diff {max_diff}");
+    }
+
+    // 3. 3-thread EP=3 + TP=3 GPU DSpark (uneven 5 -> 2/2/1 MTP experts + 24-byte distributed argmax).
+    let group = InProcessComm::new_group(3).unwrap();
+    let rank_out: Vec<(Vec<u32>, Vec<f32>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|comm| {
+                let cfg = cfg.clone();
+                let weights = &weights;
+                let tok = &tok;
+                let dir_path = dir.path();
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let comm_dyn: Arc<dyn Comm> = comm;
+                    let mut gpu = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        dir_path,
+                        cfg,
+                        weights,
+                        tok,
+                        64,
+                        comm_dyn,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    gpu.prefill_tokens(&prompt, true).unwrap();
+                    let d = gpu.dspark_draft(11, 3).unwrap();
+                    let v = gpu.verify_tokens(&candidate).unwrap();
+                    gpu.commit_verified(2).unwrap();
+                    let d2 = gpu.dspark_draft(follow, 3).unwrap();
+                    let mut all_d = d;
+                    all_d.extend_from_slice(&d2);
+                    (all_d, v[1].clone())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut cpu_ep = DeepseekV41Cpu::new(cfg, &weights, &tok, 64).unwrap();
+    cpu_ep.prefill_tokens(&prompt, true).unwrap();
+    let mut want_d = cpu_ep.dspark_draft(11, 3).unwrap();
+    let want_v = cpu_ep.verify_tokens(&candidate).unwrap();
+    cpu_ep.commit_verified(2).unwrap();
+    want_d.extend_from_slice(&cpu_ep.dspark_draft(follow, 3).unwrap());
+
+    for (r, (d, v1)) in rank_out.iter().enumerate() {
+        assert_eq!(d, &want_d, "EP=3+TP=3 rank {r} GPU DSpark drafts differ from CPU oracle");
+        let max_diff = want_v[1].iter().zip(v1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 5e-4, "EP=3+TP=3 rank {r} verify logits max_diff {max_diff}");
+    }
+}

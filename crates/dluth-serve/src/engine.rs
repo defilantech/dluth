@@ -2463,9 +2463,13 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let mut tool_calls = Vec::new();
         let mut deltas_buf = Vec::new();
         let mut generated = 0usize;
+        let mut sweeps = 0usize;
+        let mut guessed = 0usize;
+        let mut guessed_right = 0usize;
         let mut stopped = false;
         let mut listener_gone = false;
         let mut hit_eos = false;
+        let max_guesses = self.options.guesses.min(self.model.dspark_block_size());
 
         let gen_started = Instant::now();
         let mut emit_deltas = |deltas: &mut Vec<Delta>,
@@ -2505,36 +2509,143 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             }
         };
 
-        while generated < max_new && !stopped && !listener_gone {
+        // Pick and emit the first token from prefill logits.
+        let mut last_tok = {
             let forced_think_end = thinking_budget > 0
                 && reader.in_thinking()
                 && reader.reasoning_tokens() >= thinking_budget
                 && self.markers.think_close.is_some();
-            let next =
-                if forced_think_end { self.markers.think_close.expect("checked above") } else { sampler.pick(&logits) };
-            generated += 1;
-            all_tokens.push(next);
-            reader.push(next, &mut deltas_buf);
-            emit_deltas(
-                &mut deltas_buf,
-                &mut content,
-                &mut reasoning,
-                &mut tool_calls,
-                &mut stopped,
-                &mut listener_gone,
-            );
+            if forced_think_end {
+                self.markers.think_close.expect("checked above")
+            } else {
+                sampler.pick(&logits)
+            }
+        };
+        generated += 1;
+        sweeps += 1;
+        all_tokens.push(last_tok);
+        reader.push(last_tok, &mut deltas_buf);
+        emit_deltas(&mut deltas_buf, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut listener_gone);
+        if last_tok == self.eos {
+            hit_eos = true;
+            if self.model.next_position() < capacity {
+                let _ = self.model.step_token(last_tok);
+            }
+        }
 
-            if next == self.eos {
-                hit_eos = true;
-                if self.model.next_position() < capacity {
-                    let _ = self.model.step_token(next);
+        while generated < max_new && !hit_eos && !stopped && !listener_gone {
+            let forced_think_end = thinking_budget > 0
+                && reader.in_thinking()
+                && reader.reasoning_tokens() >= thinking_budget
+                && self.markers.think_close.is_some();
+            let rem_think = if thinking_budget > 0 && reader.in_thinking() {
+                thinking_budget.saturating_sub(reader.reasoning_tokens())
+            } else {
+                usize::MAX
+            };
+            let room_left = capacity.saturating_sub(self.model.next_position() + 1);
+            let want_drafts = if forced_think_end {
+                0
+            } else {
+                max_guesses.min(max_new.saturating_sub(generated + 1)).min(room_left).min(rem_think.saturating_sub(1))
+            };
+
+            let drafts = if want_drafts > 0 {
+                self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?
+            } else {
+                Vec::new()
+            };
+
+            if drafts.is_empty() {
+                logits = self.model.step_token(last_tok).map_err(refused)?;
+                sweeps += 1;
+                let next = if forced_think_end {
+                    self.markers.think_close.expect("checked above")
+                } else {
+                    sampler.pick(&logits)
+                };
+                generated += 1;
+                all_tokens.push(next);
+                reader.push(next, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next == self.eos {
+                    hit_eos = true;
+                    if self.model.next_position() < capacity {
+                        let _ = self.model.step_token(next);
+                    }
+                    break;
                 }
-                break;
+                last_tok = next;
+                continue;
             }
-            if stopped || listener_gone || generated >= max_new {
-                break;
+
+            let mut batch = Vec::with_capacity(1 + drafts.len());
+            batch.push(last_tok);
+            batch.extend_from_slice(&drafts);
+            let v_logits = self.model.verify_tokens(&batch).map_err(refused)?;
+            sweeps += 1;
+            guessed += drafts.len();
+
+            let mut keep = 1usize;
+            let mut next_tok = sampler.pick(&v_logits[0]);
+            let mut all_accepted = true;
+            for (i, &d) in drafts.iter().enumerate() {
+                generated += 1;
+                all_tokens.push(next_tok);
+                reader.push(next_tok, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next_tok == self.eos {
+                    hit_eos = true;
+                }
+                if next_tok == d {
+                    guessed_right += 1;
+                    keep = i + 2;
+                    if hit_eos || stopped || listener_gone || generated >= max_new {
+                        all_accepted = false;
+                        break;
+                    }
+                    next_tok = sampler.pick(&v_logits[i + 1]);
+                } else {
+                    all_accepted = false;
+                    last_tok = next_tok;
+                    break;
+                }
             }
-            logits = self.model.step_token(next).map_err(refused)?;
+            if all_accepted {
+                generated += 1;
+                all_tokens.push(next_tok);
+                reader.push(next_tok, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                if next_tok == self.eos {
+                    hit_eos = true;
+                }
+                last_tok = next_tok;
+            }
+            self.model.commit_verified(keep).map_err(refused)?;
+            if hit_eos && self.model.next_position() < all_tokens.len() && self.model.next_position() < capacity {
+                let _ = self.model.step_token(self.eos);
+            }
         }
 
         if !stopped && !listener_gone {
@@ -2587,9 +2698,9 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             completion_tokens: generated,
             reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
-            sweeps: generated,
-            guessed: 0,
-            guessed_right: 0,
+            sweeps,
+            guessed,
+            guessed_right,
             prompt_seconds,
             generation_seconds,
         };
