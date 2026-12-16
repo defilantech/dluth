@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -869,7 +869,7 @@ pub fn serve(
+@@ -1078,7 +1078,7 @@ pub fn serve(
              // Dropping the last sender here ends the loop below once the readers are done.
          })?
      };
@@ -11,4 +11,4 @@ diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
 +    if false && engine.max_batch() > 1 {
          serve_batched(engine, queue, &config, log);
          let _ = acceptor.join();
-         return Ok(());
+         let _ = queue_keeper.join();

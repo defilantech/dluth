@@ -169,6 +169,8 @@ struct KvState {
 /// and Engram token history).
 #[derive(Clone, Debug)]
 pub struct DeepseekV41Snapshot {
+    /// Coordinator-assigned ID for multi-rank host snapshot lookup (`0` for single-rank).
+    pub id: u64,
     pub pos: usize,
     pub window_kv: Vec<Vec<f32>>,
     pub mtp_window_kv: Vec<Vec<f32>>,
@@ -296,6 +298,11 @@ pub trait DeepseekV41Model {
     }
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError>;
     fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError>;
+    /// Releases any backend-side state held for a previously captured snapshot `id`
+    /// (for instance, worker-rank copies in multi-node expert-parallel serving).
+    fn evict_snapshot(&mut self, _id: u64) -> Result<(), ModelError> {
+        Ok(())
+    }
 }
 
 /// CPU reference implementation of DeepSeek-V4.1-Flash (text backbone + Engram + DSpark MTP).
@@ -751,6 +758,7 @@ impl<'a> DeepseekV41Cpu<'a> {
             index_k.insert(owner, buf[..used * idim].to_vec());
         }
         Ok(DeepseekV41Snapshot {
+            id: 0,
             pos,
             window_kv: self.state.window_kv.clone(),
             mtp_window_kv: self.state.mtp_window_kv.clone(),

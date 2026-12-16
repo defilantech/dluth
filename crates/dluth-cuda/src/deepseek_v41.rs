@@ -6924,6 +6924,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
         }
         if let Some(ds) = self.dspark.as_mut() {
             ds.pending_verify = None;
+            ds.sampled_drafts = None;
             for w in &ds.mtp_window_kv {
                 let _ = self.dev.upload(w, &win_zeros);
             }
@@ -7028,6 +7029,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
             }
         }
         Ok(DeepseekV41Snapshot {
+            id: 0,
             pos: self.pos,
             window_kv,
             mtp_window_kv,

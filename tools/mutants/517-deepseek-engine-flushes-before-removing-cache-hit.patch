@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_multinode_prefix_cache_ping_pongs_and_evicts_workers
+# Bug: DeepseekV41Engine flushes live state before removing the target cache entry, evicting the entry about to be restored under a tight budget.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2360,8 +2360,8 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+                 // Remove the target entry before flushing the live conversation so a tight cache
+                 // budget cannot evict the entry we are about to restore (or shift its index).
+                 let idx = cache_idx.expect("cache_prefix came from cache_idx");
+-                let entry = self.cache.remove(idx);
+                 self.flush_live();
++                let entry = self.cache.remove(idx);
+                 let n = entry.state.snapshot.pos;
+                 let restore_res = self.model.restore(&entry.state.snapshot);
+                 if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {

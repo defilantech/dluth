@@ -1417,3 +1417,103 @@ fn batched_qwen4_http_server_handles_mixed_multimodal_and_text_concurrently() {
     stop(addr, &flag);
     server.join().unwrap();
 }
+
+#[test]
+fn queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves() {
+    let server = start(Config { queue: 2, keepalive: Duration::from_millis(60), ..Config::default() });
+    let addr = server.addr;
+
+    // 1. Occupy the single model slot for 600 ms so the next streaming request waits in the queue.
+    let first = std::thread::spawn(move || post(addr, &chat("slow", ""), ""));
+    std::thread::sleep(Duration::from_millis(80));
+
+    // 2. Connect a streaming request directly and verify HTTP 200 + `: keepalive` arrive while
+    //    `first` is still running, before the assistant reply streams to completion.
+    let req_body = chat("hi", r#","stream":true"#);
+    let mut queued = TcpStream::connect(addr).unwrap();
+    queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        queued,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{req_body}",
+        req_body.len()
+    )
+    .unwrap();
+    let mut prefix = Vec::new();
+    let mut chunk = [0u8; 256];
+    let deadline = std::time::Instant::now() + Duration::from_millis(450);
+    while std::time::Instant::now() < deadline {
+        let n = queued.read(&mut chunk).unwrap();
+        assert!(n > 0, "queued stream closed prematurely");
+        prefix.extend_from_slice(&chunk[..n]);
+        if String::from_utf8_lossy(&prefix).contains(": keepalive\n\n") {
+            break;
+        }
+    }
+    let early = String::from_utf8_lossy(&prefix).into_owned();
+    assert!(early.starts_with("HTTP/1.1 200 OK\r\n"), "expected SSE headers while queued: {early:?}");
+    assert!(early.contains(": keepalive\n\n"), "expected SSE keepalive while queued: {early:?}");
+    assert!(!early.contains("data: "), "first data event should not arrive before slow finishes: {early:?}");
+
+    // Drain the rest of the queued stream after `first` finishes.
+    let mut rest = Vec::new();
+    queued.read_to_end(&mut rest).unwrap();
+    let full = format!("{early}{}", String::from_utf8_lossy(&rest));
+    assert_eq!(full.matches("HTTP/1.1 ").count(), 1, "headers must be written only once: {full:?}");
+    assert!(full.contains("data: [DONE]\n\n"), "queued stream must complete cleanly: {full:?}");
+    assert_eq!(first.join().unwrap().0, 200);
+
+    // 3. A queued streaming request whose prompt is later refused after keepalives began must
+    //    report the error as an SSE data event, never a second HTTP status line.
+    let blocker = std::thread::spawn(move || post(addr, &chat("slow", ""), ""));
+    std::thread::sleep(Duration::from_millis(80));
+    let refused_handle = std::thread::spawn(move || post(addr, &chat("refuse", r#","stream":true"#), ""));
+    assert_eq!(blocker.join().unwrap().0, 200);
+    let (status, body) = refused_handle.join().unwrap();
+    assert_eq!(status, 200, "stream already started with keepalive: {body:?}");
+    assert!(body.contains(": keepalive\n\n"), "expected queued keepalive before refusal: {body:?}");
+    assert!(!body.contains("HTTP/1.1 400"), "must not emit a second status line: {body:?}");
+    let last = body.split("\n\n").filter(|e| !e.is_empty()).last().unwrap();
+    assert_eq!(json(last.strip_prefix("data: ").unwrap())["error"]["message"], "that is too long");
+
+    // 4. A client that disconnects while waiting in the queue (even non-streaming, where no
+    //    keepalive writes occur) is dropped via `peer_closed` before the engine runs it and
+    //    decrements the waiting gauge cleanly.
+    let blocker2 = std::thread::spawn(move || post(addr, &chat("slow", ""), ""));
+    std::thread::sleep(Duration::from_millis(80));
+    let drop_body = chat("should-not-run", "");
+    let mut dropper = TcpStream::connect(addr).unwrap();
+    write!(
+        dropper,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{drop_body}",
+        drop_body.len()
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(dropper);
+    // While `blocker2` is still answering, the queue keeper must notice the closed socket and
+    // drop the waiting count back to 0 so the queue slot is freed immediately.
+    let mut cleared_while_busy = false;
+    for _ in 0..25 {
+        let (status, body) = get(addr, "/idle");
+        let v = json(&body);
+        if status == 503 && v["answering"].as_u64() == Some(1) && v["waiting"].as_u64() == Some(0) {
+            cleared_while_busy = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cleared_while_busy, "disconnected queued request must free its queue slot while the model is still busy");
+    let follow = std::thread::spawn(move || post(addr, &chat("hi", ""), ""));
+    assert_eq!(blocker2.join().unwrap().0, 200);
+    assert_eq!(follow.join().unwrap().0, 200);
+
+    let (status, metrics) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(metrics.contains("dluth_requests_waiting 0"), "{metrics}");
+    let asked = server.asked.lock().unwrap().clone();
+    assert!(
+        !asked.iter().any(|s| s == "should-not-run"),
+        "disconnected queued request must never reach the engine: {asked:?}"
+    );
+    server.finish();
+}

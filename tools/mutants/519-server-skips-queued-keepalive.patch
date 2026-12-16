@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves
+# Bug: server skips writing SSE comment keepalives to queued streaming requests.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -269,7 +269,7 @@ fn maintain_queue(queue: Arc<JobQueue>, keepalive: Duration, patience: Duration,
+         while idx < guard.items.len() {
+             let mut drop_job = peer_closed(&guard.items[idx].stream);
+             if !drop_job
+-                && guard.items[idx].request.stream
++                && false
+                 && !keepalive.is_zero()
+                 && guard.items[idx].last_ping.elapsed() >= keepalive
+             {

@@ -108,7 +108,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
-| `--cache-mb <MiB>` | host memory budget for recent Qwen4 conversation prefixes; 0 disables prefix caching | 2048 |
+| `--cache-mb <MiB>` | host memory budget for recent Qwen4 and DeepSeek-V4.1 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
@@ -161,11 +161,14 @@ What to know before relying on it:
   conversation first when the budget is reached. A request that continues the live or any cached conversation
   (the same messages, declared tools, effort, and reply apart from outer whitespace, then more) reuses that
   prefix and only reads the new tokens; `usage.prompt_tokens_details.cached_tokens` reports how many tokens
-  were reused. During long prompt reads, the server checks for client disconnect between prompt batches,
-  cancels prompt reading early when the peer closes, and emits periodic SSE comment keepalives (`: keepalive`)
-  on streamed requests. When a client disconnects during or right after prefill, Qwen4 retains the prefilled
-  prefix snapshot in the LRU cache (when within budget) so a retry resumes instead of starting from zero, and
-  resets live model state before the next request.
+  were reused. DeepSeek-V4.1 uses the same `--cache-mb` budget for turn-boundary prefix snapshots across both
+  single-rank and multi-node expert-parallel serving, keeping each rank's snapshots in local host memory and
+  restoring or evicting them in lockstep without transferring KV caches over the network. While waiting in the
+  queue or during long prompt reads, the server checks for client disconnect, drops or cancels closed peers
+  early, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
+  disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when
+  within budget) and DeepSeek-V4.1 retains the live partial prefix on the device so an immediate retry resumes
+  instead of starting from zero.
 - Message text is put into the model's chat format as it is. Text that contains the model's special token
   strings is read as those tokens, as with the model's own template. Do not expose the server to people
   you would not let write the whole prompt.
