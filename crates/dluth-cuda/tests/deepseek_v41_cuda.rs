@@ -1436,3 +1436,678 @@ fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
         );
     }
 }
+
+#[test]
+fn gpu_wave5_mxf4_fp8_tc_moe_fp8_b64_bf16_tc_and_flash_mqa_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, e2m1_to_f32, e4m3_to_f32, e8m0_to_f32, f32_to_bf16, f32_to_e4m3, f32_to_ue8m0_ceil};
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    struct Rng(u64);
+    impl Rng {
+        fn u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn f32(&mut self) -> f32 {
+            ((self.u32() & 0xffff) as f32 / 32768.0) - 1.0
+        }
+    }
+    let mut rng = Rng(0x55aa);
+
+    let upload_f32 = |xs: &[f32]| {
+        let buf = dev.alloc(xs.len() * 4).unwrap();
+        let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u8 = |xs: &[u8]| {
+        let buf = dev.alloc(xs.len()).unwrap();
+        dev.upload(&buf, xs).unwrap();
+        buf
+    };
+    let upload_u16 = |xs: &[u16]| {
+        let buf = dev.alloc(xs.len() * 2).unwrap();
+        let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u32 = |xs: &[u32]| {
+        let buf = dev.alloc(xs.len() * 4).unwrap();
+        let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u64 = |xs: &[u64]| {
+        let buf = dev.alloc(xs.len() * 8).unwrap();
+        let bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        dev.download(buf, &mut raw).unwrap();
+        raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+
+    // 1. Hardware `mxf8f6f4` MXFP4 x FP8 TC routed MoE (`batch=40 > 32` to test multi-pass `toff`, `h=256`, `inter=128`).
+    {
+        let batch = 40usize;
+        let h = 256usize;
+        let inter = 128usize;
+        let local_e = 6usize;
+        let top_k = 2usize;
+        let limit = 7.0f32;
+
+        let x_raw: Vec<f32> = (0..batch * h).map(|_| rng.f32() * 0.5).collect();
+        let mut x_e4m3 = vec![0u8; batch * h];
+        let mut x_scales = vec![0.0f32; batch * (h / 32)];
+        let mut x_deq = vec![0.0f32; batch * h];
+        for t in 0..batch {
+            for b in 0..(h / 32) {
+                let sl = &x_raw[t * h + b * 32..t * h + (b + 1) * 32];
+                let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sc = e8m0_to_f32(f32_to_ue8m0_ceil(amax.max(1e-4) / 448.0));
+                x_scales[t * (h / 32) + b] = sc;
+                for i in 0..32 {
+                    let q = f32_to_e4m3(sl[i] / sc);
+                    x_e4m3[t * h + b * 32 + i] = q;
+                    x_deq[t * h + b * 32 + i] = e4m3_to_f32(q) * sc;
+                }
+            }
+        }
+
+        // Route expert 0 to all 40 tokens (tests >24 and >32 tile loops!), plus varied expert 1..5.
+        let mut chosen_ids = vec![0u32; batch * top_k];
+        let mut chosen_wts = vec![0.0f32; batch * top_k];
+        for t in 0..batch {
+            chosen_ids[t * top_k] = 0;
+            chosen_ids[t * top_k + 1] = 1 + (t as u32 % (local_e as u32 - 1));
+            chosen_wts[t * top_k] = 0.6;
+            chosen_wts[t * top_k + 1] = 0.4;
+        }
+
+        let mut w1c_host = Vec::new();
+        let mut w1s_host = Vec::new();
+        let mut w3c_host = Vec::new();
+        let mut w3s_host = Vec::new();
+        let mut w2c_host = Vec::new();
+        let mut w2s_host = Vec::new();
+        for _ in 0..local_e {
+            w1c_host.push((0..inter * (h / 2)).map(|_| (rng.u32() & 0xff) as u8).collect::<Vec<_>>());
+            w1s_host.push((0..inter * (h / 32)).map(|_| (121 + (rng.u32() % 6)) as u8).collect::<Vec<_>>());
+            w3c_host.push((0..inter * (h / 2)).map(|_| (rng.u32() & 0xff) as u8).collect::<Vec<_>>());
+            w3s_host.push((0..inter * (h / 32)).map(|_| (121 + (rng.u32() % 6)) as u8).collect::<Vec<_>>());
+            w2c_host.push((0..h * (inter / 2)).map(|_| (rng.u32() & 0xff) as u8).collect::<Vec<_>>());
+            w2s_host.push((0..h * (inter / 32)).map(|_| (121 + (rng.u32() % 6)) as u8).collect::<Vec<_>>());
+        }
+
+        let d_w1c: Vec<_> = w1c_host.iter().map(|v| upload_u8(v)).collect();
+        let d_w1s: Vec<_> = w1s_host.iter().map(|v| upload_u8(v)).collect();
+        let d_w3c: Vec<_> = w3c_host.iter().map(|v| upload_u8(v)).collect();
+        let d_w3s: Vec<_> = w3s_host.iter().map(|v| upload_u8(v)).collect();
+        let d_w2c: Vec<_> = w2c_host.iter().map(|v| upload_u8(v)).collect();
+        let d_w2s: Vec<_> = w2s_host.iter().map(|v| upload_u8(v)).collect();
+        let p_w1c = upload_u64(&d_w1c.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p_w1s = upload_u64(&d_w1s.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p_w3c = upload_u64(&d_w3c.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p_w3s = upload_u64(&d_w3s.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p_w2c = upload_u64(&d_w2c.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p_w2s = upload_u64(&d_w2s.iter().map(|b| b.handle).collect::<Vec<_>>());
+
+        let d_xe = upload_u8(&x_e4m3);
+        let d_xs = upload_f32(&x_scales);
+        let d_ids = upload_u32(&chosen_ids);
+        let d_wts = upload_f32(&chosen_wts);
+        let d_ge = dev.alloc(batch * top_k * 4).unwrap();
+        let d_gs = dev.alloc(batch * top_k * 4).unwrap();
+        let d_gc = dev.alloc(batch * top_k * 4).unwrap();
+        let d_gsl = dev.alloc(batch * top_k * 4).unwrap();
+        let d_gn = dev.alloc(4).unwrap();
+        let d_act = dev.alloc(batch * top_k * inter * 4).unwrap();
+        let d_ae = dev.alloc(batch * top_k * inter).unwrap();
+        let d_as = dev.alloc(batch * top_k * (inter / 32)).unwrap();
+        let d_part = dev.alloc(batch * top_k * h * 4).unwrap();
+        let d_out = dev.alloc(batch * h * 4).unwrap();
+
+        let mut bu = batch as u32;
+        let mut tku = top_k as u32;
+        let mut offu = 0u32;
+        let mut locu = local_e as u32;
+        let mut iu = inter as u32;
+        let mut hu = h as u32;
+        let mut lim = limit;
+
+        {
+            let k = module.kernel("ds_moe_group_tokens_par").unwrap();
+            let mut ids = d_ids.handle;
+            let mut ge = d_ge.handle;
+            let mut gs = d_gs.handle;
+            let mut gc = d_gc.handle;
+            let mut gsl = d_gsl.handle;
+            let mut gn = d_gn.handle;
+            let mut args: [*mut c_void; 10] = [
+                &mut ids as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `batch * top_k` slots and `local_e <= 512`.
+            unsafe { k.launch((1, 1, 1), (512, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let k = module.kernel("ds_mxfp4_fp8_tc_gate_up_silu_grouped").unwrap();
+            let mut c1 = p_w1c.handle;
+            let mut s1 = p_w1s.handle;
+            let mut c3 = p_w3c.handle;
+            let mut s3 = p_w3s.handle;
+            let mut xe = d_xe.handle;
+            let mut xs = d_xs.handle;
+            let mut wts = d_wts.handle;
+            let mut ge = d_ge.handle;
+            let mut gs = d_gs.handle;
+            let mut gc = d_gc.handle;
+            let mut gsl = d_gsl.handle;
+            let mut gn = d_gn.handle;
+            let mut act = d_act.handle;
+            let mut args: [*mut c_void; 17] = [
+                &mut c1 as *mut _ as *mut c_void,
+                &mut s1 as *mut _ as *mut c_void,
+                &mut c3 as *mut _ as *mut c_void,
+                &mut s3 as *mut _ as *mut c_void,
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut wts as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut act as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut lim as *mut _ as *mut c_void,
+            ];
+            // SAFETY: pointer tables and activation buffers match `[batch, h]` / `[batch, top_k, inter]`.
+            unsafe { k.launch((iu.div_ceil(64), locu, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let k = module.kernel("ds_act_quant_fp8_pack_routed").unwrap();
+            let mut act = d_act.handle;
+            let mut ids = d_ids.handle;
+            let mut ae = d_ae.handle;
+            let mut asc = d_as.handle;
+            let mut args: [*mut c_void; 8] = [
+                &mut act as *mut _ as *mut c_void,
+                &mut ids as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `d_ae`/`d_as` cover `[batch, top_k, inter]` and `[batch, top_k, inter/32]`.
+            unsafe { k.launch((iu / 32, tku, bu), (32, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let k = module.kernel("ds_mxfp4_fp8_tc_down_grouped").unwrap();
+            let mut c2 = p_w2c.handle;
+            let mut s2 = p_w2s.handle;
+            let mut ae = d_ae.handle;
+            let mut asc = d_as.handle;
+            let mut ge = d_ge.handle;
+            let mut gs = d_gs.handle;
+            let mut gc = d_gc.handle;
+            let mut gsl = d_gsl.handle;
+            let mut gn = d_gn.handle;
+            let mut part = d_part.handle;
+            let mut args: [*mut c_void; 13] = [
+                &mut c2 as *mut _ as *mut c_void,
+                &mut s2 as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut part as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `d_part` holds `[batch, top_k, h]`.
+            unsafe { k.launch((hu.div_ceil(64), locu, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let k = module.kernel("ds_moe_sum_partials").unwrap();
+            let mut part = d_part.handle;
+            let mut ids = d_ids.handle;
+            let mut out = d_out.handle;
+            let mut args: [*mut c_void; 7] = [
+                &mut part as *mut _ as *mut c_void,
+                &mut ids as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `d_out` holds `[batch, h]`.
+            unsafe { k.launch((hu.div_ceil(256), bu, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+
+        let gpu_out = download_f32(&d_out, batch * h);
+        let mxfp4_dot = |codes: &[u8], scales: &[u8], row: usize, cols: usize, x: &[f32]| -> f32 {
+            let mut sum = 0.0f32;
+            for b in 0..(cols / 32) {
+                let sc = e8m0_to_f32(scales[row * (cols / 32) + b]);
+                let mut bs = 0.0f32;
+                for i in 0..16 {
+                    let byte = codes[row * (cols / 2) + b * 16 + i];
+                    bs += e2m1_to_f32(byte & 0xf) * x[b * 32 + i * 2];
+                    bs += e2m1_to_f32(byte >> 4) * x[b * 32 + i * 2 + 1];
+                }
+                sum += bs * sc;
+            }
+            sum
+        };
+        let mut worst = 0.0f32;
+        for t in 0..batch {
+            let mut cpu_tok = vec![0.0f32; h];
+            for slot in 0..top_k {
+                let e = chosen_ids[t * top_k + slot] as usize;
+                let rw = chosen_wts[t * top_k + slot];
+                let mut act = vec![0.0f32; inter];
+                for (r, slot_act) in act.iter_mut().enumerate() {
+                    let g = mxfp4_dot(&w1c_host[e], &w1s_host[e], r, h, &x_deq[t * h..(t + 1) * h]);
+                    let u = mxfp4_dot(&w3c_host[e], &w3s_host[e], r, h, &x_deq[t * h..(t + 1) * h]);
+                    let gc = g.min(limit);
+                    let uc = u.clamp(-limit, limit);
+                    *slot_act = (gc / (1.0 + (-gc).exp())) * uc * rw;
+                }
+                // Quantize `act` identically to `ds_act_quant_fp8_pack_routed`.
+                let mut act_q = vec![0.0f32; inter];
+                for b in 0..(inter / 32) {
+                    let sl = &act[b * 32..(b + 1) * 32];
+                    let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let sc = e8m0_to_f32(f32_to_ue8m0_ceil(amax.max(1e-4) / 448.0));
+                    for i in 0..32 {
+                        act_q[b * 32 + i] = e4m3_to_f32(f32_to_e4m3(sl[i] / sc)) * sc;
+                    }
+                }
+                for (r, out_val) in cpu_tok.iter_mut().enumerate() {
+                    *out_val += mxfp4_dot(&w2c_host[e], &w2s_host[e], r, inter, &act_q);
+                }
+            }
+            for r in 0..h {
+                worst = worst.max((gpu_out[t * h + r] - cpu_tok[r]).abs());
+            }
+        }
+        assert!(worst < 5e-3, "mxfp4_fp8_tc routed MoE max_diff {worst}");
+        for b in d_w1c.into_iter().chain(d_w1s).chain(d_w3c).chain(d_w3s).chain(d_w2c).chain(d_w2s) {
+            let _ = dev.free(b);
+        }
+        for b in [
+            p_w1c, p_w1s, p_w3c, p_w3s, p_w2c, p_w2s, d_xe, d_xs, d_ids, d_wts, d_ge, d_gs, d_gc, d_gsl, d_gn, d_act,
+            d_ae, d_as, d_part, d_out,
+        ] {
+            let _ = dev.free(b);
+        }
+    }
+
+    // 2. 64x64 hardware block-scaled FP8 TC (`ds_fp8_tc_gemm_b64`, `ds_fp8_tc_gate_up_silu_b64`, `ds_grouped_wo_a_fp8_tc_b64`)
+    //    + 64x64 BF16 TC (`ds_bf16_tc_gemm_b64`).
+    {
+        let batch = 80usize;
+        let rows = 96usize;
+        let cols = 128usize;
+        let w1_v: Vec<u8> = (0..rows * cols).map(|_| ((rng.u32() & 0x37) | ((rng.u32() & 1) << 7)) as u8).collect();
+        let w1_s: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| (124 + (rng.u32() % 4)) as u8).collect();
+        let w3_v: Vec<u8> = (0..rows * cols).map(|_| ((rng.u32() & 0x37) | ((rng.u32() & 1) << 7)) as u8).collect();
+        let w3_s: Vec<u8> = (0..(rows / 32) * (cols / 32)).map(|_| (124 + (rng.u32() % 4)) as u8).collect();
+        let x_e: Vec<u8> = (0..batch * cols).map(|_| ((rng.u32() & 0x37) | ((rng.u32() & 1) << 7)) as u8).collect();
+        let x_s: Vec<f32> = (0..batch * (cols / 32)).map(|_| e8m0_to_f32((124 + (rng.u32() % 4)) as u8)).collect();
+
+        let d_w1v = upload_u8(&w1_v);
+        let d_w1s = upload_u8(&w1_s);
+        let d_w3v = upload_u8(&w3_v);
+        let d_w3s = upload_u8(&w3_s);
+        let d_xe = upload_u8(&x_e);
+        let d_xs = upload_f32(&x_s);
+        let d_out = dev.alloc(batch * rows * 4).unwrap();
+        let d_gu = dev.alloc(batch * rows * 4).unwrap();
+
+        let mut ru = rows as u32;
+        let mut cu = cols as u32;
+        let mut bu = batch as u32;
+        let mut acc = 0u32;
+        {
+            let k = module.kernel("ds_fp8_tc_gemm_b64").unwrap();
+            let mut wv = d_w1v.handle;
+            let mut ws = d_w1s.handle;
+            let mut xe = d_xe.handle;
+            let mut xs = d_xs.handle;
+            let mut out = d_out.handle;
+            let mut args: [*mut c_void; 9] = [
+                &mut wv as *mut _ as *mut c_void,
+                &mut ws as *mut _ as *mut c_void,
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut ru as *mut _ as *mut c_void,
+                &mut cu as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut acc as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[rows, cols]` and `[batch, rows]`.
+            unsafe { k.launch((ru.div_ceil(64), bu.div_ceil(64), 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        let mut lim = 6.0f32;
+        {
+            let k = module.kernel("ds_fp8_tc_gate_up_silu_b64").unwrap();
+            let mut v1 = d_w1v.handle;
+            let mut s1 = d_w1s.handle;
+            let mut v3 = d_w3v.handle;
+            let mut s3 = d_w3s.handle;
+            let mut xe = d_xe.handle;
+            let mut xs = d_xs.handle;
+            let mut out = d_gu.handle;
+            let mut args: [*mut c_void; 11] = [
+                &mut v1 as *mut _ as *mut c_void,
+                &mut s1 as *mut _ as *mut c_void,
+                &mut v3 as *mut _ as *mut c_void,
+                &mut s3 as *mut _ as *mut c_void,
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut ru as *mut _ as *mut c_void,
+                &mut cu as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut lim as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[rows, cols]` and `[batch, rows]`.
+            unsafe { k.launch((ru.div_ceil(64), bu.div_ceil(64), 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        let gpu_fp8 = download_f32(&d_out, batch * rows);
+        let gpu_gu = download_f32(&d_gu, batch * rows);
+
+        let mut max_fp8 = 0.0f32;
+        let mut max_gu = 0.0f32;
+        for t in 0..batch {
+            for r in 0..rows {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for b in 0..(cols / 32) {
+                    let sw1 = e8m0_to_f32(w1_s[(r / 32) * (cols / 32) + b]);
+                    let sw3 = e8m0_to_f32(w3_s[(r / 32) * (cols / 32) + b]);
+                    let sx = x_s[t * (cols / 32) + b];
+                    let mut bg = 0.0f32;
+                    let mut bu_acc = 0.0f32;
+                    for i in 0..32 {
+                        let xv = e4m3_to_f32(x_e[t * cols + b * 32 + i]);
+                        bg += e4m3_to_f32(w1_v[r * cols + b * 32 + i]) * xv;
+                        bu_acc += e4m3_to_f32(w3_v[r * cols + b * 32 + i]) * xv;
+                    }
+                    g += bg * sw1 * sx;
+                    u += bu_acc * sw3 * sx;
+                }
+                max_fp8 = max_fp8.max((gpu_fp8[t * rows + r] - g).abs());
+                let gc = g.min(lim);
+                let uc = u.clamp(-lim, lim);
+                let want_gu = (gc / (1.0 + (-gc).exp())) * uc;
+                max_gu = max_gu.max((gpu_gu[t * rows + r] - want_gu).abs());
+            }
+        }
+        assert!(max_fp8 < 1e-3, "ds_fp8_tc_gemm_b64 max_diff {max_fp8}");
+        assert!(max_gu < 2e-3, "ds_fp8_tc_gate_up_silu_b64 max_diff {max_gu}");
+
+        // Grouped wo_a b64 (`o_groups = 2`, `group_in = 64`, `o_lora_rank = 64`, `batch = 80`).
+        let og = 2usize;
+        let gin = 64usize;
+        let olr = 64usize;
+        let wo_v: Vec<u8> = (0..og * olr * gin).map(|_| ((rng.u32() & 0x37) | ((rng.u32() & 1) << 7)) as u8).collect();
+        let wo_s: Vec<u8> = (0..(og * olr / 32) * (gin / 32)).map(|_| (125 + (rng.u32() % 3)) as u8).collect();
+        let d_wov = upload_u8(&wo_v);
+        let d_wos = upload_u8(&wo_s);
+        let d_womid = dev.alloc(batch * og * olr * 4).unwrap();
+        {
+            let k = module.kernel("ds_grouped_wo_a_fp8_tc_b64").unwrap();
+            let mut xe = d_xe.handle;
+            let mut xs = d_xs.handle;
+            let mut wv = d_wov.handle;
+            let mut ws = d_wos.handle;
+            let mut om = d_womid.handle;
+            let mut ogu = og as u32;
+            let mut ginu = gin as u32;
+            let mut olru = olr as u32;
+            let mut args: [*mut c_void; 9] = [
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut wv as *mut _ as *mut c_void,
+                &mut ws as *mut _ as *mut c_void,
+                &mut om as *mut _ as *mut c_void,
+                &mut ogu as *mut _ as *mut c_void,
+                &mut ginu as *mut _ as *mut c_void,
+                &mut olru as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `d_xe` has `batch * (og * gin) = batch * 128` bytes.
+            unsafe { k.launch((olru.div_ceil(64), bu.div_ceil(64), ogu), (128, 1, 1), &mut args) }.unwrap();
+        }
+        let gpu_wo = download_f32(&d_womid, batch * og * olr);
+        let mut max_wo = 0.0f32;
+        for t in 0..batch {
+            for g_idx in 0..og {
+                for r in 0..olr {
+                    let mut sum = 0.0f32;
+                    for b in 0..(gin / 32) {
+                        let sw = e8m0_to_f32(wo_s[((g_idx * olr + r) / 32) * (gin / 32) + b]);
+                        let sx = x_s[t * (cols / 32) + g_idx * (gin / 32) + b];
+                        let mut bs = 0.0f32;
+                        for i in 0..32 {
+                            bs += e4m3_to_f32(wo_v[(g_idx * olr + r) * gin + b * 32 + i])
+                                * e4m3_to_f32(x_e[t * cols + g_idx * gin + b * 32 + i]);
+                        }
+                        sum += bs * sw * sx;
+                    }
+                    max_wo = max_wo.max((gpu_wo[t * (og * olr) + g_idx * olr + r] - sum).abs());
+                }
+            }
+        }
+        assert!(max_wo < 1e-3, "ds_grouped_wo_a_fp8_tc_b64 max_diff {max_wo}");
+
+        // BF16 TC 64x64 GEMM (`rows=96, cols=128, batch=80`).
+        let w_bf: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(rng.f32())).collect();
+        let x_f: Vec<f32> = (0..batch * cols).map(|_| rng.f32()).collect();
+        let d_wbf = upload_u16(&w_bf);
+        let d_xf = upload_f32(&x_f);
+        {
+            let k = module.kernel("ds_bf16_tc_gemm_b64").unwrap();
+            let mut wp = d_wbf.handle;
+            let mut xp = d_xf.handle;
+            let mut op = d_out.handle;
+            let mut args: [*mut c_void; 7] = [
+                &mut wp as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut ru as *mut _ as *mut c_void,
+                &mut cu as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut acc as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[rows, cols]` and `[batch, rows]`.
+            unsafe { k.launch((ru.div_ceil(64), bu.div_ceil(64), 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        let gpu_bf = download_f32(&d_out, batch * rows);
+        let mut max_bf = 0.0f32;
+        for t in 0..batch {
+            for r in 0..rows {
+                let mut sum = 0.0f32;
+                for c in 0..cols {
+                    sum += bf16_to_f32(w_bf[r * cols + c]) * bf16_to_f32(f32_to_bf16(x_f[t * cols + c]));
+                }
+                max_bf = max_bf.max((gpu_bf[t * rows + r] - sum).abs());
+            }
+        }
+        assert!(max_bf < 1e-3, "ds_bf16_tc_gemm_b64 max_diff {max_bf}");
+
+        for b in [d_w1v, d_w1s, d_w3v, d_w3s, d_xe, d_xs, d_out, d_gu, d_wov, d_wos, d_womid, d_wbf, d_xf] {
+            let _ = dev.free(b);
+        }
+    }
+
+    // 3. BF16 TC Sparse FlashMQA (`ds_sparse_flash_mqa_tc_d512`) with both `num_splits=1` and `num_splits=4`.
+    {
+        let batch = 4usize;
+        let nh = 16usize;
+        let d = 512usize;
+        let win = 32usize;
+        let bkv_len = 4usize;
+        let comp_slots = 48usize;
+        let n_slots = 80usize;
+        let q: Vec<f32> = (0..batch * nh * d).map(|_| rng.f32() * 0.5).collect();
+        let win_kv: Vec<f32> = (0..win * d).map(|_| bf16_to_f32(f32_to_bf16(rng.f32() * 0.5))).collect();
+        let batch_kv: Vec<f32> = (0..bkv_len * d).map(|_| bf16_to_f32(f32_to_bf16(rng.f32() * 0.5))).collect();
+        let comp_kv: Vec<u16> = (0..comp_slots * d).map(|_| f32_to_bf16(rng.f32() * 0.5)).collect();
+        let sink: Vec<f32> = (0..nh).map(|i| -0.5 + i as f32 * 0.1).collect();
+        let mut idxs = vec![-1i32; batch * n_slots];
+        for t in 0..batch {
+            for s in 0..win {
+                idxs[t * n_slots + s] = s as i32;
+            }
+            for s in 0..=t {
+                idxs[t * n_slots + win + s] = (win + s) as i32;
+            }
+            for s in 0..40 {
+                idxs[t * n_slots + win + bkv_len + s] = (win + bkv_len + s) as i32;
+            }
+        }
+
+        let d_q = upload_f32(&q);
+        let d_wkv = upload_f32(&win_kv);
+        let d_bkv = upload_f32(&batch_kv);
+        let d_ckv = upload_u16(&comp_kv);
+        let d_sink = upload_f32(&sink);
+        let d_idxs = upload_u32(&idxs.iter().map(|&v| v as u32).collect::<Vec<_>>());
+        let d_out = dev.alloc(batch * nh * d * 4).unwrap();
+        let d_po = dev.alloc(batch * 4 * nh * d * 4).unwrap();
+        let d_pm = dev.alloc(batch * 4 * nh * 4).unwrap();
+        let d_pl = dev.alloc(batch * 4 * nh * 4).unwrap();
+
+        let inv_sd = (d as f32).powf(-0.5);
+        let mut cpu_out = vec![0.0f32; batch * nh * d];
+        for t in 0..batch {
+            for h_idx in 0..nh {
+                let mut scores = Vec::new();
+                let mut vecs: Vec<Vec<f32>> = Vec::new();
+                for s in 0..n_slots {
+                    let slot = idxs[t * n_slots + s];
+                    if slot < 0 {
+                        continue;
+                    }
+                    let us = slot as usize;
+                    let kv: Vec<f32> = if us < win {
+                        win_kv[us * d..(us + 1) * d].to_vec()
+                    } else if us < win + bkv_len {
+                        batch_kv[(us - win) * d..(us - win + 1) * d].to_vec()
+                    } else {
+                        let cs = us - win - bkv_len;
+                        comp_kv[cs * d..(cs + 1) * d].iter().map(|&u| bf16_to_f32(u)).collect()
+                    };
+                    let dot: f32 =
+                        q[(t * nh + h_idx) * d..(t * nh + h_idx + 1) * d].iter().zip(&kv).map(|(a, b)| a * b).sum();
+                    scores.push(dot * inv_sd);
+                    vecs.push(kv);
+                }
+                let m = scores.iter().copied().fold(sink[h_idx], f32::max);
+                let mut l = (sink[h_idx] - m).exp();
+                let mut acc = vec![0.0f32; d];
+                for (sc, kv) in scores.iter().zip(&vecs) {
+                    let w = (sc - m).exp();
+                    l += w;
+                    for i in 0..d {
+                        acc[i] += w * kv[i];
+                    }
+                }
+                for i in 0..d {
+                    cpu_out[(t * nh + h_idx) * d + i] = acc[i] / l;
+                }
+            }
+        }
+
+        for num_splits in [1u32, 4u32] {
+            let k = module.kernel("ds_sparse_flash_mqa_tc_d512").unwrap();
+            let mut qp = d_q.handle;
+            let mut wp = d_wkv.handle;
+            let mut bp = d_bkv.handle;
+            let mut cp = d_ckv.handle;
+            let mut sp = d_sink.handle;
+            let mut ip = d_idxs.handle;
+            let mut op = d_out.handle;
+            let mut pop = d_po.handle;
+            let mut pmp = d_pm.handle;
+            let mut plp = d_pl.handle;
+            let mut nhu = nh as u32;
+            let mut winu = win as u32;
+            let mut bkvu = bkv_len as u32;
+            let mut strideu = n_slots as u32;
+            let mut nsu = n_slots as u32;
+            let mut nsp = num_splits;
+            let mut isd = inv_sd;
+            let mut args: [*mut c_void; 17] = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut wp as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut cp as *mut _ as *mut c_void,
+                &mut sp as *mut _ as *mut c_void,
+                &mut ip as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut pop as *mut _ as *mut c_void,
+                &mut pmp as *mut _ as *mut c_void,
+                &mut plp as *mut _ as *mut c_void,
+                &mut nhu as *mut _ as *mut c_void,
+                &mut winu as *mut _ as *mut c_void,
+                &mut bkvu as *mut _ as *mut c_void,
+                &mut strideu as *mut _ as *mut c_void,
+                &mut nsu as *mut _ as *mut c_void,
+                &mut nsp as *mut _ as *mut c_void,
+                &mut isd as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[batch, nh, 512]` and `num_splits <= 4`.
+            unsafe { k.launch((1, num_splits, batch as u32), (128, 1, 1), &mut args) }.unwrap();
+            if num_splits > 1 {
+                let kc = module.kernel("ds_sparse_attn_combine_batch").unwrap();
+                let mut du = d as u32;
+                let mut cargs: [*mut c_void; 8] = [
+                    &mut pop as *mut _ as *mut c_void,
+                    &mut pmp as *mut _ as *mut c_void,
+                    &mut plp as *mut _ as *mut c_void,
+                    &mut sp as *mut _ as *mut c_void,
+                    &mut op as *mut _ as *mut c_void,
+                    &mut nhu as *mut _ as *mut c_void,
+                    &mut du as *mut _ as *mut c_void,
+                    &mut nsp as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `partial_{o,m,l}` hold `[batch, num_splits, nh]` entries.
+                unsafe { kc.launch((nhu, batch as u32, 1), (128, 1, 1), &mut cargs) }.unwrap();
+            }
+            let gpu_attn = download_f32(&d_out, batch * nh * d);
+            let max_d = gpu_attn.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 5e-4, "ds_sparse_flash_mqa_tc_d512 splits={num_splits} max_diff {max_d}");
+        }
+
+        for b in [d_q, d_wkv, d_bkv, d_ckv, d_sink, d_idxs, d_out, d_po, d_pm, d_pl] {
+            let _ = dev.free(b);
+        }
+    }
+}

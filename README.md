@@ -36,13 +36,14 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   and inverse RoPE, 384 MXFP4 routed experts, 2D block-32 FP8 linear weights, disk-backed MXFP8 Engram
   n-gram tables, and a 3-layer DSpark speculative draft head. Runs on the CPU reference oracle
   (`dluth generate` and `dluth serve`, verified against the PyTorch reference fixture in single-rank and
-  3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with batched Split-K multi-head
-  sparse attention, lossless BF16 compressed KV and indexer keys, batched `sm_121a` `m16n8k16` BF16 Tensor
+  3-rank `EP=3` modes) and on NVIDIA GB10 clusters via `dluth-cuda serve` with Split-K BF16 Tensor Core
+  sparse FlashMQA, lossless BF16 compressed KV and indexer keys, batched `sm_121a` `m16n8k16` BF16 Tensor
   Core indexer scoring with compact candidate pruning and 512-thread per-warp-histogram radix top-k,
-  zero-barrier direct Split-K `sm_121a` `m16n8k32` FP8 Tensor Core GEMMs and fused gate+up+SwiGLU, zero-skew
-  TP-sharded MXFP4 routed MoE with 8-lane grouped down-projection, overlapped background Engram prefetch,
-  8-thread slab weight loading, GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over
-  direct-mesh `libibverbs` RoCE v2 inline control and collective RDMA or TCP (no NCCL).
+  zero-barrier direct Split-K and 64x64 hardware block-scaled `sm_121a` `m16n8k32` FP8 and BF16 Tensor
+  Core GEMMs and fused gate+up+SwiGLU, zero-skew TP-sharded hardware `mxf8f6f4` MXFP4xFP8 Tensor Core
+  routed MoE with parallel token grouping, overlapped background Engram prefetch, 8-thread slab weight
+  loading, GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over direct-mesh
+  `libibverbs` RoCE v2 inline control and 8 MiB single-round collective RDMA or TCP (no NCCL).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -70,14 +71,15 @@ per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2
 only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 200GbE direct-mesh RoCE v2,
 `TP=3` across attention, routed MoE, shared expert, and `lm_head`, Engram on disk), DeepSeek-V4.1-Flash
 (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s at `--context 8192` (96.37 GiB estimated device footprint per
-node) and in 83.6 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
-lossless BF16 compressed KV, indexer keys, and scratch, leaving 13.6 to 14.3 GiB free plus reclaimable host
-headroom per node). With 5 DSpark guesses per sweep, it serves at 125.0 to 129.7 prompt tokens per second
-(1,414-token prompt in 10.90 s; 22,464-token needle-in-a-haystack prompt at `--context 524288` in 173.95 s,
-129.1 prompt tokens per second, with exact needle recall and 75.8 ms per decode sweep) and 47.5 to 59.0
-generated tokens per second on code and concise replies (53.2 generated tokens per second at 89.1 ms per
-sweep on Rust code at `--context 524288`, 69% to 89% draft acceptance), or 25.4 to 37.6 generated tokens per
-second on open-ended reasoning (`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
+node) and in 83.2 to 84.7 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
+lossless BF16 compressed KV, indexer keys, and scratch, leaving 12.2 to 14.1 GiB free plus reclaimable host
+headroom per node). With 5 DSpark guesses per sweep and default `--prompt-batch 512`, it serves at 388.7 to
+398.6 prompt tokens per second at `--context 524288` (2,025-token prompt in 5.08 s; 22,464-token
+needle-in-a-haystack prompt in 57.80 s with exact needle recall and 51.9 generated tokens per second at
+67.4 ms per decode sweep) and 47.5 to 59.0 generated tokens per second on code and concise replies (52.7
+generated tokens per second at 83.8 ms per sweep on Rust code at `--context 524288`, 69% to 89% draft
+acceptance), or 25.4 to 37.6 generated tokens per second on open-ended reasoning (`reasoning_effort: "high"`),
+with zero RoCE v2 RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -103,7 +105,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 64 (DeepSeek-V4.1), 256 (Inkling), or 512 (Qwen4) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 (Inkling), or 512 (Qwen4 and DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |

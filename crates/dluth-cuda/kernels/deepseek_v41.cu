@@ -5462,3 +5462,1272 @@ extern "C" __global__ void ds_moe_sum_partials(
     }
     moe_out[(size_t)tok * hidden + row] = total;
 }
+
+// ============================================================================
+// Wave 5: Hardware Blackwell (`sm_121a`) Tensor Core Prefill & MoE Kernels
+// ============================================================================
+
+__device__ __forceinline__ unsigned short ds_f32_to_bf16_rne(float f) {
+    unsigned int u = __float_as_uint(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (unsigned short)((u | 0x00400000u) >> 16);
+    }
+    unsigned int r = u + 0x7fffu + ((u >> 16) & 1u);
+    return (unsigned short)(r >> 16);
+}
+
+__device__ __forceinline__ float ds_swiglu_capped(float g, float u, float limit) {
+    float gc = fminf(g, limit);
+    float uc = fminf(fmaxf(u, -limit), limit);
+    return (gc / (1.0f + expf(-gc))) * uc;
+}
+
+__device__ __forceinline__ unsigned char ds_f32_pow2_to_ue8m0(float s) {
+    return (unsigned char)((__float_as_uint(s) >> 23) & 0xffu);
+}
+
+__device__ __forceinline__ unsigned int ds_pack4_f32_scales_to_ue8m0(const float4& sf) {
+    return ((__float_as_uint(sf.x) >> 23) & 0xffu)
+         | (((__float_as_uint(sf.y) >> 23) & 0xffu) << 8)
+         | (((__float_as_uint(sf.z) >> 23) & 0xffu) << 16)
+         | (((__float_as_uint(sf.w) >> 23) & 0xffu) << 24);
+}
+
+// Unpack 4 packed MXFP4 E2M1 nibbles (low 16 bits of `w`) into 4 bytes each shifted left by 2
+// for Blackwell `kind::mxf8f6f4` `e2m1` MMA operands.
+__device__ __forceinline__ unsigned int ds_unpack4_e2m1_mxf8f6f4(unsigned int w16) {
+    unsigned int lo = (w16 & 0x0f0fu) << 2;
+    unsigned int hi = (w16 & 0xf0f0u) >> 2;
+    return __byte_perm(lo, hi, 0x5140);
+}
+
+// Hardware Blackwell (`sm_121a`) block-scaled MXFP4 (E2M1) x FP8 (E4M3) -> FP32 MMA (`m16n8k32`, UE8M0 block-32).
+// With `bidA=0, tidA=0`: lane `(lane & 3) == 0` holds `r0`'s UE8M0 byte in byte 0 of `sfa`,
+// lane `(lane & 3) == 1` holds `r1`'s UE8M0 byte in byte 0 of `sfa`; `sfb` byte 0 holds col `g`'s scale.
+__device__ __forceinline__ void ds_mma_mxf4_fp8_m16n8k32(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned int sfb
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e2m1.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+    );
+}
+
+// Hardware Blackwell (`sm_121a`) block-scaled FP8 (E4M3) x FP8 (E4M3) -> FP32 MMA (`m16n8k32`, UE8M0 block-32).
+__device__ __forceinline__ void ds_mma_mxf8_fp8_m16n8k32(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1,
+    unsigned int sfa, unsigned int sfb
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb)
+    );
+}
+
+// Parallel 512-thread counting-sort grouper for active local routed `(tok, slot)` assignments.
+// Supports up to 512 local experts and arbitrary `batch * top_k` slots; packs `(tok << 8) | slot`.
+// Grid: `(1, 1, 1)`, Block: `(512, 1, 1)`.
+extern "C" __global__ void ds_moe_group_tokens_par(
+    const unsigned int* __restrict__ chosen_ids,
+    unsigned int batch,
+    unsigned int top_k,
+    unsigned int expert_offset,
+    unsigned int local_experts,
+    unsigned int* __restrict__ grp_expert,
+    unsigned int* __restrict__ grp_start,
+    unsigned int* __restrict__ grp_count,
+    unsigned int* __restrict__ grp_slots,
+    unsigned int* __restrict__ num_groups_out
+) {
+    __shared__ unsigned int sh_cnt[512];
+    __shared__ unsigned int sh_cur[512];
+    unsigned int tid = threadIdx.x;
+    sh_cnt[tid] = 0u;
+    __syncthreads();
+
+    unsigned int total = batch * top_k;
+    for (unsigned int i = tid; i < total; i += 512u) {
+        unsigned int ei = chosen_ids[i];
+        if (ei >= expert_offset && ei < expert_offset + local_experts) {
+            atomicAdd(&sh_cnt[ei - expert_offset], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        unsigned int ng = 0u;
+        unsigned int cursor = 0u;
+        for (unsigned int le = 0u; le < local_experts; ++le) {
+            unsigned int c = sh_cnt[le];
+            if (c > 0u) {
+                grp_expert[ng] = le;
+                grp_start[ng] = cursor;
+                grp_count[ng] = c;
+                sh_cur[le] = cursor;
+                cursor += c;
+                ng += 1u;
+            }
+        }
+        *num_groups_out = ng;
+    }
+    __syncthreads();
+
+    for (unsigned int i = tid; i < total; i += 512u) {
+        unsigned int ei = chosen_ids[i];
+        if (ei >= expert_offset && ei < expert_offset + local_experts) {
+            unsigned int dst = atomicAdd(&sh_cur[ei - expert_offset], 1u);
+            unsigned int tok = i / top_k;
+            unsigned int slot = i - tok * top_k;
+            grp_slots[dst] = (tok << 8) | slot;
+        }
+    }
+}
+
+// Quantize active local `moe_act[batch, top_k, inter]` directly into packed FP8 E4M3 + UE8M0 byte scales.
+// Grid: `(inter / 32, top_k, batch)`, Block: `(32, 1, 1)`.
+extern "C" __global__ void ds_act_quant_fp8_pack_routed(
+    const float* __restrict__ moe_act,
+    const unsigned int* __restrict__ chosen_ids,
+    unsigned char* __restrict__ out_e4m3,
+    unsigned char* __restrict__ out_scales,
+    unsigned int inter,
+    unsigned int top_k,
+    unsigned int expert_offset,
+    unsigned int local_experts
+) {
+    unsigned int tok = blockIdx.z;
+    unsigned int slot = blockIdx.y;
+    unsigned int ei = chosen_ids[(size_t)tok * top_k + slot];
+    if (ei < expert_offset || ei >= expert_offset + local_experts) return;
+
+    unsigned int g = blockIdx.x;
+    unsigned int lane = threadIdx.x;
+    unsigned int flat = tok * top_k + slot;
+    size_t idx = (size_t)flat * inter + g * 32u + lane;
+    float v = __ldg(&moe_act[idx]);
+    float amax = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    float scale = ds_ue8m0_ceil_f32(fmaxf(amax, 1e-4f) / 448.0f);
+    out_e4m3[idx] = ds_f32_to_e4m3_u8(v / scale);
+    if (lane == 0u) {
+        out_scales[(size_t)flat * (inter >> 5) + g] = ds_f32_pow2_to_ue8m0(scale);
+    }
+}
+
+// Native `sm_121a` hardware block-scaled MXFP4 x FP8 Tensor Core grouped gate + up + capped SwiGLU.
+// Processes up to 24 tokens per expert weight stream (`3` n=8 tiles in registers) with coalesced
+// 128-bit `uint4` K=128 weight loads (`hidden` divisible by 128).
+// Grid: `(ceil(inter / 64), max_groups, 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_mxfp4_fp8_tc_gate_up_silu_grouped(
+    const unsigned char* const* __restrict__ w1_codes_ptrs,
+    const unsigned char* const* __restrict__ w1_scales_ptrs,
+    const unsigned char* const* __restrict__ w3_codes_ptrs,
+    const unsigned char* const* __restrict__ w3_scales_ptrs,
+    const unsigned char* __restrict__ x_e4m3,
+    const float* __restrict__ x_scales,
+    const float* __restrict__ chosen_weights,
+    const unsigned int* __restrict__ grp_expert,
+    const unsigned int* __restrict__ grp_start,
+    const unsigned int* __restrict__ grp_count,
+    const unsigned int* __restrict__ grp_slots,
+    const unsigned int* __restrict__ num_groups_ptr,
+    float* __restrict__ moe_act,
+    unsigned int inter,
+    unsigned int hidden,
+    unsigned int top_k,
+    float swiglu_limit
+) {
+    unsigned int grp = blockIdx.y;
+    if (grp >= *num_groups_ptr) return;
+    unsigned int cnt = grp_count[grp];
+    unsigned int start = grp_start[grp];
+    unsigned int local_e = grp_expert[grp];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3u;
+    unsigned int grp_base = lane & ~3u;
+    unsigned int k4 = t << 2;
+
+    unsigned int row_base = blockIdx.x * 64u + warp * 16u;
+    if (row_base >= inter) return;
+    unsigned int r0 = row_base + g;
+    unsigned int r1 = r0 + 8u;
+    bool has0 = r0 < inter;
+    bool has1 = r1 < inter;
+
+    unsigned int half_h = hidden >> 1;
+    unsigned int sb = hidden >> 5;
+    const unsigned char* w1c = w1_codes_ptrs[local_e];
+    const unsigned char* w1s = w1_scales_ptrs[local_e];
+    const unsigned char* w3c = w3_codes_ptrs[local_e];
+    const unsigned char* w3s = w3_scales_ptrs[local_e];
+    const uint4* w1c0 = has0 ? reinterpret_cast<const uint4*>(w1c + (size_t)r0 * half_h) : nullptr;
+    const uint4* w1c1 = has1 ? reinterpret_cast<const uint4*>(w1c + (size_t)r1 * half_h) : nullptr;
+    const unsigned int* w1s0 = has0 ? reinterpret_cast<const unsigned int*>(w1s + (size_t)r0 * sb) : nullptr;
+    const unsigned int* w1s1 = has1 ? reinterpret_cast<const unsigned int*>(w1s + (size_t)r1 * sb) : nullptr;
+    const uint4* w3c0 = has0 ? reinterpret_cast<const uint4*>(w3c + (size_t)r0 * half_h) : nullptr;
+    const uint4* w3c1 = has1 ? reinterpret_cast<const uint4*>(w3c + (size_t)r1 * half_h) : nullptr;
+    const unsigned int* w3s0 = has0 ? reinterpret_cast<const unsigned int*>(w3s + (size_t)r0 * sb) : nullptr;
+    const unsigned int* w3s1 = has1 ? reinterpret_cast<const unsigned int*>(w3s + (size_t)r1 * sb) : nullptr;
+
+    for (unsigned int toff = 0u; toff < cnt; toff += 24u) {
+        unsigned int n_tok = (cnt - toff < 24u) ? (cnt - toff) : 24u;
+        bool has_n1 = n_tok > 8u;
+        bool has_n2 = n_tok > 16u;
+
+        bool v0 = g < n_tok;
+        bool v1 = has_n1 && (8u + g < n_tok);
+        bool v2 = has_n2 && (16u + g < n_tok);
+        unsigned int tok0 = v0 ? (grp_slots[start + toff + g] >> 8) : 0u;
+        unsigned int tok1 = v1 ? (grp_slots[start + toff + 8u + g] >> 8) : 0u;
+        unsigned int tok2 = v2 ? (grp_slots[start + toff + 16u + g] >> 8) : 0u;
+
+        const unsigned char* x0_ptr = v0 ? (x_e4m3 + (size_t)tok0 * hidden) : nullptr;
+        const unsigned char* x1_ptr = v1 ? (x_e4m3 + (size_t)tok1 * hidden) : nullptr;
+        const unsigned char* x2_ptr = v2 ? (x_e4m3 + (size_t)tok2 * hidden) : nullptr;
+        const float4* xs0_ptr = v0 ? reinterpret_cast<const float4*>(x_scales + (size_t)tok0 * sb) : nullptr;
+        const float4* xs1_ptr = v1 ? reinterpret_cast<const float4*>(x_scales + (size_t)tok1 * sb) : nullptr;
+        const float4* xs2_ptr = v2 ? reinterpret_cast<const float4*>(x_scales + (size_t)tok2 * sb) : nullptr;
+
+        float g0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g1[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float g2[4] = {0.0f, 0.0f, 0.0f, 0.0f}, u2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (unsigned int kb4 = 0u; kb4 < (sb >> 2); ++kb4) {
+            unsigned int kb_base = kb4 << 2;
+            uint4 p1_0 = has0 ? __ldg(&w1c0[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 p1_1 = has1 ? __ldg(&w1c1[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 p3_0 = has0 ? __ldg(&w3c0[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 p3_1 = has1 ? __ldg(&w3c1[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            unsigned int s1_0_4 = has0 ? __ldg(&w1s0[kb4]) : 0x7f7f7f7fu;
+            unsigned int s1_1_4 = has1 ? __ldg(&w1s1[kb4]) : 0x7f7f7f7fu;
+            unsigned int s3_0_4 = has0 ? __ldg(&w3s0[kb4]) : 0x7f7f7f7fu;
+            unsigned int s3_1_4 = has1 ? __ldg(&w3s1[kb4]) : 0x7f7f7f7fu;
+            unsigned int sx0_4 = v0 ? ds_pack4_f32_scales_to_ue8m0(__ldg(&xs0_ptr[kb4])) : 0x7f7f7f7fu;
+            unsigned int sx1_4 = v1 ? ds_pack4_f32_scales_to_ue8m0(__ldg(&xs1_ptr[kb4])) : 0x7f7f7f7fu;
+            unsigned int sx2_4 = v2 ? ds_pack4_f32_scales_to_ue8m0(__ldg(&xs2_ptr[kb4])) : 0x7f7f7f7fu;
+
+            #pragma unroll
+            for (unsigned int sub = 0u; sub < 4u; ++sub) {
+                unsigned int src = grp_base + sub;
+                unsigned int kb = kb_base + sub;
+                unsigned int k_off = kb << 5;
+                unsigned int sh = (t & 1u) << 4;
+
+                unsigned int w1_0_lo = __shfl_sync(0xffffffffu, p1_0.x, src);
+                unsigned int w1_0_md = __shfl_sync(0xffffffffu, p1_0.y, src);
+                unsigned int w1_0_hi = __shfl_sync(0xffffffffu, p1_0.z, src);
+                unsigned int w1_0_tp = __shfl_sync(0xffffffffu, p1_0.w, src);
+                unsigned int w1_1_lo = __shfl_sync(0xffffffffu, p1_1.x, src);
+                unsigned int w1_1_md = __shfl_sync(0xffffffffu, p1_1.y, src);
+                unsigned int w1_1_hi = __shfl_sync(0xffffffffu, p1_1.z, src);
+                unsigned int w1_1_tp = __shfl_sync(0xffffffffu, p1_1.w, src);
+                unsigned int a1_0 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_0_lo : w1_0_md) >> sh);
+                unsigned int a1_1 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_1_lo : w1_1_md) >> sh);
+                unsigned int a1_2 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_0_hi : w1_0_tp) >> sh);
+                unsigned int a1_3 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_1_hi : w1_1_tp) >> sh);
+
+                unsigned int w3_0_lo = __shfl_sync(0xffffffffu, p3_0.x, src);
+                unsigned int w3_0_md = __shfl_sync(0xffffffffu, p3_0.y, src);
+                unsigned int w3_0_hi = __shfl_sync(0xffffffffu, p3_0.z, src);
+                unsigned int w3_0_tp = __shfl_sync(0xffffffffu, p3_0.w, src);
+                unsigned int w3_1_lo = __shfl_sync(0xffffffffu, p3_1.x, src);
+                unsigned int w3_1_md = __shfl_sync(0xffffffffu, p3_1.y, src);
+                unsigned int w3_1_hi = __shfl_sync(0xffffffffu, p3_1.z, src);
+                unsigned int w3_1_tp = __shfl_sync(0xffffffffu, p3_1.w, src);
+                unsigned int a3_0 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w3_0_lo : w3_0_md) >> sh);
+                unsigned int a3_1 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w3_1_lo : w3_1_md) >> sh);
+                unsigned int a3_2 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w3_0_hi : w3_0_tp) >> sh);
+                unsigned int a3_3 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w3_1_hi : w3_1_tp) >> sh);
+
+                unsigned int bshift = sub << 3;
+                unsigned int sfa1 = (((t & 1u) ? s1_1_4 : s1_0_4) >> bshift) & 0xffu;
+                unsigned int sfa3 = (((t & 1u) ? s3_1_4 : s3_0_4) >> bshift) & 0xffu;
+
+                unsigned int b0 = v0 ? __ldg(reinterpret_cast<const unsigned int*>(x0_ptr + k_off + k4)) : 0u;
+                unsigned int b1 = v0 ? __ldg(reinterpret_cast<const unsigned int*>(x0_ptr + k_off + 16u + k4)) : 0u;
+                unsigned int sfb0 = (sx0_4 >> bshift) & 0xffu;
+                ds_mma_mxf4_fp8_m16n8k32(g0[0], g0[1], g0[2], g0[3], a1_0, a1_1, a1_2, a1_3, b0, b1, sfa1, sfb0);
+                ds_mma_mxf4_fp8_m16n8k32(u0[0], u0[1], u0[2], u0[3], a3_0, a3_1, a3_2, a3_3, b0, b1, sfa3, sfb0);
+
+                if (has_n1) {
+                    unsigned int nb0 = v1 ? __ldg(reinterpret_cast<const unsigned int*>(x1_ptr + k_off + k4)) : 0u;
+                    unsigned int nb1 = v1 ? __ldg(reinterpret_cast<const unsigned int*>(x1_ptr + k_off + 16u + k4)) : 0u;
+                    unsigned int sfb1 = (sx1_4 >> bshift) & 0xffu;
+                    ds_mma_mxf4_fp8_m16n8k32(g1[0], g1[1], g1[2], g1[3], a1_0, a1_1, a1_2, a1_3, nb0, nb1, sfa1, sfb1);
+                    ds_mma_mxf4_fp8_m16n8k32(u1[0], u1[1], u1[2], u1[3], a3_0, a3_1, a3_2, a3_3, nb0, nb1, sfa3, sfb1);
+                }
+                if (has_n2) {
+                    unsigned int nb0 = v2 ? __ldg(reinterpret_cast<const unsigned int*>(x2_ptr + k_off + k4)) : 0u;
+                    unsigned int nb1 = v2 ? __ldg(reinterpret_cast<const unsigned int*>(x2_ptr + k_off + 16u + k4)) : 0u;
+                    unsigned int sfb2 = (sx2_4 >> bshift) & 0xffu;
+                    ds_mma_mxf4_fp8_m16n8k32(g2[0], g2[1], g2[2], g2[3], a1_0, a1_1, a1_2, a1_3, nb0, nb1, sfa1, sfb2);
+                    ds_mma_mxf4_fp8_m16n8k32(u2[0], u2[1], u2[2], u2[3], a3_0, a3_1, a3_2, a3_3, nb0, nb1, sfa3, sfb2);
+                }
+            }
+        }
+
+        auto write_pair = [&](unsigned int base_c, const float gv[4], const float uv[4]) {
+            unsigned int c0 = base_c + (t << 1);
+            unsigned int c1 = c0 + 1u;
+            if (c0 < n_tok) {
+                unsigned int packed = grp_slots[start + toff + c0];
+                unsigned int flat = (packed >> 8) * top_k + (packed & 0xffu);
+                float rw = __ldg(&chosen_weights[flat]);
+                if (has0) moe_act[(size_t)flat * inter + r0] = ds_swiglu_capped(gv[0], uv[0], swiglu_limit) * rw;
+                if (has1) moe_act[(size_t)flat * inter + r1] = ds_swiglu_capped(gv[2], uv[2], swiglu_limit) * rw;
+            }
+            if (c1 < n_tok) {
+                unsigned int packed = grp_slots[start + toff + c1];
+                unsigned int flat = (packed >> 8) * top_k + (packed & 0xffu);
+                float rw = __ldg(&chosen_weights[flat]);
+                if (has0) moe_act[(size_t)flat * inter + r0] = ds_swiglu_capped(gv[1], uv[1], swiglu_limit) * rw;
+                if (has1) moe_act[(size_t)flat * inter + r1] = ds_swiglu_capped(gv[3], uv[3], swiglu_limit) * rw;
+            }
+        };
+        write_pair(0u, g0, u0);
+        if (has_n1) write_pair(8u, g1, u1);
+        if (has_n2) write_pair(16u, g2, u2);
+    }
+}
+
+// Native `sm_121a` hardware block-scaled MXFP4 x FP8 Tensor Core grouped down-projection.
+// Processes up to 32 tokens per expert weight stream (`4` n=8 tiles in registers) with coalesced
+// 128-bit `uint4` K=128 weight loads (`inter` divisible by 128).
+// Grid: `(ceil(hidden / 64), max_groups, 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_mxfp4_fp8_tc_down_grouped(
+    const unsigned char* const* __restrict__ w2_codes_ptrs,
+    const unsigned char* const* __restrict__ w2_scales_ptrs,
+    const unsigned char* __restrict__ act_e4m3,
+    const unsigned char* __restrict__ act_scales,
+    const unsigned int* __restrict__ grp_expert,
+    const unsigned int* __restrict__ grp_start,
+    const unsigned int* __restrict__ grp_count,
+    const unsigned int* __restrict__ grp_slots,
+    const unsigned int* __restrict__ num_groups_ptr,
+    float* __restrict__ moe_partials,
+    unsigned int hidden,
+    unsigned int inter,
+    unsigned int top_k
+) {
+    unsigned int grp = blockIdx.y;
+    if (grp >= *num_groups_ptr) return;
+    unsigned int cnt = grp_count[grp];
+    unsigned int start = grp_start[grp];
+    unsigned int local_e = grp_expert[grp];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3u;
+    unsigned int grp_base = lane & ~3u;
+    unsigned int k4 = t << 2;
+
+    unsigned int row_base = blockIdx.x * 64u + warp * 16u;
+    if (row_base >= hidden) return;
+    unsigned int r0 = row_base + g;
+    unsigned int r1 = r0 + 8u;
+    bool has0 = r0 < hidden;
+    bool has1 = r1 < hidden;
+
+    unsigned int half_i = inter >> 1;
+    unsigned int sb = inter >> 5;
+    const unsigned char* w2c = w2_codes_ptrs[local_e];
+    const unsigned char* w2s = w2_scales_ptrs[local_e];
+    const uint4* w2c0 = has0 ? reinterpret_cast<const uint4*>(w2c + (size_t)r0 * half_i) : nullptr;
+    const uint4* w2c1 = has1 ? reinterpret_cast<const uint4*>(w2c + (size_t)r1 * half_i) : nullptr;
+    const unsigned int* w2s0 = has0 ? reinterpret_cast<const unsigned int*>(w2s + (size_t)r0 * sb) : nullptr;
+    const unsigned int* w2s1 = has1 ? reinterpret_cast<const unsigned int*>(w2s + (size_t)r1 * sb) : nullptr;
+
+    for (unsigned int toff = 0u; toff < cnt; toff += 32u) {
+        unsigned int n_tok = (cnt - toff < 32u) ? (cnt - toff) : 32u;
+        bool has_n[4] = { true, n_tok > 8u, n_tok > 16u, n_tok > 24u };
+        const unsigned char* xp[4];
+        const unsigned int* xsp[4];
+        bool vp[4];
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            vp[n] = has_n[n] && (n * 8u + g < n_tok);
+            if (vp[n]) {
+                unsigned int packed = grp_slots[start + toff + n * 8u + g];
+                unsigned int flat = (packed >> 8) * top_k + (packed & 0xffu);
+                xp[n] = act_e4m3 + (size_t)flat * inter;
+                xsp[n] = reinterpret_cast<const unsigned int*>(act_scales + (size_t)flat * sb);
+            } else {
+                xp[n] = nullptr;
+                xsp[n] = nullptr;
+            }
+        }
+
+        float acc[4][4];
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+
+        for (unsigned int kb4 = 0u; kb4 < (sb >> 2); ++kb4) {
+            unsigned int kb_base = kb4 << 2;
+            uint4 p0 = has0 ? __ldg(&w2c0[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            uint4 p1 = has1 ? __ldg(&w2c1[kb_base + t]) : make_uint4(0u, 0u, 0u, 0u);
+            unsigned int s0_4 = has0 ? __ldg(&w2s0[kb4]) : 0x7f7f7f7fu;
+            unsigned int s1_4 = has1 ? __ldg(&w2s1[kb4]) : 0x7f7f7f7fu;
+            unsigned int sx4[4];
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) sx4[n] = vp[n] ? __ldg(&xsp[n][kb4]) : 0x7f7f7f7fu;
+
+            #pragma unroll
+            for (unsigned int sub = 0u; sub < 4u; ++sub) {
+                unsigned int src = grp_base + sub;
+                unsigned int kb = kb_base + sub;
+                unsigned int k_off = kb << 5;
+                unsigned int sh = (t & 1u) << 4;
+
+                unsigned int w0_lo = __shfl_sync(0xffffffffu, p0.x, src);
+                unsigned int w0_md = __shfl_sync(0xffffffffu, p0.y, src);
+                unsigned int w0_hi = __shfl_sync(0xffffffffu, p0.z, src);
+                unsigned int w0_tp = __shfl_sync(0xffffffffu, p0.w, src);
+                unsigned int w1_lo = __shfl_sync(0xffffffffu, p1.x, src);
+                unsigned int w1_md = __shfl_sync(0xffffffffu, p1.y, src);
+                unsigned int w1_hi = __shfl_sync(0xffffffffu, p1.z, src);
+                unsigned int w1_tp = __shfl_sync(0xffffffffu, p1.w, src);
+                unsigned int a0 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w0_lo : w0_md) >> sh);
+                unsigned int a1 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_lo : w1_md) >> sh);
+                unsigned int a2 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w0_hi : w0_tp) >> sh);
+                unsigned int a3 = ds_unpack4_e2m1_mxf8f6f4(((t < 2u) ? w1_hi : w1_tp) >> sh);
+
+                unsigned int bshift = sub << 3;
+                unsigned int sfa = (((t & 1u) ? s1_4 : s0_4) >> bshift) & 0xffu;
+
+                #pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    if (!has_n[n]) continue;
+                    unsigned int b0 = vp[n] ? __ldg(reinterpret_cast<const unsigned int*>(xp[n] + k_off + k4)) : 0u;
+                    unsigned int b1 = vp[n] ? __ldg(reinterpret_cast<const unsigned int*>(xp[n] + k_off + 16u + k4)) : 0u;
+                    unsigned int sfb = (sx4[n] >> bshift) & 0xffu;
+                    ds_mma_mxf4_fp8_m16n8k32(acc[n][0], acc[n][1], acc[n][2], acc[n][3], a0, a1, a2, a3, b0, b1, sfa, sfb);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            if (!has_n[n]) continue;
+            unsigned int c0 = n * 8u + (t << 1);
+            unsigned int c1 = c0 + 1u;
+            if (c0 < n_tok) {
+                unsigned int packed = grp_slots[start + toff + c0];
+                unsigned int flat = (packed >> 8) * top_k + (packed & 0xffu);
+                if (has0) moe_partials[(size_t)flat * hidden + r0] = acc[n][0];
+                if (has1) moe_partials[(size_t)flat * hidden + r1] = acc[n][2];
+            }
+            if (c1 < n_tok) {
+                unsigned int packed = grp_slots[start + toff + c1];
+                unsigned int flat = (packed >> 8) * top_k + (packed & 0xffu);
+                if (has0) moe_partials[(size_t)flat * hidden + r0] = acc[n][1];
+                if (has1) moe_partials[(size_t)flat * hidden + r1] = acc[n][3];
+            }
+        }
+    }
+}
+
+// 64x64 shared-memory tiled hardware block-scaled `sm_121a` FP8 TC GEMM (`rows`/`cols` divisible by 32).
+// Grid: `(ceil(rows / 64), ceil(batch / 64), 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_fp8_tc_gemm_b64(
+    const unsigned char* __restrict__ w_vals,
+    const unsigned char* __restrict__ w_scales,
+    const unsigned char* __restrict__ x_e4m3,
+    const float* __restrict__ x_scales,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int batch,
+    unsigned int accumulate
+) {
+    __shared__ unsigned char smA[64][64];
+    __shared__ unsigned char smB[64][64];
+    __shared__ unsigned char smSA[2][2];
+    __shared__ unsigned char smSB[64][2];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wy = warp >> 1;
+    unsigned int wx = warp & 1u;
+    unsigned int g = lane >> 2;
+    unsigned int k4 = (lane & 3u) << 2;
+
+    unsigned int row_block = blockIdx.x * 64u;
+    unsigned int tok_block = blockIdx.y * 64u;
+    unsigned int sb = cols >> 5;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int n = 0; n < 4; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    unsigned int l_r = tid >> 2;
+    unsigned int l_c = (tid & 3u) << 4;
+
+    for (unsigned int kb = 0u; kb < sb; kb += 2u) {
+        unsigned int k_off = kb << 5;
+        bool has_k1 = (kb + 1u) < sb;
+
+        unsigned int gr0 = row_block + l_r;
+        unsigned int gr1 = gr0 + 32u;
+        uint4 va0 = (gr0 < rows && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(w_vals + (size_t)gr0 * cols + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 va1 = (gr1 < rows && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(w_vals + (size_t)gr1 * cols + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA[l_r][l_c]) = va0;
+        *reinterpret_cast<uint4*>(&smA[l_r + 32u][l_c]) = va1;
+
+        unsigned int gt0 = tok_block + l_r;
+        unsigned int gt1 = gt0 + 32u;
+        uint4 vb0 = (gt0 < batch && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt0 * cols + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 vb1 = (gt1 < batch && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt1 * cols + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smB[l_r][l_c]) = vb0;
+        *reinterpret_cast<uint4*>(&smB[l_r + 32u][l_c]) = vb1;
+
+        if (tid < 4u) {
+            unsigned int rb = (row_block >> 5) + (tid >> 1);
+            unsigned int ks = tid & 1u;
+            smSA[tid >> 1][ks] = (rb * 32u < rows && (kb + ks) < sb)
+                ? __ldg(&w_scales[(size_t)rb * sb + kb + ks]) : 127u;
+        }
+        if (tid < 64u) {
+            unsigned int gt = tok_block + tid;
+            smSB[tid][0] = (gt < batch) ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * sb + kb])) : 127u;
+            smSB[tid][1] = (gt < batch && has_k1) ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * sb + kb + 1u])) : 127u;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < 2u; ++ks) {
+            unsigned int ko = ks << 5;
+            unsigned int sfa = (unsigned int)smSA[wy][ks];
+            unsigned int a0[2], a1[2], a2[2], a3[2];
+            #pragma unroll
+            for (unsigned int m = 0u; m < 2u; ++m) {
+                unsigned int r0 = wy * 32u + m * 16u + g;
+                unsigned int r1 = r0 + 8u;
+                a0[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + k4]);
+                a1[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + k4]);
+                a2[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + 16u + k4]);
+                a3[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + 16u + k4]);
+            }
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int tn = wx * 32u + n * 8u + g;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + k4]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + 16u + k4]);
+                unsigned int sfb = (unsigned int)smSB[tn][ks];
+                ds_mma_mxf8_fp8_m16n8k32(acc[0][n][0], acc[0][n][1], acc[0][n][2], acc[0][n][3],
+                                         a0[0], a1[0], a2[0], a3[0], b0, b1, sfa, sfb);
+                ds_mma_mxf8_fp8_m16n8k32(acc[1][n][0], acc[1][n][1], acc[1][n][2], acc[1][n][3],
+                                         a0[1], a1[1], a2[1], a3[1], b0, b1, sfa, sfb);
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned int col0 = (lane & 3u) << 1;
+    #pragma unroll
+    for (unsigned int m = 0u; m < 2u; ++m) {
+        unsigned int gr0 = row_block + wy * 32u + m * 16u + g;
+        unsigned int gr1 = gr0 + 8u;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            unsigned int gt0 = tok_block + wx * 32u + n * 8u + col0;
+            unsigned int gt1 = gt0 + 1u;
+            if (gr0 < rows) {
+                if (gt0 < batch) {
+                    size_t idx = (size_t)gt0 * rows + gr0;
+                    if (accumulate) out[idx] += acc[m][n][0]; else out[idx] = acc[m][n][0];
+                }
+                if (gt1 < batch) {
+                    size_t idx = (size_t)gt1 * rows + gr0;
+                    if (accumulate) out[idx] += acc[m][n][1]; else out[idx] = acc[m][n][1];
+                }
+            }
+            if (gr1 < rows) {
+                if (gt0 < batch) {
+                    size_t idx = (size_t)gt0 * rows + gr1;
+                    if (accumulate) out[idx] += acc[m][n][2]; else out[idx] = acc[m][n][2];
+                }
+                if (gt1 < batch) {
+                    size_t idx = (size_t)gt1 * rows + gr1;
+                    if (accumulate) out[idx] += acc[m][n][3]; else out[idx] = acc[m][n][3];
+                }
+            }
+        }
+    }
+}
+
+// 64x64 shared-memory tiled hardware block-scaled `sm_121a` FP8 TC grouped `wo_a`.
+// Grid: `(ceil(o_lora_rank / 64), ceil(batch / 64), o_groups)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_grouped_wo_a_fp8_tc_b64(
+    const unsigned char* __restrict__ x_e4m3,
+    const float* __restrict__ x_scales,
+    const unsigned char* __restrict__ wo_a_vals,
+    const unsigned char* __restrict__ wo_a_scales,
+    float* __restrict__ wo_mid,
+    unsigned int o_groups,
+    unsigned int group_in,
+    unsigned int o_lora_rank,
+    unsigned int batch
+) {
+    __shared__ unsigned char smA[64][64];
+    __shared__ unsigned char smB[64][64];
+    __shared__ unsigned char smSA[2][2];
+    __shared__ unsigned char smSB[64][2];
+
+    unsigned int og = blockIdx.z;
+    if (og >= o_groups) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wy = warp >> 1;
+    unsigned int wx = warp & 1u;
+    unsigned int g = lane >> 2;
+    unsigned int k4 = (lane & 3u) << 2;
+
+    unsigned int row_block = blockIdx.x * 64u;
+    unsigned int tok_block = blockIdx.y * 64u;
+    unsigned int sb = group_in >> 5;
+    unsigned int total_in = o_groups * group_in;
+    unsigned int total_in_sb = total_in >> 5;
+    unsigned int total_out = o_groups * o_lora_rank;
+    unsigned int w_row_base = og * o_lora_rank;
+    unsigned int x_col_base = og * group_in;
+    unsigned int xs_col_base = og * sb;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int n = 0; n < 4; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    unsigned int l_r = tid >> 2;
+    unsigned int l_c = (tid & 3u) << 4;
+
+    for (unsigned int kb = 0u; kb < sb; kb += 2u) {
+        unsigned int k_off = kb << 5;
+        bool has_k1 = (kb + 1u) < sb;
+
+        unsigned int lr0 = row_block + l_r;
+        unsigned int lr1 = lr0 + 32u;
+        uint4 va0 = (lr0 < o_lora_rank && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(wo_a_vals + (size_t)(w_row_base + lr0) * group_in + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 va1 = (lr1 < o_lora_rank && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(wo_a_vals + (size_t)(w_row_base + lr1) * group_in + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA[l_r][l_c]) = va0;
+        *reinterpret_cast<uint4*>(&smA[l_r + 32u][l_c]) = va1;
+
+        unsigned int gt0 = tok_block + l_r;
+        unsigned int gt1 = gt0 + 32u;
+        uint4 vb0 = (gt0 < batch && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt0 * total_in + x_col_base + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 vb1 = (gt1 < batch && (l_c < 32u || has_k1))
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt1 * total_in + x_col_base + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smB[l_r][l_c]) = vb0;
+        *reinterpret_cast<uint4*>(&smB[l_r + 32u][l_c]) = vb1;
+
+        if (tid < 4u) {
+            unsigned int rb = ((w_row_base + row_block) >> 5) + (tid >> 1);
+            unsigned int ks = tid & 1u;
+            smSA[tid >> 1][ks] = ((row_block + (tid >> 1) * 32u) < o_lora_rank && (kb + ks) < sb)
+                ? __ldg(&wo_a_scales[(size_t)rb * sb + kb + ks]) : 127u;
+        }
+        if (tid < 64u) {
+            unsigned int gt = tok_block + tid;
+            smSB[tid][0] = (gt < batch)
+                ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * total_in_sb + xs_col_base + kb])) : 127u;
+            smSB[tid][1] = (gt < batch && has_k1)
+                ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * total_in_sb + xs_col_base + kb + 1u])) : 127u;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < 2u; ++ks) {
+            unsigned int ko = ks << 5;
+            unsigned int sfa = (unsigned int)smSA[wy][ks];
+            unsigned int a0[2], a1[2], a2[2], a3[2];
+            #pragma unroll
+            for (unsigned int m = 0u; m < 2u; ++m) {
+                unsigned int r0 = wy * 32u + m * 16u + g;
+                unsigned int r1 = r0 + 8u;
+                a0[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + k4]);
+                a1[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + k4]);
+                a2[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + 16u + k4]);
+                a3[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + 16u + k4]);
+            }
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int tn = wx * 32u + n * 8u + g;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + k4]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + 16u + k4]);
+                unsigned int sfb = (unsigned int)smSB[tn][ks];
+                ds_mma_mxf8_fp8_m16n8k32(acc[0][n][0], acc[0][n][1], acc[0][n][2], acc[0][n][3],
+                                         a0[0], a1[0], a2[0], a3[0], b0, b1, sfa, sfb);
+                ds_mma_mxf8_fp8_m16n8k32(acc[1][n][0], acc[1][n][1], acc[1][n][2], acc[1][n][3],
+                                         a0[1], a1[1], a2[1], a3[1], b0, b1, sfa, sfb);
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned int col0 = (lane & 3u) << 1;
+    #pragma unroll
+    for (unsigned int m = 0u; m < 2u; ++m) {
+        unsigned int lr0 = row_block + wy * 32u + m * 16u + g;
+        unsigned int lr1 = lr0 + 8u;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            unsigned int gt0 = tok_block + wx * 32u + n * 8u + col0;
+            unsigned int gt1 = gt0 + 1u;
+            if (lr0 < o_lora_rank) {
+                if (gt0 < batch) wo_mid[(size_t)gt0 * total_out + w_row_base + lr0] = acc[m][n][0];
+                if (gt1 < batch) wo_mid[(size_t)gt1 * total_out + w_row_base + lr0] = acc[m][n][1];
+            }
+            if (lr1 < o_lora_rank) {
+                if (gt0 < batch) wo_mid[(size_t)gt0 * total_out + w_row_base + lr1] = acc[m][n][2];
+                if (gt1 < batch) wo_mid[(size_t)gt1 * total_out + w_row_base + lr1] = acc[m][n][3];
+            }
+        }
+    }
+}
+
+// 64x64 shared-memory tiled `sm_121a` BF16 TC GEMM (`cols` divisible by 32).
+// Grid: `(ceil(rows / 64), ceil(batch / 64), 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_bf16_tc_gemm_b64(
+    const unsigned short* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int batch,
+    unsigned int accumulate
+) {
+    __shared__ unsigned short smA[64][32];
+    __shared__ unsigned short smB[64][32];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wy = warp >> 1;
+    unsigned int wx = warp & 1u;
+    unsigned int g = lane >> 2;
+    unsigned int k2 = (lane & 3u) << 1;
+
+    unsigned int row_block = blockIdx.x * 64u;
+    unsigned int tok_block = blockIdx.y * 64u;
+
+    float acc[2][4][4];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int n = 0; n < 4; ++n)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    unsigned int l_r = tid >> 2;
+    unsigned int l_c = (tid & 3u) << 3;
+
+    for (unsigned int k = 0u; k < cols; k += 32u) {
+        unsigned int gr0 = row_block + l_r;
+        unsigned int gr1 = gr0 + 32u;
+        uint4 va0 = (gr0 < rows && k + l_c < cols)
+            ? __ldg(reinterpret_cast<const uint4*>(w + (size_t)gr0 * cols + k + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        uint4 va1 = (gr1 < rows && k + l_c < cols)
+            ? __ldg(reinterpret_cast<const uint4*>(w + (size_t)gr1 * cols + k + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA[l_r][l_c]) = va0;
+        *reinterpret_cast<uint4*>(&smA[l_r + 32u][l_c]) = va1;
+
+        unsigned int gt0 = tok_block + l_r;
+        unsigned int gt1 = gt0 + 32u;
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) {
+            smB[l_r][l_c + i] = (gt0 < batch && k + l_c + i < cols)
+                ? ds_f32_to_bf16_rne(__ldg(&x[(size_t)gt0 * cols + k + l_c + i])) : 0u;
+            smB[l_r + 32u][l_c + i] = (gt1 < batch && k + l_c + i < cols)
+                ? ds_f32_to_bf16_rne(__ldg(&x[(size_t)gt1 * cols + k + l_c + i])) : 0u;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < 2u; ++ks) {
+            unsigned int ko = ks << 4;
+            unsigned int a0[2], a1[2], a2[2], a3[2];
+            #pragma unroll
+            for (unsigned int m = 0u; m < 2u; ++m) {
+                unsigned int r0 = wy * 32u + m * 16u + g;
+                unsigned int r1 = r0 + 8u;
+                a0[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + k2]);
+                a1[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + k2]);
+                a2[m] = *reinterpret_cast<const unsigned int*>(&smA[r0][ko + 8u + k2]);
+                a3[m] = *reinterpret_cast<const unsigned int*>(&smA[r1][ko + 8u + k2]);
+            }
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int tn = wx * 32u + n * 8u + g;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + k2]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + 8u + k2]);
+                ds_mma_m16n8k16_bf16(acc[0][n][0], acc[0][n][1], acc[0][n][2], acc[0][n][3],
+                                     a0[0], a1[0], a2[0], a3[0], b0, b1);
+                ds_mma_m16n8k16_bf16(acc[1][n][0], acc[1][n][1], acc[1][n][2], acc[1][n][3],
+                                     a0[1], a1[1], a2[1], a3[1], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned int col0 = (lane & 3u) << 1;
+    #pragma unroll
+    for (unsigned int m = 0u; m < 2u; ++m) {
+        unsigned int gr0 = row_block + wy * 32u + m * 16u + g;
+        unsigned int gr1 = gr0 + 8u;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            unsigned int gt0 = tok_block + wx * 32u + n * 8u + col0;
+            unsigned int gt1 = gt0 + 1u;
+            if (gr0 < rows) {
+                if (gt0 < batch) {
+                    size_t idx = (size_t)gt0 * rows + gr0;
+                    if (accumulate) out[idx] += acc[m][n][0]; else out[idx] = acc[m][n][0];
+                }
+                if (gt1 < batch) {
+                    size_t idx = (size_t)gt1 * rows + gr0;
+                    if (accumulate) out[idx] += acc[m][n][1]; else out[idx] = acc[m][n][1];
+                }
+            }
+            if (gr1 < rows) {
+                if (gt0 < batch) {
+                    size_t idx = (size_t)gt0 * rows + gr1;
+                    if (accumulate) out[idx] += acc[m][n][2]; else out[idx] = acc[m][n][2];
+                }
+                if (gt1 < batch) {
+                    size_t idx = (size_t)gt1 * rows + gr1;
+                    if (accumulate) out[idx] += acc[m][n][3]; else out[idx] = acc[m][n][3];
+                }
+            }
+        }
+    }
+}
+
+// Native `sm_121a` BF16 Tensor Core Sparse FlashMQA (`head_dim == 512`, 16 heads x 16 KV slots/tile).
+// Both `win_kv`/`batch_kv` (FP8-UE8M0) and `comp_kv` (FP4-E4M3) are bit-exact in BF16.
+// Supports Split-K (`num_splits > 1`) writing to `partial_{o,m,l}` for `ds_sparse_attn_combine_batch`.
+// Grid: `(ceil(n_heads / 16), num_splits, batch)`, Block: `(128, 1, 1)`.
+extern "C" __global__ __launch_bounds__(128, 2) void ds_sparse_flash_mqa_tc_d512(
+    const float* __restrict__ q,
+    const float* __restrict__ win_kv,
+    const float* __restrict__ batch_kv,
+    const unsigned short* __restrict__ comp_kv,
+    const float* __restrict__ attn_sink,
+    const int* __restrict__ all_idxs,
+    float* __restrict__ out,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    unsigned int n_heads,
+    unsigned int win_size,
+    unsigned int batch_kv_len,
+    unsigned int all_idxs_stride,
+    unsigned int n_slots,
+    unsigned int num_splits,
+    float inv_sqrt_d
+) {
+    constexpr unsigned int D = 512u;
+    constexpr unsigned int KV_STRIDE = 520u;
+    __shared__ unsigned short smQ[16][D];
+    __shared__ unsigned short smKV[16][KV_STRIDE];
+    __shared__ float smScorePart[2][16][16];
+    __shared__ unsigned short smP[16][16];
+    __shared__ float smAlpha[16];
+    __shared__ int smValid[16];
+    __shared__ float smM[16];
+    __shared__ float smL[16];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int k2 = (lane & 3u) << 1;
+
+    unsigned int h_base = blockIdx.x * 16u;
+    unsigned int split = blockIdx.y;
+    unsigned int tok = blockIdx.z;
+    const float* q_tok = q + (size_t)tok * n_heads * D;
+
+    for (unsigned int idx = tid * 4u; idx < 16u * D; idx += 128u * 4u) {
+        unsigned int h = idx >> 9;
+        unsigned int d = idx & 511u;
+        if (h_base + h < n_heads) {
+            float4 v = __ldg(reinterpret_cast<const float4*>(q_tok + (size_t)(h_base + h) * D + d));
+            smQ[h][d]      = ds_f32_to_bf16_rne(v.x);
+            smQ[h][d + 1u] = ds_f32_to_bf16_rne(v.y);
+            smQ[h][d + 2u] = ds_f32_to_bf16_rne(v.z);
+            smQ[h][d + 3u] = ds_f32_to_bf16_rne(v.w);
+        } else {
+            smQ[h][d] = smQ[h][d + 1u] = smQ[h][d + 2u] = smQ[h][d + 3u] = 0u;
+        }
+    }
+    if (tid < 16u) {
+        smM[tid] = -3.402823466e+38f;
+        smL[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    float o[16][4];
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0f;
+
+    const int* idxs_tok = all_idxs + (size_t)tok * all_idxs_stride;
+    unsigned int comp_base = win_size + batch_kv_len;
+    unsigned int per_split = (n_slots + num_splits - 1u) / num_splits;
+    unsigned int s_start = split * per_split;
+    unsigned int s_end = s_start + per_split;
+    if (s_end > n_slots) s_end = n_slots;
+
+    unsigned int qk_kv_base = (warp >> 1) * 8u;
+    unsigned int qk_d_base  = (warp & 1u) * 256u;
+    unsigned int qk_d_half  = (warp & 1u);
+
+    for (unsigned int tile_base = s_start; tile_base < s_end; tile_base += 16u) {
+        #pragma unroll
+        for (unsigned int s_local = 0u; s_local < 4u; ++s_local) {
+            unsigned int slot_i = warp * 4u + s_local;
+            unsigned int s_idx = tile_base + slot_i;
+            int slot = (s_idx < s_end) ? __ldg(&idxs_tok[s_idx]) : -1;
+            if (lane == 0u) smValid[slot_i] = (slot >= 0) ? 1 : 0;
+            unsigned short* dst = smKV[slot_i];
+            if (slot >= 0) {
+                unsigned int us = (unsigned int)slot;
+                if (us < comp_base) {
+                    const float4* src = reinterpret_cast<const float4*>(
+                        (us < win_size) ? (win_kv + (size_t)us * D) : (batch_kv + (size_t)(us - win_size) * D));
+                    #pragma unroll
+                    for (unsigned int k = 0u; k < 4u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        float4 v = __ldg(&src[i]);
+                        unsigned int p0 = (__float_as_uint(v.x) >> 16) | (__float_as_uint(v.y) & 0xffff0000u);
+                        unsigned int p1 = (__float_as_uint(v.z) >> 16) | (__float_as_uint(v.w) & 0xffff0000u);
+                        *reinterpret_cast<uint2*>(dst + i * 4u) = make_uint2(p0, p1);
+                    }
+                } else {
+                    const uint4* src = reinterpret_cast<const uint4*>(comp_kv + (size_t)(us - comp_base) * D);
+                    #pragma unroll
+                    for (unsigned int k = 0u; k < 2u; ++k) {
+                        unsigned int i = lane + k * 32u;
+                        *reinterpret_cast<uint4*>(dst + i * 8u) = __ldg(&src[i]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (unsigned int k = 0u; k < 2u; ++k) {
+                    unsigned int i = lane + k * 32u;
+                    *reinterpret_cast<uint4*>(dst + i * 8u) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+        __syncthreads();
+
+        bool any_valid = false;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) if (smValid[j]) any_valid = true;
+        if (!any_valid) { __syncthreads(); continue; }
+
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        unsigned int r0 = g, r1 = g + 8u;
+        unsigned int kv_r = qk_kv_base + g;
+        #pragma unroll
+        for (unsigned int d = 0u; d < 256u; d += 16u) {
+            unsigned int doff = qk_d_base + d;
+            unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smQ[r0][doff + k2]);
+            unsigned int a1 = *reinterpret_cast<const unsigned int*>(&smQ[r1][doff + k2]);
+            unsigned int a2 = *reinterpret_cast<const unsigned int*>(&smQ[r0][doff + 8u + k2]);
+            unsigned int a3 = *reinterpret_cast<const unsigned int*>(&smQ[r1][doff + 8u + k2]);
+            unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smKV[kv_r][doff + k2]);
+            unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smKV[kv_r][doff + 8u + k2]);
+            ds_mma_m16n8k16_bf16(s0, s1, s2, s3, a0, a1, a2, a3, b0, b1);
+        }
+        unsigned int c0 = qk_kv_base + ((lane & 3u) << 1);
+        smScorePart[qk_d_half][r0][c0]      = s0;
+        smScorePart[qk_d_half][r0][c0 + 1u] = s1;
+        smScorePart[qk_d_half][r1][c0]      = s2;
+        smScorePart[qk_d_half][r1][c0 + 1u] = s3;
+        __syncthreads();
+
+        if (tid < 16u) {
+            float m_old = smM[tid];
+            float m_new = m_old;
+            float sc[16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (smValid[j]) {
+                    float v = (smScorePart[0][tid][j] + smScorePart[1][tid][j]) * inv_sqrt_d;
+                    sc[j] = v;
+                    m_new = fmaxf(m_new, v);
+                } else {
+                    sc[j] = -3.402823466e+38f;
+                }
+            }
+            float alpha = (m_old == -3.402823466e+38f) ? 0.0f : expf(m_old - m_new);
+            float l_new = smL[tid] * alpha;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                float w = smValid[j] ? expf(sc[j] - m_new) : 0.0f;
+                l_new += w;
+                smP[tid][j] = ds_f32_to_bf16_rne(w);
+            }
+            smM[tid] = m_new;
+            smL[tid] = l_new;
+            smAlpha[tid] = alpha;
+        }
+        __syncthreads();
+
+        float a_r0 = smAlpha[r0];
+        float a_r1 = smAlpha[r1];
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            o[t][0] *= a_r0;
+            o[t][1] *= a_r0;
+            o[t][2] *= a_r1;
+            o[t][3] *= a_r1;
+        }
+
+        unsigned int pa0 = *reinterpret_cast<const unsigned int*>(&smP[r0][k2]);
+        unsigned int pa1 = *reinterpret_cast<const unsigned int*>(&smP[r1][k2]);
+        unsigned int pa2 = *reinterpret_cast<const unsigned int*>(&smP[r0][8u + k2]);
+        unsigned int pa3 = *reinterpret_cast<const unsigned int*>(&smP[r1][8u + k2]);
+        unsigned int d_warp_base = warp * 128u;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 16u; ++t) {
+            unsigned int col_d = d_warp_base + t * 8u + g;
+            unsigned int vb0 = (unsigned int)smKV[k2][col_d]      | ((unsigned int)smKV[k2 + 1u][col_d] << 16);
+            unsigned int vb1 = (unsigned int)smKV[k2 + 8u][col_d] | ((unsigned int)smKV[k2 + 9u][col_d] << 16);
+            ds_mma_m16n8k16_bf16(o[t][0], o[t][1], o[t][2], o[t][3], pa0, pa1, pa2, pa3, vb0, vb1);
+        }
+        __syncthreads();
+    }
+
+    unsigned int r0 = g, r1 = g + 8u;
+    unsigned int d0 = warp * 128u + ((lane & 3u) << 1);
+    if (num_splits == 1u) {
+        float* out_tok = out + (size_t)tok * n_heads * D;
+        float inv_l0 = (h_base + r0 < n_heads && smL[r0] > 0.0f)
+            ? (1.0f / (smL[r0] + expf(__ldg(&attn_sink[h_base + r0]) - smM[r0]))) : 0.0f;
+        float inv_l1 = (h_base + r1 < n_heads && smL[r1] > 0.0f)
+            ? (1.0f / (smL[r1] + expf(__ldg(&attn_sink[h_base + r1]) - smM[r1]))) : 0.0f;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 16u; ++t) {
+            unsigned int col = d0 + t * 8u;
+            if (h_base + r0 < n_heads) {
+                out_tok[(size_t)(h_base + r0) * D + col]      = o[t][0] * inv_l0;
+                out_tok[(size_t)(h_base + r0) * D + col + 1u] = o[t][1] * inv_l0;
+            }
+            if (h_base + r1 < n_heads) {
+                out_tok[(size_t)(h_base + r1) * D + col]      = o[t][2] * inv_l1;
+                out_tok[(size_t)(h_base + r1) * D + col + 1u] = o[t][3] * inv_l1;
+            }
+        }
+    } else {
+        size_t base_sh = ((size_t)tok * num_splits + split) * n_heads;
+        if (tid < 16u && h_base + tid < n_heads) {
+            size_t pm_idx = base_sh + (h_base + tid);
+            partial_m[pm_idx] = smM[tid];
+            partial_l[pm_idx] = smL[tid];
+        }
+        size_t po0_base = (base_sh + (h_base + r0)) * D;
+        size_t po1_base = (base_sh + (h_base + r1)) * D;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 16u; ++t) {
+            unsigned int col = d0 + t * 8u;
+            if (h_base + r0 < n_heads) {
+                partial_o[po0_base + col]      = o[t][0];
+                partial_o[po0_base + col + 1u] = o[t][1];
+            }
+            if (h_base + r1 < n_heads) {
+                partial_o[po1_base + col]      = o[t][2];
+                partial_o[po1_base + col + 1u] = o[t][3];
+            }
+        }
+    }
+}
+
+// 64x64 shared-memory tiled hardware block-scaled `sm_121a` FP8 TC fused gate + up + capped SwiGLU.
+// Grid: `(ceil(inter / 64), ceil(batch / 64), 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ void ds_fp8_tc_gate_up_silu_b64(
+    const unsigned char* __restrict__ w1_vals,
+    const unsigned char* __restrict__ w1_scales,
+    const unsigned char* __restrict__ w3_vals,
+    const unsigned char* __restrict__ w3_scales,
+    const unsigned char* __restrict__ x_e4m3,
+    const float* __restrict__ x_scales,
+    float* __restrict__ out,
+    unsigned int inter,
+    unsigned int hidden,
+    unsigned int batch,
+    float limit
+) {
+    __shared__ unsigned char smA1[64][64];
+    __shared__ unsigned char smA3[64][64];
+    __shared__ unsigned char smB[64][64];
+    __shared__ unsigned char smSA1[2][2];
+    __shared__ unsigned char smSA3[2][2];
+    __shared__ unsigned char smSB[64][2];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int wy = warp >> 1;
+    unsigned int wx = warp & 1u;
+    unsigned int g = lane >> 2;
+    unsigned int k4 = (lane & 3u) << 2;
+
+    unsigned int row_block = blockIdx.x * 64u;
+    unsigned int tok_block = blockIdx.y * 64u;
+    unsigned int sb = hidden >> 5;
+
+    float acc_g[2][4][4];
+    float acc_u[2][4][4];
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            acc_g[m][n][0] = acc_g[m][n][1] = acc_g[m][n][2] = acc_g[m][n][3] = 0.0f;
+            acc_u[m][n][0] = acc_u[m][n][1] = acc_u[m][n][2] = acc_u[m][n][3] = 0.0f;
+        }
+
+    unsigned int l_r = tid >> 2;
+    unsigned int l_c = (tid & 3u) << 4;
+
+    for (unsigned int kb = 0u; kb < sb; kb += 2u) {
+        unsigned int k_off = kb << 5;
+        bool has_k1 = (kb + 1u) < sb;
+
+        unsigned int gr0 = row_block + l_r;
+        unsigned int gr1 = gr0 + 32u;
+        bool k_ok = (l_c < 32u || has_k1);
+        *reinterpret_cast<uint4*>(&smA1[l_r][l_c]) = (gr0 < inter && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(w1_vals + (size_t)gr0 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA1[l_r + 32u][l_c]) = (gr1 < inter && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(w1_vals + (size_t)gr1 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA3[l_r][l_c]) = (gr0 < inter && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(w3_vals + (size_t)gr0 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smA3[l_r + 32u][l_c]) = (gr1 < inter && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(w3_vals + (size_t)gr1 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+
+        unsigned int gt0 = tok_block + l_r;
+        unsigned int gt1 = gt0 + 32u;
+        *reinterpret_cast<uint4*>(&smB[l_r][l_c]) = (gt0 < batch && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt0 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(&smB[l_r + 32u][l_c]) = (gt1 < batch && k_ok)
+            ? __ldg(reinterpret_cast<const uint4*>(x_e4m3 + (size_t)gt1 * hidden + k_off + l_c))
+            : make_uint4(0u, 0u, 0u, 0u);
+
+        if (tid < 4u) {
+            unsigned int rb = (row_block >> 5) + (tid >> 1);
+            unsigned int ks = tid & 1u;
+            bool ok = (rb * 32u < inter && (kb + ks) < sb);
+            smSA1[tid >> 1][ks] = ok ? __ldg(&w1_scales[(size_t)rb * sb + kb + ks]) : 127u;
+            smSA3[tid >> 1][ks] = ok ? __ldg(&w3_scales[(size_t)rb * sb + kb + ks]) : 127u;
+        }
+        if (tid < 64u) {
+            unsigned int gt = tok_block + tid;
+            smSB[tid][0] = (gt < batch) ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * sb + kb])) : 127u;
+            smSB[tid][1] = (gt < batch && has_k1) ? ds_f32_pow2_to_ue8m0(__ldg(&x_scales[(size_t)gt * sb + kb + 1u])) : 127u;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (unsigned int ks = 0u; ks < 2u; ++ks) {
+            unsigned int ko = ks << 5;
+            unsigned int sfa1 = (unsigned int)smSA1[wy][ks];
+            unsigned int sfa3 = (unsigned int)smSA3[wy][ks];
+            unsigned int a1_0[2], a1_1[2], a1_2[2], a1_3[2];
+            unsigned int a3_0[2], a3_1[2], a3_2[2], a3_3[2];
+            #pragma unroll
+            for (unsigned int m = 0u; m < 2u; ++m) {
+                unsigned int r0 = wy * 32u + m * 16u + g;
+                unsigned int r1 = r0 + 8u;
+                a1_0[m] = *reinterpret_cast<const unsigned int*>(&smA1[r0][ko + k4]);
+                a1_1[m] = *reinterpret_cast<const unsigned int*>(&smA1[r1][ko + k4]);
+                a1_2[m] = *reinterpret_cast<const unsigned int*>(&smA1[r0][ko + 16u + k4]);
+                a1_3[m] = *reinterpret_cast<const unsigned int*>(&smA1[r1][ko + 16u + k4]);
+                a3_0[m] = *reinterpret_cast<const unsigned int*>(&smA3[r0][ko + k4]);
+                a3_1[m] = *reinterpret_cast<const unsigned int*>(&smA3[r1][ko + k4]);
+                a3_2[m] = *reinterpret_cast<const unsigned int*>(&smA3[r0][ko + 16u + k4]);
+                a3_3[m] = *reinterpret_cast<const unsigned int*>(&smA3[r1][ko + 16u + k4]);
+            }
+            #pragma unroll
+            for (unsigned int n = 0u; n < 4u; ++n) {
+                unsigned int tn = wx * 32u + n * 8u + g;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + k4]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smB[tn][ko + 16u + k4]);
+                unsigned int sfb = (unsigned int)smSB[tn][ks];
+                ds_mma_mxf8_fp8_m16n8k32(acc_g[0][n][0], acc_g[0][n][1], acc_g[0][n][2], acc_g[0][n][3],
+                                         a1_0[0], a1_1[0], a1_2[0], a1_3[0], b0, b1, sfa1, sfb);
+                ds_mma_mxf8_fp8_m16n8k32(acc_g[1][n][0], acc_g[1][n][1], acc_g[1][n][2], acc_g[1][n][3],
+                                         a1_0[1], a1_1[1], a1_2[1], a1_3[1], b0, b1, sfa1, sfb);
+                ds_mma_mxf8_fp8_m16n8k32(acc_u[0][n][0], acc_u[0][n][1], acc_u[0][n][2], acc_u[0][n][3],
+                                         a3_0[0], a3_1[0], a3_2[0], a3_3[0], b0, b1, sfa3, sfb);
+                ds_mma_mxf8_fp8_m16n8k32(acc_u[1][n][0], acc_u[1][n][1], acc_u[1][n][2], acc_u[1][n][3],
+                                         a3_0[1], a3_1[1], a3_2[1], a3_3[1], b0, b1, sfa3, sfb);
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned int col0 = (lane & 3u) << 1;
+    #pragma unroll
+    for (unsigned int m = 0u; m < 2u; ++m) {
+        unsigned int gr0 = row_block + wy * 32u + m * 16u + g;
+        unsigned int gr1 = gr0 + 8u;
+        #pragma unroll
+        for (unsigned int n = 0u; n < 4u; ++n) {
+            unsigned int gt0 = tok_block + wx * 32u + n * 8u + col0;
+            unsigned int gt1 = gt0 + 1u;
+            if (gr0 < inter) {
+                if (gt0 < batch) out[(size_t)gt0 * inter + gr0] = ds_swiglu_capped(acc_g[m][n][0], acc_u[m][n][0], limit);
+                if (gt1 < batch) out[(size_t)gt1 * inter + gr0] = ds_swiglu_capped(acc_g[m][n][1], acc_u[m][n][1], limit);
+            }
+            if (gr1 < inter) {
+                if (gt0 < batch) out[(size_t)gt0 * inter + gr1] = ds_swiglu_capped(acc_g[m][n][2], acc_u[m][n][2], limit);
+                if (gt1 < batch) out[(size_t)gt1 * inter + gr1] = ds_swiglu_capped(acc_g[m][n][3], acc_u[m][n][3], limit);
+            }
+        }
+    }
+}

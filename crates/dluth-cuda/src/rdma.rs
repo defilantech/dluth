@@ -27,13 +27,13 @@ pub struct RdmaConfig {
     pub traffic_class: u8,
     /// InfiniBand/RoCE Service Level (`DLUTH_RDMA_SL`, default `0`).
     pub service_level: u8,
-    /// Maximum single-round AllReduce payload in bytes (default `1 MiB`; larger buffers chunk automatically).
+    /// Maximum single-round AllReduce payload in bytes (default `8 MiB`; larger buffers chunk automatically).
     pub max_bytes: usize,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 1024 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 8 * 1024 * 1024 }
     }
 }
 
@@ -697,20 +697,57 @@ mod imp {
                     for peer in &inner.peers {
                         poll_completions(peer.recv_cq, 1)?;
                     }
-                    // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1).
-                    for peer in &inner.peers {
-                        let slot = peer.recv_idx;
-                        for (acc, &v) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
-                            *acc += v;
+                    // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1),
+                    //    fused with reply scatter across 8 CPU threads for large prefill payloads.
+                    if n >= 65536 && inner.peers.len() == 2 {
+                        let (p0_slice, p1_slice) = inner.peers.split_at_mut(1);
+                        let p0 = &mut p0_slice[0];
+                        let p1 = &mut p1_slice[0];
+                        let r0 = &p0.recv_bufs[p0.recv_idx].data[..n];
+                        let r1 = &p1.recv_bufs[p1.recv_idx].data[..n];
+                        let s0 = &mut p0.send_buf.data[..n];
+                        let s1 = &mut p1.send_buf.data[..n];
+                        let threads = 8usize;
+                        let part = n.div_ceil(threads);
+                        std::thread::scope(|sc| {
+                            for (((c_part, r0_part), r1_part), (s0_part, s1_part)) in chunk
+                                .chunks_mut(part)
+                                .zip(r0.chunks(part))
+                                .zip(r1.chunks(part))
+                                .zip(s0.chunks_mut(part).zip(s1.chunks_mut(part)))
+                            {
+                                sc.spawn(move || {
+                                    for i in 0..c_part.len() {
+                                        let sum = (c_part[i] + r0_part[i]) + r1_part[i];
+                                        c_part[i] = sum;
+                                        s0_part[i] = sum;
+                                        s1_part[i] = sum;
+                                    }
+                                });
+                            }
+                        });
+                        // 3. Re-post consumed RECV slots and send reduced result in parallel.
+                        for (i, peer) in inner.peers.iter_mut().enumerate() {
+                            let slot = peer.recv_idx;
+                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
+                            peer.recv_idx = (slot + 1) % RECV_RING;
+                            post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
                         }
-                    }
-                    // 3. Re-post consumed RECV slot and send reduced result in parallel.
-                    for (i, peer) in inner.peers.iter_mut().enumerate() {
-                        let slot = peer.recv_idx;
-                        post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
-                        peer.recv_idx = (slot + 1) % RECV_RING;
-                        peer.send_buf.data[..n].copy_from_slice(chunk);
-                        post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
+                    } else {
+                        for peer in &inner.peers {
+                            let slot = peer.recv_idx;
+                            for (acc, &v) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
+                                *acc += v;
+                            }
+                        }
+                        // 3. Re-post consumed RECV slot and send reduced result in parallel.
+                        for (i, peer) in inner.peers.iter_mut().enumerate() {
+                            let slot = peer.recv_idx;
+                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
+                            peer.recv_idx = (slot + 1) % RECV_RING;
+                            peer.send_buf.data[..n].copy_from_slice(chunk);
+                            post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
+                        }
                     }
                     for peer in &inner.peers {
                         poll_completions(peer.send_cq, 1)?;

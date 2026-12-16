@@ -565,8 +565,8 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
 
     let mut options = args.options.clone();
     if !args.prompt_batch_given {
-        // Matches `MAX_PREFILL_BATCH` in `deepseek_v41.rs` so long prompts use full FP8 TC / grouped MoE batches.
-        options.prompt_batch = 64;
+        // Matches `MAX_PREFILL_BATCH` in `deepseek_v41.rs` so long prompts use full 512-token TC prefill batches.
+        options.prompt_batch = 512;
     }
     let dspark_block = model.dspark_block_size();
     if !args.head || dspark_block == 0 {
