@@ -1,6 +1,6 @@
 //! Loopback TCP collective tests for `TcpBootstrap` / `TcpComm` and 3-rank EP=3 DeepSeek-V4.1.
 
-use dluth_model::comm::{Comm, TcpBootstrap};
+use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne, Comm, TcpBootstrap};
 use dluth_model::deepseek_v41::{load_config, DeepseekV41Cpu};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
@@ -48,6 +48,12 @@ fn tcp_comm_allgather_allreduce_broadcast_and_ep3_deepseek_v41_match_single_rank
                 let mut bcast = if rank == 0 { vec![123u32, 456] } else { vec![0, 0] };
                 comm.broadcast_u32(0, &mut bcast).unwrap();
                 assert_eq!(bcast, vec![123, 456]);
+
+                // Test allreduce_sum_bf16 across 3 ranks.
+                let mut bf = vec![f32_to_bf16_rne(rank as f32 + 1.25), f32_to_bf16_rne(-0.5 * (rank as f32))];
+                comm.allreduce_sum_bf16(&mut bf).unwrap();
+                assert_eq!(bf[0], f32_to_bf16_rne(6.75));
+                assert_eq!(bf16_to_f32(bf[1]), -1.5);
 
                 let comm_dyn: Arc<dyn Comm> = Arc::new(comm);
                 let mut model = DeepseekV41Cpu::new_with_comm(cfg, weights, tok, 32, comm_dyn).unwrap();

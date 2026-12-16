@@ -73,13 +73,14 @@ only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 20
 (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s at `--context 8192` (96.37 GiB estimated device footprint per
 node) and in 83.2 to 84.7 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
 lossless BF16 compressed KV, indexer keys, and scratch, leaving 12.2 to 14.1 GiB free plus reclaimable host
-headroom per node). With 5 DSpark guesses per sweep and default `--prompt-batch 512`, it serves at 388.7 to
-398.6 prompt tokens per second at `--context 524288` (2,025-token prompt in 5.08 s; 22,464-token
-needle-in-a-haystack prompt in 57.80 s with exact needle recall and 51.9 generated tokens per second at
-67.4 ms per decode sweep) and 47.5 to 59.0 generated tokens per second on code and concise replies (52.7
-generated tokens per second at 83.8 ms per sweep on Rust code at `--context 524288`, 69% to 89% draft
-acceptance), or 25.4 to 37.6 generated tokens per second on open-ended reasoning (`reasoning_effort: "high"`),
-with zero RoCE v2 RNR or sequence errors.
+headroom per node). With 5 DSpark guesses per sweep and default `--prompt-batch 2048`, it serves at 972.2 to
+1,080.8 prompt tokens per second at `--context 524288` (2,030-token cold prompt in 2.00 s at 1,012.6 prompt
+tokens per second; 21,686-token needle-in-a-haystack prompt in 21.38 s at 1,014.5 prompt tokens per second with
+exact needle recall and 53.9 generated tokens per second at 82.8 ms per decode sweep; 62,486-token
+needle-in-a-haystack prompt in 64.27 s at 972.2 prompt tokens per second with exact needle recall and 43.9
+generated tokens per second at 84.8 ms per decode sweep) and 44.5 to 59.0 generated tokens per second on code
+and concise replies, or 25.4 to 37.6 generated tokens per second on open-ended reasoning
+(`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -105,7 +106,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on the GPU | 16; 256 (Inkling), or 512 (Qwen4 and DeepSeek-V4.1) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 2,048 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 2048 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
