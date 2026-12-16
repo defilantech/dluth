@@ -16,6 +16,23 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// Converts an IEEE-754 `f32` to BF16 (`u16`) using round-to-nearest-even.
+#[inline]
+pub fn f32_to_bf16_rne(x: f32) -> u16 {
+    let bits = x.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return ((bits >> 16) | 0x0040) as u16;
+    }
+    let lsb = (bits >> 16) & 1;
+    (bits.wrapping_add(0x7fff + lsb) >> 16) as u16
+}
+
+/// Converts a BF16 (`u16`) bit pattern to `f32`.
+#[inline]
+pub fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
 /// Collective communication interface shared by CPU (`InProcessComm`, `TcpComm`) and GPU
 /// (`RdmaComm` over `libibverbs` RoCE v2).
 pub trait Comm: Send + Sync {
@@ -25,6 +42,17 @@ pub trait Comm: Send + Sync {
     /// In-place elementwise sum across all ranks, writing the identical reduced vector back to
     /// every rank in deterministic rank order (`0..world_size`).
     fn allreduce_sum_f32(&self, buf: &mut [f32]) -> Result<(), ModelError>;
+
+    /// In-place elementwise BF16 sum across all ranks (accumulated in `f32` in ascending rank
+    /// order and rounded back to BF16 RNE). Halves wire bytes for large prefill payloads.
+    fn allreduce_sum_bf16(&self, buf: &mut [u16]) -> Result<(), ModelError> {
+        let mut tmp: Vec<f32> = buf.iter().map(|&b| bf16_to_f32(b)).collect();
+        self.allreduce_sum_f32(&mut tmp)?;
+        for (dst, &v) in buf.iter_mut().zip(&tmp) {
+            *dst = f32_to_bf16_rne(v);
+        }
+        Ok(())
+    }
 
     /// Broadcasts `buf` from `root` to every rank.
     fn broadcast_u32(&self, root: usize, buf: &mut [u32]) -> Result<(), ModelError>;
@@ -47,6 +75,10 @@ impl Comm for SingleRankComm {
     }
 
     fn allreduce_sum_f32(&self, _buf: &mut [f32]) -> Result<(), ModelError> {
+        Ok(())
+    }
+
+    fn allreduce_sum_bf16(&self, _buf: &mut [u16]) -> Result<(), ModelError> {
         Ok(())
     }
 

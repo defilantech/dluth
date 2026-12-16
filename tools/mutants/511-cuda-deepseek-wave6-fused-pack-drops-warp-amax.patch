@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda wave6_smem_moe_hc_proj_flash_mqa_24h_and_bf16_vec_match_oracle
+# needs: gpu
+# Bug: drop the xor-16 warp shuffle in fused UE8M0 amax reduction inside ds_mxfp4_fp8_tc_gate_up_silu_smem_32x64_pack.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -7321,7 +7321,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void ds_mxfp4_fp8_tc_gate_up_sil
+         float v11 = ds_swiglu_capped(cg[1][mi][2], cu[1][mi][2], limit) * wt0;
+         float amax0 = fmaxf(fmaxf(fabsf(v00), fabsf(v01)), fmaxf(fabsf(v10), fabsf(v11)));
+         amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 4));
+         amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 8));
+-        amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, 16));
+         if (tok0 != 0xffffffffu) {
+             float sc0 = ds_ue8m0_ceil_f32(fmaxf(amax0, 1e-4f) / 448.0f);
+             size_t flat0 = (size_t)tok0 * top_k + slot0;

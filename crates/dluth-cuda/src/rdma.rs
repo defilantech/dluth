@@ -12,8 +12,12 @@
 //! - Rank 0 sums partials in strict ascending rank order (`0..world_size`), matching
 //!   `InProcessComm` and `TcpComm` bit-for-bit.
 
-use dluth_model::comm::{Comm, TcpBootstrap};
+use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne, Comm, TcpBootstrap};
 use dluth_model::ModelError;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// RoCE v2 HCA and QoS settings read from the environment (matching `ahazidgx1/2/3` defaults).
@@ -27,13 +31,13 @@ pub struct RdmaConfig {
     pub traffic_class: u8,
     /// InfiniBand/RoCE Service Level (`DLUTH_RDMA_SL`, default `0`).
     pub service_level: u8,
-    /// Maximum single-round AllReduce payload in bytes (default `8 MiB`; larger buffers chunk automatically).
+    /// Maximum single RDMA pipeline chunk payload in bytes (default `4 MiB`; larger buffers pipeline 4-deep).
     pub max_bytes: usize,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 8 * 1024 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 4 * 1024 * 1024 }
     }
 }
 
@@ -102,6 +106,187 @@ fn match_hca_pair(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> (usize, usize) {
     (0, 0)
 }
 
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum PoolJob {
+    None,
+    SumF32TwoPeers { dst: *mut f32, r0: *const f32, r1: *const f32, reply: *mut f32, len: usize },
+    SumBf16TwoPeers { dst: *mut u16, r0: *const u16, r1: *const u16, reply: *mut u16, len: usize },
+    CopyBytes { dst: *mut u8, src: *const u8, len: usize },
+}
+
+// SAFETY: `PoolJob` raw pointers refer exclusively to caller-owned slices whose lifetimes strictly
+// span a single synchronous `SumPool::execute` call, partitioned into disjoint index ranges per worker.
+unsafe impl Send for PoolJob {}
+// SAFETY: workers read `PoolJob` only while `epoch` is published and before caller reclaims slices.
+unsafe impl Sync for PoolJob {}
+
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+struct PoolShared {
+    job: UnsafeCell<PoolJob>,
+    epoch: AtomicU64,
+    done: AtomicUsize,
+    parked: AtomicUsize,
+    shutdown: AtomicBool,
+    mu: Mutex<()>,
+    cv: Condvar,
+    total_threads: usize,
+}
+
+// SAFETY: `job` is written only by the single owning thread while all workers are idle (`done == n_workers`)
+// and published via `epoch.fetch_add(1, SeqCst)` before any worker reads it.
+unsafe impl Sync for PoolShared {}
+
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
+    match job {
+        PoolJob::None => {}
+        PoolJob::SumF32TwoPeers { dst, r0, r1, reply, len } => {
+            let part = len.div_ceil(total);
+            let start = (tid * part).min(len);
+            let end = (start + part).min(len);
+            for i in start..end {
+                // SAFETY: `i < len` is within all 4 slices and disjoint across `tid`.
+                unsafe {
+                    let sum = (*dst.add(i) + *r0.add(i)) + *r1.add(i);
+                    *dst.add(i) = sum;
+                    *reply.add(i) = sum;
+                }
+            }
+        }
+        PoolJob::SumBf16TwoPeers { dst, r0, r1, reply, len } => {
+            let part = len.div_ceil(total);
+            let start = (tid * part).min(len);
+            let end = (start + part).min(len);
+            for i in start..end {
+                // SAFETY: `i < len` is within all 4 slices and disjoint across `tid`.
+                unsafe {
+                    let sum = (bf16_to_f32(*dst.add(i)) + bf16_to_f32(*r0.add(i))) + bf16_to_f32(*r1.add(i));
+                    let b = f32_to_bf16_rne(sum);
+                    *dst.add(i) = b;
+                    *reply.add(i) = b;
+                }
+            }
+        }
+        PoolJob::CopyBytes { dst, src, len } => {
+            let part = len.div_ceil(total);
+            let start = (tid * part).min(len);
+            let end = (start + part).min(len);
+            let count = end - start;
+            if count > 0 {
+                // SAFETY: `dst` and `src` are non-overlapping slices of at least `len` bytes, disjoint across `tid`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.add(start), dst.add(start), count);
+                }
+            }
+        }
+    }
+}
+
+/// Persistent spin-then-park thread pool eliminating per-AllReduce OS thread spawn overhead.
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+struct SumPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl SumPool {
+    fn new(total_threads: usize) -> Self {
+        let total = total_threads.max(1);
+        let shared = Arc::new(PoolShared {
+            job: UnsafeCell::new(PoolJob::None),
+            epoch: AtomicU64::new(0),
+            done: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+            total_threads: total,
+        });
+        let mut workers = Vec::with_capacity(total - 1);
+        for tid in 1..total {
+            let st = Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut my_epoch = 0u64;
+                loop {
+                    let mut spins = 0u32;
+                    while st.epoch.load(Ordering::Acquire) == my_epoch {
+                        if st.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        spins += 1;
+                        if spins < 50_000 {
+                            std::hint::spin_loop();
+                        } else {
+                            let mut g = st.mu.lock().expect("rdma sum pool poisoned");
+                            st.parked.fetch_add(1, Ordering::SeqCst);
+                            while st.epoch.load(Ordering::SeqCst) == my_epoch && !st.shutdown.load(Ordering::SeqCst) {
+                                g = st.cv.wait(g).expect("rdma sum pool poisoned");
+                            }
+                            st.parked.fetch_sub(1, Ordering::SeqCst);
+                            drop(g);
+                            spins = 0;
+                        }
+                    }
+                    if st.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    my_epoch += 1;
+                    // SAFETY: `epoch` advanced so caller has published `job` and waits for `done == n_workers`.
+                    let job = unsafe { *st.job.get() };
+                    run_pool_slice(job, tid, st.total_threads);
+                    st.done.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        Self { shared, workers }
+    }
+
+    fn execute(&self, job: PoolJob) {
+        let n_workers = self.workers.len();
+        if n_workers == 0 {
+            run_pool_slice(job, 0, 1);
+            return;
+        }
+        // SAFETY: no worker is active before `epoch` increments.
+        unsafe {
+            *self.shared.job.get() = job;
+        }
+        self.shared.done.store(0, Ordering::Relaxed);
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        if self.shared.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.mu.lock().expect("rdma sum pool poisoned");
+            self.shared.cv.notify_all();
+        }
+        run_pool_slice(job, 0, self.shared.total_threads);
+        while self.shared.done.load(Ordering::Acquire) < n_workers {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn copy_bytes(&self, dst: &mut [u8], src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len());
+        if dst.len() < 262_144 || self.workers.is_empty() {
+            dst.copy_from_slice(src);
+            return;
+        }
+        self.execute(PoolJob::CopyBytes { dst: dst.as_mut_ptr(), src: src.as_ptr(), len: dst.len() });
+    }
+}
+
+impl Drop for SumPool {
+    fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _g = self.shared.mu.lock().expect("rdma sum pool poisoned");
+            self.shared.cv.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(has_ibverbs)]
 mod imp {
     use super::*;
@@ -116,7 +301,9 @@ mod imp {
     const PORT_NUM: u8 = 1;
     const EP_WIRE_LEN: usize = 26;
     const MAX_ADVERTISED_HCAS: usize = 8;
-    const RECV_RING: usize = 4;
+    const PIPE_DEPTH: usize = 4;
+    const SEND_RING: usize = PIPE_DEPTH;
+    const RECV_RING: usize = PIPE_DEPTH * 2;
 
     #[derive(Clone, Copy, Debug, Default)]
     struct QpEndpoint {
@@ -175,6 +362,20 @@ mod imp {
         fn addr(&self) -> u64 {
             self.data.as_ptr() as u64
         }
+        fn as_u16_slice(&self) -> &[u16] {
+            // SAFETY: `self.data` is 4-byte aligned `Vec<f32>` of `len` f32s = `len * 2` u16s.
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u16, self.data.len() * 2) }
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            // SAFETY: `self.data` is contiguous `Vec<f32>` of `len * 4` initialized bytes.
+            unsafe { std::slice::from_raw_parts(self.data.as_ptr() as *const u8, self.data.len() * 4) }
+        }
+
+        fn as_bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `self.data` is uniquely borrowed `Vec<f32>` of `len * 4` initialized bytes.
+            unsafe { std::slice::from_raw_parts_mut(self.data.as_mut_ptr() as *mut u8, self.data.len() * 4) }
+        }
     }
 
     impl Drop for RegisteredBuf {
@@ -203,7 +404,10 @@ mod imp {
         send_cq: *mut ibv::ibv_cq,
         recv_cq: *mut ibv::ibv_cq,
         qp: *mut ibv::ibv_qp,
-        send_buf: RegisteredBuf,
+        /// Worker-owned pipelined send buffers (empty on master, which uses shared `reply_bufs`).
+        send_bufs: Vec<RegisteredBuf>,
+        /// Master-owned MRs registering `RdmaInner::reply_bufs` on this peer's PD (empty on workers).
+        reply_mrs: Vec<*mut ibv::ibv_mr>,
         recv_bufs: Vec<RegisteredBuf>,
         recv_idx: usize,
         local_ep: QpEndpoint,
@@ -211,7 +415,12 @@ mod imp {
     }
 
     impl PeerLink {
-        fn create(hca: &ActiveHca, psn: u32, max_bytes: usize) -> Result<Self, ModelError> {
+        fn create(
+            hca: &ActiveHca,
+            psn: u32,
+            max_bytes: usize,
+            shared_replies: Option<&[Box<[u32]>]>,
+        ) -> Result<Self, ModelError> {
             let mut count = 0i32;
             // SAFETY: `count` is a valid out-pointer for `ibv_get_device_list`.
             let list = unsafe { ibv::ibv_get_device_list(&mut count) };
@@ -245,8 +454,8 @@ mod imp {
                 return Err(ModelError::Device("ibv_alloc_pd failed".into()));
             }
             // SAFETY: `ctx` is valid; separate send/recv CQs avoid SEND/RECV polling races.
-            let send_cq = unsafe { ibv::ibv_create_cq(ctx, 32, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, 32, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            let send_cq = unsafe { ibv::ibv_create_cq(ctx, 64, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, 64, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
             if send_cq.is_null() || recv_cq.is_null() {
                 // SAFETY: cleanup on failure.
                 unsafe {
@@ -266,8 +475,8 @@ mod imp {
             init.send_cq = send_cq;
             init.recv_cq = recv_cq;
             init.qp_type = ibv::IBV_QPT_RC;
-            init.cap.max_send_wr = 16;
-            init.cap.max_recv_wr = 16;
+            init.cap.max_send_wr = 32;
+            init.cap.max_recv_wr = 32;
             init.cap.max_send_sge = 1;
             init.cap.max_recv_sge = 1;
             init.cap.max_inline_data = 64;
@@ -283,7 +492,41 @@ mod imp {
                 }
                 return Err(ModelError::Device("ibv_create_qp failed".into()));
             }
-            let send_buf = RegisteredBuf::new(pd, max_bytes)?;
+            let mut send_bufs = Vec::new();
+            let mut reply_mrs = Vec::new();
+            if let Some(replies) = shared_replies {
+                let access =
+                    (ibv::IBV_ACCESS_LOCAL_WRITE | ibv::IBV_ACCESS_REMOTE_WRITE | ibv::IBV_ACCESS_REMOTE_READ) as i32;
+                for rb in replies {
+                    let byte_len = rb.len() * 4;
+                    // SAFETY: `pd` is valid and `RdmaInner` drops `peers` before `reply_bufs` so every
+                    // `reply_mr` is deregistered while its `Box<[u32]>` allocation is still alive.
+                    let mr = unsafe { ibv::dluth_ibv_reg_mr(pd, rb.as_ptr() as *mut c_void, byte_len, access) };
+                    if mr.is_null() {
+                        for prev in reply_mrs {
+                            // SAFETY: cleanup on registration failure.
+                            unsafe {
+                                ibv::ibv_dereg_mr(prev);
+                            }
+                        }
+                        // SAFETY: cleanup QP, CQs, PD, and context on failure.
+                        unsafe {
+                            ibv::ibv_destroy_qp(qp);
+                            ibv::ibv_destroy_cq(send_cq);
+                            ibv::ibv_destroy_cq(recv_cq);
+                            ibv::ibv_dealloc_pd(pd);
+                            ibv::ibv_close_device(ctx);
+                        }
+                        return Err(ModelError::Device(format!("ibv_reg_mr(reply) failed for {byte_len} bytes")));
+                    }
+                    reply_mrs.push(mr);
+                }
+            } else {
+                send_bufs.reserve(SEND_RING);
+                for _ in 0..SEND_RING {
+                    send_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
+                }
+            }
             let mut recv_bufs = Vec::with_capacity(RECV_RING);
             for _ in 0..RECV_RING {
                 recv_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
@@ -298,12 +541,18 @@ mod imp {
                 send_cq,
                 recv_cq,
                 qp,
-                send_buf,
+                send_bufs,
+                reply_mrs,
                 recv_bufs,
                 recv_idx: 0,
                 local_ep,
                 active_mtu: hca.port_attr.active_mtu,
             })
+        }
+
+        fn reply_lkey(&self, slot: usize) -> u32 {
+            // SAFETY: `self.reply_mrs[slot]` is non-null and valid until `Drop`.
+            unsafe { (*self.reply_mrs[slot]).lkey }
         }
     }
 
@@ -316,12 +565,23 @@ mod imp {
                 }
                 self.qp = std::ptr::null_mut();
             }
-            if !self.send_buf.mr.is_null() {
-                // SAFETY: deregister MR before deallocating PD.
-                unsafe {
-                    ibv::ibv_dereg_mr(self.send_buf.mr);
+            for sb in &mut self.send_bufs {
+                if !sb.mr.is_null() {
+                    // SAFETY: deregister MR before deallocating PD.
+                    unsafe {
+                        ibv::ibv_dereg_mr(sb.mr);
+                    }
+                    sb.mr = std::ptr::null_mut();
                 }
-                self.send_buf.mr = std::ptr::null_mut();
+            }
+            for mr in &mut self.reply_mrs {
+                if !mr.is_null() {
+                    // SAFETY: deregister shared reply MR before deallocating PD (and before `reply_bufs` drops).
+                    unsafe {
+                        ibv::ibv_dereg_mr(*mr);
+                    }
+                    *mr = std::ptr::null_mut();
+                }
             }
             for rb in &mut self.recv_bufs {
                 if !rb.mr.is_null() {
@@ -360,7 +620,10 @@ mod imp {
     }
 
     struct RdmaInner {
+        /// Declared BEFORE `reply_bufs` so `PeerLink::drop` deregisters all `reply_mrs` before `reply_bufs` frees.
         peers: Vec<PeerLink>,
+        reply_bufs: Vec<Box<[u32]>>,
+        pool: SumPool,
         max_bytes: usize,
         is_master: bool,
     }
@@ -381,8 +644,8 @@ mod imp {
         Ok(())
     }
 
-    fn post_send(qp: *mut ibv::ibv_qp, buf: &RegisteredBuf, bytes: usize, wr_id: u64) -> Result<(), ModelError> {
-        let mut sge = ibv::ibv_sge { addr: buf.addr(), length: bytes as u32, lkey: buf.lkey() };
+    fn post_send_raw(qp: *mut ibv::ibv_qp, addr: u64, lkey: u32, bytes: usize, wr_id: u64) -> Result<(), ModelError> {
+        let mut sge = ibv::ibv_sge { addr, length: bytes as u32, lkey };
         // SAFETY: `ibv_send_wr` is a plain C struct with unions; zero-initialization sets unused
         // union fields cleanly before setting explicit fields below.
         let mut wr: ibv::ibv_send_wr = unsafe { std::mem::zeroed() };
@@ -392,12 +655,16 @@ mod imp {
         wr.opcode = ibv::IBV_WR_SEND;
         wr.send_flags = ibv::IBV_SEND_SIGNALED | if bytes <= 64 { ibv::IBV_SEND_INLINE } else { 0 };
         let mut bad: *mut ibv::ibv_send_wr = std::ptr::null_mut();
-        // SAFETY: `qp` is a valid RTS RC QP, `wr` and `sge` point to live registered memory `buf`.
+        // SAFETY: `qp` is a valid RTS RC QP, `wr` and `sge` point to live registered memory.
         let rc = unsafe { ibv::dluth_ibv_post_send(qp, &mut wr, &mut bad) };
         if rc != 0 {
             return Err(ModelError::Device(format!("ibv_post_send failed with errno {rc}")));
         }
         Ok(())
+    }
+
+    fn post_send(qp: *mut ibv::ibv_qp, buf: &RegisteredBuf, bytes: usize, wr_id: u64) -> Result<(), ModelError> {
+        post_send_raw(qp, buf.addr(), buf.lkey(), bytes, wr_id)
     }
 
     fn poll_completions(cq: *mut ibv::ibv_cq, expected: usize) -> Result<(), ModelError> {
@@ -614,19 +881,25 @@ mod imp {
             let rank0_gids = parse_gids(&all_gid_wires[0]);
 
             let is_master = rank == 0;
+            let reply_words = cfg.max_bytes.div_ceil(4).max(1);
+            let reply_bufs: Vec<Box<[u32]>> = if is_master {
+                (0..SEND_RING).map(|_| vec![0u32; reply_words].into_boxed_slice()).collect()
+            } else {
+                Vec::new()
+            };
             let mut peers = Vec::new();
             if is_master {
                 for (worker, wwire) in all_gid_wires.iter().enumerate().skip(1) {
                     let wgids = parse_gids(wwire);
                     let (local_idx, _) = match_hca_pair(&rank0_gids, &wgids);
                     let psn = ((rank as u32 + 1) * 1009 + (worker - 1) as u32) & 0x00ff_ffff;
-                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes)?);
+                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, Some(&reply_bufs))?);
                 }
             } else {
                 let my_gids = parse_gids(&all_gid_wires[rank]);
                 let (_, local_idx) = match_hca_pair(&rank0_gids, &my_gids);
                 let psn = ((rank as u32 + 1) * 1009) & 0x00ff_ffff;
-                peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes)?);
+                peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, None)?);
             }
 
             // Phase 2: exchange per-peer QP endpoints (`lid`, `qpn`, `psn`, `gid`).
@@ -661,10 +934,11 @@ mod imp {
             bootstrap.barrier()?;
 
             let hca_name = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
+            let pool = SumPool::new(if is_master { 8 } else { 4 });
             Ok(Self {
                 bootstrap,
                 hca_name,
-                inner: Mutex::new(RdmaInner { peers, max_bytes: cfg.max_bytes, is_master }),
+                inner: Mutex::new(RdmaInner { peers, reply_bufs, pool, max_bytes: cfg.max_bytes, is_master }),
             })
         }
 
@@ -689,50 +963,36 @@ mod imp {
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
             let max_elems = (inner.max_bytes / 4).max(1);
             let max_bytes = inner.max_bytes;
-            for chunk in buf.chunks_mut(max_elems) {
-                let n = chunk.len();
-                let byte_len = n * 4;
-                if inner.is_master {
-                    // 1. Wait for every worker's SEND completion on its dedicated RECV CQ.
+            let n_chunks = buf.len().div_ceil(max_elems);
+            if inner.is_master {
+                let mut send_in_flight = 0usize;
+                for c in 0..n_chunks {
+                    let start = c * max_elems;
+                    let end = (start + max_elems).min(buf.len());
+                    let chunk = &mut buf[start..end];
+                    let n = chunk.len();
+                    let byte_len = n * 4;
+                    let s_slot = c % SEND_RING;
                     for peer in &inner.peers {
                         poll_completions(peer.recv_cq, 1)?;
                     }
-                    // 2. Deterministic ascending rank sum: rank 0 + rank 1 + ... + rank (world_size - 1),
-                    //    fused with reply scatter across 8 CPU threads for large prefill payloads.
-                    if n >= 65536 && inner.peers.len() == 2 {
-                        let (p0_slice, p1_slice) = inner.peers.split_at_mut(1);
-                        let p0 = &mut p0_slice[0];
-                        let p1 = &mut p1_slice[0];
-                        let r0 = &p0.recv_bufs[p0.recv_idx].data[..n];
-                        let r1 = &p1.recv_bufs[p1.recv_idx].data[..n];
-                        let s0 = &mut p0.send_buf.data[..n];
-                        let s1 = &mut p1.send_buf.data[..n];
-                        let threads = 8usize;
-                        let part = n.div_ceil(threads);
-                        std::thread::scope(|sc| {
-                            for (((c_part, r0_part), r1_part), (s0_part, s1_part)) in chunk
-                                .chunks_mut(part)
-                                .zip(r0.chunks(part))
-                                .zip(r1.chunks(part))
-                                .zip(s0.chunks_mut(part).zip(s1.chunks_mut(part)))
-                            {
-                                sc.spawn(move || {
-                                    for i in 0..c_part.len() {
-                                        let sum = (c_part[i] + r0_part[i]) + r1_part[i];
-                                        c_part[i] = sum;
-                                        s0_part[i] = sum;
-                                        s1_part[i] = sum;
-                                    }
-                                });
-                            }
-                        });
-                        // 3. Re-post consumed RECV slots and send reduced result in parallel.
-                        for (i, peer) in inner.peers.iter_mut().enumerate() {
-                            let slot = peer.recv_idx;
-                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
-                            peer.recv_idx = (slot + 1) % RECV_RING;
-                            post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
+                    if send_in_flight == PIPE_DEPTH {
+                        for peer in &inner.peers {
+                            poll_completions(peer.send_cq, 1)?;
                         }
+                        send_in_flight -= 1;
+                    }
+                    let reply_ptr = inner.reply_bufs[s_slot].as_mut_ptr() as *mut f32;
+                    if n >= 65536 && inner.peers.len() == 2 {
+                        let r0 = inner.peers[0].recv_bufs[inner.peers[0].recv_idx].data.as_ptr();
+                        let r1 = inner.peers[1].recv_bufs[inner.peers[1].recv_idx].data.as_ptr();
+                        inner.pool.execute(PoolJob::SumF32TwoPeers {
+                            dst: chunk.as_mut_ptr(),
+                            r0,
+                            r1,
+                            reply: reply_ptr,
+                            len: n,
+                        });
                     } else {
                         for peer in &inner.peers {
                             let slot = peer.recv_idx;
@@ -740,30 +1000,193 @@ mod imp {
                                 *acc += v;
                             }
                         }
-                        // 3. Re-post consumed RECV slot and send reduced result in parallel.
-                        for (i, peer) in inner.peers.iter_mut().enumerate() {
-                            let slot = peer.recv_idx;
-                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
-                            peer.recv_idx = (slot + 1) % RECV_RING;
-                            peer.send_buf.data[..n].copy_from_slice(chunk);
-                            post_send(peer.qp, &peer.send_buf, byte_len, 1000 + i as u64)?;
+                        // SAFETY: `reply_ptr` points to `reply_bufs[s_slot]` with at least `n` f32s.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(chunk.as_ptr(), reply_ptr, n);
                         }
                     }
-                    for peer in &inner.peers {
-                        poll_completions(peer.send_cq, 1)?;
+                    let reply_addr = inner.reply_bufs[s_slot].as_ptr() as u64;
+                    for (i, peer) in inner.peers.iter_mut().enumerate() {
+                        let slot = peer.recv_idx;
+                        post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
+                        peer.recv_idx = (slot + 1) % RECV_RING;
+                        post_send_raw(peer.qp, reply_addr, peer.reply_lkey(s_slot), byte_len, 1000 + i as u64)?;
                     }
-                } else {
-                    let peer = &mut inner.peers[0];
-                    peer.send_buf.data[..n].copy_from_slice(chunk);
-                    // 1. Send partial to rank 0 (rank 0 already has RECV_RING pre-posted).
-                    post_send(peer.qp, &peer.send_buf, byte_len, 2)?;
-                    // 2. Wait for our SEND completion and rank 0's RECV reply on their respective CQs.
+                    send_in_flight += 1;
+                }
+                if send_in_flight > 0 {
+                    for peer in &inner.peers {
+                        poll_completions(peer.send_cq, send_in_flight)?;
+                    }
+                }
+            } else {
+                let mut in_flight = 0usize;
+                let mut reply_c = 0usize;
+                let RdmaInner { peers, pool, .. } = &mut *inner;
+                let peer = &mut peers[0];
+                for c in 0..n_chunks {
+                    if in_flight == PIPE_DEPTH {
+                        poll_completions(peer.send_cq, 1)?;
+                        poll_completions(peer.recv_cq, 1)?;
+                        let rstart = reply_c * max_elems;
+                        let rend = (rstart + max_elems).min(buf.len());
+                        let rbytes = (rend - rstart) * 4;
+                        let rslot = peer.recv_idx;
+                        // SAFETY: `buf[rstart..rend]` is a valid uniquely borrowed slice of `rbytes` bytes.
+                        let dst_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(buf[rstart..rend].as_mut_ptr() as *mut u8, rbytes)
+                        };
+                        pool.copy_bytes(dst_bytes, &peer.recv_bufs[rslot].as_bytes()[..rbytes]);
+                        post_recv(peer.qp, &peer.recv_bufs[rslot], max_bytes, rslot as u64)?;
+                        peer.recv_idx = (rslot + 1) % RECV_RING;
+                        reply_c += 1;
+                        in_flight -= 1;
+                    }
+                    let start = c * max_elems;
+                    let end = (start + max_elems).min(buf.len());
+                    let byte_len = (end - start) * 4;
+                    let s_slot = c % SEND_RING;
+                    // SAFETY: `buf[start..end]` is a valid slice of `byte_len` bytes.
+                    let src_bytes =
+                        unsafe { std::slice::from_raw_parts(buf[start..end].as_ptr() as *const u8, byte_len) };
+                    pool.copy_bytes(&mut peer.send_bufs[s_slot].as_bytes_mut()[..byte_len], src_bytes);
+                    post_send(peer.qp, &peer.send_bufs[s_slot], byte_len, 2 + s_slot as u64)?;
+                    in_flight += 1;
+                }
+                while in_flight > 0 {
                     poll_completions(peer.send_cq, 1)?;
                     poll_completions(peer.recv_cq, 1)?;
-                    let slot = peer.recv_idx;
-                    chunk.copy_from_slice(&peer.recv_bufs[slot].data[..n]);
-                    post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
-                    peer.recv_idx = (slot + 1) % RECV_RING;
+                    let rstart = reply_c * max_elems;
+                    let rend = (rstart + max_elems).min(buf.len());
+                    let rbytes = (rend - rstart) * 4;
+                    let rslot = peer.recv_idx;
+                    // SAFETY: `buf[rstart..rend]` is a valid uniquely borrowed slice of `rbytes` bytes.
+                    let dst_bytes =
+                        unsafe { std::slice::from_raw_parts_mut(buf[rstart..rend].as_mut_ptr() as *mut u8, rbytes) };
+                    pool.copy_bytes(dst_bytes, &peer.recv_bufs[rslot].as_bytes()[..rbytes]);
+                    post_recv(peer.qp, &peer.recv_bufs[rslot], max_bytes, rslot as u64)?;
+                    peer.recv_idx = (rslot + 1) % RECV_RING;
+                    reply_c += 1;
+                    in_flight -= 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn allreduce_sum_bf16(&self, buf: &mut [u16]) -> Result<(), ModelError> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            let max_elems = (inner.max_bytes / 2).max(1);
+            let max_bytes = inner.max_bytes;
+            let n_chunks = buf.len().div_ceil(max_elems);
+            if inner.is_master {
+                let mut send_in_flight = 0usize;
+                for c in 0..n_chunks {
+                    let start = c * max_elems;
+                    let end = (start + max_elems).min(buf.len());
+                    let chunk = &mut buf[start..end];
+                    let n = chunk.len();
+                    let byte_len = n * 2;
+                    let s_slot = c % SEND_RING;
+                    for peer in &inner.peers {
+                        poll_completions(peer.recv_cq, 1)?;
+                    }
+                    if send_in_flight == PIPE_DEPTH {
+                        for peer in &inner.peers {
+                            poll_completions(peer.send_cq, 1)?;
+                        }
+                        send_in_flight -= 1;
+                    }
+                    let reply_ptr = inner.reply_bufs[s_slot].as_mut_ptr() as *mut u16;
+                    if n >= 65536 && inner.peers.len() == 2 {
+                        let r0 = inner.peers[0].recv_bufs[inner.peers[0].recv_idx].as_u16_slice().as_ptr();
+                        let r1 = inner.peers[1].recv_bufs[inner.peers[1].recv_idx].as_u16_slice().as_ptr();
+                        inner.pool.execute(PoolJob::SumBf16TwoPeers {
+                            dst: chunk.as_mut_ptr(),
+                            r0,
+                            r1,
+                            reply: reply_ptr,
+                            len: n,
+                        });
+                    } else {
+                        for (i, dst) in chunk.iter_mut().enumerate() {
+                            let mut acc = bf16_to_f32(*dst);
+                            for peer in &inner.peers {
+                                acc += bf16_to_f32(peer.recv_bufs[peer.recv_idx].as_u16_slice()[i]);
+                            }
+                            let b = f32_to_bf16_rne(acc);
+                            *dst = b;
+                            // SAFETY: `reply_ptr` points to `reply_bufs[s_slot]` with at least `n` u16s.
+                            unsafe {
+                                *reply_ptr.add(i) = b;
+                            }
+                        }
+                    }
+                    let reply_addr = inner.reply_bufs[s_slot].as_ptr() as u64;
+                    for (i, peer) in inner.peers.iter_mut().enumerate() {
+                        let slot = peer.recv_idx;
+                        post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((i << 4) | slot) as u64)?;
+                        peer.recv_idx = (slot + 1) % RECV_RING;
+                        post_send_raw(peer.qp, reply_addr, peer.reply_lkey(s_slot), byte_len, 3000 + i as u64)?;
+                    }
+                    send_in_flight += 1;
+                }
+                if send_in_flight > 0 {
+                    for peer in &inner.peers {
+                        poll_completions(peer.send_cq, send_in_flight)?;
+                    }
+                }
+            } else {
+                let mut in_flight = 0usize;
+                let mut reply_c = 0usize;
+                let RdmaInner { peers, pool, .. } = &mut *inner;
+                let peer = &mut peers[0];
+                for c in 0..n_chunks {
+                    if in_flight == PIPE_DEPTH {
+                        poll_completions(peer.send_cq, 1)?;
+                        poll_completions(peer.recv_cq, 1)?;
+                        let rstart = reply_c * max_elems;
+                        let rend = (rstart + max_elems).min(buf.len());
+                        let rbytes = (rend - rstart) * 2;
+                        let rslot = peer.recv_idx;
+                        // SAFETY: `buf[rstart..rend]` is a valid uniquely borrowed slice of `rbytes` bytes.
+                        let dst_bytes = unsafe {
+                            std::slice::from_raw_parts_mut(buf[rstart..rend].as_mut_ptr() as *mut u8, rbytes)
+                        };
+                        pool.copy_bytes(dst_bytes, &peer.recv_bufs[rslot].as_bytes()[..rbytes]);
+                        post_recv(peer.qp, &peer.recv_bufs[rslot], max_bytes, rslot as u64)?;
+                        peer.recv_idx = (rslot + 1) % RECV_RING;
+                        reply_c += 1;
+                        in_flight -= 1;
+                    }
+                    let start = c * max_elems;
+                    let end = (start + max_elems).min(buf.len());
+                    let byte_len = (end - start) * 2;
+                    let s_slot = c % SEND_RING;
+                    // SAFETY: `buf[start..end]` is a valid slice of `byte_len` bytes.
+                    let src_bytes =
+                        unsafe { std::slice::from_raw_parts(buf[start..end].as_ptr() as *const u8, byte_len) };
+                    pool.copy_bytes(&mut peer.send_bufs[s_slot].as_bytes_mut()[..byte_len], src_bytes);
+                    post_send(peer.qp, &peer.send_bufs[s_slot], byte_len, 4 + s_slot as u64)?;
+                    in_flight += 1;
+                }
+                while in_flight > 0 {
+                    poll_completions(peer.send_cq, 1)?;
+                    poll_completions(peer.recv_cq, 1)?;
+                    let rstart = reply_c * max_elems;
+                    let rend = (rstart + max_elems).min(buf.len());
+                    let rbytes = (rend - rstart) * 2;
+                    let rslot = peer.recv_idx;
+                    // SAFETY: `buf[rstart..rend]` is a valid uniquely borrowed slice of `rbytes` bytes.
+                    let dst_bytes =
+                        unsafe { std::slice::from_raw_parts_mut(buf[rstart..rend].as_mut_ptr() as *mut u8, rbytes) };
+                    pool.copy_bytes(dst_bytes, &peer.recv_bufs[rslot].as_bytes()[..rbytes]);
+                    post_recv(peer.qp, &peer.recv_bufs[rslot], max_bytes, rslot as u64)?;
+                    peer.recv_idx = (rslot + 1) % RECV_RING;
+                    reply_c += 1;
+                    in_flight -= 1;
                 }
             }
             Ok(())
@@ -783,11 +1206,10 @@ mod imp {
                 let n = chunk.len();
                 let byte_len = n * 4;
                 if inner.is_master {
+                    inner.reply_bufs[0][..n].copy_from_slice(chunk);
+                    let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
                     for (i, peer) in inner.peers.iter_mut().enumerate() {
-                        for (dst, &src) in peer.send_buf.data[..n].iter_mut().zip(chunk.iter()) {
-                            *dst = f32::from_bits(src);
-                        }
-                        post_send(peer.qp, &peer.send_buf, byte_len, 2000 + i as u64)?;
+                        post_send_raw(peer.qp, reply_addr, peer.reply_lkey(0), byte_len, 2000 + i as u64)?;
                     }
                     for peer in &inner.peers {
                         poll_completions(peer.send_cq, 1)?;
@@ -860,7 +1282,8 @@ pub use imp::RdmaComm;
 
 #[cfg(test)]
 mod tests {
-    use super::match_hca_pair;
+    use super::{match_hca_pair, PoolJob, SumPool};
+    use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 
     fn v4_gid(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a, b, c, d]
@@ -873,5 +1296,52 @@ mod tests {
         let dgx3 = [v4_gid(10, 10, 2, 2), v4_gid(10, 10, 4, 1)];
         assert_eq!(match_hca_pair(&dgx1, &dgx2), (0, 0));
         assert_eq!(match_hca_pair(&dgx1, &dgx3), (1, 1));
+    }
+
+    #[test]
+    fn sum_pool_f32_bf16_and_copy_match_scalar_order() {
+        let pool = SumPool::new(4);
+        let n = 10_003usize;
+        let a_init: Vec<f32> = (0..n).map(|i| (i as f32 * 0.013).sin()).collect();
+        let r0: Vec<f32> = (0..n).map(|i| (i as f32 * 0.029).cos()).collect();
+        let r1: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.007 - 1.5).tanh()).collect();
+
+        let mut dst = a_init.clone();
+        let mut reply = vec![0.0f32; n];
+        pool.execute(PoolJob::SumF32TwoPeers {
+            dst: dst.as_mut_ptr(),
+            r0: r0.as_ptr(),
+            r1: r1.as_ptr(),
+            reply: reply.as_mut_ptr(),
+            len: n,
+        });
+        for i in 0..n {
+            let want = (a_init[i] + r0[i]) + r1[i];
+            assert_eq!(dst[i].to_bits(), want.to_bits());
+            assert_eq!(reply[i].to_bits(), want.to_bits());
+        }
+
+        let b0: Vec<u16> = a_init.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let br0: Vec<u16> = r0.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let br1: Vec<u16> = r1.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut bdst = b0.clone();
+        let mut breply = vec![0u16; n];
+        pool.execute(PoolJob::SumBf16TwoPeers {
+            dst: bdst.as_mut_ptr(),
+            r0: br0.as_ptr(),
+            r1: br1.as_ptr(),
+            reply: breply.as_mut_ptr(),
+            len: n,
+        });
+        for i in 0..n {
+            let want = f32_to_bf16_rne((bf16_to_f32(b0[i]) + bf16_to_f32(br0[i])) + bf16_to_f32(br1[i]));
+            assert_eq!(bdst[i], want);
+            assert_eq!(breply[i], want);
+        }
+
+        let src_bytes: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();
+        let mut dst_bytes = vec![0u8; src_bytes.len()];
+        pool.copy_bytes(&mut dst_bytes, &src_bytes);
+        assert_eq!(dst_bytes, src_bytes);
     }
 }

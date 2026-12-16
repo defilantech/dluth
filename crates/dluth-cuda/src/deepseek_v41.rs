@@ -662,10 +662,10 @@ enum LogitsMode {
     All,
 }
 
-const MAX_PREFILL_BATCH: usize = 512;
-const MAX_MOE_GROUP_SLOTS: usize = 4096;
+const MAX_PREFILL_BATCH: usize = 2048;
+const MAX_MOE_GROUP_SLOTS: usize = 16384;
 const MAX_ATTN_PARTIAL_SLOTS: usize = 256;
-const INDEX_SCORE_SUB_BATCH: usize = 8;
+const INDEX_SCORE_SUB_BATCH: usize = 32;
 
 struct Kernels<'m> {
     embed_replicate: Kernel<'m>,
@@ -705,7 +705,6 @@ struct Kernels<'m> {
     rmsnorm: Kernel<'m>,
     silu_mul_clamped_scale: Kernel<'m>,
     hc_mixes_proj: Kernel<'m>,
-    hc_mixes_sinkhorn: Kernel<'m>,
     router_choose: Kernel<'m>,
     rope_interleaved: Kernel<'m>,
     hc_pre: Kernel<'m>,
@@ -736,6 +735,18 @@ struct Kernels<'m> {
     bf16_embed_row: Kernel<'m>,
     argmax_f32: Kernel<'m>,
     argmax_f32_batch_low_tie: Kernel<'m>,
+    f32_to_bf16_vec: Kernel<'m>,
+    bf16_to_f32_vec: Kernel<'m>,
+    zero_f32: Kernel<'m>,
+    hc_mixes_proj_batch: Kernel<'m>,
+    hc_mixes_sinkhorn_batch: Kernel<'m>,
+    compressor_pool_batch: Kernel<'m>,
+    compressor_update_state_batch: Kernel<'m>,
+    rope_strided_batch: Kernel<'m>,
+    moe_build_tiles_32_64: Kernel<'m>,
+    mxfp4_fp8_tc_gate_up_silu_smem_32x64_pack: Kernel<'m>,
+    mxfp4_fp8_tc_down_smem_64x64_atomic: Kernel<'m>,
+    sparse_flash_mqa_tc_d512_24h: Kernel<'m>,
 }
 
 impl<'m> Kernels<'m> {
@@ -779,7 +790,6 @@ impl<'m> Kernels<'m> {
             rmsnorm: k("ds_rmsnorm")?,
             silu_mul_clamped_scale: k("ds_silu_mul_clamped_scale")?,
             hc_mixes_proj: k("ds_hc_mixes_proj")?,
-            hc_mixes_sinkhorn: k("ds_hc_mixes_sinkhorn")?,
             router_choose: k("ds_router_choose")?,
             rope_interleaved: k("ds_rope_interleaved")?,
             hc_pre: k("ds_hc_pre")?,
@@ -810,6 +820,18 @@ impl<'m> Kernels<'m> {
             bf16_embed_row: k("ds_bf16_embed_row")?,
             argmax_f32: k("ds_argmax_f32")?,
             argmax_f32_batch_low_tie: k("ds_argmax_f32_batch_low_tie")?,
+            f32_to_bf16_vec: k("ds_f32_to_bf16_vec")?,
+            bf16_to_f32_vec: k("ds_bf16_to_f32_vec")?,
+            zero_f32: k("ds_zero_f32")?,
+            hc_mixes_proj_batch: k("ds_hc_mixes_proj_batch")?,
+            hc_mixes_sinkhorn_batch: k("ds_hc_mixes_sinkhorn_batch")?,
+            compressor_pool_batch: k("ds_compressor_pool_batch")?,
+            compressor_update_state_batch: k("ds_compressor_update_state_batch")?,
+            rope_strided_batch: k("ds_rope_strided_batch")?,
+            moe_build_tiles_32_64: k("ds_moe_build_tiles_32_64")?,
+            mxfp4_fp8_tc_gate_up_silu_smem_32x64_pack: k("ds_mxfp4_fp8_tc_gate_up_silu_smem_32x64_pack")?,
+            mxfp4_fp8_tc_down_smem_64x64_atomic: k("ds_mxfp4_fp8_tc_down_smem_64x64_atomic")?,
+            sparse_flash_mqa_tc_d512_24h: k("ds_sparse_flash_mqa_tc_d512_24h")?,
         })
     }
 }
@@ -849,6 +871,15 @@ struct Scratch {
     moe_grp_count: Buffer,
     moe_grp_slots: Buffer,
     moe_grp_num: Buffer,
+    moe_t32_expert: Buffer,
+    moe_t32_start: Buffer,
+    moe_t32_count: Buffer,
+    moe_t32_num: Buffer,
+    moe_t64_expert: Buffer,
+    moe_t64_start: Buffer,
+    moe_t64_count: Buffer,
+    moe_t64_num: Buffer,
+    reduce_bf16: Buffer,
     hc_pre_a: Buffer,
     hc_pre_b: Buffer,
     hc_post_w: Buffer,
@@ -879,6 +910,7 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     k: Kernels<'m>,
     cfg: DeepseekV41Config,
     max_seq: usize,
+    max_prefill_batch: usize,
     comm: Arc<dyn Comm>,
     expert_offset: usize,
     local_experts: usize,
@@ -912,6 +944,7 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     pos: usize,
     scratch: Scratch,
     reduce_host: Vec<f32>,
+    reduce_host_bf16: Vec<u16>,
 }
 
 impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
@@ -1234,6 +1267,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             });
         }
 
+        let mb = MAX_PREFILL_BATCH.min(max_seq).max(1);
         // Optional 3-layer DSpark speculative draft stack (`mtp.0..num_nextn_predict_layers`).
         let dspark = if cfg.num_nextn_predict_layers > 0 && cfg.dspark_block_size > 0 {
             validate_dspark_weights(weights, &cfg)?;
@@ -1364,7 +1398,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             } else {
                 None
             };
-            let verify_batch = (cfg.dspark_block_size + 1).min(MAX_PREFILL_BATCH);
+            let verify_batch = (cfg.dspark_block_size + 1).min(mb);
             let mut verify_win_backup = Vec::with_capacity(cfg.num_hidden_layers);
             for _ in 0..cfg.num_hidden_layers {
                 verify_win_backup.push(alloc_zeroed(dev, verify_batch * d * 4)?);
@@ -1386,11 +1420,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 markov_embed: alloc_upload(dev, weights.bytes(&format!("{lp}.markov_head.embed.weight"))?)?,
                 markov_head,
                 mtp_window_kv,
-                main_hidden: alloc_zeroed(dev, MAX_PREFILL_BATCH * cfg.dspark_target_layer_ids.len() * h * 4)?,
-                main_x_raw: alloc_zeroed(dev, MAX_PREFILL_BATCH * h * 4)?,
-                main_x: alloc_zeroed(dev, MAX_PREFILL_BATCH * h * 4)?,
+                main_hidden: alloc_zeroed(dev, mb * cfg.dspark_target_layer_ids.len() * h * 4)?,
+                main_x_raw: alloc_zeroed(dev, mb * h * 4)?,
+                main_x: alloc_zeroed(dev, mb * h * 4)?,
                 markov_emb_tmp: alloc_zeroed(dev, mrank * 4)?,
-                argmax_pair: alloc_zeroed(dev, MAX_PREFILL_BATCH * 2 * 4)?,
+                argmax_pair: alloc_zeroed(dev, mb * 2 * 4)?,
                 draft_logits: alloc_zeroed(dev, cfg.dspark_block_size * vocab_count.max(1) * 4)?,
                 verify_logits: alloc_zeroed(dev, verify_batch * vocab_count.max(1) * 4)?,
                 verify_win_backup,
@@ -1422,7 +1456,17 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let score_stride = max_comp_slots.max(cand_cap);
         let block_score_stride = (max_comp_slots / cfg.candidate_block_size.max(1) + 2).max(1);
         let all_idxs_stride = cfg.sliding_window + cfg.index_topk.max(cfg.dspark_block_size) + 1;
-        let mb = MAX_PREFILL_BATCH;
+        let can_smem_mxf4 = matches!(fmt, DeepseekV41WeightFormat::Fp8Mxfp4)
+            && h.is_multiple_of(128)
+            && routed_local_inter.is_multiple_of(128);
+        let moe_partials_b = if can_smem_mxf4 { mb.min(16) } else { mb };
+        let moe_act_elems = if can_smem_mxf4 {
+            (mb * shared_count).max(mb.min(16) * top_k * routed_local_inter).max(1)
+        } else {
+            mb * top_k * routed_local_inter.max(shared_count).max(1)
+        };
+        let max_t32 = max_gate_experts + (mb * top_k) / 32 + 1;
+        let max_t64 = max_gate_experts + (mb * top_k) / 64 + 1;
         let scratch = Scratch {
             tokens_u32: alloc_zeroed(dev, mb * 4)?,
             streams: alloc_zeroed(dev, mb * hc * h * 4)?,
@@ -1448,16 +1492,25 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             chosen_weights: alloc_zeroed(dev, mb * top_k * 4)?,
             moe_g: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
             moe_u: alloc_zeroed(dev, mb * shared_count.max(1) * 4)?,
-            moe_act: alloc_zeroed(dev, mb * top_k * routed_local_inter.max(shared_count).max(1) * 4)?,
+            moe_act: alloc_zeroed(dev, moe_act_elems * 4)?,
             moe_act_e4m3: alloc_zeroed(dev, mb * top_k * routed_local_inter.max(shared_count).max(1))?,
             moe_act_scales: alloc_zeroed(dev, (mb * top_k * routed_local_inter.max(shared_count).max(1) / 32).max(1))?,
             moe_out: alloc_zeroed(dev, mb * h * 4)?,
-            moe_partials: alloc_zeroed(dev, mb * top_k * h * 4)?,
+            moe_partials: alloc_zeroed(dev, moe_partials_b * top_k * h * 4)?,
             moe_grp_expert: alloc_zeroed(dev, MAX_MOE_GROUP_SLOTS * 4)?,
             moe_grp_start: alloc_zeroed(dev, MAX_MOE_GROUP_SLOTS * 4)?,
             moe_grp_count: alloc_zeroed(dev, MAX_MOE_GROUP_SLOTS * 4)?,
             moe_grp_slots: alloc_zeroed(dev, MAX_MOE_GROUP_SLOTS * 4)?,
             moe_grp_num: alloc_zeroed(dev, 4)?,
+            moe_t32_expert: alloc_zeroed(dev, max_t32 * 4)?,
+            moe_t32_start: alloc_zeroed(dev, max_t32 * 4)?,
+            moe_t32_count: alloc_zeroed(dev, max_t32 * 4)?,
+            moe_t32_num: alloc_zeroed(dev, 4)?,
+            moe_t64_expert: alloc_zeroed(dev, max_t64 * 4)?,
+            moe_t64_start: alloc_zeroed(dev, max_t64 * 4)?,
+            moe_t64_count: alloc_zeroed(dev, max_t64 * 4)?,
+            moe_t64_num: alloc_zeroed(dev, 4)?,
+            reduce_bf16: alloc_zeroed(dev, mb * h * 2)?,
             hc_pre_a: alloc_zeroed(dev, mb * hc * 4)?,
             hc_pre_b: alloc_zeroed(dev, mb * hc * 4)?,
             hc_post_w: alloc_zeroed(dev, mb * hc * 4)?,
@@ -1467,10 +1520,10 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             iq: alloc_zeroed(dev, mb * cfg.index_n_heads * cfg.index_head_dim * 4)?,
             iq_bf16: alloc_zeroed(dev, mb * cfg.index_n_heads * cfg.index_head_dim * 2)?,
             iw: alloc_zeroed(dev, mb * cfg.index_n_heads * 4)?,
-            ik_tmp: alloc_zeroed(dev, cfg.index_head_dim * 4)?,
+            ik_tmp: alloc_zeroed(dev, mb * cfg.index_head_dim * 4)?,
             comp_kv_tmp: alloc_zeroed(dev, mb * d * 4)?,
             comp_score_tmp: alloc_zeroed(dev, mb * d * 4)?,
-            comp_lat_tmp: alloc_zeroed(dev, d * 4)?,
+            comp_lat_tmp: alloc_zeroed(dev, mb * d * 4)?,
             scores: alloc_zeroed(dev, INDEX_SCORE_SUB_BATCH * score_stride * 4)?,
             block_scores: alloc_zeroed(dev, INDEX_SCORE_SUB_BATCH * block_score_stride * 4)?,
             cand_idxs: alloc_zeroed(dev, mb * cand_cap * 4)?,
@@ -1486,6 +1539,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             k,
             cfg,
             max_seq,
+            max_prefill_batch: mb,
             comm,
             expert_offset,
             local_experts,
@@ -1517,7 +1571,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             history: Vec::with_capacity(max_seq),
             pos: 0,
             scratch,
-            reduce_host: vec![0.0f32; MAX_PREFILL_BATCH * h],
+            reduce_host: vec![0.0f32; mb * h],
+            reduce_host_bf16: vec![0u16; mb * h],
         })
     }
 
@@ -2600,7 +2655,25 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         ];
         // SAFETY: `q`/`attn_o` hold `[batch, local_heads, d]`, `partial_{o,m,l}` hold `>= batch * num_splits`
         // entries per head, and `all_idxs` addresses valid `(win_kv, batch_kv, comp_kv)`.
-        if d == 512 {
+        if d == 512 && num_splits == 1 && self.local_heads > 16 && self.local_heads <= 24 {
+            let mut tc24_args: [*mut c_void; 13] = [
+                &mut qptr as *mut _ as *mut c_void,
+                &mut wkv_ptr as *mut _ as *mut c_void,
+                &mut bkv_ptr as *mut _ as *mut c_void,
+                &mut ckv_ptr as *mut _ as *mut c_void,
+                &mut sink_ptr as *mut _ as *mut c_void,
+                &mut idx_ptr as *mut _ as *mut c_void,
+                &mut optr as *mut _ as *mut c_void,
+                &mut nhu as *mut _ as *mut c_void,
+                &mut winu as *mut _ as *mut c_void,
+                &mut bkvu as *mut _ as *mut c_void,
+                &mut strideu as *mut _ as *mut c_void,
+                &mut nsu as *mut _ as *mut c_void,
+                &mut inv_sd as *mut _ as *mut c_void,
+            ];
+            unsafe { self.k.sparse_flash_mqa_tc_d512_24h.launch((1, 1, bu), (256, 1, 1), &mut tc24_args) }
+                .map_err(cuda_err)?;
+        } else if d == 512 {
             let mut tc_args: [*mut c_void; 17] = [
                 &mut qptr as *mut _ as *mut c_void,
                 &mut wkv_ptr as *mut _ as *mut c_void,
@@ -2903,13 +2976,17 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     ) -> Result<(), ModelError> {
         let d = self.cfg.head_dim;
         let win = self.cfg.sliding_window;
-        if batch <= win {
+        if batch <= win || backup.is_none() {
+            // When `batch > win` and no rollback backup is needed, only the final `win` tokens survive
+            // in the circular `win_kv` buffer; scattering those `win` slots is guaranteed collision-free.
+            let skip = batch.saturating_sub(win);
+            let keep = batch - skip;
             let mut wptr = win_kv.handle;
-            let mut bptr = batch_kv.handle;
+            let mut bptr = batch_kv.handle + (skip * d * 4) as u64;
             let mut bakptr = backup.map_or(0u64, |b| b.handle);
             let mut du = d as u32;
             let mut winu = win as u32;
-            let mut p0 = pos0 as u32;
+            let mut p0 = (pos0 + skip) as u32;
             let mut args: [*mut c_void; 6] = [
                 &mut wptr as *mut _ as *mut c_void,
                 &mut bptr as *mut _ as *mut c_void,
@@ -2918,8 +2995,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 &mut winu as *mut _ as *mut c_void,
                 &mut p0 as *mut _ as *mut c_void,
             ];
-            // SAFETY: `batch <= win` guarantees all `(pos0 + tok) % win` slots are distinct; `d % 4 == 0`.
-            unsafe { self.k.kv_scatter_batch.launch(((du / 4).div_ceil(128), batch as u32, 1), (128, 1, 1), &mut args) }
+            // SAFETY: `keep <= win` guarantees all `(pos0 + skip + tok) % win` slots are distinct; `d % 4 == 0`.
+            unsafe { self.k.kv_scatter_batch.launch(((du / 4).div_ceil(128), keep as u32, 1), (128, 1, 1), &mut args) }
                 .map_err(cuda_err)
         } else {
             for t in 0..batch {
@@ -3143,8 +3220,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             &mut neps as *mut _ as *mut c_void,
         ];
         // SAFETY: `streams` holds `[batch, hc, h]`, `hc_fn` holds `[mix_hc, hc*h]`, `hc_mixes_raw` holds `[batch, mix_hc]`, `hc_rstd` holds `[batch]`.
-        unsafe { self.k.hc_mixes_proj.launch(((mix_hc + 1) as u32, 1, 1), (256, 1, 1), &mut proj_args) }
-            .map_err(cuda_err)?;
+        if batch >= 16 {
+            unsafe { self.k.hc_mixes_proj_batch.launch((bu.div_ceil(16), 1, 1), (256, 1, 1), &mut proj_args) }
+                .map_err(cuda_err)?;
+        } else {
+            unsafe { self.k.hc_mixes_proj.launch(((mix_hc + 1) as u32, 1, 1), (256, 1, 1), &mut proj_args) }
+                .map_err(cuda_err)?;
+        }
 
         let mut bptr = hc_base.handle;
         let mut s0 = scale[0];
@@ -3155,7 +3237,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut comb_ptr = self.scratch.hc_comb_w.handle;
         let mut iters = self.cfg.hc_sinkhorn_iters as u32;
         let mut heps = self.cfg.hc_eps;
-        let mut sink_args: [*mut c_void; 12] = [
+        let mut sink_args: [*mut c_void; 13] = [
             &mut rptr as *mut _ as *mut c_void,
             &mut mptr as *mut _ as *mut c_void,
             &mut bptr as *mut _ as *mut c_void,
@@ -3168,9 +3250,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             &mut hc as *mut _ as *mut c_void,
             &mut iters as *mut _ as *mut c_void,
             &mut heps as *mut _ as *mut c_void,
+            &mut bu as *mut _ as *mut c_void,
         ];
         // SAFETY: `hc_rstd` holds `[batch]`, `hc_mixes_raw` holds `[batch, mix_hc]`, `out_pre`/`hc_post_w` hold `[batch, hc]`, `hc_comb_w` holds `[batch, hc, hc]`.
-        unsafe { self.k.hc_mixes_sinkhorn.launch((1, 1, 1), (bu, 1, 1), &mut sink_args) }.map_err(cuda_err)
+        unsafe { self.k.hc_mixes_sinkhorn_batch.launch((bu.div_ceil(256), 1, 1), (256, 1, 1), &mut sink_args) }
+            .map_err(cuda_err)
     }
 
     fn launch_hc_pre_batch(&self, pre: &Buffer, batch: usize) -> Result<(), ModelError> {
@@ -3268,7 +3352,128 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
         }
 
-        if use_mxf4_tc {
+        if use_mxf4_tc && batch > 16 {
+            // Wave 6 SMEM-tiled `32x64` fused-FP8-pack gate+up+SwiGLU + `64x64` atomic down-projection
+            // using flat 32/64-token tile tables (zero host sync, zero `moe_act`/`moe_partials` traffic).
+            let max_t32 = (local_experts + (batch * top_k) / 32).max(1) as u32;
+            let max_t64 = (local_experts + (batch * top_k) / 64).max(1) as u32;
+            {
+                let mut ge = self.scratch.moe_grp_expert.handle;
+                let mut gs = self.scratch.moe_grp_start.handle;
+                let mut gc = self.scratch.moe_grp_count.handle;
+                let mut gn = self.scratch.moe_grp_num.handle;
+                let mut t32e = self.scratch.moe_t32_expert.handle;
+                let mut t32s = self.scratch.moe_t32_start.handle;
+                let mut t32c = self.scratch.moe_t32_count.handle;
+                let mut t32n = self.scratch.moe_t32_num.handle;
+                let mut t64e = self.scratch.moe_t64_expert.handle;
+                let mut t64s = self.scratch.moe_t64_start.handle;
+                let mut t64c = self.scratch.moe_t64_count.handle;
+                let mut t64n = self.scratch.moe_t64_num.handle;
+                let mut args: [*mut c_void; 12] = [
+                    &mut ge as *mut _ as *mut c_void,
+                    &mut gs as *mut _ as *mut c_void,
+                    &mut gc as *mut _ as *mut c_void,
+                    &mut gn as *mut _ as *mut c_void,
+                    &mut t32e as *mut _ as *mut c_void,
+                    &mut t32s as *mut _ as *mut c_void,
+                    &mut t32c as *mut _ as *mut c_void,
+                    &mut t32n as *mut _ as *mut c_void,
+                    &mut t64e as *mut _ as *mut c_void,
+                    &mut t64s as *mut _ as *mut c_void,
+                    &mut t64c as *mut _ as *mut c_void,
+                    &mut t64n as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_t32_*` and `moe_t64_*` are sized for `max_gate_experts + (mb * top_k) / {32,64} + 1`.
+                unsafe { self.k.moe_build_tiles_32_64.launch((1, 1, 1), (1, 1, 1), &mut args) }.map_err(cuda_err)?;
+            }
+            {
+                let mut p1c = w1_codes_ptrs.handle;
+                let mut p1s = w1_scales_ptrs.handle;
+                let mut p3c = w3_codes_ptrs.handle;
+                let mut p3s = w3_scales_ptrs.handle;
+                let mut xe = self.scratch.quant_e4m3.handle;
+                let mut xs = self.scratch.quant_scales.handle;
+                let mut wts = self.scratch.chosen_weights.handle;
+                let mut te = self.scratch.moe_t32_expert.handle;
+                let mut ts = self.scratch.moe_t32_start.handle;
+                let mut tc = self.scratch.moe_t32_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut tn = self.scratch.moe_t32_num.handle;
+                let mut ae = self.scratch.moe_act_e4m3.handle;
+                let mut asc = self.scratch.moe_act_scales.handle;
+                let mut args: [*mut c_void; 18] = [
+                    &mut p1c as *mut _ as *mut c_void,
+                    &mut p1s as *mut _ as *mut c_void,
+                    &mut p3c as *mut _ as *mut c_void,
+                    &mut p3s as *mut _ as *mut c_void,
+                    &mut xe as *mut _ as *mut c_void,
+                    &mut xs as *mut _ as *mut c_void,
+                    &mut wts as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void,
+                    &mut ts as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut tn as *mut _ as *mut c_void,
+                    &mut ae as *mut _ as *mut c_void,
+                    &mut asc as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                    &mut limit as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `hidden % 128 == 0`, `inter % 128 == 0`, `moe_act_{e4m3,scales}` cover `[batch, top_k, inter]`.
+                unsafe {
+                    self.k.mxfp4_fp8_tc_gate_up_silu_smem_32x64_pack.launch(
+                        (inter_u / 64, max_t32, 1),
+                        (128, 1, 1),
+                        &mut args,
+                    )
+                }
+                .map_err(cuda_err)?;
+            }
+            {
+                let mut out = self.scratch.moe_out.handle;
+                let mut tot = (batch * h) as u32;
+                let mut zargs: [*mut c_void; 2] =
+                    [&mut out as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void];
+                // SAFETY: `moe_out` holds `batch * h` f32s.
+                unsafe { self.k.zero_f32.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut zargs) }
+                    .map_err(cuda_err)?;
+            }
+            {
+                let mut p2c = w2_codes_ptrs.handle;
+                let mut p2s = w2_scales_ptrs.handle;
+                let mut ae = self.scratch.moe_act_e4m3.handle;
+                let mut asc = self.scratch.moe_act_scales.handle;
+                let mut te = self.scratch.moe_t64_expert.handle;
+                let mut ts = self.scratch.moe_t64_start.handle;
+                let mut tc = self.scratch.moe_t64_count.handle;
+                let mut gsl = self.scratch.moe_grp_slots.handle;
+                let mut tn = self.scratch.moe_t64_num.handle;
+                let mut out = self.scratch.moe_out.handle;
+                let mut args: [*mut c_void; 13] = [
+                    &mut p2c as *mut _ as *mut c_void,
+                    &mut p2s as *mut _ as *mut c_void,
+                    &mut ae as *mut _ as *mut c_void,
+                    &mut asc as *mut _ as *mut c_void,
+                    &mut te as *mut _ as *mut c_void,
+                    &mut ts as *mut _ as *mut c_void,
+                    &mut tc as *mut _ as *mut c_void,
+                    &mut gsl as *mut _ as *mut c_void,
+                    &mut tn as *mut _ as *mut c_void,
+                    &mut out as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                    &mut inter_u as *mut _ as *mut c_void,
+                    &mut tk_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `moe_out` holds zeroed `[batch, h]` f32s; `moe_act_{e4m3,scales}` hold `[batch, top_k, inter]`.
+                return unsafe {
+                    self.k.mxfp4_fp8_tc_down_smem_64x64_atomic.launch((h_u / 64, max_t64, 1), (128, 1, 1), &mut args)
+                }
+                .map_err(cuda_err);
+            }
+        } else if use_mxf4_tc {
             // 2. Hardware `sm_121a` block-scaled MXFP4 x FP8 TC gate+up+SwiGLU (streams each active expert ONCE).
             {
                 let mut p1c = w1_codes_ptrs.handle;
@@ -3527,27 +3732,33 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let eps = self.cfg.rms_norm_eps;
         let in_dim = self.cfg.dspark_target_layer_ids.len() * h;
 
-        self.launch_linear_batch(&ds.main_proj, &ds.main_hidden, &ds.main_x_raw, h, in_dim, count, false)?;
-        self.launch_rmsnorm_batch(&ds.main_x_raw, &ds.main_norm, &ds.main_x, h, eps, count)?;
+        let win = self.cfg.sliding_window;
+        let skip = count.saturating_sub(win);
+        let keep = count - skip;
+        let main_hidden_view =
+            Buffer { bytes: keep * in_dim * 4, handle: ds.main_hidden.handle + (skip * in_dim * 4) as u64 };
+
+        self.launch_linear_batch(&ds.main_proj, &main_hidden_view, &ds.main_x_raw, h, in_dim, keep, false)?;
+        self.launch_rmsnorm_batch(&ds.main_x_raw, &ds.main_norm, &ds.main_x, h, eps, keep)?;
 
         for (m, layer) in ds.layers.iter().enumerate() {
-            self.launch_linear_batch(&layer.wkv, &ds.main_x, &self.scratch.wkv_raw, d, h, count, false)?;
-            self.launch_rmsnorm_batch(&self.scratch.wkv_raw, &layer.kv_norm, &self.scratch.wkv, d, eps, count)?;
-            self.launch_rope_batch(&self.scratch.wkv, &self.freqs_base, 1, d, rd, base_pos, count, false)?;
+            self.launch_linear_batch(&layer.wkv, &ds.main_x, &self.scratch.wkv_raw, d, h, keep, false)?;
+            self.launch_rmsnorm_batch(&self.scratch.wkv_raw, &layer.kv_norm, &self.scratch.wkv, d, eps, keep)?;
+            self.launch_rope_batch(&self.scratch.wkv, &self.freqs_base, 1, d, rd, base_pos + skip, keep, false)?;
             {
                 let mut ptr = self.scratch.wkv.handle;
-                let mut tot = (count * d) as u32;
+                let mut tot = (keep * d) as u32;
                 let mut args: [*mut c_void; 2] = [&mut ptr as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void];
-                // SAFETY: `wkv` holds `count * d` f32s (`d` divisible by 32).
+                // SAFETY: `wkv` holds `keep * d` f32s (`d` divisible by 32).
                 unsafe { self.k.act_quant_fp8_ue8m0.launch((tot / 32, 1, 1), (32, 1, 1), &mut args) }
                     .map_err(cuda_err)?;
             }
-            self.launch_kv_scatter_batch(&ds.mtp_window_kv[m], &self.scratch.wkv, None, base_pos, count)?;
+            self.launch_kv_scatter_batch(&ds.mtp_window_kv[m], &self.scratch.wkv, None, base_pos + skip, keep)?;
         }
         Ok(())
     }
 
-    /// Batched prefill for `tokens` (splits into chunks of up to `MAX_PREFILL_BATCH = 16`).
+    /// Batched prefill for `tokens` (splits into chunks of up to `MAX_PREFILL_BATCH = 2048`).
     /// Streams dense/shared/gate/wo_a weights ONCE per chunk and batches AllReduces across the chunk.
     /// Skips `lm_head` for all non-final tokens (and completely when `compute_logits` is false).
     pub fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
@@ -3563,7 +3774,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut last = Vec::new();
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let end = (offset + MAX_PREFILL_BATCH).min(tokens.len());
+            let end = (offset + self.max_prefill_batch).min(tokens.len());
             let mode = if compute_logits && end == tokens.len() { LogitsMode::Last } else { LogitsMode::None };
             let mut out = self.prefill_batch_inner(&tokens[offset..end], None, mode, true, false)?;
             if let Some(v) = out.pop() {
@@ -3594,7 +3805,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut last = Vec::new();
         let mut offset = 0usize;
         while offset < n_tokens {
-            let end = (offset + MAX_PREFILL_BATCH).min(n_tokens);
+            let end = (offset + self.max_prefill_batch).min(n_tokens);
             let mode = if compute_logits && end == n_tokens { LogitsMode::Last } else { LogitsMode::None };
             let slice = &embeds[offset * h..end * h];
             let mut out = self.prefill_batch_inner(&[], Some(slice), mode, true, false)?;
@@ -3617,7 +3828,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let h = self.cfg.hidden_size;
         let is_image = image_embeds.is_some();
         let batch = if let Some(em) = image_embeds { em.len() / h } else { tokens.len() };
-        debug_assert!((1..=MAX_PREFILL_BATCH).contains(&batch));
+        debug_assert!((1..=self.max_prefill_batch).contains(&batch));
         for &tok in tokens {
             if (tok as usize) >= self.cfg.vocab_size {
                 return Err(ModelError::Format(format!("token id {tok} >= vocab_size {}", self.cfg.vocab_size)));
@@ -3725,6 +3936,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut has_candidates = false;
         let mut reduce_host = std::mem::take(&mut self.reduce_host);
         reduce_host.resize(batch * h, 0.0);
+        let mut reduce_host_bf16 = std::mem::take(&mut self.reduce_host_bf16);
+        reduce_host_bf16.resize(batch * h, 0);
+        let use_bf16_ar = world_size > 1 && batch >= 32;
         let scoring_code: u32 = match self.cfg.scoring_func {
             ScoringFunc::SqrtSoftplus => 0,
             ScoringFunc::Sigmoid => 1,
@@ -3964,118 +4178,296 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     // Phase A: push compressor state and append newly pooled BF16 `index_k` / `compress_kv` slots
                     // (strictly increasing slot indices; Phase B enforces each token's exact causal `comp_len_t`).
                     if let Some(comp_w) = &self.layers[l].compressor {
-                        for t in 0..batch {
-                            let pos_t = pos0 + t;
-                            let did_pool = (pos_t + 1).is_multiple_of(ratio);
-                            let mut kvin = self.scratch.comp_kv_tmp.handle + (t * d * 4) as u64;
-                            let mut scin = if comp_w.wgate.is_some() {
-                                self.scratch.comp_score_tmp.handle + (t * d * 4) as u64
-                            } else {
-                                0u64
-                            };
-                            let mut kvs = comp_w.kv_state.handle;
-                            let mut scs = comp_w.score_state.handle;
-                            let mut nw = comp_w.norm.handle;
-                            let mut out_lat = self.scratch.comp_lat_tmp.handle;
-                            let mut rat = ratio as u32;
-                            let mut du = d as u32;
-                            let mut slot = (pos_t % ratio) as u32;
-                            let mut dp = u32::from(did_pool);
-                            let mut e = eps;
-                            let mut args: [*mut c_void; 11] = [
-                                &mut kvin as *mut _ as *mut c_void,
-                                &mut scin as *mut _ as *mut c_void,
-                                &mut kvs as *mut _ as *mut c_void,
-                                &mut scs as *mut _ as *mut c_void,
-                                &mut nw as *mut _ as *mut c_void,
-                                &mut out_lat as *mut _ as *mut c_void,
-                                &mut rat as *mut _ as *mut c_void,
-                                &mut du as *mut _ as *mut c_void,
-                                &mut slot as *mut _ as *mut c_void,
-                                &mut dp as *mut _ as *mut c_void,
-                                &mut e as *mut _ as *mut c_void,
-                            ];
-                            // SAFETY: per-token slices are within `comp_kv_tmp`/`comp_score_tmp` (`[batch, d]`).
-                            unsafe { self.k.compressor_push_and_pool.launch((1, 1, 1), (256, 1, 1), &mut args) }
-                                .map_err(cuda_err)?;
-                            if record_rollback {
-                                if let Some(ds) = &self.dspark {
-                                    let bytes = ratio * d * 4;
-                                    self.dev
-                                        .copy_dto_d(
-                                            &ds.verify_comp_kv_backup[&l],
-                                            t * bytes,
-                                            &comp_w.kv_state,
-                                            0,
-                                            bytes,
-                                        )
-                                        .map_err(cuda_err)?;
-                                    self.dev
-                                        .copy_dto_d(
-                                            &ds.verify_comp_score_backup[&l],
-                                            t * bytes,
-                                            &comp_w.score_state,
-                                            0,
-                                            bytes,
-                                        )
-                                        .map_err(cuda_err)?;
+                        if !record_rollback && batch > 1 {
+                            let rem0 = pos0 % ratio;
+                            let total = rem0 + batch;
+                            let n_pooled = total / ratio;
+                            let rem_end = total % ratio;
+                            if n_pooled > 0 {
+                                let mut kvin = self.scratch.comp_kv_tmp.handle;
+                                let mut scin =
+                                    if comp_w.wgate.is_some() { self.scratch.comp_score_tmp.handle } else { 0u64 };
+                                let mut kvs = comp_w.kv_state.handle;
+                                let mut scs = comp_w.score_state.handle;
+                                let mut nw = comp_w.norm.handle;
+                                let mut out_lat = self.scratch.comp_lat_tmp.handle;
+                                let mut rat = ratio as u32;
+                                let mut du = d as u32;
+                                let mut r0u = rem0 as u32;
+                                let mut e = eps;
+                                let mut args: [*mut c_void; 10] = [
+                                    &mut kvin as *mut _ as *mut c_void,
+                                    &mut scin as *mut _ as *mut c_void,
+                                    &mut kvs as *mut _ as *mut c_void,
+                                    &mut scs as *mut _ as *mut c_void,
+                                    &mut nw as *mut _ as *mut c_void,
+                                    &mut out_lat as *mut _ as *mut c_void,
+                                    &mut rat as *mut _ as *mut c_void,
+                                    &mut du as *mut _ as *mut c_void,
+                                    &mut r0u as *mut _ as *mut c_void,
+                                    &mut e as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: `comp_lat_tmp` holds `[mb, d]` (`n_pooled <= batch <= mb`), `comp_{kv,score}_tmp` hold `[batch, d]`.
+                                unsafe {
+                                    self.k.compressor_pool_batch.launch((n_pooled as u32, 1, 1), (256, 1, 1), &mut args)
                                 }
-                            }
-                            if did_pool {
-                                let fpos = pos_t + 1 - ratio;
-                                let dst_slot = pos_t / nz_ratio;
+                                .map_err(cuda_err)?;
+
+                                let slot0 = pos0 / nz_ratio;
+                                let fpos0 = slot0 * ratio;
                                 if let Some(idx_w) = &self.layers[l].indexer {
                                     if let (Some(wk), Some(kn)) = (&idx_w.wk, &idx_w.k_norm) {
                                         let idim = self.cfg.index_head_dim;
-                                        self.launch_bf16_matvec(
+                                        self.launch_bf16_gemm(
                                             wk,
                                             &self.scratch.comp_lat_tmp,
                                             &self.scratch.wkv_raw,
                                             idim,
                                             d,
+                                            n_pooled,
                                             false,
                                         )?;
-                                        self.launch_rmsnorm(
+                                        self.launch_rmsnorm_batch(
                                             &self.scratch.wkv_raw,
                                             kn,
                                             &self.scratch.ik_tmp,
                                             idim,
                                             eps,
+                                            n_pooled,
                                         )?;
-                                        self.launch_rope(&self.scratch.ik_tmp, freqs, 1, idim, rd, fpos, false)?;
-                                        let mut in_ptr = self.scratch.ik_tmp.handle;
-                                        let mut out_ptr = self.index_k[&owner].handle + (dst_slot * idim * 2) as u64;
-                                        let mut nu = idim as u32;
-                                        let mut args: [*mut c_void; 3] = [
-                                            &mut in_ptr as *mut _ as *mut c_void,
-                                            &mut out_ptr as *mut _ as *mut c_void,
-                                            &mut nu as *mut _ as *mut c_void,
-                                        ];
-                                        // SAFETY: `ik_tmp` holds `idim` f32s; `index_k[&owner][dst_slot]` holds `idim` BF16s.
-                                        unsafe {
-                                            self.k.act_quant_fp4_ue8m0_bf16.launch(
-                                                (nu / 32, 1, 1),
-                                                (32, 1, 1),
-                                                &mut args,
-                                            )
+                                        {
+                                            let mut xptr = self.scratch.ik_tmp.handle;
+                                            let mut fptr = freqs.handle;
+                                            let mut nh = 1u32;
+                                            let mut hd = idim as u32;
+                                            let mut rdu = rd as u32;
+                                            let mut fp0 = fpos0 as u32;
+                                            let mut str_u = ratio as u32;
+                                            let mut rargs: [*mut c_void; 7] = [
+                                                &mut xptr as *mut _ as *mut c_void,
+                                                &mut fptr as *mut _ as *mut c_void,
+                                                &mut nh as *mut _ as *mut c_void,
+                                                &mut hd as *mut _ as *mut c_void,
+                                                &mut rdu as *mut _ as *mut c_void,
+                                                &mut fp0 as *mut _ as *mut c_void,
+                                                &mut str_u as *mut _ as *mut c_void,
+                                            ];
+                                            // SAFETY: `ik_tmp` holds `[n_pooled, idim]` f32s; `freqs` holds `rd / 2` f32s.
+                                            unsafe {
+                                                self.k.rope_strided_batch.launch(
+                                                    (1, n_pooled as u32, 1),
+                                                    ((rd / 2) as u32, 1, 1),
+                                                    &mut rargs,
+                                                )
+                                            }
+                                            .map_err(cuda_err)?;
                                         }
-                                        .map_err(cuda_err)?;
+                                        {
+                                            let mut in_ptr = self.scratch.ik_tmp.handle;
+                                            let mut out_ptr = self.index_k[&owner].handle + (slot0 * idim * 2) as u64;
+                                            let mut tot = (n_pooled * idim) as u32;
+                                            let mut qargs: [*mut c_void; 3] = [
+                                                &mut in_ptr as *mut _ as *mut c_void,
+                                                &mut out_ptr as *mut _ as *mut c_void,
+                                                &mut tot as *mut _ as *mut c_void,
+                                            ];
+                                            // SAFETY: `ik_tmp` holds `n_pooled * idim` f32s; `index_k[owner][slot0..slot0+n_pooled]` holds BF16s.
+                                            unsafe {
+                                                self.k.act_quant_fp4_ue8m0_bf16.launch(
+                                                    (tot / 32, 1, 1),
+                                                    (32, 1, 1),
+                                                    &mut qargs,
+                                                )
+                                            }
+                                            .map_err(cuda_err)?;
+                                        }
                                     }
                                 }
-                                self.launch_rope(&self.scratch.comp_lat_tmp, freqs, 1, d, rd, fpos, false)?;
-                                let mut in_ptr = self.scratch.comp_lat_tmp.handle;
-                                let mut out_ptr = self.compress_kv[&owner].handle + (dst_slot * d * 2) as u64;
+                                {
+                                    let mut xptr = self.scratch.comp_lat_tmp.handle;
+                                    let mut fptr = freqs.handle;
+                                    let mut nh = 1u32;
+                                    let mut hd = d as u32;
+                                    let mut rdu = rd as u32;
+                                    let mut fp0 = fpos0 as u32;
+                                    let mut str_u = ratio as u32;
+                                    let mut rargs: [*mut c_void; 7] = [
+                                        &mut xptr as *mut _ as *mut c_void,
+                                        &mut fptr as *mut _ as *mut c_void,
+                                        &mut nh as *mut _ as *mut c_void,
+                                        &mut hd as *mut _ as *mut c_void,
+                                        &mut rdu as *mut _ as *mut c_void,
+                                        &mut fp0 as *mut _ as *mut c_void,
+                                        &mut str_u as *mut _ as *mut c_void,
+                                    ];
+                                    // SAFETY: `comp_lat_tmp` holds `[n_pooled, d]` f32s; `freqs` holds `rd / 2` f32s.
+                                    unsafe {
+                                        self.k.rope_strided_batch.launch(
+                                            (1, n_pooled as u32, 1),
+                                            ((rd / 2) as u32, 1, 1),
+                                            &mut rargs,
+                                        )
+                                    }
+                                    .map_err(cuda_err)?;
+                                }
+                                {
+                                    let mut in_ptr = self.scratch.comp_lat_tmp.handle;
+                                    let mut out_ptr = self.compress_kv[&owner].handle + (slot0 * d * 2) as u64;
+                                    let mut tot = (n_pooled * d) as u32;
+                                    let mut qargs: [*mut c_void; 3] = [
+                                        &mut in_ptr as *mut _ as *mut c_void,
+                                        &mut out_ptr as *mut _ as *mut c_void,
+                                        &mut tot as *mut _ as *mut c_void,
+                                    ];
+                                    // SAFETY: `comp_lat_tmp` holds `n_pooled * d` f32s; `compress_kv[owner][slot0..slot0+n_pooled]` holds BF16s.
+                                    unsafe {
+                                        self.k.act_quant_fp4_e4m3_bf16.launch((tot / 16, 1, 1), (16, 1, 1), &mut qargs)
+                                    }
+                                    .map_err(cuda_err)?;
+                                }
+                            }
+                            if ratio > 1 && rem_end > 0 {
+                                let mut kvin = self.scratch.comp_kv_tmp.handle;
+                                let mut scin = self.scratch.comp_score_tmp.handle;
+                                let mut kvs = comp_w.kv_state.handle;
+                                let mut scs = comp_w.score_state.handle;
+                                let mut rat = ratio as u32;
                                 let mut du = d as u32;
-                                let mut args: [*mut c_void; 3] = [
-                                    &mut in_ptr as *mut _ as *mut c_void,
-                                    &mut out_ptr as *mut _ as *mut c_void,
+                                let mut r0u = rem0 as u32;
+                                let mut npu = n_pooled as u32;
+                                let mut reu = rem_end as u32;
+                                let mut uargs: [*mut c_void; 9] = [
+                                    &mut kvin as *mut _ as *mut c_void,
+                                    &mut scin as *mut _ as *mut c_void,
+                                    &mut kvs as *mut _ as *mut c_void,
+                                    &mut scs as *mut _ as *mut c_void,
+                                    &mut rat as *mut _ as *mut c_void,
                                     &mut du as *mut _ as *mut c_void,
+                                    &mut r0u as *mut _ as *mut c_void,
+                                    &mut npu as *mut _ as *mut c_void,
+                                    &mut reu as *mut _ as *mut c_void,
                                 ];
-                                // SAFETY: `comp_lat_tmp` holds `d` f32s; `compress_kv[&owner][dst_slot]` holds `d` BF16s.
+                                // SAFETY: `kv_state`/`score_state` hold `[ratio, d]` and `rem_end < ratio`.
                                 unsafe {
-                                    self.k.act_quant_fp4_e4m3_bf16.launch((du / 16, 1, 1), (16, 1, 1), &mut args)
+                                    self.k.compressor_update_state_batch.launch((1, 1, 1), (256, 1, 1), &mut uargs)
                                 }
                                 .map_err(cuda_err)?;
+                            }
+                        } else {
+                            for t in 0..batch {
+                                let pos_t = pos0 + t;
+                                let did_pool = (pos_t + 1).is_multiple_of(ratio);
+                                let mut kvin = self.scratch.comp_kv_tmp.handle + (t * d * 4) as u64;
+                                let mut scin = if comp_w.wgate.is_some() {
+                                    self.scratch.comp_score_tmp.handle + (t * d * 4) as u64
+                                } else {
+                                    0u64
+                                };
+                                let mut kvs = comp_w.kv_state.handle;
+                                let mut scs = comp_w.score_state.handle;
+                                let mut nw = comp_w.norm.handle;
+                                let mut out_lat = self.scratch.comp_lat_tmp.handle;
+                                let mut rat = ratio as u32;
+                                let mut du = d as u32;
+                                let mut slot = (pos_t % ratio) as u32;
+                                let mut dp = u32::from(did_pool);
+                                let mut e = eps;
+                                let mut args: [*mut c_void; 11] = [
+                                    &mut kvin as *mut _ as *mut c_void,
+                                    &mut scin as *mut _ as *mut c_void,
+                                    &mut kvs as *mut _ as *mut c_void,
+                                    &mut scs as *mut _ as *mut c_void,
+                                    &mut nw as *mut _ as *mut c_void,
+                                    &mut out_lat as *mut _ as *mut c_void,
+                                    &mut rat as *mut _ as *mut c_void,
+                                    &mut du as *mut _ as *mut c_void,
+                                    &mut slot as *mut _ as *mut c_void,
+                                    &mut dp as *mut _ as *mut c_void,
+                                    &mut e as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: per-token slices are within `comp_kv_tmp`/`comp_score_tmp` (`[batch, d]`).
+                                unsafe { self.k.compressor_push_and_pool.launch((1, 1, 1), (256, 1, 1), &mut args) }
+                                    .map_err(cuda_err)?;
+                                if record_rollback {
+                                    if let Some(ds) = &self.dspark {
+                                        let bytes = ratio * d * 4;
+                                        self.dev
+                                            .copy_dto_d(
+                                                &ds.verify_comp_kv_backup[&l],
+                                                t * bytes,
+                                                &comp_w.kv_state,
+                                                0,
+                                                bytes,
+                                            )
+                                            .map_err(cuda_err)?;
+                                        self.dev
+                                            .copy_dto_d(
+                                                &ds.verify_comp_score_backup[&l],
+                                                t * bytes,
+                                                &comp_w.score_state,
+                                                0,
+                                                bytes,
+                                            )
+                                            .map_err(cuda_err)?;
+                                    }
+                                }
+                                if did_pool {
+                                    let fpos = pos_t + 1 - ratio;
+                                    let dst_slot = pos_t / nz_ratio;
+                                    if let Some(idx_w) = &self.layers[l].indexer {
+                                        if let (Some(wk), Some(kn)) = (&idx_w.wk, &idx_w.k_norm) {
+                                            let idim = self.cfg.index_head_dim;
+                                            self.launch_bf16_matvec(
+                                                wk,
+                                                &self.scratch.comp_lat_tmp,
+                                                &self.scratch.wkv_raw,
+                                                idim,
+                                                d,
+                                                false,
+                                            )?;
+                                            self.launch_rmsnorm(
+                                                &self.scratch.wkv_raw,
+                                                kn,
+                                                &self.scratch.ik_tmp,
+                                                idim,
+                                                eps,
+                                            )?;
+                                            self.launch_rope(&self.scratch.ik_tmp, freqs, 1, idim, rd, fpos, false)?;
+                                            let mut in_ptr = self.scratch.ik_tmp.handle;
+                                            let mut out_ptr =
+                                                self.index_k[&owner].handle + (dst_slot * idim * 2) as u64;
+                                            let mut nu = idim as u32;
+                                            let mut args: [*mut c_void; 3] = [
+                                                &mut in_ptr as *mut _ as *mut c_void,
+                                                &mut out_ptr as *mut _ as *mut c_void,
+                                                &mut nu as *mut _ as *mut c_void,
+                                            ];
+                                            // SAFETY: `ik_tmp` holds `idim` f32s; `index_k[&owner][dst_slot]` holds `idim` BF16s.
+                                            unsafe {
+                                                self.k.act_quant_fp4_ue8m0_bf16.launch(
+                                                    (nu / 32, 1, 1),
+                                                    (32, 1, 1),
+                                                    &mut args,
+                                                )
+                                            }
+                                            .map_err(cuda_err)?;
+                                        }
+                                    }
+                                    self.launch_rope(&self.scratch.comp_lat_tmp, freqs, 1, d, rd, fpos, false)?;
+                                    let mut in_ptr = self.scratch.comp_lat_tmp.handle;
+                                    let mut out_ptr = self.compress_kv[&owner].handle + (dst_slot * d * 2) as u64;
+                                    let mut du = d as u32;
+                                    let mut args: [*mut c_void; 3] = [
+                                        &mut in_ptr as *mut _ as *mut c_void,
+                                        &mut out_ptr as *mut _ as *mut c_void,
+                                        &mut du as *mut _ as *mut c_void,
+                                    ];
+                                    // SAFETY: `comp_lat_tmp` holds `d` f32s; `compress_kv[&owner][dst_slot]` holds `d` BF16s.
+                                    unsafe {
+                                        self.k.act_quant_fp4_e4m3_bf16.launch((du / 16, 1, 1), (16, 1, 1), &mut args)
+                                    }
+                                    .map_err(cuda_err)?;
+                                }
                             }
                         }
                     }
@@ -4138,13 +4530,46 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             if world_size > 1 {
-                if self.local_heads > 0 {
-                    self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
+                if use_bf16_ar {
+                    let mut tot = (batch * h) as u32;
+                    if self.local_heads > 0 {
+                        let mut in_p = self.scratch.attn_out.handle;
+                        let mut out_p = self.scratch.reduce_bf16.handle;
+                        let mut cargs: [*mut c_void; 3] = [
+                            &mut in_p as *mut _ as *mut c_void,
+                            &mut out_p as *mut _ as *mut c_void,
+                            &mut tot as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `attn_out` and `reduce_bf16` hold `batch * h` elements.
+                        unsafe { self.k.f32_to_bf16_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
+                            .map_err(cuda_err)?;
+                        self.dev
+                            .download(&self.scratch.reduce_bf16, u16_as_bytes_mut(&mut reduce_host_bf16))
+                            .map_err(cuda_err)?;
+                    } else {
+                        reduce_host_bf16.fill(0);
+                    }
+                    self.comm.allreduce_sum_bf16(&mut reduce_host_bf16)?;
+                    self.dev.upload(&self.scratch.reduce_bf16, u16_as_bytes(&reduce_host_bf16)).map_err(cuda_err)?;
+                    let mut in_p = self.scratch.reduce_bf16.handle;
+                    let mut out_p = self.scratch.attn_out.handle;
+                    let mut cargs: [*mut c_void; 3] = [
+                        &mut in_p as *mut _ as *mut c_void,
+                        &mut out_p as *mut _ as *mut c_void,
+                        &mut tot as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `reduce_bf16` and `attn_out` hold `batch * h` elements.
+                    unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
+                        .map_err(cuda_err)?;
                 } else {
-                    reduce_host.fill(0.0);
+                    if self.local_heads > 0 {
+                        self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
+                    } else {
+                        reduce_host.fill(0.0);
+                    }
+                    self.comm.allreduce_sum_f32(&mut reduce_host)?;
+                    self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
                 }
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
             }
 
             let attn_out_ptr = self.scratch.attn_out;
@@ -4486,15 +4911,45 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             if world_size > 1 {
-                self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.moe_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                if use_bf16_ar {
+                    let mut tot = (batch * h) as u32;
+                    let mut in_p = self.scratch.moe_out.handle;
+                    let mut out_p = self.scratch.reduce_bf16.handle;
+                    let mut cargs: [*mut c_void; 3] = [
+                        &mut in_p as *mut _ as *mut c_void,
+                        &mut out_p as *mut _ as *mut c_void,
+                        &mut tot as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `moe_out` and `reduce_bf16` hold `batch * h` elements.
+                    unsafe { self.k.f32_to_bf16_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
+                        .map_err(cuda_err)?;
+                    self.dev
+                        .download(&self.scratch.reduce_bf16, u16_as_bytes_mut(&mut reduce_host_bf16))
+                        .map_err(cuda_err)?;
+                    self.comm.allreduce_sum_bf16(&mut reduce_host_bf16)?;
+                    self.dev.upload(&self.scratch.reduce_bf16, u16_as_bytes(&reduce_host_bf16)).map_err(cuda_err)?;
+                    let mut in_p = self.scratch.reduce_bf16.handle;
+                    let mut out_p = self.scratch.moe_out.handle;
+                    let mut cargs: [*mut c_void; 3] = [
+                        &mut in_p as *mut _ as *mut c_void,
+                        &mut out_p as *mut _ as *mut c_void,
+                        &mut tot as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `reduce_bf16` and `moe_out` hold `batch * h` elements.
+                    unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
+                        .map_err(cuda_err)?;
+                } else {
+                    self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
+                    self.comm.allreduce_sum_f32(&mut reduce_host)?;
+                    self.dev.upload(&self.scratch.moe_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                }
             }
 
             let moe_out_ptr = self.scratch.moe_out;
             self.launch_hc_post_batch(&moe_out_ptr, batch)?;
         }
         self.reduce_host = reduce_host;
+        self.reduce_host_bf16 = reduce_host_bf16;
 
         self.pos += batch;
         if seed_mtp && self.dspark.is_some() {
@@ -4591,7 +5046,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         };
         let block = self.cfg.dspark_block_size;
         let pos = self.pos;
-        if block == 0 || max_drafts == 0 || pos == 0 || pos + block > self.max_seq || block > MAX_PREFILL_BATCH {
+        if block == 0 || max_drafts == 0 || pos == 0 || pos + block > self.max_seq || block > self.max_prefill_batch {
             return Ok(Vec::new());
         }
         if (last_token as usize) >= self.cfg.vocab_size {
@@ -5223,7 +5678,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if tokens.is_empty() {
             return Err(ModelError::Format("verify_tokens called with empty slice".into()));
         }
-        let max_verify = (self.cfg.dspark_block_size + 1).min(MAX_PREFILL_BATCH);
+        let max_verify = (self.cfg.dspark_block_size + 1).min(self.max_prefill_batch);
         if self.dspark.is_none() || tokens.len() > max_verify {
             let mut out = Vec::with_capacity(tokens.len());
             for &tok in tokens {
@@ -5249,7 +5704,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if tokens.is_empty() {
             return Err(ModelError::Format("verify_tokens_greedy called with empty slice".into()));
         }
-        let max_verify = (self.cfg.dspark_block_size + 1).min(MAX_PREFILL_BATCH);
+        let max_verify = (self.cfg.dspark_block_size + 1).min(self.max_prefill_batch);
         if self.dspark.is_none() || tokens.len() > max_verify {
             let logits = self.verify_tokens(tokens)?;
             return Ok(logits
@@ -5775,6 +6230,15 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
             s.moe_grp_count,
             s.moe_grp_slots,
             s.moe_grp_num,
+            s.moe_t32_expert,
+            s.moe_t32_start,
+            s.moe_t32_count,
+            s.moe_t32_num,
+            s.moe_t64_expert,
+            s.moe_t64_start,
+            s.moe_t64_count,
+            s.moe_t64_num,
+            s.reduce_bf16,
             s.hc_pre_a,
             s.hc_pre_b,
             s.hc_post_w,
