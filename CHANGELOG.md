@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.7](https://github.com/defilantech/dluth/compare/v0.1.6...v0.1.7) (2026-12-16)
+
+
+### Performance Improvements
+
+* **deepseek_v41:** add CUDA Graphs, 1-round Gumbel-Max sampling, and coalesced B&lt;=8 MXFP4 MoE ([#181](https://github.com/defilantech/dluth/issues/181)) ([e097b16](https://github.com/defilantech/dluth/commit/e097b16914c12ac0db1ba4c14af9c40ca18edd16))
+* **deepseek_v41:** add probabilistic DSpark sampling, mapped RDMA, and mxf8f6f4 B&lt;=8 kernels ([#179](https://github.com/defilantech/dluth/issues/179)) ([45adc9d](https://github.com/defilantech/dluth/commit/45adc9d93d4059c40cd0b73469ceb232b274a603))
+
 ## [0.1.6](https://github.com/defilantech/dluth/compare/v0.1.5...v0.1.6) (2026-12-16)
 
 
