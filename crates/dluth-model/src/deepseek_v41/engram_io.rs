@@ -14,11 +14,55 @@ use crate::deepseek_v41::config::{DeepseekV41Config, DeepseekV41WeightFormat};
 use crate::error::ModelError;
 use dluth_core::{bf16_to_f32, e4m3_to_f32, e8m0_to_f32};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+const PREAD_POOL_THREADS: usize = 16;
+
+type PreadTask = Box<dyn FnOnce() + Send>;
+
+/// Persistent thread pool for concurrent NVMe positional `pread`s across Engram rows,
+/// avoiding per-sweep OS thread spawn/teardown overhead.
+struct PreadPool {
+    queue: Arc<(Mutex<VecDeque<PreadTask>>, Condvar)>,
+}
+
+impl PreadPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<PreadPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let queue: Arc<(Mutex<VecDeque<PreadTask>>, Condvar)> =
+                Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+            for _ in 0..PREAD_POOL_THREADS {
+                let q = Arc::clone(&queue);
+                std::thread::spawn(move || loop {
+                    let task = {
+                        let (lock, cv) = &*q;
+                        let mut guard = lock.lock().expect("engram pread pool poisoned");
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).expect("engram pread pool poisoned");
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(f) = task {
+                        f();
+                    }
+                });
+            }
+            PreadPool { queue }
+        })
+    }
+
+    fn execute(&self, task: PreadTask) {
+        let (lock, cv) = &*self.queue;
+        lock.lock().expect("engram pread pool poisoned").push_back(task);
+        cv.notify_one();
+    }
+}
 
 const INDEX_FILE: &str = "model.safetensors.index.json";
 const SINGLE_FILE: &str = "model.safetensors";
@@ -168,9 +212,9 @@ fn read_tensor_loc(path: &Path, tensor_name: &str) -> Result<TensorLoc, ModelErr
 
 enum Storage {
     PositionalMxfp8 {
-        val_file: File,
+        val_file: Arc<File>,
         val_start: u64,
-        scale_file: File,
+        scale_file: Arc<File>,
         scale_start: u64,
         faulted_bytes: AtomicU64,
         advise_every: u64,
@@ -269,9 +313,9 @@ impl EngramTable {
                         num_embeddings: rows,
                         head_dim: dim,
                         storage: Storage::PositionalMxfp8 {
-                            val_file,
+                            val_file: Arc::new(val_file),
                             val_start: val_loc.abs_start,
-                            scale_file,
+                            scale_file: Arc::new(scale_file),
                             scale_start: scale_loc.abs_start,
                             faulted_bytes: AtomicU64::new(0),
                             advise_every: opts.advise_every,
@@ -340,45 +384,88 @@ impl EngramTable {
         match &self.storage {
             Storage::PositionalMxfp8 { val_file, val_start, scale_file, scale_start, faulted_bytes, advise_every } => {
                 let groups = dim / 32;
-                let n_rows = row_ids.len();
-                if n_rows >= 16 {
-                    let threads = n_rows.min(16);
-                    let chunk_rows = n_rows.div_ceil(threads);
-                    let vs = *val_start;
-                    let ss = *scale_start;
-                    let vf: &File = val_file;
-                    let sf: &File = scale_file;
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(threads);
-                        for (id_chunk, out_chunk) in row_ids.chunks(chunk_rows).zip(out.chunks_mut(chunk_rows * dim)) {
-                            handles.push(s.spawn(move || -> Result<(), ModelError> {
-                                let mut vb = vec![0u8; dim];
-                                let mut sb = vec![0u8; groups];
-                                for (slot, &row) in id_chunk.iter().enumerate() {
-                                    read_mxfp8_row(
-                                        vf,
-                                        vs,
-                                        sf,
-                                        ss,
-                                        row,
-                                        dim,
-                                        &mut vb,
-                                        &mut sb,
-                                        &mut out_chunk[slot * dim..(slot + 1) * dim],
-                                    )?;
+                // Deduplicate repeated row ids across tokens/hashes so each unique row hits NVMe once.
+                let mut unique_rows: Vec<usize> = Vec::with_capacity(row_ids.len());
+                let mut slot_to_unique: Vec<usize> = Vec::with_capacity(row_ids.len());
+                let mut seen: HashMap<usize, usize> = HashMap::with_capacity(row_ids.len());
+                for &r in row_ids {
+                    let uid = *seen.entry(r).or_insert_with(|| {
+                        let idx = unique_rows.len();
+                        unique_rows.push(r);
+                        idx
+                    });
+                    slot_to_unique.push(uid);
+                }
+                let n_uniq = unique_rows.len();
+                let mut uniq_buf = vec![0.0f32; n_uniq * dim];
+                if n_uniq >= 8 {
+                    let threads = n_uniq.min(PREAD_POOL_THREADS);
+                    let chunk_rows = n_uniq.div_ceil(threads);
+                    let n_chunks = n_uniq.div_ceil(chunk_rows);
+                    let done = Arc::new((
+                        Mutex::new((0usize, Vec::<(usize, Vec<f32>)>::with_capacity(n_chunks), None::<ModelError>)),
+                        Condvar::new(),
+                    ));
+                    let pool = PreadPool::global();
+                    for (ci, id_chunk) in unique_rows.chunks(chunk_rows).enumerate() {
+                        let ids = id_chunk.to_vec();
+                        let vf = Arc::clone(val_file);
+                        let sf = Arc::clone(scale_file);
+                        let vs = *val_start;
+                        let ss = *scale_start;
+                        let done_c = Arc::clone(&done);
+                        let off = ci * chunk_rows * dim;
+                        pool.execute(Box::new(move || {
+                            let mut vb = vec![0u8; dim];
+                            let mut sb = vec![0u8; groups];
+                            let mut local = vec![0.0f32; ids.len() * dim];
+                            let mut err = None;
+                            for (slot, &row) in ids.iter().enumerate() {
+                                if let Err(e) = read_mxfp8_row(
+                                    &vf,
+                                    vs,
+                                    &sf,
+                                    ss,
+                                    row,
+                                    dim,
+                                    &mut vb,
+                                    &mut sb,
+                                    &mut local[slot * dim..(slot + 1) * dim],
+                                ) {
+                                    err = Some(e);
+                                    break;
                                 }
-                                Ok(())
-                            }));
-                        }
-                        for h in handles {
-                            h.join().expect("engram pread worker panicked")?;
-                        }
-                        Ok::<(), ModelError>(())
-                    })?;
+                            }
+                            let (lock, cv) = &*done_c;
+                            let mut g = lock.lock().expect("engram pread gather poisoned");
+                            g.0 += 1;
+                            if let Some(e) = err {
+                                if g.2.is_none() {
+                                    g.2 = Some(e);
+                                }
+                            } else {
+                                g.1.push((off, local));
+                            }
+                            if g.0 == n_chunks {
+                                cv.notify_one();
+                            }
+                        }));
+                    }
+                    let (lock, cv) = &*done;
+                    let mut g = lock.lock().expect("engram pread gather poisoned");
+                    while g.0 < n_chunks {
+                        g = cv.wait(g).expect("engram pread gather poisoned");
+                    }
+                    if let Some(e) = g.2.take() {
+                        return Err(e);
+                    }
+                    for (off, local) in g.1.drain(..) {
+                        uniq_buf[off..off + local.len()].copy_from_slice(&local);
+                    }
                 } else {
                     let mut vb = vec![0u8; dim];
                     let mut sb = vec![0u8; groups];
-                    for (slot, &row) in row_ids.iter().enumerate() {
+                    for (slot, &row) in unique_rows.iter().enumerate() {
                         read_mxfp8_row(
                             val_file,
                             *val_start,
@@ -388,11 +475,14 @@ impl EngramTable {
                             dim,
                             &mut vb,
                             &mut sb,
-                            &mut out[slot * dim..(slot + 1) * dim],
+                            &mut uniq_buf[slot * dim..(slot + 1) * dim],
                         )?;
                     }
                 }
-                let added = (n_rows as u64) * 2 * PAGE_BYTES;
+                for (slot, &uid) in slot_to_unique.iter().enumerate() {
+                    out[slot * dim..(slot + 1) * dim].copy_from_slice(&uniq_buf[uid * dim..(uid + 1) * dim]);
+                }
+                let added = (n_uniq as u64) * 2 * PAGE_BYTES;
                 if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
                     faulted_bytes.store(0, Ordering::Relaxed);
                     fadvise::drop_page_cache(val_file);
@@ -510,9 +600,10 @@ mod tests {
         assert_eq!(got_pos, want);
         assert_eq!(got_res, want);
 
-        // Also exercise the parallel pread path (`n_rows >= 16`).
+        // Also exercise the parallel pread path + duplicate row deduplication (`n_uniq >= 8`).
         let n_emb = cfg.engram_num_embeddings[0];
-        let batch_ids: Vec<usize> = (0..24).map(|i| (i * 13) % n_emb).collect();
+        let mut batch_ids: Vec<usize> = (0..24).map(|i| (i * 13) % n_emb).collect();
+        batch_ids.extend_from_slice(&[0, 7, 0, 19, 7, 19, 0]);
         let mut got_par = vec![0.0f32; batch_ids.len() * cfg.engram_head_dim];
         let mut want_par = vec![0.0f32; batch_ids.len() * cfg.engram_head_dim];
         pos_table.gather_rows(&batch_ids, &mut got_par).unwrap();

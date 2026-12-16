@@ -11,6 +11,7 @@ use crate::deepseek_v41::config::{
 };
 use crate::deepseek_v41::engram::build_compressed_token_map;
 use crate::error::ModelError;
+use crate::inkling::sample::{sample_residual_token, sample_softmax_token, softmax_stats, splitmix64_next};
 use crate::tokenizer::Tokenizer;
 use crate::weights::Weights;
 use dluth_core::{bf16_to_f32, f32_to_bf16, DType};
@@ -136,6 +137,15 @@ struct PendingVerify {
     main_hiddens: Vec<Vec<f32>>,
 }
 
+struct SampledDraftCache {
+    draft_ids: Vec<u32>,
+    temperature: f32,
+    logits: Vec<Vec<f32>>,
+    max_q: Vec<f32>,
+    sum_q: Vec<f64>,
+    prob_q: Vec<f64>,
+}
+
 struct KvState {
     /// `[window_size * head_dim]` sliding-window ring buffer per layer.
     window_kv: Vec<Vec<f32>>,
@@ -149,6 +159,7 @@ struct KvState {
     history: Vec<i64>,
     pos: usize,
     pending_verify: Option<PendingVerify>,
+    sampled_drafts: Option<SampledDraftCache>,
 }
 
 /// Host-side snapshot of a DeepSeek-V4.1 conversation prefix (sliding-window KV ring buffers,
@@ -215,6 +226,18 @@ pub trait DeepseekV41Model {
     fn dspark_draft(&mut self, _last_token: u32, _max_drafts: usize) -> Result<Vec<u32>, ModelError> {
         Ok(Vec::new())
     }
+    /// Proposes up to `max_drafts` probabilistic draft tokens sampled from `softmax(q / temperature)`
+    /// using `seed`, retaining the draft distributions for exact rejection sampling in
+    /// `verify_tokens_sampled`.
+    fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        _temperature: f32,
+        _seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        self.dspark_draft(last_token, max_drafts)
+    }
     /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` in one pass, returning one
     /// `[vocab_size]` logit vector per input token. Must be followed by `commit_verified(keep)`.
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -241,6 +264,28 @@ pub trait DeepseekV41Model {
                 best as u32
             })
             .collect())
+    }
+    /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` using exact lossless speculative
+    /// rejection sampling against the draft distributions saved by `dspark_draft_sampled` at
+    /// `temperature > 0` and `seed`. Returns `[accepted_drafts..., next_token]` of length
+    /// `1..=tokens.len()`. Must be followed by `commit_verified(keep)`.
+    fn verify_tokens_sampled(
+        &mut self,
+        tokens: &[u32],
+        temperature: f32,
+        mut seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        let logits = self.verify_tokens(tokens)?;
+        let mut emitted = Vec::with_capacity(tokens.len());
+        for (i, row) in logits.iter().enumerate() {
+            let u = splitmix64_next(&mut seed);
+            let next = sample_softmax_token(row, temperature, u).0;
+            emitted.push(next);
+            if i + 1 >= tokens.len() || next != tokens[i + 1] {
+                break;
+            }
+        }
+        Ok(emitted)
     }
     /// Commits the first `keep` tokens (`1 <= keep <= tokens.len()`) from the preceding
     /// `verify_tokens` call and rolls back any rejected trailing tokens.
@@ -634,6 +679,7 @@ impl<'a> DeepseekV41Cpu<'a> {
                 history: Vec::with_capacity(max_seq),
                 pos: 0,
                 pending_verify: None,
+                sampled_drafts: None,
             },
             cfg,
             max_seq,
@@ -654,6 +700,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         self.state.pos = 0;
         self.state.history.clear();
         self.state.pending_verify = None;
+        self.state.sampled_drafts = None;
         for w in &mut self.state.window_kv {
             w.fill(0.0);
         }
@@ -783,6 +830,7 @@ impl<'a> DeepseekV41Cpu<'a> {
     /// mirrors the `ahazidgx1/2/3` `EP=3` partitioning.
     pub fn step_with_ep(&mut self, token: u32, ep_size: usize) -> Result<Vec<f32>, ModelError> {
         self.state.pending_verify = None;
+        self.state.sampled_drafts = None;
         let (logits, _) = self.step_inner(Some(token), None, ep_size, true)?;
         Ok(logits)
     }
@@ -791,6 +839,7 @@ impl<'a> DeepseekV41Cpu<'a> {
     /// `[hidden_size]` embedding and `gate.bias_vl` for MoE routing.
     pub fn step_image_embedding(&mut self, embed: &[f32]) -> Result<Vec<f32>, ModelError> {
         self.state.pending_verify = None;
+        self.state.sampled_drafts = None;
         let (logits, _) = self.step_inner(None, Some(embed), 1, true)?;
         Ok(logits)
     }
@@ -1172,6 +1221,31 @@ impl<'a> DeepseekV41Cpu<'a> {
         last_token: u32,
         max_drafts: usize,
     ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        self.dspark_draft_inner(last_token, max_drafts, None)
+    }
+
+    pub fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        if !(temperature > 0.0 && temperature.is_finite()) {
+            return Err(ModelError::Format(format!(
+                "dspark_draft_sampled requires temperature > 0, got {temperature}"
+            )));
+        }
+        Ok(self.dspark_draft_inner(last_token, max_drafts, Some((temperature, seed)))?.0)
+    }
+
+    fn dspark_draft_inner(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        sampled: Option<(f32, u64)>,
+    ) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        self.state.sampled_drafts = None;
         let Some(ds) = &self.dspark else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -1332,6 +1406,11 @@ impl<'a> DeepseekV41Cpu<'a> {
         let mut confs = Vec::with_capacity(block);
         let mut prev_tok = last_token as usize;
         let keep = max_drafts.min(block);
+        let mut rng_state = sampled.map(|(_, s)| s).unwrap_or(0);
+        let mut cache_logits = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let mut cache_max = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let mut cache_sum = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let mut cache_prob = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
         for b in 0..keep {
             deepseek_hc::hc_pre(&streams[b], &pre_mixes[b], h, &mut collapsed);
             cpu::rmsnorm(&collapsed, &ds.norm, eps, &mut normed);
@@ -1345,15 +1424,97 @@ impl<'a> DeepseekV41Cpu<'a> {
             for (l, &bi) in logits.iter_mut().zip(&bias) {
                 *l += bi;
             }
-            let next_tok =
-                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0);
+            let next_tok = if let Some((temp, _)) = sampled {
+                let u = splitmix64_next(&mut rng_state);
+                let (tok, prob, max_l, sum_e) = sample_softmax_token(&logits, temp, u);
+                cache_logits.push(logits.clone());
+                cache_max.push(max_l);
+                cache_sum.push(sum_e);
+                cache_prob.push(prob);
+                tok
+            } else {
+                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0)
+            };
             let conf: f32 =
                 collapsed.iter().chain(markov_emb.iter()).zip(&ds.confidence_proj).map(|(&a, &w)| a * w).sum();
             drafts.push(next_tok);
             confs.push(conf);
             prev_tok = next_tok as usize;
         }
+        if let Some((temp, _)) = sampled {
+            self.state.sampled_drafts = Some(SampledDraftCache {
+                draft_ids: drafts.clone(),
+                temperature: temp,
+                logits: cache_logits,
+                max_q: cache_max,
+                sum_q: cache_sum,
+                prob_q: cache_prob,
+            });
+        }
         Ok((drafts, confs))
+    }
+
+    pub fn verify_tokens_sampled(
+        &mut self,
+        tokens: &[u32],
+        temperature: f32,
+        mut seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("verify_tokens_sampled called with empty slice".into()));
+        }
+        if !(temperature > 0.0 && temperature.is_finite()) {
+            return Err(ModelError::Format(format!(
+                "verify_tokens_sampled requires temperature > 0, got {temperature}"
+            )));
+        }
+        let cache = self.state.sampled_drafts.take().ok_or_else(|| {
+            ModelError::Format("verify_tokens_sampled called without preceding dspark_draft_sampled".into())
+        })?;
+        if tokens.len() != 1 + cache.draft_ids.len()
+            || tokens[1..] != cache.draft_ids[..]
+            || cache.temperature != temperature
+        {
+            return Err(ModelError::Format(
+                "verify_tokens_sampled tokens or temperature do not match dspark_draft_sampled".into(),
+            ));
+        }
+        let p_logits = self.verify_tokens(tokens)?;
+        let k = cache.draft_ids.len();
+        let inv_t = 1.0 / (temperature as f64);
+        let mut emitted = Vec::with_capacity(tokens.len());
+        let mut rejected_at: Option<(usize, f32, f64)> = None;
+        for (i, row) in p_logits.iter().enumerate().take(k) {
+            let (p_max, p_sum) = softmax_stats(row, temperature);
+            let d = cache.draft_ids[i] as usize;
+            let p_prob =
+                if p_sum > 0.0 && p_max.is_finite() { (((row[d] - p_max) as f64) * inv_t).exp() / p_sum } else { 0.0 };
+            let u_acc = splitmix64_next(&mut seed);
+            if cache.prob_q[i] > 0.0 && u_acc * cache.prob_q[i] <= p_prob {
+                emitted.push(cache.draft_ids[i]);
+            } else {
+                rejected_at = Some((i, p_max, p_sum));
+                break;
+            }
+        }
+        let u_final = splitmix64_next(&mut seed);
+        if let Some((r, p_max, p_sum)) = rejected_at {
+            let tok = sample_residual_token(
+                &p_logits[r],
+                p_max,
+                p_sum,
+                &cache.logits[r],
+                cache.max_q[r],
+                cache.sum_q[r],
+                temperature,
+                u_final,
+            );
+            emitted.push(tok);
+        } else {
+            let (bonus, _, _, _) = sample_softmax_token(&p_logits[k], temperature, u_final);
+            emitted.push(bonus);
+        }
+        Ok(emitted)
     }
 
     pub fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -1361,6 +1522,7 @@ impl<'a> DeepseekV41Cpu<'a> {
             return Err(ModelError::Format("verify_tokens called with empty slice".into()));
         }
         self.state.pending_verify = None;
+        self.state.sampled_drafts = None;
         let base_pos = self.state.pos;
         let mut out = Vec::with_capacity(tokens.len());
         let mut post_step_snaps = Vec::with_capacity(tokens.len());
@@ -1611,8 +1773,22 @@ impl DeepseekV41Model for DeepseekV41Cpu<'_> {
         Ok(self.dspark_draft_with_confidence(last_token, max_drafts)?.0)
     }
 
+    fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        DeepseekV41Cpu::dspark_draft_sampled(self, last_token, max_drafts, temperature, seed)
+    }
+
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         DeepseekV41Cpu::verify_tokens(self, tokens)
+    }
+
+    fn verify_tokens_sampled(&mut self, tokens: &[u32], temperature: f32, seed: u64) -> Result<Vec<u32>, ModelError> {
+        DeepseekV41Cpu::verify_tokens_sampled(self, tokens, temperature, seed)
     }
 
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {

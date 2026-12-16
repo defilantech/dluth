@@ -1,0 +1,23 @@
+# test: cargo test -p dluth-model --lib speculative_rejection_sampling_preserves_exact_target_distribution
+# Bug: sample directly from p instead of the residual norm(max(0, p - q)) on speculative draft rejection.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -149,7 +149,7 @@ pub fn sample_residual_token(
+     for (&pl, &ql) in p_logits.iter().zip(q_logits) {
+         let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+         let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+-        let diff = p - q;
++        let diff = p;
+         if diff > 0.0 {
+             total += diff;
+         }
+@@ -163,7 +163,7 @@ pub fn sample_residual_token(
+     for (i, (&pl, &ql)) in p_logits.iter().zip(q_logits).enumerate() {
+         let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+         let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+-        let diff = p - q;
++        let diff = p;
+         if diff > 0.0 {
+             last_pos = i;
+             cum += diff;
