@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda wave8_b8_mxfp4_moe_matches_grouped_oracle
+# needs: gpu
+# Bug: drop the warp amax reduction in ds_mxfp4_fp8_tc_gate_up_silu_pack_b8 fused UE8M0 quantization.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -6750,9 +6750,6 @@ extern "C" __global__ __launch_bounds__(128, 4) void ds_mxfp4_fp8_tc_gate_up_sil
+     for (unsigned int c = (warp & 1u); c < cnt; c += 2u) {
+         float val = smVal[blk32][lane][c];
+         float amax = fabsf(val);
+-        for (int off = 16; off > 0; off >>= 1) {
+-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+-        }
+         float sc = ds_ue8m0_ceil_f32(fmaxf(amax, 1e-4f) / 448.0f);
+         size_t flat = smFlat[c];
+         out_e4m3[flat * inter + col_base + lane] = ds_f32_to_e4m3_u8(val / sc);

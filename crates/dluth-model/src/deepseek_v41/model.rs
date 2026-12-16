@@ -11,7 +11,9 @@ use crate::deepseek_v41::config::{
 };
 use crate::deepseek_v41::engram::build_compressed_token_map;
 use crate::error::ModelError;
-use crate::inkling::sample::{sample_residual_token, sample_softmax_token, softmax_stats, splitmix64_next};
+use crate::inkling::sample::{
+    sample_residual_gumbel, sample_softmax_gumbel, sample_softmax_token, softmax_stats, splitmix64_next,
+};
 use crate::tokenizer::Tokenizer;
 use crate::weights::Weights;
 use dluth_core::{bf16_to_f32, f32_to_bf16, DType};
@@ -1406,7 +1408,6 @@ impl<'a> DeepseekV41Cpu<'a> {
         let mut confs = Vec::with_capacity(block);
         let mut prev_tok = last_token as usize;
         let keep = max_drafts.min(block);
-        let mut rng_state = sampled.map(|(_, s)| s).unwrap_or(0);
         let mut cache_logits = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
         let mut cache_max = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
         let mut cache_sum = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
@@ -1424,9 +1425,9 @@ impl<'a> DeepseekV41Cpu<'a> {
             for (l, &bi) in logits.iter_mut().zip(&bias) {
                 *l += bi;
             }
-            let next_tok = if let Some((temp, _)) = sampled {
-                let u = splitmix64_next(&mut rng_state);
-                let (tok, prob, max_l, sum_e) = sample_softmax_token(&logits, temp, u);
+            let next_tok = if let Some((temp, base_seed)) = sampled {
+                let step_seed = base_seed.wrapping_add((b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let (tok, prob, max_l, sum_e) = sample_softmax_gumbel(&logits, temp, step_seed);
                 cache_logits.push(logits.clone());
                 cache_max.push(max_l);
                 cache_sum.push(sum_e);
@@ -1458,7 +1459,7 @@ impl<'a> DeepseekV41Cpu<'a> {
         &mut self,
         tokens: &[u32],
         temperature: f32,
-        mut seed: u64,
+        seed: u64,
     ) -> Result<Vec<u32>, ModelError> {
         if tokens.is_empty() {
             return Err(ModelError::Format("verify_tokens_sampled called with empty slice".into()));
@@ -1484,12 +1485,13 @@ impl<'a> DeepseekV41Cpu<'a> {
         let inv_t = 1.0 / (temperature as f64);
         let mut emitted = Vec::with_capacity(tokens.len());
         let mut rejected_at: Option<(usize, f32, f64)> = None;
+        let mut acc_rng = seed;
         for (i, row) in p_logits.iter().enumerate().take(k) {
             let (p_max, p_sum) = softmax_stats(row, temperature);
             let d = cache.draft_ids[i] as usize;
             let p_prob =
                 if p_sum > 0.0 && p_max.is_finite() { (((row[d] - p_max) as f64) * inv_t).exp() / p_sum } else { 0.0 };
-            let u_acc = splitmix64_next(&mut seed);
+            let u_acc = splitmix64_next(&mut acc_rng);
             if cache.prob_q[i] > 0.0 && u_acc * cache.prob_q[i] <= p_prob {
                 emitted.push(cache.draft_ids[i]);
             } else {
@@ -1497,9 +1499,11 @@ impl<'a> DeepseekV41Cpu<'a> {
                 break;
             }
         }
-        let u_final = splitmix64_next(&mut seed);
         if let Some((r, p_max, p_sum)) = rejected_at {
-            let tok = sample_residual_token(
+            let pos_seed = seed.wrapping_add(((r + 1) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+            let res_seed = seed.wrapping_add(((r + 1) as u64).wrapping_mul(0xA076_1D64_78BD_642F));
+            let fallback = sample_softmax_gumbel(&p_logits[r], temperature, pos_seed).0;
+            let tok = sample_residual_gumbel(
                 &p_logits[r],
                 p_max,
                 p_sum,
@@ -1507,11 +1511,13 @@ impl<'a> DeepseekV41Cpu<'a> {
                 cache.max_q[r],
                 cache.sum_q[r],
                 temperature,
-                u_final,
+                res_seed,
+                fallback,
             );
             emitted.push(tok);
         } else {
-            let (bonus, _, _, _) = sample_softmax_token(&p_logits[k], temperature, u_final);
+            let bonus_seed = seed.wrapping_add(((k + 1) as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+            let (bonus, _, _, _) = sample_softmax_gumbel(&p_logits[k], temperature, bonus_seed);
             emitted.push(bonus);
         }
         Ok(emitted)

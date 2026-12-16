@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib gumbel_speculative_rejection_sampling_preserves_exact_target_distribution
+# Bug: sample Gumbel-Max from p instead of residual max(0, p - q) on draft rejection.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -245,7 +245,7 @@ pub fn sample_residual_gumbel(
+     for (i, (&pl, &ql)) in p_logits.iter().zip(q_logits).enumerate() {
+         let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+         let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+-        let diff = p - q;
++        let diff = p;
+         if diff > 0.0 {
+             let s = (diff as f32).ln() + gumbel_noise_f32(seed, i as u32);
+             if !has_any || s > best_score {
