@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.8](https://github.com/defilantech/dluth/compare/v0.1.7...v0.1.8) (2026-12-16)
+
+
+### Bug Fixes
+
+* **serve:** add multi-node DeepSeek prefix snapshots, queue keepalives, and cancelled live reuse ([#182](https://github.com/defilantech/dluth/issues/182)) ([19d55b4](https://github.com/defilantech/dluth/commit/19d55b49ea5549d0653e83df2a5c62ba740834e4))
+
 ## [0.1.7](https://github.com/defilantech/dluth/compare/v0.1.6...v0.1.7) (2026-12-16)
 
 
