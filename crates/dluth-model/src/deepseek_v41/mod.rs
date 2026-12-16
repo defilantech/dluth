@@ -2,6 +2,7 @@
 //! slices) forward pass and prompt formatting.
 
 pub mod config;
+pub mod coord;
 pub mod engram;
 pub mod engram_io;
 pub mod model;
@@ -12,6 +13,7 @@ pub use config::{
     load_config, validate_dspark_weights, validate_vision_weights, validate_weights, DeepseekV41Config,
     DeepseekV41VisionConfig, DeepseekV41WeightFormat, RopeScaling, ScoringFunc,
 };
+pub use coord::{run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, WorkerStats};
 pub use engram::build_compressed_token_map;
 pub use engram_io::{EngramMode, EngramOpts, EngramTable};
 pub use model::{DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};

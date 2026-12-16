@@ -2706,3 +2706,241 @@ fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
     let _ = eng.chat(&req_p, &mut |_| true).unwrap();
     assert!(log.borrow().verify_logits_calls > before_logits, "top_p < 1.0 must fall back to full-logit verify_tokens");
 }
+
+#[test]
+fn deepseek_v41_cancelled_prefill_preserves_live_prefix_when_cache_disabled() {
+    use dluth_model::deepseek_v41::{load_config, DeepseekV41Cpu};
+    use dluth_serve::engine::DeepseekV41Engine;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user("alpha beta gamma delta epsilon zeta")],
+        tools: Vec::new(),
+        max_tokens: Some(3),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    // Cold reference output.
+    let mut cold = DeepseekV41Engine::new(
+        DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+        &tokenizer,
+        eos,
+        Options { prompt_batch: 2, cache_bytes: 0, ..Options::default() },
+    );
+    let mut want = String::new();
+    let (want_fin, want_usage) = cold
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                want.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert!(want_usage.prompt_tokens > 6, "prompt must span multiple 2-token chunks");
+
+    // Cancel after two 2-token batches (4 tokens prefilled) with host cache explicitly disabled.
+    let mut eng = DeepseekV41Engine::new(
+        DeepseekV41Cpu::new(cfg, &weights, &tokenizer, 128).unwrap(),
+        &tokenizer,
+        eos,
+        Options { prompt_batch: 2, cache_bytes: 0, ..Options::default() },
+    );
+    let mut progress_calls = 0usize;
+    let (_, cancelled_usage) = eng
+        .chat_with_progress(
+            &req,
+            &mut || {
+                progress_calls += 1;
+                progress_calls <= 2
+            },
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(cancelled_usage.completion_tokens, 0);
+    assert_eq!(eng.next_position(), 4, "cancelled prefill must keep its live prefix even when cache_bytes == 0");
+
+    // Retrying the same request must resume from position 4 and match the cold run bit-identically.
+    let mut got = String::new();
+    let (got_fin, retry_usage) = eng
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                got.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(retry_usage.reused_tokens, 4, "retry must reuse the live prefix from the cancelled prefill");
+    assert_eq!(got_fin, want_fin);
+    assert_eq!(got, want);
+}
+
+#[test]
+fn deepseek_v41_multinode_prefix_cache_ping_pongs_and_evicts_workers() {
+    use dluth_model::comm::{Comm, TcpBootstrap};
+    use dluth_model::deepseek_v41::{
+        load_config, run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, DeepseekV41Cpu,
+        DeepseekV41Model, WorkerStats,
+    };
+    use dluth_serve::engine::DeepseekV41Engine;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let make_req = |messages: Vec<Message>, max_tokens: usize| ChatRequest {
+        model: None,
+        messages,
+        tools: Vec::new(),
+        max_tokens: Some(max_tokens),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    let req_a1 = make_req(vec![user("alpha beta")], 1);
+    let req_b1 = make_req(vec![user("gamma delta")], 1);
+    let run_cold = |req: &ChatRequest| -> String {
+        let mut cold = DeepseekV41Engine::new(
+            DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+            &tokenizer,
+            eos,
+            Options { cache_bytes: 0, ..Options::default() },
+        );
+        let mut out = String::new();
+        cold.chat(req, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+        out
+    };
+    let out_a1_ref = run_cold(&req_a1);
+    let out_b1_ref = run_cold(&req_b1);
+    let req_a2 = make_req(vec![user("alpha beta"), Message::text(Role::Assistant, &out_a1_ref), user("more alpha")], 2);
+    let req_b2 =
+        make_req(vec![user("gamma delta"), Message::text(Role::Assistant, &out_b1_ref), user("more gamma")], 2);
+    let want_a2 = run_cold(&req_a2);
+    let want_b2 = run_cold(&req_b2);
+
+    // Measure the byte size of one full turn snapshot so we can size the budget tightly enough to
+    // hold exactly one cached conversation at a time (forcing remove-before-flush and eviction).
+    let single_snap_bytes = {
+        let ids = dluth_model::deepseek_v41::encode_chat(
+            &tokenizer,
+            &req_b2.messages,
+            &[],
+            dluth_model::deepseek_v41::DeepseekV41Effort::Off,
+        )
+        .unwrap();
+        let mut probe = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+        probe.prefill_tokens(&ids, false).unwrap();
+        probe.snapshot().unwrap().byte_size() + ids.len() * std::mem::size_of::<u32>()
+    };
+    let tight_budget = single_snap_bytes + single_snap_bytes / 2;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let (rank0_cached, worker_stats): (usize, Vec<WorkerStats>) = std::thread::scope(|s| {
+        let mut workers = Vec::new();
+        for rank in 1..3usize {
+            let cfg = cfg.clone();
+            let weights = &weights;
+            let tokenizer = &tokenizer;
+            let addr = addr.clone();
+            workers.push(s.spawn(move || {
+                let comm: Arc<dyn Comm> =
+                    Arc::new(TcpBootstrap::connect(rank, 3, &addr, Duration::from_secs(5)).unwrap());
+                let mut model = DeepseekV41Cpu::new_with_comm(cfg, weights, tokenizer, 128, Arc::clone(&comm)).unwrap();
+                run_deepseek_v41_worker(&mut model, comm.as_ref()).unwrap()
+            }));
+        }
+
+        let comm: Arc<dyn Comm> = Arc::new(TcpBootstrap::from_listener(listener, 3).unwrap());
+        let model = DeepseekV41Cpu::new_with_comm(cfg.clone(), &weights, &tokenizer, 128, Arc::clone(&comm)).unwrap();
+        let coord = CoordinatedDeepseekV41::new(model, Arc::clone(&comm));
+        let mut eng =
+            DeepseekV41Engine::new(coord, &tokenizer, eos, Options { cache_bytes: tight_budget, ..Options::default() });
+
+        let run = |eng: &mut DeepseekV41Engine<'_, CoordinatedDeepseekV41<DeepseekV41Cpu<'_>>>, req: &ChatRequest| {
+            let mut out = String::new();
+            let (_, usage) = eng
+                .chat(req, &mut |d| {
+                    if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                        out.push_str(&s);
+                    }
+                    true
+                })
+                .unwrap();
+            (out, usage)
+        };
+
+        // Turn 1 (A1): live = A1.
+        let (_, u_a1) = run(&mut eng, &req_a1);
+        assert_eq!(u_a1.reused_tokens, 0);
+
+        // Turn 2 (B1): flushes A1 into cache (id 1), live = B1.
+        let (_, u_b1) = run(&mut eng, &req_b1);
+        assert_eq!(u_b1.reused_tokens, 0);
+        assert_eq!(eng.cached_prefixes(), 1);
+
+        // Turn 3 (A2 extends A1's prompt prefix): must restore A1 (id 1) across all 3 ranks,
+        // flush B1 (id 2) into the single-slot budget, evict A1 (id 1), and match cold A2.
+        let (got_a2, u_a2) = run(&mut eng, &req_a2);
+        assert!(u_a2.reused_tokens > 0, "switching back to A2 must restore A1 snapshot across all ranks");
+        assert_eq!(got_a2, want_a2, "restored multi-rank A2 output must match single-rank reference");
+
+        // Turn 4 (B2 extends B1's prompt prefix): must restore B1 (id 2) across all 3 ranks,
+        // flush A2 (id 3), evict B1 (id 2), and match cold B2.
+        let (got_b2, u_b2) = run(&mut eng, &req_b2);
+        assert!(u_b2.reused_tokens > 0, "switching back to B2 must restore B1 snapshot across all ranks");
+        assert_eq!(got_b2, want_b2, "restored multi-rank B2 output must match single-rank reference");
+
+        let cached = eng.cached_prefixes();
+        shutdown_deepseek_v41_workers(comm.as_ref());
+        let stats: Vec<WorkerStats> = workers.into_iter().map(|h| h.join().unwrap()).collect();
+        (cached, stats)
+    });
+
+    assert_eq!(rank0_cached, 1);
+    for (i, st) in worker_stats.iter().enumerate() {
+        assert!(st.snapshots_saved >= 3, "worker {} saved too few snapshots: {st:?}", i + 1);
+        assert!(st.snapshots_restored >= 2, "worker {} restored too few snapshots: {st:?}", i + 1);
+        assert!(st.snapshots_evicted >= 2, "worker {} must evict dropped snapshots: {st:?}", i + 1);
+        assert_eq!(
+            st.snapshots_held,
+            rank0_cached,
+            "worker {} snapshot count must match rank 0 cache (no leaks): {st:?}",
+            i + 1
+        );
+    }
+}

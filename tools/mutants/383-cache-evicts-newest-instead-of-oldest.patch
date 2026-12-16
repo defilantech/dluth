@@ -3,13 +3,13 @@
 diff --git a/crates/dluth-serve/src/cache.rs b/crates/dluth-serve/src/cache.rs
 --- a/crates/dluth-serve/src/cache.rs
 +++ b/crates/dluth-serve/src/cache.rs
-@@ -139,7 +139,8 @@ impl<S> PrefixCache<S> {
-             self.remove(pos);
+@@ -156,7 +156,8 @@ impl<S> PrefixCache<S> {
+             evicted.push(self.remove(pos));
          }
          while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
--            self.remove(0);
+-            evicted.push(self.remove(0));
 +            let newest = self.entries.len() - 1;
-+            self.remove(newest);
++            evicted.push(self.remove(newest));
          }
          self.used += bytes;
          self.entries.push(CacheEntry { tokens, media, state, bytes });

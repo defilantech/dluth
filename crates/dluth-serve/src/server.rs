@@ -18,11 +18,11 @@ use crate::metrics::{Metrics, Outcome};
 use crate::reply::Delta;
 use serde_json::json;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
@@ -108,6 +108,212 @@ pub fn stop_on_signals(flag: Arc<AtomicBool>) {
 struct Job {
     request: ChatRequest,
     stream: TcpStream,
+    started: bool,
+    last_ping: Instant,
+}
+
+enum QueueSendError {
+    Full(Box<Job>),
+    Disconnected(Box<Job>),
+}
+
+enum QueueTryRecv {
+    Item(Box<Job>),
+    Empty,
+    Disconnected,
+}
+
+enum QueueRecvTimeout {
+    Item(Box<Job>),
+    Timeout,
+    Disconnected,
+}
+
+struct QueueState {
+    capacity: usize,
+    senders: usize,
+    closed: bool,
+    items: VecDeque<Job>,
+}
+
+struct JobQueue {
+    state: Mutex<QueueState>,
+    changed: Condvar,
+}
+
+struct QueueSender {
+    inner: Arc<JobQueue>,
+}
+
+struct QueueReceiver {
+    inner: Arc<JobQueue>,
+}
+
+fn job_queue(capacity: usize) -> (QueueSender, QueueReceiver) {
+    let inner = Arc::new(JobQueue {
+        state: Mutex::new(QueueState { capacity, senders: 1, closed: false, items: VecDeque::with_capacity(capacity) }),
+        changed: Condvar::new(),
+    });
+    (QueueSender { inner: Arc::clone(&inner) }, QueueReceiver { inner })
+}
+
+impl Clone for QueueSender {
+    fn clone(&self) -> Self {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.senders += 1;
+        drop(guard);
+        QueueSender { inner: Arc::clone(&self.inner) }
+    }
+}
+
+impl Drop for QueueSender {
+    fn drop(&mut self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.senders = guard.senders.saturating_sub(1);
+        if guard.senders == 0 {
+            self.inner.changed.notify_all();
+        }
+    }
+}
+
+impl QueueSender {
+    fn try_send(&self, job: Job) -> Result<(), QueueSendError> {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed || guard.senders == 0 {
+            return Err(QueueSendError::Disconnected(Box::new(job)));
+        }
+        if guard.items.len() >= guard.capacity {
+            return Err(QueueSendError::Full(Box::new(job)));
+        }
+        guard.items.push_back(job);
+        self.inner.changed.notify_all();
+        Ok(())
+    }
+}
+
+impl Drop for QueueReceiver {
+    fn drop(&mut self) {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.items.clear();
+        self.inner.changed.notify_all();
+    }
+}
+
+impl QueueReceiver {
+    fn queue(&self) -> Arc<JobQueue> {
+        Arc::clone(&self.inner)
+    }
+
+    fn pop_front_locked(&self, guard: &mut QueueState) -> Option<Job> {
+        let job = guard.items.pop_front()?;
+        if guard.items.is_empty() && guard.senders == 0 {
+            self.inner.changed.notify_all();
+        }
+        Some(job)
+    }
+
+    fn recv(&self) -> Option<Job> {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = self.pop_front_locked(&mut guard) {
+                return Some(job);
+            }
+            if guard.senders == 0 {
+                return None;
+            }
+            guard = self.inner.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> QueueRecvTimeout {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = self.pop_front_locked(&mut guard) {
+                return QueueRecvTimeout::Item(Box::new(job));
+            }
+            if guard.senders == 0 {
+                return QueueRecvTimeout::Disconnected;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return QueueRecvTimeout::Timeout;
+            }
+            let (next, _) = self.inner.changed.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    fn try_recv(&self) -> QueueTryRecv {
+        let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = self.pop_front_locked(&mut guard) {
+            QueueTryRecv::Item(Box::new(job))
+        } else if guard.senders == 0 {
+            QueueTryRecv::Disconnected
+        } else {
+            QueueTryRecv::Empty
+        }
+    }
+}
+
+/// Keeps queued streaming requests alive with periodic SSE comment keepalives and drops any
+/// queued request whose peer disconnects before the engine picks it up.
+fn maintain_queue(queue: Arc<JobQueue>, keepalive: Duration, patience: Duration, metrics: Arc<Metrics>) {
+    let poll = if keepalive.is_zero() {
+        Duration::from_millis(50)
+    } else {
+        (keepalive / 2).clamp(Duration::from_millis(10), Duration::from_millis(250))
+    };
+    let ping_timeout = Duration::from_millis(200).min(patience.max(Duration::from_millis(1)));
+    let mut guard = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if guard.closed {
+            break;
+        }
+        if guard.items.is_empty() {
+            if guard.senders == 0 {
+                break;
+            }
+            guard = queue.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let mut idx = 0;
+        while idx < guard.items.len() {
+            let mut drop_job = peer_closed(&guard.items[idx].stream);
+            if !drop_job
+                && guard.items[idx].request.stream
+                && !keepalive.is_zero()
+                && guard.items[idx].last_ping.elapsed() >= keepalive
+            {
+                let job = &mut guard.items[idx];
+                job.last_ping = Instant::now();
+                let _ = job.stream.set_write_timeout(Some(ping_timeout));
+                let written = (|| -> io::Result<()> {
+                    if !job.started {
+                        job.started = true;
+                        http::start_events(&mut job.stream)?;
+                    }
+                    http::write_comment(&mut job.stream, "keepalive")
+                })();
+                let _ = job.stream.set_write_timeout(Some(patience));
+                if written.is_err() {
+                    drop_job = true;
+                }
+            }
+            if drop_job {
+                guard.items.remove(idx);
+                metrics.dequeued();
+            } else {
+                idx += 1;
+            }
+        }
+        if guard.items.is_empty() {
+            continue;
+        }
+        let (next, _) = queue.changed.wait_timeout(guard, poll).unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
 }
 
 fn now() -> u64 {
@@ -149,7 +355,7 @@ fn refuse(stream: &mut TcpStream, status: u16, message: &str) {
 }
 
 /// Reads one connection's request and answers it, or queues it for the model.
-fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender<Job>) {
+fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSender) {
     // The listener is polled non-blocking; the accepted socket is set back to blocking
     // so the timeouts below are the only pacing.
     let _ = stream.set_nonblocking(false);
@@ -224,14 +430,15 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
                 // what keeps the waiting gauge from ever going negative. A refusal at a full
                 // or stopping queue takes the count straight back off.
                 config.metrics.queued();
-                match jobs.try_send(Job { request: chat, stream }) {
+                let job = Job { request: chat, stream, started: false, last_ping: Instant::now() };
+                match jobs.try_send(job) {
                     Ok(()) => {}
-                    Err(TrySendError::Full(mut job)) => {
+                    Err(QueueSendError::Full(mut job)) => {
                         config.metrics.dequeued();
                         config.metrics.request(Outcome::Overloaded);
                         refuse(&mut job.stream, 503, "the model is busy and its queue is full; try again shortly")
                     }
-                    Err(TrySendError::Disconnected(mut job)) => {
+                    Err(QueueSendError::Disconnected(mut job)) => {
                         config.metrics.dequeued();
                         config.metrics.request(Outcome::Overloaded);
                         refuse(&mut job.stream, 503, "the server is stopping")
@@ -267,7 +474,7 @@ fn peer_closed(stream: &TcpStream) -> bool {
 
 /// Answers one chat request on its connection. Returns a line for the log.
 fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, metrics: &Metrics) -> String {
-    let Job { request, stream } = job;
+    let Job { request, stream, started, last_ping } = job;
     let envelope = Envelope {
         id: format!("chatcmpl-{:x}-{number}", now()),
         model: request.model.clone().unwrap_or_else(|| engine.name().to_string()),
@@ -316,10 +523,10 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
         stream,
         envelope: &envelope,
         keepalive,
-        started: false,
+        started,
         role_sent: false,
         client_gone: false,
-        last_ping: Instant::now(),
+        last_ping,
         content: String::new(),
         reasoning: String::new(),
         tool_calls: Vec::new(),
@@ -579,7 +786,7 @@ fn admit_batched_job(
     // answering() runs before dequeued() so /idle never observes idle mid-handoff.
     config.metrics.answering();
     config.metrics.dequeued();
-    let Job { request, stream } = job;
+    let Job { request, stream, started, last_ping } = job;
     let envelope = Envelope {
         id: format!("chatcmpl-{:x}-{req_number}", now()),
         model: request.model.clone().unwrap_or_else(|| engine.name().to_string()),
@@ -600,9 +807,9 @@ fn admit_batched_job(
                 stalled_since: None,
                 picked_up,
                 first_token: None,
-                started: false,
+                started,
                 role_sent: false,
-                last_ping: Instant::now(),
+                last_ping,
                 content: String::new(),
                 reasoning: String::new(),
                 tool_calls: Vec::new(),
@@ -619,7 +826,11 @@ fn admit_batched_job(
             };
             let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
             let mut buf = Vec::new();
-            let _ = http::write_json(&mut buf, status, &api::error(message, kind));
+            if started {
+                let _ = http::write_event(&mut buf, &api::error(message, kind));
+            } else {
+                let _ = http::write_json(&mut buf, status, &api::error(message, kind));
+            }
             let mut d = DrainingConn { stream, buf, off: 0, stalled_since: None };
             if d.flush(config.patience) == FlushState::Pending {
                 draining.push(d);
@@ -635,7 +846,7 @@ fn admit_batched_job(
 /// Admits queued jobs up to `engine.max_batch()`, advances all active sessions one step at a
 /// time via `engine.step_batch()`, and flushes per-client TCP buffers non-blockingly so a
 /// slow, stalled, or disconnected peer never stalls other active slots.
-fn serve_batched(engine: &mut dyn Engine, queue: Receiver<Job>, config: &Config, log: &mut dyn FnMut(&str)) {
+fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config, log: &mut dyn FnMut(&str)) {
     let max_batch = engine.max_batch().max(1);
     let mut active: Vec<ActiveConn> = Vec::with_capacity(max_batch);
     let mut draining: Vec<DrainingConn> = Vec::new();
@@ -650,25 +861,29 @@ fn serve_batched(engine: &mut dyn Engine, queue: Receiver<Job>, config: &Config,
             }
             if draining.is_empty() {
                 match queue.recv() {
-                    Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
-                    Err(_) => break,
+                    Some(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
+                    None => break,
                 }
             } else {
                 match queue.recv_timeout(Duration::from_millis(5)) {
-                    Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
-                    Err(RecvTimeoutError::Timeout) => {
+                    QueueRecvTimeout::Item(job) => {
+                        admit_batched_job(engine, *job, &mut number, config, &mut active, &mut draining, log)
+                    }
+                    QueueRecvTimeout::Timeout => {
                         draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
                         continue;
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
+                    QueueRecvTimeout::Disconnected => break,
                 }
             }
         }
         while active.len() < max_batch && !channel_closed {
             match queue.try_recv() {
-                Ok(job) => admit_batched_job(engine, job, &mut number, config, &mut active, &mut draining, log),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
+                QueueTryRecv::Item(job) => {
+                    admit_batched_job(engine, *job, &mut number, config, &mut active, &mut draining, log)
+                }
+                QueueTryRecv::Empty => break,
+                QueueTryRecv::Disconnected => {
                     channel_closed = true;
                     break;
                 }
@@ -832,7 +1047,14 @@ pub fn serve(
     stop_flag: Arc<AtomicBool>,
     log: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
-    let (jobs, queue) = sync_channel::<Job>(config.queue.max(1));
+    let (jobs, queue) = job_queue(config.queue.max(1));
+    let queue_keeper = {
+        let shared = queue.queue();
+        let (keepalive, patience, metrics) = (config.keepalive, config.patience, config.metrics.clone());
+        std::thread::Builder::new()
+            .name("dluth-queue".into())
+            .spawn(move || maintain_queue(shared, keepalive, patience, metrics))?
+    };
     let name = engine.name().to_string();
     let acceptor = {
         let stop_flag = stop_flag.clone();
@@ -872,10 +1094,11 @@ pub fn serve(
     if engine.max_batch() > 1 {
         serve_batched(engine, queue, &config, log);
         let _ = acceptor.join();
+        let _ = queue_keeper.join();
         return Ok(());
     }
     let mut number = 0;
-    while let Ok(job) = queue.recv() {
+    while let Some(job) = queue.recv() {
         number += 1;
         // Every queued() is paired with a dequeued(), and every answering() with an
         // answered(); the pairings are what keep the gauges honest. answering() runs
@@ -886,5 +1109,6 @@ pub fn serve(
         config.metrics.answered();
     }
     let _ = acceptor.join();
+    let _ = queue_keeper.join();
     Ok(())
 }

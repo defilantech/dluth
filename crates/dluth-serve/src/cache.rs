@@ -129,22 +129,40 @@ impl<S> PrefixCache<S> {
         self.insert_with_media(tokens, Vec::new(), state, bytes)
     }
 
+    /// Like [`insert`], returning `(stored, evicted)` so callers can release backend-side state
+    /// associated with any replaced or evicted entries.
+    pub fn insert_evicting(&mut self, tokens: Vec<u32>, state: S, bytes: usize) -> (bool, Vec<CacheEntry<S>>) {
+        self.insert_with_media_evicting(tokens, Vec::new(), state, bytes)
+    }
+
     /// Inserts `(tokens, media, state)` occupying `bytes`, evicting the oldest entries first
     /// when needed to stay within `budget`. Entries with identical tokens but different media
     /// digests are kept distinct.
     pub fn insert_with_media(&mut self, tokens: Vec<u32>, media: Vec<MediaKey>, state: S, bytes: usize) -> bool {
+        self.insert_with_media_evicting(tokens, media, state, bytes).0
+    }
+
+    /// Like [`insert_with_media`], returning `(stored, evicted)`.
+    pub fn insert_with_media_evicting(
+        &mut self,
+        tokens: Vec<u32>,
+        media: Vec<MediaKey>,
+        state: S,
+        bytes: usize,
+    ) -> (bool, Vec<CacheEntry<S>>) {
         if self.budget == 0 || bytes > self.budget {
-            return false;
+            return (false, Vec::new());
         }
+        let mut evicted = Vec::new();
         if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens && e.media == media) {
-            self.remove(pos);
+            evicted.push(self.remove(pos));
         }
         while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
-            self.remove(0);
+            evicted.push(self.remove(0));
         }
         self.used += bytes;
         self.entries.push(CacheEntry { tokens, media, state, bytes });
-        true
+        (true, evicted)
     }
 }
 

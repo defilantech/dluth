@@ -2277,8 +2277,15 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             return;
         }
         if let Ok(snapshot) = self.model.snapshot() {
+            let snap_id = snapshot.id;
             let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
-            self.cache.insert(tokens, DeepseekV41Cached { snapshot, served }, bytes);
+            let (stored, evicted) = self.cache.insert_evicting(tokens, DeepseekV41Cached { snapshot, served }, bytes);
+            if !stored {
+                let _ = self.model.evict_snapshot(snap_id);
+            }
+            for entry in evicted {
+                let _ = self.model.evict_snapshot(entry.state.snapshot.id);
+            }
         }
     }
 
@@ -2350,11 +2357,22 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 l
             }
             (_, Some(_)) => {
-                self.flush_live();
+                // Remove the target entry before flushing the live conversation so a tight cache
+                // budget cannot evict the entry we are about to restore (or shift its index).
                 let idx = cache_idx.expect("cache_prefix came from cache_idx");
-                let snap = self.cache.touch(idx).state.snapshot.clone();
-                let n = snap.pos;
-                self.model.restore(&snap)?;
+                let entry = self.cache.remove(idx);
+                self.flush_live();
+                let n = entry.state.snapshot.pos;
+                let restore_res = self.model.restore(&entry.state.snapshot);
+                if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
+                    let (_, evicted) = self.cache.insert_evicting(entry.tokens, entry.state, entry.bytes);
+                    for ev in evicted {
+                        let _ = self.model.evict_snapshot(ev.state.snapshot.id);
+                    }
+                } else {
+                    let _ = self.model.evict_snapshot(entry.state.snapshot.id);
+                }
+                restore_res?;
                 n
             }
             (None, None) => {
@@ -2369,7 +2387,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
         let mut fed = reused;
         while fed < tokens.len() {
             if !on_progress() {
-                if fed > 0 && self.cache.budget_bytes() > 0 && self.model.next_position() == fed {
+                if fed > 0 && self.model.next_position() == fed {
                     self.live = Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), served: None });
                 } else {
                     self.model.reset();

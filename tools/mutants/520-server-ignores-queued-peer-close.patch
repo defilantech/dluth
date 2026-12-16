@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves
+# Bug: server ignores disconnected clients while they wait in the queue.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -267,7 +267,7 @@ fn maintain_queue(queue: Arc<JobQueue>, keepalive: Duration, patience: Duration,
+         }
+         let mut idx = 0;
+         while idx < guard.items.len() {
+-            let mut drop_job = peer_closed(&guard.items[idx].stream);
++            let mut drop_job = false;
+             if !drop_job
+                 && guard.items[idx].request.stream
+                 && !keepalive.is_zero()

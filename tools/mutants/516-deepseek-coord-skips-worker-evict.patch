@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_multinode_prefix_cache_ping_pongs_and_evicts_workers
+# Bug: multi-node coordinator skips broadcasting snapshot eviction to worker ranks, leaking host RAM on workers.
+diff --git a/crates/dluth-model/src/deepseek_v41/coord.rs b/crates/dluth-model/src/deepseek_v41/coord.rs
+--- a/crates/dluth-model/src/deepseek_v41/coord.rs
++++ b/crates/dluth-model/src/deepseek_v41/coord.rs
+@@ -274,7 +274,7 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
+     }
+ 
+     fn evict_snapshot(&mut self, id: u64) -> Result<(), ModelError> {
+-        if self.comm.world_size() > 1 && id != 0 {
++        if false && self.comm.world_size() > 1 && id != 0 {
+             let mut cmd = [0u32; CMD_LEN];
+             cmd[0] = OP_EVICT_SNAPSHOT;
+             pack_u64(&mut cmd, 1, id);
