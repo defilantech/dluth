@@ -43,7 +43,7 @@ mod sys {
     include!(concat!(env!("OUT_DIR"), "/sys.rs"));
 }
 
-pub use device::CudaDevice;
+pub use device::{CudaDevice, MappedBuffer};
 pub use error::CudaError;
 pub use module::{Kernel, Module};
 

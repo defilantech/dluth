@@ -4,11 +4,12 @@
 diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -3818,7 +3818,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+@@ -4712,8 +4712,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+                 } else if use_mapped_f32 {
+                     self.dev.synchronize().map_err(cuda_err)?;
+                     let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(batch * h);
+                     if self.local_heads == 0 {
+                         slice.fill(0.0);
+                     }
+-                    self.comm.allreduce_sum_f32(slice)?;
                  } else {
-                     reduce_host.fill(0.0);
-                 }
--                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                 self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
-             }
- 

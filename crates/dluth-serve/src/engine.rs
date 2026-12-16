@@ -2550,10 +2550,17 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                 max_guesses.min(max_new.saturating_sub(generated + 1)).min(room_left).min(rem_think.saturating_sub(1))
             };
 
-            let drafts = if want_drafts > 0 {
-                self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?
+            let use_prob_dspark = want_drafts > 0 && sampler.is_unfiltered_sampled();
+            let (drafts, prob_verify) = if use_prob_dspark {
+                let draft_seed = sampler.next_seed();
+                let verify_seed = sampler.next_seed();
+                let temp = sampler.temperature();
+                let d = self.model.dspark_draft_sampled(last_tok, want_drafts, temp, draft_seed).map_err(refused)?;
+                (d, Some((temp, verify_seed)))
+            } else if want_drafts > 0 {
+                (self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?, None)
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
 
             if drafts.is_empty() {
@@ -2589,6 +2596,42 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             let mut batch = Vec::with_capacity(1 + drafts.len());
             batch.push(last_tok);
             batch.extend_from_slice(&drafts);
+            if let Some((temp, verify_seed)) = prob_verify {
+                let emitted = self.model.verify_tokens_sampled(&batch, temp, verify_seed).map_err(refused)?;
+                sweeps += 1;
+                guessed += drafts.len();
+                let mut keep = 1usize;
+                for (i, &tok) in emitted.iter().enumerate() {
+                    generated += 1;
+                    all_tokens.push(tok);
+                    reader.push(tok, &mut deltas_buf);
+                    emit_deltas(
+                        &mut deltas_buf,
+                        &mut content,
+                        &mut reasoning,
+                        &mut tool_calls,
+                        &mut stopped,
+                        &mut listener_gone,
+                    );
+                    if tok == self.eos {
+                        hit_eos = true;
+                    }
+                    if i + 1 < emitted.len() {
+                        guessed_right += 1;
+                        keep = i + 2;
+                        if hit_eos || stopped || listener_gone || generated >= max_new {
+                            break;
+                        }
+                    } else {
+                        last_tok = tok;
+                    }
+                }
+                self.model.commit_verified(keep).map_err(refused)?;
+                if hit_eos && self.model.next_position() < all_tokens.len() && self.model.next_position() < capacity {
+                    let _ = self.model.step_token(self.eos);
+                }
+                continue;
+            }
             let greedy_picks = if sampler.is_greedy_no_penalty() {
                 Some(self.model.verify_tokens_greedy(&batch).map_err(refused)?)
             } else {

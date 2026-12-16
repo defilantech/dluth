@@ -9,7 +9,7 @@
 //!   and direct 2-buffer register-resident sparse attention (`ds_sparse_attn_token`) run on GPU
 //!   with zero per-layer host round-trips for streams, routing, or KV gathering.
 
-use crate::device::CudaDevice;
+use crate::device::{CudaDevice, MappedBuffer};
 use crate::module::{Kernel, Module};
 use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
 use dluth_kernels::{
@@ -24,6 +24,7 @@ use dluth_model::deepseek_v41::config::{
 use dluth_model::deepseek_v41::engram::build_compressed_token_map;
 use dluth_model::deepseek_v41::engram_io::{EngramOpts, EngramTable};
 use dluth_model::deepseek_v41::model::{DeepseekV41Model, DeepseekV41Snapshot};
+use dluth_model::inkling::sample::splitmix64_next;
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -31,6 +32,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 fn cuda_err(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -632,6 +634,90 @@ struct PendingVerifyGpu {
     batch_len: usize,
 }
 
+struct SampledDraftGpu {
+    draft_ids: Vec<u32>,
+    temperature: f32,
+    max_q: Vec<f32>,
+    sum_q: Vec<f64>,
+    prob_q: Vec<f64>,
+}
+
+/// Opt-in per-phase sweep wall-time accumulator (enabled via `DLUTH_PROFILE_SWEEP=1`).
+#[derive(Default)]
+struct SweepProfile {
+    enabled: bool,
+    sweeps: u64,
+    dspark_layers_us: u64,
+    dspark_head_us: u64,
+    verify_engram_us: u64,
+    verify_attn_proj_us: u64,
+    verify_indexer_us: u64,
+    verify_flashmqa_us: u64,
+    verify_attn_rdma_us: u64,
+    verify_moe_routed_us: u64,
+    verify_moe_shared_us: u64,
+    verify_moe_rdma_us: u64,
+    verify_mtp_seed_us: u64,
+    verify_head_sample_us: u64,
+}
+
+impl SweepProfile {
+    fn maybe_report(&mut self, rank: usize) {
+        if !self.enabled {
+            return;
+        }
+        self.sweeps += 1;
+        if self.sweeps.is_multiple_of(10) {
+            if rank == 0 {
+                let n = self.sweeps as f64;
+                let ms = |us: u64| us as f64 / (1000.0 * n);
+                let tot = self.dspark_layers_us
+                    + self.dspark_head_us
+                    + self.verify_engram_us
+                    + self.verify_attn_proj_us
+                    + self.verify_indexer_us
+                    + self.verify_flashmqa_us
+                    + self.verify_attn_rdma_us
+                    + self.verify_moe_routed_us
+                    + self.verify_moe_shared_us
+                    + self.verify_moe_rdma_us
+                    + self.verify_mtp_seed_us
+                    + self.verify_head_sample_us;
+                eprintln!(
+                    "sweep profile ({} sweeps, avg ms): dspark_layers={:.2} dspark_head={:.2} | engram={:.2} attn_proj={:.2} indexer={:.2} flashmqa={:.2} attn_rdma={:.2} moe_routed={:.2} moe_shared={:.2} moe_rdma={:.2} mtp_seed={:.2} head_sample={:.2} | total={:.2}",
+                    self.sweeps,
+                    ms(self.dspark_layers_us),
+                    ms(self.dspark_head_us),
+                    ms(self.verify_engram_us),
+                    ms(self.verify_attn_proj_us),
+                    ms(self.verify_indexer_us),
+                    ms(self.verify_flashmqa_us),
+                    ms(self.verify_attn_rdma_us),
+                    ms(self.verify_moe_routed_us),
+                    ms(self.verify_moe_shared_us),
+                    ms(self.verify_moe_rdma_us),
+                    ms(self.verify_mtp_seed_us),
+                    ms(self.verify_head_sample_us),
+                    ms(tot),
+                );
+            }
+            self.sweeps = 0;
+            self.dspark_layers_us = 0;
+            self.dspark_head_us = 0;
+            self.verify_engram_us = 0;
+            self.verify_attn_proj_us = 0;
+            self.verify_indexer_us = 0;
+            self.verify_flashmqa_us = 0;
+            self.verify_attn_rdma_us = 0;
+            self.verify_moe_routed_us = 0;
+            self.verify_moe_shared_us = 0;
+            self.verify_moe_rdma_us = 0;
+            self.verify_mtp_seed_us = 0;
+            self.verify_head_sample_us = 0;
+        }
+    }
+}
+
 struct DevDspark {
     main_proj: DevLinear,
     main_norm: Buffer,
@@ -647,12 +733,15 @@ struct DevDspark {
     main_x: Buffer,
     markov_emb_tmp: Buffer,
     argmax_pair: Buffer,
+    sample_stats: Buffer,
+    draft_ids_u32: Buffer,
     draft_logits: Buffer,
     verify_logits: Buffer,
     verify_win_backup: Vec<Buffer>,
     verify_comp_kv_backup: HashMap<usize, Buffer>,
     verify_comp_score_backup: HashMap<usize, Buffer>,
     pending_verify: Option<PendingVerifyGpu>,
+    sampled_drafts: Option<SampledDraftGpu>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -735,6 +824,10 @@ struct Kernels<'m> {
     bf16_embed_row: Kernel<'m>,
     argmax_f32: Kernel<'m>,
     argmax_f32_batch_low_tie: Kernel<'m>,
+    softmax_stats_batch: Kernel<'m>,
+    softmax_pick_rank: Kernel<'m>,
+    residual_mass: Kernel<'m>,
+    residual_pick: Kernel<'m>,
     f32_to_bf16_vec: Kernel<'m>,
     bf16_to_f32_vec: Kernel<'m>,
     zero_f32: Kernel<'m>,
@@ -820,6 +913,10 @@ impl<'m> Kernels<'m> {
             bf16_embed_row: k("ds_bf16_embed_row")?,
             argmax_f32: k("ds_argmax_f32")?,
             argmax_f32_batch_low_tie: k("ds_argmax_f32_batch_low_tie")?,
+            softmax_stats_batch: k("ds_softmax_stats_batch")?,
+            softmax_pick_rank: k("ds_softmax_pick_rank")?,
+            residual_mass: k("ds_residual_mass")?,
+            residual_pick: k("ds_residual_pick")?,
             f32_to_bf16_vec: k("ds_f32_to_bf16_vec")?,
             bf16_to_f32_vec: k("ds_bf16_to_f32_vec")?,
             zero_f32: k("ds_zero_f32")?,
@@ -879,7 +976,6 @@ struct Scratch {
     moe_t64_start: Buffer,
     moe_t64_count: Buffer,
     moe_t64_num: Buffer,
-    reduce_bf16: Buffer,
     hc_pre_a: Buffer,
     hc_pre_b: Buffer,
     hc_post_w: Buffer,
@@ -902,6 +998,9 @@ struct Scratch {
     engram_kv: Buffer,
     logits: Buffer,
 }
+
+/// Maximum batch size routed through the zero-copy FP32 mapped RDMA buffer (`step`, verify, DSpark draft).
+const MAX_MAPPED_F32_BATCH: usize = 16;
 
 /// Blackwell `sm_121a` CUDA implementation of DeepSeek-V4.1-Flash with disk-backed MXFP8 Engram
 /// and optional multi-node `EP=N` sharding via `Comm`.
@@ -944,7 +1043,9 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     pos: usize,
     scratch: Scratch,
     reduce_host: Vec<f32>,
-    reduce_host_bf16: Vec<u16>,
+    reduce_mapped_f32: Option<MappedBuffer>,
+    reduce_mapped_bf16: Option<MappedBuffer>,
+    profile: SweepProfile,
 }
 
 impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
@@ -1425,12 +1526,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 main_x: alloc_zeroed(dev, mb * h * 4)?,
                 markov_emb_tmp: alloc_zeroed(dev, mrank * 4)?,
                 argmax_pair: alloc_zeroed(dev, mb * 2 * 4)?,
+                sample_stats: alloc_zeroed(dev, verify_batch.max(1) * 3 * 4)?,
+                draft_ids_u32: alloc_zeroed(dev, verify_batch.max(1) * 4)?,
                 draft_logits: alloc_zeroed(dev, cfg.dspark_block_size * vocab_count.max(1) * 4)?,
                 verify_logits: alloc_zeroed(dev, verify_batch * vocab_count.max(1) * 4)?,
                 verify_win_backup,
                 verify_comp_kv_backup,
                 verify_comp_score_backup,
                 pending_verify: None,
+                sampled_drafts: None,
             })
         } else {
             None
@@ -1510,7 +1614,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             moe_t64_start: alloc_zeroed(dev, max_t64 * 4)?,
             moe_t64_count: alloc_zeroed(dev, max_t64 * 4)?,
             moe_t64_num: alloc_zeroed(dev, 4)?,
-            reduce_bf16: alloc_zeroed(dev, mb * h * 2)?,
             hc_pre_a: alloc_zeroed(dev, mb * hc * 4)?,
             hc_pre_b: alloc_zeroed(dev, mb * hc * 4)?,
             hc_post_w: alloc_zeroed(dev, mb * hc * 4)?,
@@ -1571,8 +1674,18 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             history: Vec::with_capacity(max_seq),
             pos: 0,
             scratch,
+            reduce_mapped_f32: if world_size > 1 {
+                Some(dev.alloc_mapped(MAX_MAPPED_F32_BATCH * h * 4).map_err(cuda_err)?)
+            } else {
+                None
+            },
+            reduce_mapped_bf16: if world_size > 1 {
+                Some(dev.alloc_mapped(mb * h * 2).map_err(cuda_err)?)
+            } else {
+                None
+            },
             reduce_host: vec![0.0f32; mb * h],
-            reduce_host_bf16: vec![0u16; mb * h],
+            profile: SweepProfile { enabled: std::env::var_os("DLUTH_PROFILE_SWEEP").is_some(), ..Default::default() },
         })
     }
 
@@ -1770,6 +1883,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         } else {
             None
         };
+        let engram_rx = engram_hashes.as_ref().and_then(|hashes| {
+            spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, std::slice::from_ref(hashes))
+        });
 
         // GPU embedding lookup + replication across `hc_mult` streams; reset `hc_pre_a` to identity.
         {
@@ -1809,16 +1925,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut shared_kv_owner: Option<usize> = None;
         let mut shared_topk_len: usize = 0;
         let mut has_candidates = false;
-        let mut reduce_host = vec![0.0f32; h];
+        let attn_out_buf = self.reduce_mapped_f32.as_ref().map_or(self.scratch.attn_out, MappedBuffer::device_buffer);
+        let moe_out_buf = self.reduce_mapped_f32.as_ref().map_or(self.scratch.moe_out, MappedBuffer::device_buffer);
         let scoring_code: u32 = match self.cfg.scoring_func {
             ScoringFunc::SqrtSoftplus => 0,
             ScoringFunc::Sigmoid => 1,
             ScoringFunc::Softmax => 2,
         };
-
-        let engram_rx = engram_hashes.as_ref().and_then(|hashes| {
-            spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, std::slice::from_ref(hashes))
-        });
 
         for l in 0..self.cfg.num_hidden_layers {
             // 1. Optional disk-backed Engram injection (prefetched on a background thread before layer 0).
@@ -2189,20 +2302,18 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         }
                     }
                 }
-                self.launch_linear(wo_b, &self.scratch.wo_mid, &self.scratch.attn_out, h, self.local_wo_rows, false)?;
+                self.launch_linear(wo_b, &self.scratch.wo_mid, &attn_out_buf, h, self.local_wo_rows, false)?;
             }
 
             if world_size > 1 {
-                if self.local_heads > 0 {
-                    self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
-                } else {
-                    reduce_host.fill(0.0);
+                self.dev.synchronize().map_err(cuda_err)?;
+                let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(h);
+                if self.local_heads == 0 {
+                    slice.fill(0.0);
                 }
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                self.comm.allreduce_sum_f32(slice)?;
             }
-            let attn_out_ptr = self.scratch.attn_out;
-            self.launch_hc_post(&attn_out_ptr)?;
+            self.launch_hc_post(&attn_out_buf)?;
 
             // 3. FFN / MoE sub-block with GPU-resident lagged mHC (consumes `hc_pre_b`, writes next to `hc_pre_a`).
             self.launch_hc_mixes(
@@ -2331,7 +2442,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut p2s = w2_scales_ptrs.handle;
                         let mut act = self.scratch.moe_act.handle;
                         let mut ids = self.scratch.chosen_ids.handle;
-                        let mut out = self.scratch.moe_out.handle;
+                        let mut out = moe_out_buf.handle;
                         let mut args: [*mut c_void; 10] = [
                             &mut p2c as *mut _ as *mut c_void,
                             &mut p2s as *mut _ as *mut c_void,
@@ -2384,7 +2495,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut p2 = w2_ptrs.handle;
                         let mut act = self.scratch.moe_act.handle;
                         let mut ids = self.scratch.chosen_ids.handle;
-                        let mut out = self.scratch.moe_out.handle;
+                        let mut out = moe_out_buf.handle;
                         let mut args: [*mut c_void; 9] = [
                             &mut p2 as *mut _ as *mut c_void,
                             &mut act as *mut _ as *mut c_void,
@@ -2468,17 +2579,16 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         .map_err(cuda_err)?;
                     }
                 }
-                self.launch_linear(sw2, &self.scratch.moe_act, &self.scratch.moe_out, h, self.shared_count, true)?;
+                self.launch_linear(sw2, &self.scratch.moe_act, &moe_out_buf, h, self.shared_count, true)?;
             }
 
             if world_size > 1 {
-                self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.moe_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                self.dev.synchronize().map_err(cuda_err)?;
+                let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(h);
+                self.comm.allreduce_sum_f32(slice)?;
             }
 
-            let moe_out_ptr = self.scratch.moe_out;
-            self.launch_hc_post(&moe_out_ptr)?;
+            self.launch_hc_post(&moe_out_buf)?;
         }
 
         self.pos += 1;
@@ -3307,6 +3417,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         w2_scales_ptrs: &Buffer,
         w3_codes_ptrs: &Buffer,
         w3_scales_ptrs: &Buffer,
+        out_buf: &Buffer,
         batch: usize,
         top_k: usize,
         expert_offset: usize,
@@ -3433,11 +3544,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 .map_err(cuda_err)?;
             }
             {
-                let mut out = self.scratch.moe_out.handle;
+                let mut out = out_buf.handle;
                 let mut tot = (batch * h) as u32;
                 let mut zargs: [*mut c_void; 2] =
                     [&mut out as *mut _ as *mut c_void, &mut tot as *mut _ as *mut c_void];
-                // SAFETY: `moe_out` holds `batch * h` f32s.
+                // SAFETY: `out_buf` holds `batch * h` f32s.
                 unsafe { self.k.zero_f32.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut zargs) }
                     .map_err(cuda_err)?;
             }
@@ -3451,7 +3562,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 let mut tc = self.scratch.moe_t64_count.handle;
                 let mut gsl = self.scratch.moe_grp_slots.handle;
                 let mut tn = self.scratch.moe_t64_num.handle;
-                let mut out = self.scratch.moe_out.handle;
+                let mut out = out_buf.handle;
                 let mut args: [*mut c_void; 13] = [
                     &mut p2c as *mut _ as *mut c_void,
                     &mut p2s as *mut _ as *mut c_void,
@@ -3679,7 +3790,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         {
             let mut part = self.scratch.moe_partials.handle;
             let mut ids = self.scratch.chosen_ids.handle;
-            let mut out = self.scratch.moe_out.handle;
+            let mut out = out_buf.handle;
             let mut args: [*mut c_void; 7] = [
                 &mut part as *mut _ as *mut c_void,
                 &mut ids as *mut _ as *mut c_void,
@@ -3689,7 +3800,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 &mut off_u as *mut _ as *mut c_void,
                 &mut loc_u as *mut _ as *mut c_void,
             ];
-            // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `moe_out` holds `[batch, h]`.
+            // SAFETY: `moe_partials` holds `[batch, top_k, h]`, `out_buf` holds `[batch, h]`.
             unsafe { self.k.moe_sum_partials.launch((h_u.div_ceil(256), batch_u, 1), (256, 1, 1), &mut args) }
                 .map_err(cuda_err)
         }
@@ -3867,6 +3978,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         } else {
             None
         };
+        let engram_rx = engram_hashes_batch
+            .as_ref()
+            .and_then(|per_tok| spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, per_tok));
 
         if let Some(em) = image_embeds {
             self.dev.upload(&self.scratch.collapsed, f32_as_bytes(em)).map_err(cuda_err)?;
@@ -3936,18 +4050,32 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut has_candidates = false;
         let mut reduce_host = std::mem::take(&mut self.reduce_host);
         reduce_host.resize(batch * h, 0.0);
-        let mut reduce_host_bf16 = std::mem::take(&mut self.reduce_host_bf16);
-        reduce_host_bf16.resize(batch * h, 0);
+        let use_mapped_f32 = world_size > 1 && batch <= MAX_MAPPED_F32_BATCH;
         let use_bf16_ar = world_size > 1 && batch >= 32;
+        let attn_out_buf = if use_mapped_f32 {
+            self.reduce_mapped_f32.as_ref().expect("world_size > 1").device_buffer()
+        } else {
+            self.scratch.attn_out
+        };
+        let moe_out_buf = if use_mapped_f32 {
+            self.reduce_mapped_f32.as_ref().expect("world_size > 1").device_buffer()
+        } else {
+            self.scratch.moe_out
+        };
+        let red_bf16_buf = self.reduce_mapped_bf16.as_ref().map(MappedBuffer::device_buffer);
         let scoring_code: u32 = match self.cfg.scoring_func {
             ScoringFunc::SqrtSoftplus => 0,
             ScoringFunc::Sigmoid => 1,
             ScoringFunc::Softmax => 2,
         };
-        let engram_rx = engram_hashes_batch
-            .as_ref()
-            .and_then(|per_tok| spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, per_tok));
 
+        let prof = self.profile.enabled && record_rollback;
+        let mut t_mark = if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            Instant::now()
+        } else {
+            Instant::now()
+        };
         for l in 0..self.cfg.num_hidden_layers {
             // 1. Optional disk-backed Engram injection (prefetched in parallel on a background thread before layer 0).
             if let Some(eg) = &self.layers[l].engram {
@@ -3988,6 +4116,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             // Capture target-layer attention input (`h.mean(dim=2)`) for DSpark MTP.
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_engram_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             if let Some(ds) = &self.dspark {
                 if let Some(slot) = self.cfg.dspark_target_layer_ids.iter().position(|&id| id == l) {
                     self.launch_mean_streams(
@@ -4172,6 +4305,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             // Compressor pooling & indexer top-k (only on the 4 compressor / 8 indexer layers; skipped on 32/40 layers!).
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_attn_proj_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             let (comp_kv_ptr, n_slots): (u64, usize) = if let Some(nz_ratio) = std::num::NonZeroUsize::new(ratio) {
                 let owner = shared_kv_owner.expect("kv_source precedes compressed layer");
                 if self.layers[l].compressor.is_some() || self.layers[l].indexer.is_some() {
@@ -4495,6 +4633,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
 
             // ONE batched Split-K FlashMQA launch across all `batch` tokens (reads untouched pre-batch `window_kv[l]`
             // + current-batch `scratch.wkv` + `compress_kv`), followed by ONE batched `window_kv[l]` scatter + backup!
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_indexer_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             if self.local_heads > 0 {
                 let attn_sink = self.layers[l].attn_sink.expect("local_heads > 0 implies attn_sink");
                 self.launch_sparse_attn_batch(
@@ -4521,7 +4664,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 self.launch_linear_batch(
                     wo_b,
                     &self.scratch.wo_mid,
-                    &self.scratch.attn_out,
+                    &attn_out_buf,
                     h,
                     self.local_wo_rows,
                     batch,
@@ -4529,38 +4672,50 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 )?;
             }
 
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_flashmqa_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             if world_size > 1 {
                 if use_bf16_ar {
                     let mut tot = (batch * h) as u32;
+                    let rb = red_bf16_buf.expect("world_size > 1");
                     if self.local_heads > 0 {
                         let mut in_p = self.scratch.attn_out.handle;
-                        let mut out_p = self.scratch.reduce_bf16.handle;
+                        let mut out_p = rb.handle;
                         let mut cargs: [*mut c_void; 3] = [
                             &mut in_p as *mut _ as *mut c_void,
                             &mut out_p as *mut _ as *mut c_void,
                             &mut tot as *mut _ as *mut c_void,
                         ];
-                        // SAFETY: `attn_out` and `reduce_bf16` hold `batch * h` elements.
+                        // SAFETY: `attn_out` and `reduce_mapped_bf16` hold `batch * h` elements.
                         unsafe { self.k.f32_to_bf16_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
                             .map_err(cuda_err)?;
-                        self.dev
-                            .download(&self.scratch.reduce_bf16, u16_as_bytes_mut(&mut reduce_host_bf16))
-                            .map_err(cuda_err)?;
-                    } else {
-                        reduce_host_bf16.fill(0);
                     }
-                    self.comm.allreduce_sum_bf16(&mut reduce_host_bf16)?;
-                    self.dev.upload(&self.scratch.reduce_bf16, u16_as_bytes(&reduce_host_bf16)).map_err(cuda_err)?;
-                    let mut in_p = self.scratch.reduce_bf16.handle;
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_bf16.as_mut().expect("world_size > 1").as_u16_mut(batch * h);
+                    if self.local_heads == 0 {
+                        slice.fill(0);
+                    }
+                    self.comm.allreduce_sum_bf16(slice)?;
+                    let mut in_p = rb.handle;
                     let mut out_p = self.scratch.attn_out.handle;
                     let mut cargs: [*mut c_void; 3] = [
                         &mut in_p as *mut _ as *mut c_void,
                         &mut out_p as *mut _ as *mut c_void,
                         &mut tot as *mut _ as *mut c_void,
                     ];
-                    // SAFETY: `reduce_bf16` and `attn_out` hold `batch * h` elements.
+                    // SAFETY: `reduce_mapped_bf16` and `attn_out` hold `batch * h` elements.
                     unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
                         .map_err(cuda_err)?;
+                } else if use_mapped_f32 {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(batch * h);
+                    if self.local_heads == 0 {
+                        slice.fill(0.0);
+                    }
+                    self.comm.allreduce_sum_f32(slice)?;
                 } else {
                     if self.local_heads > 0 {
                         self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
@@ -4572,8 +4727,12 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
             }
 
-            let attn_out_ptr = self.scratch.attn_out;
-            self.launch_hc_post_batch(&attn_out_ptr, batch)?;
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_attn_rdma_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
+            self.launch_hc_post_batch(&attn_out_buf, batch)?;
 
             // 3. Batched FFN / MoE sub-block (consumes `hc_pre_b`, writes next to `hc_pre_a`).
             self.launch_hc_mixes_batch(
@@ -4663,6 +4822,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             w2_scales_ptrs,
                             w3_codes_ptrs,
                             w3_scales_ptrs,
+                            &moe_out_buf,
                             batch,
                             top_k,
                             self.expert_offset,
@@ -4728,7 +4888,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             let mut p2s = w2_scales_ptrs.handle;
                             let mut act = self.scratch.moe_act.handle;
                             let mut ids = self.scratch.chosen_ids.handle;
-                            let mut out = self.scratch.moe_out.handle;
+                            let mut out = moe_out_buf.handle;
                             let mut args: [*mut c_void; 10] = [
                                 &mut p2c as *mut _ as *mut c_void,
                                 &mut p2s as *mut _ as *mut c_void,
@@ -4784,7 +4944,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut p2 = w2_ptrs.handle;
                         let mut act = self.scratch.moe_act.handle;
                         let mut ids = self.scratch.chosen_ids.handle;
-                        let mut out = self.scratch.moe_out.handle;
+                        let mut out = moe_out_buf.handle;
                         let mut args: [*mut c_void; 9] = [
                             &mut p2 as *mut _ as *mut c_void,
                             &mut act as *mut _ as *mut c_void,
@@ -4803,6 +4963,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
             }
 
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_moe_routed_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             if self.shared_count > 0 {
                 let sw1 = self.layers[l].shared_w1.as_ref().expect("shared_count > 0 implies shared_w1");
                 let sw2 = self.layers[l].shared_w2.as_ref().expect("shared_count > 0 implies shared_w2");
@@ -4899,45 +5064,45 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         .map_err(cuda_err)?;
                     }
                 }
-                self.launch_linear_batch(
-                    sw2,
-                    &self.scratch.moe_act,
-                    &self.scratch.moe_out,
-                    h,
-                    self.shared_count,
-                    batch,
-                    true,
-                )?;
+                self.launch_linear_batch(sw2, &self.scratch.moe_act, &moe_out_buf, h, self.shared_count, batch, true)?;
             }
 
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_moe_shared_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
             if world_size > 1 {
                 if use_bf16_ar {
                     let mut tot = (batch * h) as u32;
+                    let rb = red_bf16_buf.expect("world_size > 1");
                     let mut in_p = self.scratch.moe_out.handle;
-                    let mut out_p = self.scratch.reduce_bf16.handle;
+                    let mut out_p = rb.handle;
                     let mut cargs: [*mut c_void; 3] = [
                         &mut in_p as *mut _ as *mut c_void,
                         &mut out_p as *mut _ as *mut c_void,
                         &mut tot as *mut _ as *mut c_void,
                     ];
-                    // SAFETY: `moe_out` and `reduce_bf16` hold `batch * h` elements.
+                    // SAFETY: `moe_out` and `reduce_mapped_bf16` hold `batch * h` elements.
                     unsafe { self.k.f32_to_bf16_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
                         .map_err(cuda_err)?;
-                    self.dev
-                        .download(&self.scratch.reduce_bf16, u16_as_bytes_mut(&mut reduce_host_bf16))
-                        .map_err(cuda_err)?;
-                    self.comm.allreduce_sum_bf16(&mut reduce_host_bf16)?;
-                    self.dev.upload(&self.scratch.reduce_bf16, u16_as_bytes(&reduce_host_bf16)).map_err(cuda_err)?;
-                    let mut in_p = self.scratch.reduce_bf16.handle;
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_bf16.as_mut().expect("world_size > 1").as_u16_mut(batch * h);
+                    self.comm.allreduce_sum_bf16(slice)?;
+                    let mut in_p = rb.handle;
                     let mut out_p = self.scratch.moe_out.handle;
                     let mut cargs: [*mut c_void; 3] = [
                         &mut in_p as *mut _ as *mut c_void,
                         &mut out_p as *mut _ as *mut c_void,
                         &mut tot as *mut _ as *mut c_void,
                     ];
-                    // SAFETY: `reduce_bf16` and `moe_out` hold `batch * h` elements.
+                    // SAFETY: `reduce_mapped_bf16` and `moe_out` hold `batch * h` elements.
                     unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
                         .map_err(cuda_err)?;
+                } else if use_mapped_f32 {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(batch * h);
+                    self.comm.allreduce_sum_f32(slice)?;
                 } else {
                     self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
                     self.comm.allreduce_sum_f32(&mut reduce_host)?;
@@ -4945,15 +5110,22 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
             }
 
-            let moe_out_ptr = self.scratch.moe_out;
-            self.launch_hc_post_batch(&moe_out_ptr, batch)?;
+            if prof {
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.profile.verify_moe_rdma_us += t_mark.elapsed().as_micros() as u64;
+                t_mark = Instant::now();
+            }
+            self.launch_hc_post_batch(&moe_out_buf, batch)?;
         }
         self.reduce_host = reduce_host;
-        self.reduce_host_bf16 = reduce_host_bf16;
 
         self.pos += batch;
         if seed_mtp && self.dspark.is_some() {
             self.seed_mtp_kv_batch(pos0, batch)?;
+        }
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.verify_mtp_seed_us += t_mark.elapsed().as_micros() as u64;
         }
 
         match logits_mode {
@@ -5041,8 +5213,150 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     /// Runs the GPU 3-layer DSpark speculative draft stack conditioned on `last_token` and the
     /// already-seeded `mtp_window_kv`, returning up to `max_drafts` greedy draft tokens.
     pub fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        self.dspark_draft_inner(last_token, max_drafts, None)
+    }
+
+    /// Runs the GPU 3-layer DSpark speculative draft stack and samples up to `max_drafts`
+    /// probabilistic draft tokens at `temperature > 0` using `seed`, keeping the post-Markov
+    /// draft logits on GPU for distributed exact rejection sampling in `verify_tokens_sampled`.
+    pub fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        if !(temperature > 0.0 && temperature.is_finite()) {
+            return Err(ModelError::Format(format!(
+                "dspark_draft_sampled requires temperature > 0, got {temperature}"
+            )));
+        }
+        self.dspark_draft_inner(last_token, max_drafts, Some((temperature, seed)))
+    }
+
+    fn vocab_owner_rank(&self, token_id: u32) -> usize {
+        let world_size = self.comm.world_size();
+        let tid = token_id as usize;
+        for r in 0..world_size {
+            let (start, count) = balanced_partition(self.cfg.vocab_size, r, world_size);
+            if tid >= start && tid < start + count {
+                return r;
+            }
+        }
+        0
+    }
+
+    /// Picks a token deterministically from a sharded `[vocab_count]` logit row given every rank's
+    /// `(local_max, local_sum_exp)` at `temperature > 0` and shared uniform `u in [0, 1)`.
+    /// Returns `(chosen_id, prob_of_chosen, global_max, global_sum_exp)`.
+    fn pick_from_distributed_stats(
+        &self,
+        row_buf: Buffer,
+        out_pair_buf: Buffer,
+        rank_max_sum: &[(f32, f32)],
+        temperature: f32,
+        u: f64,
+    ) -> Result<(u32, f64, f32, f64), ModelError> {
+        let world_size = self.comm.world_size();
+        let rank = self.comm.rank();
+        let inv_t_f64 = 1.0 / (temperature as f64);
+        let mut global_max = f32::NEG_INFINITY;
+        for &(m, s) in rank_max_sum {
+            if s > 0.0 && m > global_max {
+                global_max = m;
+            }
+        }
+        if !global_max.is_finite() {
+            return Ok((0, 1.0, global_max, 1.0));
+        }
+        let mut weights = vec![0.0f64; world_size];
+        let mut global_sum = 0.0f64;
+        for (r, &(m, s)) in rank_max_sum.iter().enumerate() {
+            if s > 0.0 {
+                let w = (s as f64) * (((m - global_max) as f64) * inv_t_f64).exp();
+                weights[r] = w;
+                global_sum += w;
+            }
+        }
+        if global_sum <= 0.0 {
+            return Ok((0, 1.0, global_max, 1.0));
+        }
+        let target = u.clamp(0.0, 1.0 - f64::EPSILON) * global_sum;
+        let mut cum = 0.0f64;
+        let mut win_rank = 0usize;
+        let mut found = false;
+        let mut last_pos_rank = 0usize;
+        for (r, &w) in weights.iter().enumerate() {
+            if w > 0.0 {
+                last_pos_rank = r;
+                if !found && target < cum + w {
+                    win_rank = r;
+                    found = true;
+                    break;
+                }
+                cum += w;
+            }
+        }
+        if !found {
+            win_rank = last_pos_rank;
+            cum = (global_sum - weights[win_rank]).max(0.0);
+        }
+        let (win_m, win_s) = rank_max_sum[win_rank];
+        let scale = (((win_m - global_max) as f64) * inv_t_f64).exp().max(f64::MIN_POSITIVE);
+        let local_target = ((target - cum).max(0.0) / scale).min(win_s as f64);
+
+        let mut pair_host = [0.0f32; 2];
+        if rank == win_rank && self.vocab_count > 0 {
+            let mut lptr = row_buf.handle;
+            let mut pptr = out_pair_buf.handle;
+            let mut nu = self.vocab_count as u32;
+            let mut vs = self.vocab_start as u32;
+            let mut lm = win_m;
+            let mut inv_t = 1.0f32 / temperature;
+            let mut tmass = local_target;
+            let mut args: [*mut c_void; 7] = [
+                &mut lptr as *mut _ as *mut c_void,
+                &mut pptr as *mut _ as *mut c_void,
+                &mut nu as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+                &mut lm as *mut _ as *mut c_void,
+                &mut inv_t as *mut _ as *mut c_void,
+                &mut tmass as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `row_buf` holds `vocab_count` f32s; `out_pair_buf` holds 2 f32s.
+            unsafe { self.k.softmax_pick_rank.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+            self.download_f32(&out_pair_buf, &mut pair_host)?;
+        }
+        if world_size > 1 {
+            if rank != win_rank {
+                pair_host = [0.0f32; 2];
+            }
+            self.comm.allreduce_sum_f32(&mut pair_host)?;
+        }
+        let chosen_logit = pair_host[0];
+        let chosen_id = pair_host[1] as u32;
+        let prob = (((chosen_logit - global_max) as f64) * inv_t_f64).exp() / global_sum;
+        Ok((chosen_id, prob, global_max, global_sum))
+    }
+
+    fn dspark_draft_inner(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        sampled: Option<(f32, u64)>,
+    ) -> Result<Vec<u32>, ModelError> {
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.sampled_drafts = None;
+        }
         let Some(n_mtp_layers) = self.dspark.as_ref().map(|ds| ds.layers.len()) else {
             return Ok(Vec::new());
+        };
+        let prof = self.profile.enabled;
+        let mut t_mark = if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            Instant::now()
+        } else {
+            Instant::now()
         };
         let block = self.cfg.dspark_block_size;
         let pos = self.pos;
@@ -5110,7 +5424,18 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             unsafe { self.k.dspark_fill_idxs.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
         }
 
-        let mut reduce_host = vec![0.0f32; block * h];
+        let use_mapped_f32 = world_size > 1 && block <= MAX_MAPPED_F32_BATCH;
+        let attn_out_buf = if use_mapped_f32 {
+            self.reduce_mapped_f32.as_ref().expect("world_size > 1").device_buffer()
+        } else {
+            self.scratch.attn_out
+        };
+        let moe_out_buf = if use_mapped_f32 {
+            self.reduce_mapped_f32.as_ref().expect("world_size > 1").device_buffer()
+        } else {
+            self.scratch.moe_out
+        };
+        let mut reduce_host = if world_size > 1 && !use_mapped_f32 { vec![0.0f32; block * h] } else { Vec::new() };
         let (mtp_expert_offset, mtp_local_experts) = {
             let ds = self.dspark.as_ref().expect("checked");
             (ds.expert_offset, ds.local_experts)
@@ -5230,7 +5555,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     self.launch_linear_batch(
                         wo_b,
                         &self.scratch.wo_mid,
-                        &self.scratch.attn_out,
+                        &attn_out_buf,
                         h,
                         self.local_wo_rows,
                         block,
@@ -5240,16 +5565,24 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             if world_size > 1 {
-                if self.local_heads > 0 {
-                    self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
+                if use_mapped_f32 {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(block * h);
+                    if self.local_heads == 0 {
+                        slice.fill(0.0);
+                    }
+                    self.comm.allreduce_sum_f32(slice)?;
                 } else {
-                    reduce_host.fill(0.0);
+                    if self.local_heads > 0 {
+                        self.download_f32(&self.scratch.attn_out, &mut reduce_host)?;
+                    } else {
+                        reduce_host.fill(0.0);
+                    }
+                    self.comm.allreduce_sum_f32(&mut reduce_host)?;
+                    self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
                 }
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.attn_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
             }
-            let attn_out_ptr = self.scratch.attn_out;
-            self.launch_hc_post_batch(&attn_out_ptr, block)?;
+            self.launch_hc_post_batch(&attn_out_buf, block)?;
 
             // 2. FFN / MoE sub-block (128 MTP routed experts with balanced partition + shared expert).
             {
@@ -5332,6 +5665,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                                 w2_scales_ptrs,
                                 w3_codes_ptrs,
                                 w3_scales_ptrs,
+                                &moe_out_buf,
                                 block,
                                 top_k,
                                 mtp_expert_offset,
@@ -5397,7 +5731,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                                 let mut p2s = w2_scales_ptrs.handle;
                                 let mut act = self.scratch.moe_act.handle;
                                 let mut ids = self.scratch.chosen_ids.handle;
-                                let mut out = self.scratch.moe_out.handle;
+                                let mut out = moe_out_buf.handle;
                                 let mut args: [*mut c_void; 10] = [
                                     &mut p2c as *mut _ as *mut c_void,
                                     &mut p2s as *mut _ as *mut c_void,
@@ -5457,7 +5791,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             let mut p2 = w2_ptrs.handle;
                             let mut act = self.scratch.moe_act.handle;
                             let mut ids = self.scratch.chosen_ids.handle;
-                            let mut out = self.scratch.moe_out.handle;
+                            let mut out = moe_out_buf.handle;
                             let mut args: [*mut c_void; 9] = [
                                 &mut p2 as *mut _ as *mut c_void,
                                 &mut act as *mut _ as *mut c_void,
@@ -5572,7 +5906,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     self.launch_linear_batch(
                         sw2,
                         &self.scratch.moe_act,
-                        &self.scratch.moe_out,
+                        &moe_out_buf,
                         h,
                         self.shared_count,
                         block,
@@ -5582,20 +5916,49 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             }
 
             if world_size > 1 {
-                self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
-                self.comm.allreduce_sum_f32(&mut reduce_host)?;
-                self.dev.upload(&self.scratch.moe_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                if use_mapped_f32 {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(block * h);
+                    self.comm.allreduce_sum_f32(slice)?;
+                } else {
+                    self.download_f32(&self.scratch.moe_out, &mut reduce_host)?;
+                    self.comm.allreduce_sum_f32(&mut reduce_host)?;
+                    self.dev.upload(&self.scratch.moe_out, f32_as_bytes(&reduce_host)).map_err(cuda_err)?;
+                }
             }
-            let moe_out_ptr = self.scratch.moe_out;
-            self.launch_hc_post_batch(&moe_out_ptr, block)?;
+            self.launch_hc_post_batch(&moe_out_buf, block)?;
         }
 
-        // Markov head (`forward_head`): batched `lm_head` once, then sequential Markov bias + distributed 24-byte argmax.
-        let ds = self.dspark.as_ref().expect("checked");
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.dspark_layers_us += t_mark.elapsed().as_micros() as u64;
+            t_mark = Instant::now();
+        }
+        // Markov head (`forward_head`): batched `lm_head` once, then sequential Markov bias + distributed argmax or sampling.
+        let (
+            ds_norm,
+            ds_draft_logits,
+            ds_markov_embed,
+            ds_markov_emb_tmp,
+            ds_markov_head,
+            ds_argmax_pair,
+            ds_sample_stats,
+        ) = {
+            let ds = self.dspark.as_ref().expect("checked");
+            (
+                ds.norm,
+                ds.draft_logits,
+                ds.markov_embed,
+                ds.markov_emb_tmp,
+                ds.markov_head,
+                ds.argmax_pair,
+                ds.sample_stats,
+            )
+        };
         self.launch_hc_pre_batch(&self.scratch.hc_pre_a, block)?;
-        self.launch_rmsnorm_batch(&self.scratch.collapsed, &ds.norm, &self.scratch.normed, h, eps, block)?;
+        self.launch_rmsnorm_batch(&self.scratch.collapsed, &ds_norm, &self.scratch.normed, h, eps, block)?;
         if let Some(head) = &self.head {
-            self.launch_bf16_gemm(head, &self.scratch.normed, &ds.draft_logits, self.vocab_count, h, block, false)?;
+            self.launch_bf16_gemm(head, &self.scratch.normed, &ds_draft_logits, self.vocab_count, h, block, false)?;
         }
 
         let keep = max_drafts.min(block);
@@ -5604,11 +5967,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mut prev_tok = last_token;
         let mut pair_host = [0.0f32; 2];
         let mut all_pairs = vec![0.0f32; world_size * 2];
+        let mut rng_state = sampled.map(|(_, s)| s).unwrap_or(0);
+        let mut max_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let mut sum_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let mut prob_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
 
         for b in 0..keep {
             {
-                let mut tptr = ds.markov_embed.handle;
-                let mut optr = ds.markov_emb_tmp.handle;
+                let mut tptr = ds_markov_embed.handle;
+                let mut optr = ds_markov_emb_tmp.handle;
                 let mut tid = prev_tok;
                 let mut dim = mrank as u32;
                 let mut args: [*mut c_void; 4] = [
@@ -5621,55 +5988,108 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 unsafe { self.k.bf16_embed_row.launch((dim.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
                     .map_err(cuda_err)?;
             }
-            let (local_val, local_id) = if let Some(mh) = &ds.markov_head {
-                let logits_b = Buffer {
-                    handle: ds.draft_logits.handle + (b * self.vocab_count * 4) as u64,
-                    bytes: self.vocab_count * 4,
-                };
-                self.launch_bf16_matvec(mh, &ds.markov_emb_tmp, &logits_b, self.vocab_count, mrank, true)?;
-                {
+            let logits_b = Buffer {
+                handle: ds_draft_logits.handle + (b * self.vocab_count * 4) as u64,
+                bytes: self.vocab_count * 4,
+            };
+            if let Some(mh) = &ds_markov_head {
+                self.launch_bf16_matvec(mh, &ds_markov_emb_tmp, &logits_b, self.vocab_count, mrank, true)?;
+            }
+
+            let next_tok = if let Some((temp, _)) = sampled {
+                let mut local_stats = [f32::MIN, 0.0f32, 0.0f32];
+                if self.vocab_count > 0 {
                     let mut lptr = logits_b.handle;
-                    let mut pptr = ds.argmax_pair.handle;
+                    let mut dptr = 0u64;
+                    let mut sptr = ds_sample_stats.handle;
                     let mut nu = self.vocab_count as u32;
                     let mut vs = self.vocab_start as u32;
-                    let mut args: [*mut c_void; 4] = [
+                    let mut inv_t = 1.0f32 / temp;
+                    let mut args: [*mut c_void; 6] = [
                         &mut lptr as *mut _ as *mut c_void,
-                        &mut pptr as *mut _ as *mut c_void,
+                        &mut dptr as *mut _ as *mut c_void,
+                        &mut sptr as *mut _ as *mut c_void,
                         &mut nu as *mut _ as *mut c_void,
                         &mut vs as *mut _ as *mut c_void,
+                        &mut inv_t as *mut _ as *mut c_void,
                     ];
-                    // SAFETY: `logits_b` holds `vocab_count` f32s; `argmax_pair` holds 2 f32s.
-                    unsafe { self.k.argmax_f32.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+                    // SAFETY: `logits_b` holds `vocab_count` f32s; `sample_stats` holds at least 3 f32s; `draft_ids` is null.
+                    unsafe { self.k.softmax_stats_batch.launch((1, 1, 1), (256, 1, 1), &mut args) }
+                        .map_err(cuda_err)?;
+                    self.download_f32(&ds_sample_stats, &mut local_stats)?;
                 }
-                self.download_f32(&ds.argmax_pair, &mut pair_host)?;
-                (pair_host[0], pair_host[1] as u32)
+                let rank_max_sum: Vec<(f32, f32)> = if world_size > 1 {
+                    all_pairs.fill(0.0);
+                    all_pairs[2 * rank] = local_stats[0];
+                    all_pairs[2 * rank + 1] = local_stats[1];
+                    self.comm.allreduce_sum_f32(&mut all_pairs)?;
+                    (0..world_size).map(|r| (all_pairs[2 * r], all_pairs[2 * r + 1])).collect()
+                } else {
+                    vec![(local_stats[0], local_stats[1])]
+                };
+                let u = splitmix64_next(&mut rng_state);
+                let (tok, prob, mq, zq) =
+                    self.pick_from_distributed_stats(logits_b, ds_argmax_pair, &rank_max_sum, temp, u)?;
+                max_q.push(mq);
+                sum_q.push(zq);
+                prob_q.push(prob);
+                tok
             } else {
-                (f32::NEG_INFINITY, 0u32)
-            };
-
-            let next_tok = if world_size > 1 {
-                all_pairs.fill(0.0);
-                all_pairs[2 * rank] = local_val;
-                all_pairs[2 * rank + 1] = local_id as f32;
-                self.comm.allreduce_sum_f32(&mut all_pairs)?;
-                let mut best_v = f32::NEG_INFINITY;
-                let mut best_id = 0u32;
-                let mut has_any = false;
-                for r in 0..world_size {
-                    let v = all_pairs[2 * r];
-                    let id = all_pairs[2 * r + 1] as u32;
-                    if !has_any || v > best_v || (v == best_v && id > best_id) {
-                        best_v = v;
-                        best_id = id;
-                        has_any = true;
+                let (local_val, local_id) = if ds_markov_head.is_some() {
+                    {
+                        let mut lptr = logits_b.handle;
+                        let mut pptr = ds_argmax_pair.handle;
+                        let mut nu = self.vocab_count as u32;
+                        let mut vs = self.vocab_start as u32;
+                        let mut args: [*mut c_void; 4] = [
+                            &mut lptr as *mut _ as *mut c_void,
+                            &mut pptr as *mut _ as *mut c_void,
+                            &mut nu as *mut _ as *mut c_void,
+                            &mut vs as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `logits_b` holds `vocab_count` f32s; `argmax_pair` holds 2 f32s.
+                        unsafe { self.k.argmax_f32.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
                     }
+                    self.download_f32(&ds_argmax_pair, &mut pair_host)?;
+                    (pair_host[0], pair_host[1] as u32)
+                } else {
+                    (f32::NEG_INFINITY, 0u32)
+                };
+
+                if world_size > 1 {
+                    all_pairs.fill(0.0);
+                    all_pairs[2 * rank] = local_val;
+                    all_pairs[2 * rank + 1] = local_id as f32;
+                    self.comm.allreduce_sum_f32(&mut all_pairs)?;
+                    let mut best_v = f32::NEG_INFINITY;
+                    let mut best_id = 0u32;
+                    let mut has_any = false;
+                    for r in 0..world_size {
+                        let v = all_pairs[2 * r];
+                        let id = all_pairs[2 * r + 1] as u32;
+                        if !has_any || v > best_v || (v == best_v && id > best_id) {
+                            best_v = v;
+                            best_id = id;
+                            has_any = true;
+                        }
+                    }
+                    best_id
+                } else {
+                    local_id
                 }
-                best_id
-            } else {
-                local_id
             };
             drafts.push(next_tok);
             prev_tok = next_tok;
+        }
+        if let Some((temp, _)) = sampled {
+            if let Some(ds) = self.dspark.as_mut() {
+                ds.sampled_drafts =
+                    Some(SampledDraftGpu { draft_ids: drafts.clone(), temperature: temp, max_q, sum_q, prob_q });
+            }
+        }
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.dspark_head_us += t_mark.elapsed().as_micros() as u64;
         }
         Ok(drafts)
     }
@@ -5732,6 +6152,14 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
 
         self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true)?;
 
+        let prof = self.profile.enabled;
+        let t_head = if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            Instant::now()
+        } else {
+            Instant::now()
+        };
+
         let (ds_verify_logits, ds_argmax_pair) = {
             let ds = self.dspark.as_ref().expect("checked");
             (ds.verify_logits, ds.argmax_pair)
@@ -5792,7 +6220,298 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if let Some(ds) = self.dspark.as_mut() {
             ds.pending_verify = Some(PendingVerifyGpu { base_pos, batch_len: batch });
         }
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.verify_head_sample_us += t_head.elapsed().as_micros() as u64;
+            self.profile.maybe_report(rank);
+        }
         Ok(picks)
+    }
+
+    /// Fast distributed lossless speculative rejection sampling for `temperature > 0`
+    /// (`top_p == 1`, `top_k == 0`, `presence_penalty == 0`): computes sharded `lm_head` on GPU,
+    /// exchanges `world_size * batch * 12` bytes of softmax stats (216 bytes for 3 ranks x 6 tokens
+    /// instead of 3.1 MiB of logits), runs exact `min(1, p(d)/q(d))` acceptance, and draws any
+    /// residual `norm(max(0, p - q))` or bonus token directly on the winning vocab shard.
+    pub fn verify_tokens_sampled(
+        &mut self,
+        tokens: &[u32],
+        temperature: f32,
+        mut seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("verify_tokens_sampled called with empty slice".into()));
+        }
+        if !(temperature > 0.0 && temperature.is_finite()) {
+            return Err(ModelError::Format(format!(
+                "verify_tokens_sampled requires temperature > 0, got {temperature}"
+            )));
+        }
+        let max_verify = (self.cfg.dspark_block_size + 1).min(self.max_prefill_batch);
+        if self.dspark.is_none() || tokens.len() > max_verify {
+            return Err(ModelError::Format(
+                "verify_tokens_sampled requires active DSpark buffers and tokens.len() <= block + 1".into(),
+            ));
+        }
+        let cache = self.dspark.as_mut().and_then(|ds| ds.sampled_drafts.take()).ok_or_else(|| {
+            ModelError::Format("verify_tokens_sampled called without preceding dspark_draft_sampled".into())
+        })?;
+        if tokens.len() != 1 + cache.draft_ids.len()
+            || tokens[1..] != cache.draft_ids[..]
+            || cache.temperature != temperature
+        {
+            return Err(ModelError::Format(
+                "verify_tokens_sampled tokens or temperature do not match dspark_draft_sampled".into(),
+            ));
+        }
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.pending_verify = None;
+        }
+        let base_pos = self.pos;
+        let batch = tokens.len();
+        let k = cache.draft_ids.len();
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let world_size = self.comm.world_size();
+        let rank = self.comm.rank();
+        let inv_t_f32 = 1.0f32 / temperature;
+        let inv_t_f64 = 1.0 / (temperature as f64);
+
+        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true)?;
+
+        let prof = self.profile.enabled;
+        let t_head = if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            Instant::now()
+        } else {
+            Instant::now()
+        };
+
+        let (ds_verify_logits, ds_draft_logits, ds_sample_stats, ds_draft_ids_u32, ds_argmax_pair) = {
+            let ds = self.dspark.as_ref().expect("checked");
+            (ds.verify_logits, ds.draft_logits, ds.sample_stats, ds.draft_ids_u32, ds.argmax_pair)
+        };
+        self.launch_hc_pre_batch(&self.scratch.hc_pre_a, batch)?;
+        self.launch_rmsnorm_batch(&self.scratch.collapsed, &self.norm, &self.scratch.normed, h, eps, batch)?;
+
+        let mut local_stats = vec![0.0f32; batch * 3];
+        if let Some(head) = &self.head {
+            self.launch_bf16_gemm(head, &self.scratch.normed, &ds_verify_logits, self.vocab_count, h, batch, false)?;
+            let mut draft_padded = vec![0u32; batch];
+            draft_padded[..k].copy_from_slice(&cache.draft_ids);
+            self.dev.upload(&ds_draft_ids_u32, u32_as_bytes(&draft_padded)).map_err(cuda_err)?;
+            let mut lptr = ds_verify_logits.handle;
+            let mut dptr = ds_draft_ids_u32.handle;
+            let mut sptr = ds_sample_stats.handle;
+            let mut nu = self.vocab_count as u32;
+            let mut vs = self.vocab_start as u32;
+            let mut inv_t = inv_t_f32;
+            let mut args: [*mut c_void; 6] = [
+                &mut lptr as *mut _ as *mut c_void,
+                &mut dptr as *mut _ as *mut c_void,
+                &mut sptr as *mut _ as *mut c_void,
+                &mut nu as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+                &mut inv_t as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `verify_logits` holds `[batch, vocab_count]`, `draft_ids_u32` holds `batch`, `sample_stats` holds `batch * 3`.
+            unsafe { self.k.softmax_stats_batch.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }
+                .map_err(cuda_err)?;
+            self.download_f32(&ds_sample_stats, &mut local_stats)?;
+        } else {
+            for t in 0..batch {
+                local_stats[t * 3] = f32::MIN;
+                local_stats[t * 3 + 1] = 0.0;
+                local_stats[t * 3 + 2] = 0.0;
+            }
+        }
+
+        let gather = if world_size > 1 {
+            let mut g = vec![0.0f32; world_size * batch * 3];
+            g[rank * batch * 3..(rank + 1) * batch * 3].copy_from_slice(&local_stats);
+            self.comm.allreduce_sum_f32(&mut g)?;
+            g
+        } else {
+            local_stats
+        };
+
+        let mut p_max = vec![f32::NEG_INFINITY; batch];
+        let mut p_sum = vec![0.0f64; batch];
+        let mut p_prob = vec![0.0f64; k];
+        for t in 0..batch {
+            let mut gm = f32::NEG_INFINITY;
+            for r in 0..world_size {
+                let base = (r * batch + t) * 3;
+                if gather[base + 1] > 0.0 && gather[base] > gm {
+                    gm = gather[base];
+                }
+            }
+            let mut gz = 0.0f64;
+            if gm.is_finite() {
+                for r in 0..world_size {
+                    let base = (r * batch + t) * 3;
+                    let s = gather[base + 1];
+                    if s > 0.0 {
+                        gz += (s as f64) * (((gather[base] - gm) as f64) * inv_t_f64).exp();
+                    }
+                }
+            }
+            p_max[t] = gm;
+            p_sum[t] = gz;
+            if t < k && gm.is_finite() && gz > 0.0 {
+                let owner = self.vocab_owner_rank(cache.draft_ids[t]);
+                let dlogit = gather[(owner * batch + t) * 3 + 2];
+                p_prob[t] = (((dlogit - gm) as f64) * inv_t_f64).exp() / gz;
+            }
+        }
+
+        let mut emitted = Vec::with_capacity(batch);
+        let mut rejected_at: Option<usize> = None;
+        for (i, &p) in p_prob.iter().enumerate().take(k) {
+            let u_acc = splitmix64_next(&mut seed);
+            if cache.prob_q[i] > 0.0 && u_acc * cache.prob_q[i] <= p {
+                emitted.push(cache.draft_ids[i]);
+            } else {
+                rejected_at = Some(i);
+                break;
+            }
+        }
+
+        let u_final = splitmix64_next(&mut seed);
+        let final_tok = if let Some(r_idx) = rejected_at {
+            let p_row = Buffer {
+                handle: ds_verify_logits.handle + (r_idx * self.vocab_count * 4) as u64,
+                bytes: self.vocab_count * 4,
+            };
+            let q_row = Buffer {
+                handle: ds_draft_logits.handle + (r_idx * self.vocab_count * 4) as u64,
+                bytes: self.vocab_count * 4,
+            };
+            let p_inv_z = if p_sum[r_idx] > 0.0 { 1.0 / p_sum[r_idx] } else { 0.0 };
+            let q_inv_z = if cache.sum_q[r_idx] > 0.0 { 1.0 / cache.sum_q[r_idx] } else { 0.0 };
+            let mut local_res = 0.0f32;
+            if self.vocab_count > 0 && p_inv_z > 0.0 && q_inv_z > 0.0 {
+                let mut pptr = p_row.handle;
+                let mut qptr = q_row.handle;
+                let mut optr = ds_argmax_pair.handle;
+                let mut nu = self.vocab_count as u32;
+                let mut pm = p_max[r_idx];
+                let mut pinv = p_inv_z;
+                let mut qm = cache.max_q[r_idx];
+                let mut qinv = q_inv_z;
+                let mut inv_t = inv_t_f32;
+                let mut args: [*mut c_void; 9] = [
+                    &mut pptr as *mut _ as *mut c_void,
+                    &mut qptr as *mut _ as *mut c_void,
+                    &mut optr as *mut _ as *mut c_void,
+                    &mut nu as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pinv as *mut _ as *mut c_void,
+                    &mut qm as *mut _ as *mut c_void,
+                    &mut qinv as *mut _ as *mut c_void,
+                    &mut inv_t as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `p_row` and `q_row` hold `vocab_count` f32s; `argmax_pair` holds at least 1 f32.
+                unsafe { self.k.residual_mass.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+                let mut one = [0.0f32; 1];
+                self.download_f32(&ds_argmax_pair, &mut one)?;
+                local_res = one[0];
+            }
+            let res_masses = if world_size > 1 {
+                let mut v = vec![0.0f32; world_size];
+                v[rank] = local_res;
+                self.comm.allreduce_sum_f32(&mut v)?;
+                v
+            } else {
+                vec![local_res]
+            };
+            let total_res: f64 = res_masses.iter().map(|&m| m as f64).sum();
+            if total_res > 0.0 {
+                let target = u_final.clamp(0.0, 1.0 - f64::EPSILON) * total_res;
+                let mut cum = 0.0f64;
+                let mut win_rank = 0usize;
+                let mut found = false;
+                let mut last_pos_rank = 0usize;
+                for (r, &m) in res_masses.iter().enumerate() {
+                    let md = m as f64;
+                    if md > 0.0 {
+                        last_pos_rank = r;
+                        if !found && target < cum + md {
+                            win_rank = r;
+                            found = true;
+                            break;
+                        }
+                        cum += md;
+                    }
+                }
+                if !found {
+                    win_rank = last_pos_rank;
+                    cum = (total_res - res_masses[win_rank] as f64).max(0.0);
+                }
+                let local_target = (target - cum).max(0.0);
+                let mut id_host = [0.0f32; 1];
+                if rank == win_rank && self.vocab_count > 0 {
+                    let mut pptr = p_row.handle;
+                    let mut qptr = q_row.handle;
+                    let mut optr = ds_argmax_pair.handle;
+                    let mut nu = self.vocab_count as u32;
+                    let mut vs = self.vocab_start as u32;
+                    let mut pm = p_max[r_idx];
+                    let mut pinv = p_inv_z;
+                    let mut qm = cache.max_q[r_idx];
+                    let mut qinv = q_inv_z;
+                    let mut inv_t = inv_t_f32;
+                    let mut tmass = local_target;
+                    let mut args: [*mut c_void; 11] = [
+                        &mut pptr as *mut _ as *mut c_void,
+                        &mut qptr as *mut _ as *mut c_void,
+                        &mut optr as *mut _ as *mut c_void,
+                        &mut nu as *mut _ as *mut c_void,
+                        &mut vs as *mut _ as *mut c_void,
+                        &mut pm as *mut _ as *mut c_void,
+                        &mut pinv as *mut _ as *mut c_void,
+                        &mut qm as *mut _ as *mut c_void,
+                        &mut qinv as *mut _ as *mut c_void,
+                        &mut inv_t as *mut _ as *mut c_void,
+                        &mut tmass as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `p_row` and `q_row` hold `vocab_count` f32s; `argmax_pair` holds at least 1 f32.
+                    unsafe { self.k.residual_pick.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+                    self.download_f32(&ds_argmax_pair, &mut id_host)?;
+                }
+                if world_size > 1 {
+                    if rank != win_rank {
+                        id_host[0] = 0.0;
+                    }
+                    self.comm.allreduce_sum_f32(&mut id_host)?;
+                }
+                id_host[0] as u32
+            } else {
+                let rank_max_sum: Vec<(f32, f32)> = (0..world_size)
+                    .map(|r| (gather[(r * batch + r_idx) * 3], gather[(r * batch + r_idx) * 3 + 1]))
+                    .collect();
+                self.pick_from_distributed_stats(p_row, ds_argmax_pair, &rank_max_sum, temperature, u_final)?.0
+            }
+        } else {
+            let bonus_row = Buffer {
+                handle: ds_verify_logits.handle + (k * self.vocab_count * 4) as u64,
+                bytes: self.vocab_count * 4,
+            };
+            let rank_max_sum: Vec<(f32, f32)> =
+                (0..world_size).map(|r| (gather[(r * batch + k) * 3], gather[(r * batch + k) * 3 + 1])).collect();
+            self.pick_from_distributed_stats(bonus_row, ds_argmax_pair, &rank_max_sum, temperature, u_final)?.0
+        };
+        emitted.push(final_tok);
+
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.pending_verify = Some(PendingVerifyGpu { base_pos, batch_len: batch });
+        }
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.verify_head_sample_us += t_head.elapsed().as_micros() as u64;
+            self.profile.maybe_report(rank);
+        }
+        Ok(emitted)
     }
 
     pub fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
@@ -5905,12 +6624,26 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
         DeepseekV41Cuda::dspark_draft(self, last_token, max_drafts)
     }
 
+    fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        DeepseekV41Cuda::dspark_draft_sampled(self, last_token, max_drafts, temperature, seed)
+    }
+
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         DeepseekV41Cuda::verify_tokens(self, tokens)
     }
 
     fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
         DeepseekV41Cuda::verify_tokens_greedy(self, tokens)
+    }
+
+    fn verify_tokens_sampled(&mut self, tokens: &[u32], temperature: f32, seed: u64) -> Result<Vec<u32>, ModelError> {
+        DeepseekV41Cuda::verify_tokens_sampled(self, tokens, temperature, seed)
     }
 
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
@@ -6179,6 +6912,8 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
                 ds.main_x,
                 ds.markov_emb_tmp,
                 ds.argmax_pair,
+                ds.sample_stats,
+                ds.draft_ids_u32,
                 ds.draft_logits,
                 ds.verify_logits,
             ] {
@@ -6193,6 +6928,12 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
             for (_, b) in ds.verify_comp_score_backup {
                 let _ = self.dev.free(b);
             }
+        }
+        if let Some(m) = self.reduce_mapped_f32.take() {
+            let _ = self.dev.free_mapped(m);
+        }
+        if let Some(m) = self.reduce_mapped_bf16.take() {
+            let _ = self.dev.free_mapped(m);
         }
         let s = &self.scratch;
         for b in [
@@ -6238,7 +6979,6 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
             s.moe_t64_start,
             s.moe_t64_count,
             s.moe_t64_num,
-            s.reduce_bf16,
             s.hc_pre_a,
             s.hc_pre_b,
             s.hc_post_w,

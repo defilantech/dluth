@@ -73,14 +73,7 @@ only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 20
 (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s at `--context 8192` (96.37 GiB estimated device footprint per
 node) and in 83.2 to 84.7 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
 lossless BF16 compressed KV, indexer keys, and scratch, leaving 12.2 to 14.1 GiB free plus reclaimable host
-headroom per node). With 5 DSpark guesses per sweep and default `--prompt-batch 2048`, it serves at 972.2 to
-1,080.8 prompt tokens per second at `--context 524288` (2,030-token cold prompt in 2.00 s at 1,012.6 prompt
-tokens per second; 21,686-token needle-in-a-haystack prompt in 21.38 s at 1,014.5 prompt tokens per second with
-exact needle recall and 53.9 generated tokens per second at 82.8 ms per decode sweep; 62,486-token
-needle-in-a-haystack prompt in 64.27 s at 972.2 prompt tokens per second with exact needle recall and 43.9
-generated tokens per second at 84.8 ms per decode sweep) and 44.5 to 59.0 generated tokens per second on code
-and concise replies, or 25.4 to 37.6 generated tokens per second on open-ended reasoning
-(`reasoning_effort: "high"`), with zero RoCE v2 RNR or sequence errors.
+headroom per node). With 5 DSpark guesses per sweep (using lossless probabilistic DSpark drafting and distributed GPU rejection sampling for unfiltered `temperature > 0` requests, zero-copy mapped RDMA collectives, and coalesced `mxf8f6f4` `B<=8` FP8 kernels) and default `--prompt-batch 2048`, it serves at 960.6 to 1,080.8 prompt tokens per second at `--context 524288` (2,030-token cold prompt in 2.00 s at 1,012.6 prompt tokens per second; 21,686-token needle-in-a-haystack prompt in 21.38 s at 1,014.5 prompt tokens per second with exact needle recall; 29,417-token prompt in 29.54 s at 996.0 prompt tokens per second; 62,486-token needle-in-a-haystack prompt in 64.27 s at 972.2 prompt tokens per second with exact needle recall) and decodes at 72.4 to 76.5 ms per sweep: 63.1 generated tokens per second greedy on code (`400/551` accepted drafts), 49.2 generated tokens per second at `temperature=1.0` (`reasoning_effort: "off"`), and 37.4 generated tokens per second on `reasoning_effort: "high"` at `temperature=1.0`, with zero RoCE v2 RNR or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"

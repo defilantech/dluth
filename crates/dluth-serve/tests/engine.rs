@@ -2544,6 +2544,8 @@ fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
     struct SpyLog {
         prefill_lens: Vec<usize>,
         verify_greedy_calls: usize,
+        verify_sampled_calls: usize,
+        draft_sampled_calls: usize,
         verify_logits_calls: usize,
     }
 
@@ -2579,6 +2581,17 @@ fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
             let n = max_drafts.min(2);
             Ok(vec![last_token % (self.vocab_size() as u32); n])
         }
+        fn dspark_draft_sampled(
+            &mut self,
+            last_token: u32,
+            max_drafts: usize,
+            _temperature: f32,
+            _seed: u64,
+        ) -> Result<Vec<u32>, ModelError> {
+            self.log.borrow_mut().draft_sampled_calls += 1;
+            let n = max_drafts.min(2);
+            Ok(vec![last_token % (self.vocab_size() as u32); n])
+        }
         fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
             self.log.borrow_mut().verify_logits_calls += 1;
             self.inner.verify_tokens(tokens)
@@ -2586,6 +2599,27 @@ fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
         fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
             self.log.borrow_mut().verify_greedy_calls += 1;
             self.inner.verify_tokens_greedy(tokens)
+        }
+        fn verify_tokens_sampled(
+            &mut self,
+            tokens: &[u32],
+            temperature: f32,
+            seed: u64,
+        ) -> Result<Vec<u32>, ModelError> {
+            self.log.borrow_mut().verify_sampled_calls += 1;
+            // Exercise the default trait path on `inner` (returns exact sampled emissions).
+            let logits = self.inner.verify_tokens(tokens)?;
+            let mut s = seed;
+            let mut emitted = Vec::with_capacity(tokens.len());
+            for (i, row) in logits.iter().enumerate() {
+                let u = dluth_model::inkling::sample::splitmix64_next(&mut s);
+                let next = dluth_model::inkling::sample::sample_softmax_token(row, temperature, u).0;
+                emitted.push(next);
+                if i + 1 >= tokens.len() || next != tokens[i + 1] {
+                    break;
+                }
+            }
+            Ok(emitted)
         }
         fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
             self.inner.commit_verified(keep)
@@ -2644,4 +2678,31 @@ fn deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch() {
     // 2. Non-zero presence penalty: must fall back to full-logit `verify_tokens`.
     let _ = eng.chat(&make_req(Some(0.5)), &mut |_| true).unwrap();
     assert!(log.borrow().verify_logits_calls > 0, "presence_penalty != 0 must use full-logit verify_tokens");
+
+    // 3. Unfiltered sampled request (`temperature = 1.0, top_p = 1.0, top_k = 0, penalty = 0`):
+    //    must dispatch to probabilistic `dspark_draft_sampled` + `verify_tokens_sampled` without full logits.
+    let before_logits = log.borrow().verify_logits_calls;
+    let mut req_s = make_req(None);
+    req_s.temperature = Some(1.0);
+    req_s.seed = Some(42);
+    let mut out_a = String::new();
+    let (_, usage_s) = eng
+        .chat(&req_s, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_a.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert!(usage_s.completion_tokens >= 2 && usage_s.completion_tokens <= 4);
+    assert!(log.borrow().draft_sampled_calls > 0, "sampled request must call dspark_draft_sampled");
+    assert!(log.borrow().verify_sampled_calls > 0, "sampled request must call verify_tokens_sampled");
+    assert_eq!(log.borrow().verify_logits_calls, before_logits, "unfiltered sampled path must not pull full logits");
+
+    // 4. Filtered `top_p < 1.0` falls back to full-logit `verify_tokens`.
+    let mut req_p = make_req(None);
+    req_p.temperature = Some(1.0);
+    req_p.top_p = Some(0.95);
+    let _ = eng.chat(&req_p, &mut |_| true).unwrap();
+    assert!(log.borrow().verify_logits_calls > before_logits, "top_p < 1.0 must fall back to full-logit verify_tokens");
 }

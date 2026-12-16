@@ -70,6 +70,111 @@ impl PresencePenalty<'_> {
     }
 }
 
+/// Advances a splitmix64 PRNG state and returns a uniform `f64` in `[0, 1)`.
+///
+/// Matches `Sampler`'s internal generator bit for bit so distributed speculative draft and
+/// verify ranks share identical deterministic draws from one seed.
+#[inline]
+pub fn splitmix64_next(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// Computes `(max_logit, sum_exp)` over `logits` at `temperature > 0` in `f64`.
+pub fn softmax_stats(logits: &[f32], temperature: f32) -> (f32, f64) {
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() || logits.is_empty() {
+        return (max_logit, 0.0);
+    }
+    let inv_t = 1.0 / (temperature as f64);
+    let sum_exp: f64 = logits.iter().map(|&v| (((v - max_logit) as f64) * inv_t).exp()).sum();
+    (max_logit, sum_exp)
+}
+
+/// Draws a token from the full softmax `softmax(logits / temperature)` using uniform `u in [0, 1)`.
+///
+/// Returns `(chosen_id, prob_of_chosen, max_logit, sum_exp)`.
+pub fn sample_softmax_token(logits: &[f32], temperature: f32, u: f64) -> (u32, f64, f32, f64) {
+    if logits.is_empty() {
+        return (0, 0.0, f32::NEG_INFINITY, 0.0);
+    }
+    let (max_logit, sum_exp) = softmax_stats(logits, temperature);
+    if !max_logit.is_finite() || sum_exp <= 0.0 {
+        return (0, 1.0, max_logit, 1.0);
+    }
+    let inv_t = 1.0 / (temperature as f64);
+    let target = u.clamp(0.0, 1.0 - f64::EPSILON) * sum_exp;
+    let mut cum = 0.0f64;
+    let mut last_idx = logits.len() - 1;
+    let mut last_w = 0.0f64;
+    for (i, &v) in logits.iter().enumerate() {
+        let w = (((v - max_logit) as f64) * inv_t).exp();
+        if w > 0.0 {
+            last_idx = i;
+            last_w = w;
+        }
+        cum += w;
+        if cum > target {
+            return (i as u32, w / sum_exp, max_logit, sum_exp);
+        }
+    }
+    (last_idx as u32, last_w / sum_exp, max_logit, sum_exp)
+}
+
+/// Draws a token from the exact speculative residual distribution `norm(max(0, p(v) - q(v)))`
+/// using uniform `u in [0, 1)`. Falls back to sampling `p` when the residual mass is zero.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_residual_token(
+    p_logits: &[f32],
+    p_max: f32,
+    p_sum: f64,
+    q_logits: &[f32],
+    q_max: f32,
+    q_sum: f64,
+    temperature: f32,
+    u: f64,
+) -> u32 {
+    debug_assert_eq!(p_logits.len(), q_logits.len());
+    if p_logits.is_empty() || p_sum <= 0.0 || q_sum <= 0.0 {
+        return sample_softmax_token(p_logits, temperature, u).0;
+    }
+    let inv_t = 1.0 / (temperature as f64);
+    let p_inv = 1.0 / p_sum;
+    let q_inv = 1.0 / q_sum;
+    let mut total = 0.0f64;
+    for (&pl, &ql) in p_logits.iter().zip(q_logits) {
+        let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+        let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+        let diff = p - q;
+        if diff > 0.0 {
+            total += diff;
+        }
+    }
+    if total <= 0.0 {
+        return sample_softmax_token(p_logits, temperature, u).0;
+    }
+    let target = u.clamp(0.0, 1.0 - f64::EPSILON) * total;
+    let mut cum = 0.0f64;
+    let mut last_pos = 0usize;
+    for (i, (&pl, &ql)) in p_logits.iter().zip(q_logits).enumerate() {
+        let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+        let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+        let diff = p - q;
+        if diff > 0.0 {
+            last_pos = i;
+            cum += diff;
+            if cum > target {
+                return i as u32;
+            }
+        }
+    }
+    last_pos as u32
+}
+
 /// Draws tokens. The same seed and the same scores give the same tokens.
 pub struct Sampler {
     temperature: f32,
@@ -195,12 +300,28 @@ impl Sampler {
     /// generator: Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
     /// 2014).
     fn uniform(&mut self) -> f64 {
+        splitmix64_next(&mut self.state)
+    }
+
+    /// Advances the internal RNG state and returns a deterministic 64-bit seed for one
+    /// device-side speculative draft/verify cycle.
+    pub fn next_seed(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
+        z ^ (z >> 31)
+    }
+
+    /// Effective temperature (`0.0` when greedy).
+    pub fn temperature(&self) -> f32 {
+        self.temperature
+    }
+
+    /// True when sampling draws from the unfiltered softmax (`temperature > 0`, `top_p == 1`,
+    /// `top_k == 0`, and `presence_penalty == 0`), eligible for distributed GPU rejection sampling.
+    pub fn is_unfiltered_sampled(&self) -> bool {
+        self.temperature > 0.0 && self.top_p == 1.0 && self.top_k == 0 && self.presence_penalty == 0.0
     }
 
     fn pick_near(&mut self, mut near: Vec<(u32, f64)>) -> u32 {
@@ -643,5 +764,40 @@ mod tests {
             assert_eq!(s.pick(&[0.0, 40.0, -5.0]), 1);
         }
         assert_eq!(s.pick(&[2.5]), 0);
+    }
+
+    #[test]
+    fn speculative_rejection_sampling_preserves_exact_target_distribution() {
+        // Target p = [0.25, 0.125, 0.125, 0.5]; deliberately skewed draft q = [0.4, 0.3, 0.1, 0.2].
+        let p_logits = scores();
+        let q_probs = [0.4f32, 0.3, 0.1, 0.2];
+        let q_logits: Vec<f32> = q_probs.iter().map(|p| p.ln() - 3.0).collect();
+        let temp = 1.0f32;
+        let (p_max, p_sum) = softmax_stats(&p_logits, temp);
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        let n = 60_000usize;
+        let mut counts = [0usize; 4];
+        let mut accepted = 0usize;
+        for _ in 0..n {
+            let u_draft = splitmix64_next(&mut rng);
+            let (d, q_prob, q_max, q_sum) = sample_softmax_token(&q_logits, temp, u_draft);
+            let p_prob = (((p_logits[d as usize] - p_max) as f64) / (temp as f64)).exp() / p_sum;
+            let u_acc = splitmix64_next(&mut rng);
+            let chosen = if u_acc * q_prob <= p_prob {
+                accepted += 1;
+                d
+            } else {
+                let u_res = splitmix64_next(&mut rng);
+                sample_residual_token(&p_logits, p_max, p_sum, &q_logits, q_max, q_sum, temp, u_res)
+            };
+            counts[chosen as usize] += 1;
+        }
+        // Expected marginal counts match target p = [0.25, 0.125, 0.125, 0.5] within 3.5 sigma.
+        for (got, want) in counts.iter().zip([15_000.0f64, 7_500.0, 7_500.0, 30_000.0]) {
+            assert!((*got as f64 - want).abs() < 400.0, "counts={counts:?} want={want}");
+        }
+        // Theoretical acceptance sum_i min(p_i, q_i) = 0.25 + 0.125 + 0.10 + 0.20 = 0.675.
+        let acc_rate = accepted as f64 / n as f64;
+        assert!((acc_rate - 0.675).abs() < 0.015, "acc_rate={acc_rate}");
     }
 }

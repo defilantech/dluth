@@ -33,6 +33,43 @@ pub struct CudaGraphExec {
     raw: sys::CUgraphExec,
 }
 
+/// Host-pinned memory mapped into the device's address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
+///
+/// On unified-memory GPUs like the GB10, kernels read and write this buffer through its device
+/// handle while the host accesses the same backing memory after stream synchronization, avoiding
+/// explicit `cuMemcpyDtoH` / `cuMemcpyHtoD` round-trips around multi-node collectives. Destroyed
+/// through `CudaDevice::free_mapped`.
+pub struct MappedBuffer {
+    host: *mut c_void,
+    dev: sys::CUdeviceptr,
+    bytes: usize,
+}
+
+impl MappedBuffer {
+    /// Device view of this mapped buffer for kernel launches (must not be passed to `Backend::free`).
+    pub fn device_buffer(&self) -> Buffer {
+        Buffer { bytes: self.bytes, handle: self.dev }
+    }
+
+    /// Host view as a mutable `f32` slice of length `len`. Caller must synchronize the device
+    /// stream before reading or writing while kernels may touch this buffer.
+    pub fn as_f32_mut(&mut self, len: usize) -> &mut [f32] {
+        assert!(len.checked_mul(4).is_some_and(|b| b <= self.bytes), "mapped f32 slice exceeds buffer size");
+        // SAFETY: `self.host` comes from `cuMemHostAlloc` (page-aligned, so 4-byte aligned),
+        // owns `self.bytes` initialized bytes, and `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.host as *mut f32, len) }
+    }
+
+    /// Host view as a mutable `u16` (BF16) slice of length `len`. Caller must synchronize the
+    /// device stream before reading or writing while kernels may touch this buffer.
+    pub fn as_u16_mut(&mut self, len: usize) -> &mut [u16] {
+        assert!(len.checked_mul(2).is_some_and(|b| b <= self.bytes), "mapped u16 slice exceeds buffer size");
+        // SAFETY: `self.host` comes from `cuMemHostAlloc` (page-aligned, so 2-byte aligned),
+        // owns `self.bytes` initialized bytes, and `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.host as *mut u16, len) }
+    }
+}
+
 /// Per kernel name and number of blocks: total time, and how often it ran. Each time includes
 /// starting the kernel and one wait for the device, a few microseconds that the kernel itself
 /// does not cost in normal running.
@@ -188,6 +225,41 @@ impl CudaDevice {
         self.make_current()?;
         // SAFETY: `exec` is consumed by value so its `CUgraphExec` handle cannot be destroyed twice.
         check("cuGraphExecDestroy", unsafe { sys::cuGraphExecDestroy(exec.raw) }, "")
+    }
+
+    /// Allocates zero-initialized host-pinned memory mapped into the device's address space.
+    pub fn alloc_mapped(&self, bytes: usize) -> Result<MappedBuffer, CudaError> {
+        if bytes == 0 {
+            return Err(CudaError::Refused("cannot allocate an empty mapped buffer".into()));
+        }
+        self.make_current()?;
+        let mut host: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `host` is a valid out-pointer and `CU_MEMHOSTALLOC_DEVICEMAP` maps the host
+        // allocation into this current CUDA context's device address space.
+        check(
+            "cuMemHostAlloc",
+            unsafe { sys::cuMemHostAlloc(&mut host, bytes, sys::CU_MEMHOSTALLOC_DEVICEMAP) },
+            &format!("{bytes} bytes"),
+        )?;
+        let mut dev: sys::CUdeviceptr = 0;
+        // SAFETY: `host` was just returned by `cuMemHostAlloc` with `CU_MEMHOSTALLOC_DEVICEMAP`.
+        if let Err(e) =
+            check("cuMemHostGetDevicePointer", unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, host, 0) }, "")
+        {
+            // SAFETY: pairs with `cuMemHostAlloc` above on failure.
+            unsafe { sys::cuMemFreeHost(host) };
+            return Err(e);
+        }
+        // SAFETY: `host` is a valid exclusive host allocation of `bytes` bytes.
+        unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes) };
+        Ok(MappedBuffer { host, dev, bytes })
+    }
+
+    /// Frees a `MappedBuffer` allocated through `alloc_mapped`.
+    pub fn free_mapped(&self, buf: MappedBuffer) -> Result<(), CudaError> {
+        self.make_current()?;
+        // SAFETY: `buf` is consumed by value and its `host` pointer came from `cuMemHostAlloc`.
+        check("cuMemFreeHost", unsafe { sys::cuMemFreeHost(buf.host) }, "")
     }
 
     pub(crate) fn add_time(&self, name: &str, blocks: u32, spent: std::time::Duration) {

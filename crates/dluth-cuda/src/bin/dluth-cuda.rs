@@ -262,7 +262,9 @@ const OP_VERIFY: u32 = 6;
 const OP_COMMIT: u32 = 7;
 const OP_PREFILL_IMAGE: u32 = 8;
 const OP_VERIFY_GREEDY: u32 = 9;
-const CMD_LEN: usize = 10; // 40 bytes -> single inline RoCE v2 RDMA send (<= 64 B)
+const OP_DSPARK_DRAFT_SAMPLED: u32 = 10;
+const OP_VERIFY_SAMPLED: u32 = 11;
+const CMD_LEN: usize = 12; // 48 bytes -> single inline RoCE v2 RDMA send (<= 64 B)
 const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
 
 /// Rank-0 wrapper that broadcasts lockstep step/reset commands to worker ranks `1..world_size`
@@ -356,6 +358,26 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
         self.inner.dspark_draft(last_token, max_drafts)
     }
 
+    fn dspark_draft_sampled(
+        &mut self,
+        last_token: u32,
+        max_drafts: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<Vec<u32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_DSPARK_DRAFT_SAMPLED;
+            cmd[1] = last_token;
+            cmd[2] = max_drafts as u32;
+            cmd[3] = temperature.to_bits();
+            cmd[4] = seed as u32;
+            cmd[5] = (seed >> 32) as u32;
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.dspark_draft_sampled(last_token, max_drafts, temperature, seed)
+    }
+
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         if self.comm.world_size() > 1 {
             let mut cmd = [0u32; CMD_LEN];
@@ -388,6 +410,27 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             }
         }
         self.inner.verify_tokens_greedy(tokens)
+    }
+
+    fn verify_tokens_sampled(&mut self, tokens: &[u32], temperature: f32, seed: u64) -> Result<Vec<u32>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_VERIFY_SAMPLED;
+            cmd[1] = tokens.len() as u32;
+            cmd[2] = temperature.to_bits();
+            cmd[3] = seed as u32;
+            cmd[4] = (seed >> 32) as u32;
+            let inline_cap = CMD_LEN - 5;
+            if tokens.len() <= inline_cap {
+                cmd[5..5 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
+        }
+        self.inner.verify_tokens_sampled(tokens, temperature, seed)
     }
 
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
@@ -524,6 +567,11 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
                 OP_DSPARK_DRAFT => {
                     let _ = model.dspark_draft(cmd[1], cmd[2] as usize).map_err(|e| text(&e))?;
                 }
+                OP_DSPARK_DRAFT_SAMPLED => {
+                    let temp = f32::from_bits(cmd[3]);
+                    let seed = (cmd[4] as u64) | ((cmd[5] as u64) << 32);
+                    let _ = model.dspark_draft_sampled(cmd[1], cmd[2] as usize, temp, seed).map_err(|e| text(&e))?;
+                }
                 OP_VERIFY => {
                     let count = cmd[1] as usize;
                     if count <= CMD_INLINE_TOKS {
@@ -542,6 +590,19 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
                         let mut buf = vec![0u32; count];
                         comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
                         let _ = model.verify_tokens_greedy(&buf).map_err(|e| text(&e))?;
+                    }
+                }
+                OP_VERIFY_SAMPLED => {
+                    let count = cmd[1] as usize;
+                    let temp = f32::from_bits(cmd[2]);
+                    let seed = (cmd[3] as u64) | ((cmd[4] as u64) << 32);
+                    let inline_cap = CMD_LEN - 5;
+                    if count <= inline_cap {
+                        let _ = model.verify_tokens_sampled(&cmd[5..5 + count], temp, seed).map_err(|e| text(&e))?;
+                    } else {
+                        let mut buf = vec![0u32; count];
+                        comm.broadcast_u32(0, &mut buf).map_err(|e| text(&e))?;
+                        let _ = model.verify_tokens_sampled(&buf, temp, seed).map_err(|e| text(&e))?;
                     }
                 }
                 OP_COMMIT => {

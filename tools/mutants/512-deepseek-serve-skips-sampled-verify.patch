@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_honors_prompt_batch_and_greedy_verify_dispatch
+# Bug: disable probabilistic DSpark drafting and rejection sampling for unfiltered temperature > 0 requests.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2550,7 +2550,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+                 max_guesses.min(max_new.saturating_sub(generated + 1)).min(room_left).min(rem_think.saturating_sub(1))
+             };
+ 
+-            let use_prob_dspark = want_drafts > 0 && sampler.is_unfiltered_sampled();
++            let use_prob_dspark = false;
+             let (drafts, prob_verify) = if use_prob_dspark {
+                 let draft_seed = sampler.next_seed();
+                 let verify_seed = sampler.next_seed();

@@ -69,11 +69,13 @@ fn main() {
         .allowlist_function(
             "cuInit|cuDeviceGet|cuDeviceGetCount|cuDeviceGetAttribute|cuDevicePrimaryCtxRetain\
              |cuDevicePrimaryCtxRelease_v2|cuCtxSetCurrent|cuCtxSynchronize|cuModuleLoadData|cuModuleUnload\
-             |cuModuleGetFunction|cuMemAlloc_v2|cuMemFree_v2|cuMemGetInfo_v2|cuMemcpyHtoDAsync_v2|cuMemcpyDtoHAsync_v2\
+             |cuModuleGetFunction|cuMemAlloc_v2|cuMemFree_v2|cuMemGetInfo_v2|cuMemHostAlloc|cuMemFreeHost\
+             |cuMemHostGetDevicePointer_v2|cuMemcpyHtoDAsync_v2|cuMemcpyDtoHAsync_v2\
              |cuMemcpyDtoDAsync_v2|cuLaunchKernel|cuGetErrorString\
              |cuStreamCreate|cuStreamDestroy_v2|cuStreamSynchronize|cuStreamBeginCapture_v2|cuStreamEndCapture\
              |cuGraphInstantiateWithFlags|cuGraphLaunch|cuGraphExecDestroy|cuGraphDestroy",
         )
+        .allowlist_var("CU_MEMHOSTALLOC_DEVICEMAP")
         .allowlist_type("CUstream_flags_enum")
         // Enum values keep the names the vendor documentation uses (CUDA_SUCCESS, ...).
         .prepend_enum_name(false)

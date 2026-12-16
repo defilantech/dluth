@@ -631,6 +631,69 @@ fn gpu_dspark_single_and_ep3_match_cpu_oracle_and_rollback() {
     for (r, picks) in greedy_ranks.iter().enumerate() {
         assert_eq!(picks, &want_greedy, "EP=3+TP=3 rank {r} verify_tokens_greedy != CPU argmax");
     }
+
+    // 5. Verify probabilistic DSpark (`dspark_draft_sampled` + `verify_tokens_sampled`) matches
+    //    `DeepseekV41Cpu` bit-for-bit across seeds on both single-rank and 3-rank sharded vocab.
+    let temp = 1.0f32;
+    for &(draft_seed, verify_seed) in &[(0x1111_2222_3333_4444u64, 0x5555_6666_7777_8888u64), (7, 99), (12345, 67890)] {
+        let mut cpu_s = DeepseekV41Cpu::new(cfg_g.clone(), &weights, &tok, 64).unwrap();
+        cpu_s.prefill_tokens(&prompt, true).unwrap();
+        let want_sd = cpu_s.dspark_draft_sampled(11, 3, temp, draft_seed).unwrap();
+        let mut s_cand = vec![11u32];
+        s_cand.extend_from_slice(&want_sd);
+        let want_se = cpu_s.verify_tokens_sampled(&s_cand, temp, verify_seed).unwrap();
+        cpu_s.commit_verified(want_se.len().min(s_cand.len())).unwrap();
+
+        let mut gpu_s1 = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg_g.clone(), &weights, &tok, 64).unwrap();
+        gpu_s1.prefill_tokens(&prompt, true).unwrap();
+        let got_sd1 = gpu_s1.dspark_draft_sampled(11, 3, temp, draft_seed).unwrap();
+        assert_eq!(got_sd1, want_sd, "single-rank sampled drafts != CPU for seed {draft_seed}");
+        let got_se1 = gpu_s1.verify_tokens_sampled(&s_cand, temp, verify_seed).unwrap();
+        gpu_s1.commit_verified(got_se1.len().min(s_cand.len())).unwrap();
+        assert_eq!(got_se1, want_se, "single-rank verify_tokens_sampled != CPU for seed {verify_seed}");
+
+        let group_s = InProcessComm::new_group(3).unwrap();
+        let sampled_ranks: Vec<(Vec<u32>, Vec<u32>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = group_s
+                .into_iter()
+                .map(|comm| {
+                    let cfg = cfg_g.clone();
+                    let weights = &weights;
+                    let tok = &tok;
+                    let dir_path = dir.path();
+                    s.spawn(move || {
+                        let dev = CudaDevice::open(0).unwrap();
+                        let module = Module::load_embedded(&dev).unwrap();
+                        let comm_dyn: Arc<dyn Comm> = comm;
+                        let mut gpu = DeepseekV41Cuda::load_with_comm(
+                            &dev,
+                            &module,
+                            dir_path,
+                            cfg,
+                            weights,
+                            tok,
+                            64,
+                            comm_dyn,
+                            EngramOpts::default(),
+                        )
+                        .unwrap();
+                        gpu.prefill_tokens(&prompt, true).unwrap();
+                        let sd = gpu.dspark_draft_sampled(11, 3, temp, draft_seed).unwrap();
+                        let mut cand = vec![11u32];
+                        cand.extend_from_slice(&sd);
+                        let se = gpu.verify_tokens_sampled(&cand, temp, verify_seed).unwrap();
+                        gpu.commit_verified(se.len().min(cand.len())).unwrap();
+                        (sd, se)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (r, (sd, se)) in sampled_ranks.iter().enumerate() {
+            assert_eq!(sd, &want_sd, "EP=3+TP=3 rank {r} sampled drafts != CPU for seed {draft_seed}");
+            assert_eq!(se, &want_se, "EP=3+TP=3 rank {r} verify_tokens_sampled != CPU for seed {verify_seed}");
+        }
+    }
 }
 
 fn make_gpu_vision_fixture(tag: &str) -> TempDir {
