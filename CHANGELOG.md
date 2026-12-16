@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.1.6](https://github.com/defilantech/dluth/compare/v0.1.5...v0.1.6) (2026-12-16)
+
+
+### Features
+
+* **deepseek_v41:** add pure-Rust DeepSeek-V4.1-Flash with DSpark, ViT, and RoCE v2 ([#173](https://github.com/defilantech/dluth/issues/173)) ([25f3f89](https://github.com/defilantech/dluth/commit/25f3f8969b248f218a2f4758a7326c2b00b071d7))
+
+
+### Performance Improvements
+
+* **cuda:** 1,000+ tok/s B=2048 SMEM MoE, 24h FlashMQA, and pipelined BF16 RDMA prefill for DeepSeek-V4.1 ([#178](https://github.com/defilantech/dluth/issues/178)) ([7d00752](https://github.com/defilantech/dluth/commit/7d00752e665e5249e66eb6e550a3bc93e8ad1d68))
+* **cuda:** hardware MXFP4xFP8 TC MoE, 64x64 TC GEMMs, BF16 TC FlashMQA, and 8 MiB RDMA prefill for DeepSeek-V4.1 ([#177](https://github.com/defilantech/dluth/issues/177)) ([b77f8c1](https://github.com/defilantech/dluth/commit/b77f8c12910a4056bd819d20e6a5158f5b07ca81))
+* **cuda:** lossless BF16 512K context, TC indexer, and multi-node env for DeepSeek-V4.1 ([#176](https://github.com/defilantech/dluth/issues/176)) ([1e502a2](https://github.com/defilantech/dluth/commit/1e502a2bf9b9e5546846653931b7f4e9c99ddf74))
+* **deepseek_v41:** optimize 3-node GB10 RoCE v2 decode, prefill, and boot ([#175](https://github.com/defilantech/dluth/issues/175)) ([f9e2748](https://github.com/defilantech/dluth/commit/f9e27489fc09da3e0ff3b2d79be70845f9d564d6))
+
 ## [0.1.5](https://github.com/defilantech/dluth/compare/v0.1.4...v0.1.5) (2026-12-11)
 
 
