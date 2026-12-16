@@ -2,17 +2,17 @@
 # needs: gpu
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -3321,11 +3321,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
-             )?;
-             {
-                 let mut lptr = self.scratch.gate_logits.handle;
--                let mut bptr = if is_image {
--                    self.layers[l].gate_bias_vl.as_ref().unwrap_or(&self.layers[l].gate_bias).handle
--                } else {
--                    self.layers[l].gate_bias.handle
--                };
-+                let _ = is_image;
-+                let mut bptr = self.layers[l].gate_bias.handle;
-                 let mut iptr = self.scratch.chosen_ids.handle;
-                 let mut wptr = self.scratch.chosen_weights.handle;
-                 let mut ne = self.cfg.n_routed_experts as u32;
+@@ -5071,11 +5071,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+                     )?;
+                     {
+                         let mut lptr = self.scratch.gate_logits.handle;
+-                        let mut bptr = if is_image {
+-                            self.layers[l].gate_bias_vl.as_ref().unwrap_or(&self.layers[l].gate_bias).handle
+-                        } else {
+-                            self.layers[l].gate_bias.handle
+-                        };
++                        let _ = is_image;
++                        let mut bptr = self.layers[l].gate_bias.handle;
+                         let mut iptr = self.scratch.chosen_ids.handle;
+                         let mut wptr = self.scratch.chosen_weights.handle;
+                         let mut ne = self.cfg.n_routed_experts as u32;

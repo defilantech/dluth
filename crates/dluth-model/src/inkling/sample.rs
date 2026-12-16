@@ -175,6 +175,93 @@ pub fn sample_residual_token(
     last_pos as u32
 }
 
+/// Deterministic Gumbel(0, 1) draw `-ln(-ln(u))` from `(seed, token_id)` using exact 23-bit
+/// open-interval uniform `u in [2^-24, 1 - 2^-24]` in `f32` (always finite, identical on CPU and GPU).
+#[inline]
+pub fn gumbel_noise_f32(seed: u64, token_id: u32) -> f32 {
+    let mut z = (seed ^ (token_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let u = (((z >> 41) as f32) + 0.5f32) * (1.0f32 / 8_388_608.0f32);
+    -(-u.ln()).ln()
+}
+
+/// Draws a token from the full softmax `softmax(logits / temperature)` using the exact Gumbel-Max
+/// trick (`argmax_v (logits[v] / temperature + Gumbel(0, 1)_v)`), matching the 1-round distributed
+/// GPU kernel bit for bit. Returns `(chosen_id, prob_of_chosen, max_logit, sum_exp)`.
+pub fn sample_softmax_gumbel(logits: &[f32], temperature: f32, seed: u64) -> (u32, f64, f32, f64) {
+    if logits.is_empty() {
+        return (0, 0.0, f32::NEG_INFINITY, 0.0);
+    }
+    let (max_logit, sum_exp) = softmax_stats(logits, temperature);
+    if !max_logit.is_finite() || sum_exp <= 0.0 {
+        return (0, 1.0, max_logit, 1.0);
+    }
+    let inv_t_f32 = 1.0f32 / temperature;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_id = 0u32;
+    let mut has_any = false;
+    for (i, &v) in logits.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        let s = v * inv_t_f32 + gumbel_noise_f32(seed, i as u32);
+        if !has_any || s > best_score {
+            best_score = s;
+            best_id = i as u32;
+            has_any = true;
+        }
+    }
+    let prob = (((logits[best_id as usize] - max_logit) as f64) / (temperature as f64)).exp() / sum_exp;
+    (best_id, prob, max_logit, sum_exp)
+}
+
+/// Draws a token from the exact speculative residual distribution `norm(max(0, p(v) - q(v)))`
+/// using the Gumbel-Max trick (`argmax_{p(v)>q(v)} (ln(p(v) - q(v)) + Gumbel(0, 1)_v)`), matching
+/// the 1-round distributed GPU residual kernel. Falls back to `fallback_tok` when residual mass is 0.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_residual_gumbel(
+    p_logits: &[f32],
+    p_max: f32,
+    p_sum: f64,
+    q_logits: &[f32],
+    q_max: f32,
+    q_sum: f64,
+    temperature: f32,
+    seed: u64,
+    fallback_tok: u32,
+) -> u32 {
+    debug_assert_eq!(p_logits.len(), q_logits.len());
+    if p_logits.is_empty() || p_sum <= 0.0 || q_sum <= 0.0 {
+        return fallback_tok;
+    }
+    let inv_t = 1.0 / (temperature as f64);
+    let p_inv = 1.0 / p_sum;
+    let q_inv = 1.0 / q_sum;
+    let mut best_score = -1e38f32;
+    let mut best_id = fallback_tok;
+    let mut has_any = false;
+    for (i, (&pl, &ql)) in p_logits.iter().zip(q_logits).enumerate() {
+        let p = (((pl - p_max) as f64) * inv_t).exp() * p_inv;
+        let q = (((ql - q_max) as f64) * inv_t).exp() * q_inv;
+        let diff = p - q;
+        if diff > 0.0 {
+            let s = (diff as f32).ln() + gumbel_noise_f32(seed, i as u32);
+            if !has_any || s > best_score {
+                best_score = s;
+                best_id = i as u32;
+                has_any = true;
+            }
+        }
+    }
+    if has_any {
+        best_id
+    } else {
+        fallback_tok
+    }
+}
+
 /// Draws tokens. The same seed and the same scores give the same tokens.
 pub struct Sampler {
     temperature: f32,
@@ -797,6 +884,39 @@ mod tests {
             assert!((*got as f64 - want).abs() < 400.0, "counts={counts:?} want={want}");
         }
         // Theoretical acceptance sum_i min(p_i, q_i) = 0.25 + 0.125 + 0.10 + 0.20 = 0.675.
+        let acc_rate = accepted as f64 / n as f64;
+        assert!((acc_rate - 0.675).abs() < 0.015, "acc_rate={acc_rate}");
+    }
+
+    #[test]
+    fn gumbel_speculative_rejection_sampling_preserves_exact_target_distribution() {
+        let p_logits = scores();
+        let q_probs = [0.4f32, 0.3, 0.1, 0.2];
+        let q_logits: Vec<f32> = q_probs.iter().map(|p| p.ln() - 3.0).collect();
+        let temp = 1.0f32;
+        let (p_max, p_sum) = softmax_stats(&p_logits, temp);
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let n = 60_000usize;
+        let mut counts = [0usize; 4];
+        let mut accepted = 0usize;
+        for step in 0..n as u64 {
+            let draft_seed = 0xA11C_E001u64.wrapping_add(step.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let (d, q_prob, q_max, q_sum) = sample_softmax_gumbel(&q_logits, temp, draft_seed);
+            let p_prob = (((p_logits[d as usize] - p_max) as f64) / (temp as f64)).exp() / p_sum;
+            let u_acc = splitmix64_next(&mut rng);
+            let chosen = if u_acc * q_prob <= p_prob {
+                accepted += 1;
+                d
+            } else {
+                let res_seed = 0xBEEF_0002u64.wrapping_add(step.wrapping_mul(0xA076_1D64_78BD_642F));
+                let fb = sample_softmax_gumbel(&p_logits, temp, res_seed ^ 0x5555).0;
+                sample_residual_gumbel(&p_logits, p_max, p_sum, &q_logits, q_max, q_sum, temp, res_seed, fb)
+            };
+            counts[chosen as usize] += 1;
+        }
+        for (got, want) in counts.iter().zip([15_000.0f64, 7_500.0, 7_500.0, 30_000.0]) {
+            assert!((*got as f64 - want).abs() < 400.0, "counts={counts:?} want={want}");
+        }
         let acc_rate = accepted as f64 / n as f64;
         assert!((acc_rate - 0.675).abs() < 0.015, "acc_rate={acc_rate}");
     }
