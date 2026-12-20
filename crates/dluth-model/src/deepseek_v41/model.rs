@@ -165,8 +165,12 @@ struct KvState {
 }
 
 /// Host-side snapshot of a DeepSeek-V4.1 conversation prefix (sliding-window KV ring buffers,
-/// DSpark MTP window buffers, compressed KV caches, indexer key caches, compressor partial groups,
-/// and Engram token history).
+/// DSpark MTP window buffers, compressed KV caches in raw BF16, indexer key caches in raw BF16,
+/// compressor partial groups, and Engram token history).
+///
+/// Both `compress_kv` (FP4-E4M3 quantized) and `index_k` (FP4-UE8M0 quantized) are bit-exact in
+/// BF16 (`u16`), halving host snapshot memory and avoiding BF16/F32 conversions on GPU capture
+/// and restore.
 #[derive(Clone, Debug)]
 pub struct DeepseekV41Snapshot {
     /// Coordinator-assigned ID for multi-rank host snapshot lookup (`0` for single-rank).
@@ -175,8 +179,8 @@ pub struct DeepseekV41Snapshot {
     pub window_kv: Vec<Vec<f32>>,
     pub mtp_window_kv: Vec<Vec<f32>>,
     pub compressors: HashMap<usize, CompressorState>,
-    pub compress_kv: HashMap<usize, Vec<f32>>,
-    pub index_k: HashMap<usize, Vec<f32>>,
+    pub compress_kv: HashMap<usize, Vec<u16>>,
+    pub index_k: HashMap<usize, Vec<u16>>,
     pub history: Vec<i64>,
 }
 
@@ -184,15 +188,32 @@ impl DeepseekV41Snapshot {
     /// Approximate heap bytes occupied by this snapshot, used by `PrefixCache` for LRU eviction.
     pub fn byte_size(&self) -> usize {
         let f32_bytes = std::mem::size_of::<f32>();
+        let bf16_bytes = std::mem::size_of::<u16>();
         let win: usize = self.window_kv.iter().map(|v| v.len() * f32_bytes).sum();
         let mtp: usize = self.mtp_window_kv.iter().map(|v| v.len() * f32_bytes).sum();
         let comp: usize = self.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * f32_bytes).sum();
-        let ckv: usize = self.compress_kv.values().map(|v| v.len() * f32_bytes).sum();
-        let ik: usize = self.index_k.values().map(|v| v.len() * f32_bytes).sum();
+        let ckv: usize = self.compress_kv.values().map(|v| v.len() * bf16_bytes).sum();
+        let ik: usize = self.index_k.values().map(|v| v.len() * bf16_bytes).sum();
         let hist = self.history.len() * std::mem::size_of::<i64>();
         win + mtp + comp + ckv + ik + hist
     }
 }
+
+/// Returns freed glibc heap pages to the operating system on Linux so evicted prefix snapshots
+/// do not stay counted against unified-memory headroom on GB10 nodes.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_host_heap() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc allocator hint taking no pointers.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_host_heap() {}
 
 /// Model-execution interface shared by the CPU reference (`DeepseekV41Cpu`) and the CUDA /
 /// multi-node RoCE backend so `DeepseekV41Engine` in `dluth-serve` works identically on both.
@@ -213,6 +234,17 @@ pub trait DeepseekV41Model {
             last.clear();
         }
         Ok(last)
+    }
+    /// Like [`prefill_tokens`](Self::prefill_tokens), also supplying the upcoming chunk's
+    /// `lookahead` tokens so backends with disk-backed Engram tables can overlap NVMe reads for
+    /// the next chunk with the current chunk's GPU forward pass.
+    fn prefill_tokens_with_lookahead(
+        &mut self,
+        tokens: &[u32],
+        _lookahead: &[u32],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        self.prefill_tokens(tokens, compute_logits)
     }
     /// Prefills a contiguous image span of `embeds.len() / hidden_size` precomputed image-span
     /// embeddings (`image_mask = true`: pushes `DEAD_TOKEN` into Engram history, skips Engram
@@ -295,6 +327,12 @@ pub trait DeepseekV41Model {
     /// `verify_tokens` call and rolls back any rejected trailing tokens.
     fn commit_verified(&mut self, _keep: usize) -> Result<(), ModelError> {
         Ok(())
+    }
+    /// Estimated host heap bytes that [`snapshot`](Self::snapshot) would allocate at the current
+    /// sequence position, allowing callers to evict older cached snapshots before allocating a
+    /// new one. Returns `0` when unknown.
+    fn estimate_snapshot_bytes(&self) -> usize {
+        0
     }
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError>;
     fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError>;
@@ -742,6 +780,33 @@ impl<'a> DeepseekV41Cpu<'a> {
         self.state.pos
     }
 
+    /// Exact host heap bytes that [`snapshot`](Self::snapshot) would allocate at the current position.
+    pub fn estimate_snapshot_bytes(&self) -> usize {
+        let pos = self.state.pos;
+        let d = self.cfg.head_dim;
+        let idim = self.cfg.index_head_dim;
+        let f32_bytes = std::mem::size_of::<f32>();
+        let bf16_bytes = std::mem::size_of::<u16>();
+        let win: usize = self.state.window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+        let mtp: usize = self.state.mtp_window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+        let comp: usize =
+            self.state.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * f32_bytes).sum();
+        let ckv: usize = self
+            .state
+            .compress_kv
+            .keys()
+            .map(|&owner| pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0) * d * bf16_bytes)
+            .sum();
+        let ik: usize = self
+            .state
+            .index_k
+            .keys()
+            .map(|&owner| pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0) * idim * bf16_bytes)
+            .sum();
+        let hist = self.state.history.len() * std::mem::size_of::<i64>();
+        win + mtp + comp + ckv + ik + hist
+    }
+
     /// Captures only the live prefix of the KV caches, compressors, and Engram history.
     pub fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
         let pos = self.state.pos;
@@ -751,11 +816,11 @@ impl<'a> DeepseekV41Cpu<'a> {
         let mut index_k = HashMap::with_capacity(self.state.index_k.len());
         for (&owner, buf) in &self.state.compress_kv {
             let used = pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0);
-            compress_kv.insert(owner, buf[..used * d].to_vec());
+            compress_kv.insert(owner, buf[..used * d].iter().map(|&v| f32_to_bf16(v)).collect());
         }
         for (&owner, buf) in &self.state.index_k {
             let used = pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0);
-            index_k.insert(owner, buf[..used * idim].to_vec());
+            index_k.insert(owner, buf[..used * idim].iter().map(|&v| f32_to_bf16(v)).collect());
         }
         Ok(DeepseekV41Snapshot {
             id: 0,
@@ -814,7 +879,9 @@ impl<'a> DeepseekV41Cpu<'a> {
             if src.len() > dst.len() {
                 return Err(ModelError::Capacity(format!("snapshot compress_kv owner {owner} exceeds capacity")));
             }
-            dst[..src.len()].copy_from_slice(src);
+            for (d, &bits) in dst[..src.len()].iter_mut().zip(src) {
+                *d = bf16_to_f32(bits);
+            }
         }
         for (&owner, src) in &snap.index_k {
             let dst = self
@@ -825,7 +892,9 @@ impl<'a> DeepseekV41Cpu<'a> {
             if src.len() > dst.len() {
                 return Err(ModelError::Capacity(format!("snapshot index_k owner {owner} exceeds capacity")));
             }
-            dst[..src.len()].copy_from_slice(src);
+            for (d, &bits) in dst[..src.len()].iter_mut().zip(src) {
+                *d = bf16_to_f32(bits);
+            }
         }
         Ok(())
     }
@@ -1807,6 +1876,10 @@ impl DeepseekV41Model for DeepseekV41Cpu<'_> {
 
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
         DeepseekV41Cpu::commit_verified(self, keep)
+    }
+
+    fn estimate_snapshot_bytes(&self) -> usize {
+        DeepseekV41Cpu::estimate_snapshot_bytes(self)
     }
 
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {

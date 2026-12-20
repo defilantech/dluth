@@ -162,8 +162,11 @@ What to know before relying on it:
   (the same messages, declared tools, effort, and reply apart from outer whitespace, then more) reuses that
   prefix and only reads the new tokens; `usage.prompt_tokens_details.cached_tokens` reports how many tokens
   were reused. DeepSeek-V4.1 uses the same `--cache-mb` budget for turn-boundary prefix snapshots across both
-  single-rank and multi-node expert-parallel serving, keeping each rank's snapshots in local host memory and
-  restoring or evicting them in lockstep without transferring KV caches over the network. While waiting in the
+  single-rank and multi-node expert-parallel serving, storing compressed KV and indexer keys in lossless BF16,
+  evicting older entries (and trimming freed glibc heap pages on Linux) before capturing a new snapshot, and
+  keeping each rank's snapshots in local host memory in lockstep without transferring KV caches over the network.
+  During multi-chunk prompt reads, DeepSeek-V4.1 overlaps the next chunk's sorted NVMe Engram lookups with the
+  current chunk's GPU forward pass. While waiting in the
   queue or during long prompt reads, the server checks for client disconnect, drops or cancels closed peers
   early, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
   disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when

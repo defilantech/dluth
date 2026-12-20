@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_pre_evicts_before_snapshot_and_skips_oversized_capture
+# Bug: DeepseekV41Engine still allocates an oversized snapshot even when estimated bytes exceed --cache-mb.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2293,7 +2293,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+         let tok_bytes = tokens.len() * std::mem::size_of::<u32>();
+         let est_snap = self.model.estimate_snapshot_bytes();
+         let est_total = est_snap.saturating_add(tok_bytes);
+-        if est_total > budget {
++        if false && est_total > budget {
+             return;
+         }
+         if est_snap > 0 {

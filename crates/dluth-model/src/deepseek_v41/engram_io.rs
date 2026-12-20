@@ -14,7 +14,7 @@ use crate::deepseek_v41::config::{DeepseekV41Config, DeepseekV41WeightFormat};
 use crate::error::ModelError;
 use dluth_core::{bf16_to_f32, e4m3_to_f32, e8m0_to_f32};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -129,7 +129,7 @@ pub struct EngramOpts {
 
 impl Default for EngramOpts {
     fn default() -> Self {
-        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 4 << 30 }
+        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 512 << 20 }
     }
 }
 
@@ -384,17 +384,17 @@ impl EngramTable {
         match &self.storage {
             Storage::PositionalMxfp8 { val_file, val_start, scale_file, scale_start, faulted_bytes, advise_every } => {
                 let groups = dim / 32;
-                // Deduplicate repeated row ids across tokens/hashes so each unique row hits NVMe once.
-                let mut unique_rows: Vec<usize> = Vec::with_capacity(row_ids.len());
-                let mut slot_to_unique: Vec<usize> = Vec::with_capacity(row_ids.len());
-                let mut seen: HashMap<usize, usize> = HashMap::with_capacity(row_ids.len());
-                for &r in row_ids {
-                    let uid = *seen.entry(r).or_insert_with(|| {
-                        let idx = unique_rows.len();
+                // Sort and deduplicate row ids so each unique row hits NVMe once in ascending
+                // file-offset order, improving NVMe locality and coalescing adjacent scale pages.
+                let mut order: Vec<(usize, usize)> = row_ids.iter().enumerate().map(|(slot, &r)| (r, slot)).collect();
+                order.sort_unstable_by_key(|&(r, _)| r);
+                let mut unique_rows: Vec<usize> = Vec::with_capacity(order.len());
+                let mut scatter: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+                for (r, slot) in order {
+                    if unique_rows.last() != Some(&r) {
                         unique_rows.push(r);
-                        idx
-                    });
-                    slot_to_unique.push(uid);
+                    }
+                    scatter.push((slot, unique_rows.len() - 1));
                 }
                 let n_uniq = unique_rows.len();
                 let mut uniq_buf = vec![0.0f32; n_uniq * dim];
@@ -479,7 +479,7 @@ impl EngramTable {
                         )?;
                     }
                 }
-                for (slot, &uid) in slot_to_unique.iter().enumerate() {
+                for (slot, uid) in scatter {
                     out[slot * dim..(slot + 1) * dim].copy_from_slice(&uniq_buf[uid * dim..(uid + 1) * dim]);
                 }
                 let added = (n_uniq as u64) * 2 * PAGE_BYTES;
@@ -629,5 +629,13 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(bg_got, want_par);
+    }
+
+    #[test]
+    fn default_engram_advise_every_caps_page_cache_headroom() {
+        assert!(
+            EngramOpts::default().advise_every <= 512 << 20,
+            "default Engram advise_every must stay <= 512 MiB per table to preserve GB10 headroom"
+        );
     }
 }

@@ -7,7 +7,7 @@
 //! restores KV state in lockstep without transferring KV caches over the network.
 
 use crate::comm::Comm;
-use crate::deepseek_v41::model::{DeepseekV41Model, DeepseekV41Snapshot};
+use crate::deepseek_v41::model::{trim_host_heap, DeepseekV41Model, DeepseekV41Snapshot};
 use crate::error::ModelError;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,7 @@ const OP_VERIFY_SAMPLED: u32 = 11;
 const OP_SNAPSHOT: u32 = 12;
 const OP_RESTORE: u32 = 13;
 const OP_EVICT_SNAPSHOT: u32 = 14;
+const OP_PREFILL_LOOKAHEAD: u32 = 15;
 const CMD_LEN: usize = 12; // 48 bytes -> single inline RoCE v2 RDMA send (<= 64 B)
 const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
 
@@ -131,6 +132,33 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             }
         }
         self.inner.prefill_tokens(tokens, compute_logits)
+    }
+
+    fn prefill_tokens_with_lookahead(
+        &mut self,
+        tokens: &[u32],
+        lookahead: &[u32],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if lookahead.is_empty() {
+            return self.prefill_tokens(tokens, compute_logits);
+        }
+        if self.comm.world_size() > 1 {
+            let packed = ((tokens.len() as u32) << 1) | u32::from(compute_logits);
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_PREFILL_LOOKAHEAD;
+            cmd[1] = packed;
+            cmd[2] = lookahead.len() as u32;
+            self.comm.broadcast_u32(0, &mut cmd)?;
+            let mut buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut buf)?;
+            let mut next_buf = lookahead.to_vec();
+            self.comm.broadcast_u32(0, &mut next_buf)?;
+        }
+        self.inner.prefill_tokens_with_lookahead(tokens, lookahead, compute_logits)
     }
 
     fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
@@ -247,6 +275,10 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
         self.inner.commit_verified(keep)
     }
 
+    fn estimate_snapshot_bytes(&self) -> usize {
+        self.inner.estimate_snapshot_bytes()
+    }
+
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
         let mut snap = self.inner.snapshot()?;
         if self.comm.world_size() > 1 {
@@ -306,6 +338,16 @@ pub fn run_deepseek_v41_worker<M: DeepseekV41Model>(model: &mut M, comm: &dyn Co
                     comm.broadcast_u32(0, &mut buf)?;
                     let _ = model.prefill_tokens(&buf, compute_logits)?;
                 }
+            }
+            OP_PREFILL_LOOKAHEAD => {
+                let count = (cmd[1] >> 1) as usize;
+                let compute_logits = (cmd[1] & 1) != 0;
+                let lookahead_len = cmd[2] as usize;
+                let mut buf = vec![0u32; count];
+                comm.broadcast_u32(0, &mut buf)?;
+                let mut next_buf = vec![0u32; lookahead_len];
+                comm.broadcast_u32(0, &mut next_buf)?;
+                let _ = model.prefill_tokens_with_lookahead(&buf, &next_buf, compute_logits)?;
             }
             OP_DSPARK_DRAFT => {
                 let _ = model.dspark_draft(cmd[1], cmd[2] as usize)?;
@@ -376,7 +418,9 @@ pub fn run_deepseek_v41_worker<M: DeepseekV41Model>(model: &mut M, comm: &dyn Co
             }
             OP_EVICT_SNAPSHOT => {
                 let id = unpack_u64(&cmd, 1);
-                if snapshots.remove(&id).is_some() {
+                if let Some(snap) = snapshots.remove(&id) {
+                    drop(snap);
+                    trim_host_heap();
                     stats.snapshots_evicted += 1;
                 }
             }

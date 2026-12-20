@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model default_engram_advise_every_caps_page_cache_headroom
+# Bug: EngramOpts::default leaves advise_every at 4 GiB per table, letting prefill page cache crowd GB10 unified memory.
+diff --git a/crates/dluth-model/src/deepseek_v41/engram_io.rs b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+--- a/crates/dluth-model/src/deepseek_v41/engram_io.rs
++++ b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+@@ -122,7 +122,7 @@ pub struct EngramOpts {
+ 
+ impl Default for EngramOpts {
+     fn default() -> Self {
+-        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 512 << 20 }
++        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 4 << 30 }
+     }
+ }
+ 

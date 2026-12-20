@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_pre_evicts_before_snapshot_and_skips_oversized_capture
+# Bug: DeepseekV41Engine allocates a new snapshot before evicting old entries, overshooting --cache-mb and risking OOM.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2296,7 +2296,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+         if est_total > budget {
+             return;
+         }
+-        if est_snap > 0 {
++        if false && est_snap > 0 {
+             let pre_evicted = self.cache.evict_to_fit(est_total, reserved_bytes);
+             self.evict_entries(pre_evicted);
+         }

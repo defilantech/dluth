@@ -12,7 +12,7 @@ use crate::reply::{
     DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
 };
 use dluth_model::deepseek_v41::{
-    encode_chat as encode_deepseek_chat, encode_more_turns_after as encode_deepseek_more_turns_after,
+    encode_chat as encode_deepseek_chat, encode_more_turns_after as encode_deepseek_more_turns_after, trim_host_heap,
     DeepseekV41Effort, DeepseekV41Model, DeepseekV41Snapshot,
 };
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
@@ -2272,27 +2272,49 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 .is_none_or(|r| r.trim() == served.reasoning.trim())
     }
 
-    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<DeepseekV41Served>) {
-        if self.cache.budget_bytes() == 0 || tokens.is_empty() {
+    fn evict_entries(&mut self, evicted: Vec<crate::cache::CacheEntry<DeepseekV41Cached>>) {
+        if evicted.is_empty() {
             return;
         }
-        if let Ok(snapshot) = self.model.snapshot() {
-            let snap_id = snapshot.id;
-            let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
-            let (stored, evicted) = self.cache.insert_evicting(tokens, DeepseekV41Cached { snapshot, served }, bytes);
-            if !stored {
-                let _ = self.model.evict_snapshot(snap_id);
-            }
-            for entry in evicted {
-                let _ = self.model.evict_snapshot(entry.state.snapshot.id);
-            }
+        let ids: Vec<u64> = evicted.iter().map(|e| e.state.snapshot.id).collect();
+        drop(evicted);
+        trim_host_heap();
+        for id in ids {
+            let _ = self.model.evict_snapshot(id);
         }
     }
 
-    fn flush_live(&mut self) {
+    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<DeepseekV41Served>, reserved_bytes: usize) {
+        let budget = self.cache.budget_bytes();
+        if budget == 0 || tokens.is_empty() {
+            return;
+        }
+        let tok_bytes = tokens.len() * std::mem::size_of::<u32>();
+        let est_snap = self.model.estimate_snapshot_bytes();
+        let est_total = est_snap.saturating_add(tok_bytes);
+        if est_total > budget {
+            return;
+        }
+        if est_snap > 0 {
+            let pre_evicted = self.cache.evict_to_fit(est_total, reserved_bytes);
+            self.evict_entries(pre_evicted);
+        }
+        if let Ok(snapshot) = self.model.snapshot() {
+            let snap_id = snapshot.id;
+            let bytes = snapshot.byte_size() + tok_bytes;
+            let (stored, evicted) = self.cache.insert_evicting(tokens, DeepseekV41Cached { snapshot, served }, bytes);
+            if !stored {
+                trim_host_heap();
+                let _ = self.model.evict_snapshot(snap_id);
+            }
+            self.evict_entries(evicted);
+        }
+    }
+
+    fn flush_live(&mut self, reserved_bytes: usize) {
         if let Some(live) = self.live.take() {
             if self.model.next_position() == live.tokens.len() {
-                self.save_snapshot(live.tokens, live.served);
+                self.save_snapshot(live.tokens, live.served, reserved_bytes);
             }
         }
     }
@@ -2361,22 +2383,23 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 // budget cannot evict the entry we are about to restore (or shift its index).
                 let idx = cache_idx.expect("cache_prefix came from cache_idx");
                 let entry = self.cache.remove(idx);
-                self.flush_live();
+                self.flush_live(entry.bytes);
                 let n = entry.state.snapshot.pos;
                 let restore_res = self.model.restore(&entry.state.snapshot);
                 if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
                     let (_, evicted) = self.cache.insert_evicting(entry.tokens, entry.state, entry.bytes);
-                    for ev in evicted {
-                        let _ = self.model.evict_snapshot(ev.state.snapshot.id);
-                    }
+                    self.evict_entries(evicted);
                 } else {
-                    let _ = self.model.evict_snapshot(entry.state.snapshot.id);
+                    let snap_id = entry.state.snapshot.id;
+                    drop(entry);
+                    trim_host_heap();
+                    let _ = self.model.evict_snapshot(snap_id);
                 }
                 restore_res?;
                 n
             }
             (None, None) => {
-                self.flush_live();
+                self.flush_live(0);
                 self.model.reset();
                 0
             }
@@ -2396,7 +2419,17 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             }
             let end = (fed + prefill_chunk).min(tokens.len());
             let is_last = end == tokens.len();
-            last_logits = self.model.prefill_tokens(&tokens[fed..end], is_last)?;
+            let lookahead = if is_last {
+                &[][..]
+            } else {
+                let next_end = (end + prefill_chunk).min(tokens.len());
+                &tokens[end..next_end]
+            };
+            last_logits = if lookahead.is_empty() {
+                self.model.prefill_tokens(&tokens[fed..end], is_last)?
+            } else {
+                self.model.prefill_tokens_with_lookahead(&tokens[fed..end], lookahead, is_last)?
+            };
             fed = end;
         }
         Ok((last_logits, reused, false))

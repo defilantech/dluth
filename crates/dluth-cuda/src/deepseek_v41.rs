@@ -11,7 +11,7 @@
 
 use crate::device::{CudaDevice, CudaGraphExec, MappedBuffer};
 use crate::module::{Kernel, Module};
-use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
+use dluth_core::{bf16_to_f32, Backend, Buffer};
 use dluth_kernels::{
     deepseek_attn::{self, CompressorState},
     deepseek_engram::EngramLayout,
@@ -563,6 +563,12 @@ fn load_routed_experts(
     }
 }
 
+struct PendingEngramPrefetch {
+    start_pos: usize,
+    tokens: Vec<u32>,
+    rx: EngramPrefetchRx,
+}
+
 fn spawn_engram_prefetch(
     layers: &[DevLayer],
     e_dim: usize,
@@ -1090,6 +1096,7 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     engram_layout: Option<EngramLayout>,
     token_map: Vec<i64>,
     pad_compressed_id: i64,
+    pending_engram_prefetch: Option<PendingEngramPrefetch>,
     // Mutable KV + compressor + Engram state.
     window_kv: Vec<Buffer>,
     compress_kv: HashMap<usize, Buffer>,
@@ -1727,6 +1734,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             engram_layout,
             token_map,
             pad_compressed_id,
+            pending_engram_prefetch: None,
             window_kv,
             compress_kv,
             index_k,
@@ -1923,6 +1931,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
 
     /// Runs one token on GPU (and synchronizes MoE partials over `self.comm`), returning `[vocab_size]` logits.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+        self.pending_engram_prefetch = None;
         if (token as usize) >= self.cfg.vocab_size {
             return Err(ModelError::Format(format!("token id {token} >= vocab_size {}", self.cfg.vocab_size)));
         }
@@ -4069,13 +4078,24 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     /// Streams dense/shared/gate/wo_a weights ONCE per chunk and batches AllReduces across the chunk.
     /// Skips `lm_head` for all non-final tokens (and completely when `compute_logits` is false).
     pub fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        self.prefill_tokens_with_lookahead(tokens, &[], compute_logits)
+    }
+
+    /// Batched prefill for `tokens`, overlapping NVMe Engram reads for the next chunk (`lookahead`
+    /// or the next slice within `tokens`) behind the current chunk's GPU forward pass.
+    pub fn prefill_tokens_with_lookahead(
+        &mut self,
+        tokens: &[u32],
+        lookahead: &[u32],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
         if let Some(ds) = self.dspark.as_mut() {
             ds.pending_verify = None;
         }
-        if tokens.len() == 1 && compute_logits {
+        if tokens.len() == 1 && compute_logits && lookahead.is_empty() {
             return self.step(tokens[0]);
         }
         let mut last = Vec::new();
@@ -4083,7 +4103,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         while offset < tokens.len() {
             let end = (offset + self.max_prefill_batch).min(tokens.len());
             let mode = if compute_logits && end == tokens.len() { LogitsMode::Last } else { LogitsMode::None };
-            let mut out = self.prefill_batch_inner(&tokens[offset..end], None, mode, true, false)?;
+            let next_chunk = if end < tokens.len() {
+                let next_end = (end + self.max_prefill_batch).min(tokens.len());
+                &tokens[end..next_end]
+            } else if !lookahead.is_empty() {
+                &lookahead[..lookahead.len().min(self.max_prefill_batch)]
+            } else {
+                &[]
+            };
+            let mut out = self.prefill_batch_inner(&tokens[offset..end], None, mode, true, false, next_chunk)?;
             if let Some(v) = out.pop() {
                 last = v;
             }
@@ -4095,6 +4123,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     /// Batched prefill for a contiguous image span (`image_mask = true`, `engram_mask = false`,
     /// routing via `gate.bias_vl`).
     pub fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+        self.pending_engram_prefetch = None;
         let h = self.cfg.hidden_size;
         if embeds.is_empty() {
             return Ok(Vec::new());
@@ -4115,7 +4144,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             let end = (offset + self.max_prefill_batch).min(n_tokens);
             let mode = if compute_logits && end == n_tokens { LogitsMode::Last } else { LogitsMode::None };
             let slice = &embeds[offset * h..end * h];
-            let mut out = self.prefill_batch_inner(&[], Some(slice), mode, true, false)?;
+            let mut out = self.prefill_batch_inner(&[], Some(slice), mode, true, false, &[])?;
             if let Some(v) = out.pop() {
                 last = v;
             }
@@ -4131,6 +4160,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         logits_mode: LogitsMode,
         seed_mtp: bool,
         record_rollback: bool,
+        next_tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, ModelError> {
         let h = self.cfg.hidden_size;
         let is_image = image_embeds.is_some();
@@ -4157,26 +4187,39 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let win = self.cfg.sliding_window;
         let world_size = self.comm.world_size();
 
-        let engram_hashes_batch: Option<Vec<Vec<Vec<usize>>>> = if let Some(layout) = &self.engram_layout {
+        let prefetched = self.pending_engram_prefetch.take();
+        let engram_rx = if let Some(layout) = &self.engram_layout {
             if is_image {
                 for _ in 0..batch {
                     self.history.push(dluth_kernels::deepseek_engram::DEAD_TOKEN);
                 }
                 None
             } else {
-                let mut per_tok = Vec::with_capacity(batch);
-                for (t, &tok) in tokens.iter().enumerate() {
-                    self.history.push(self.token_map[tok as usize]);
-                    per_tok.push(layout.hash_at(&self.history, pos0 + t, self.pad_compressed_id));
+                let mut matched_rx = None;
+                if let Some(p) = prefetched {
+                    if p.start_pos == pos0 && p.tokens.as_slice() == tokens {
+                        matched_rx = Some(p.rx);
+                    }
                 }
-                Some(per_tok)
+                if matched_rx.is_some() {
+                    for &tok in tokens {
+                        self.history.push(self.token_map[tok as usize]);
+                    }
+                    matched_rx
+                } else {
+                    let mut per_tok = Vec::with_capacity(batch);
+                    for (t, &tok) in tokens.iter().enumerate() {
+                        self.history.push(self.token_map[tok as usize]);
+                        per_tok.push(layout.hash_at(&self.history, pos0 + t, self.pad_compressed_id));
+                    }
+                    spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, &per_tok)
+                }
             }
         } else {
             None
         };
-        let engram_rx = engram_hashes_batch
-            .as_ref()
-            .and_then(|per_tok| spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, per_tok));
+        let last_engram_layer = self.cfg.engram_layer_ids.iter().copied().max();
+        let mut next_engram_prefetch: Option<PendingEngramPrefetch> = None;
 
         if let Some(em) = image_embeds {
             self.dev.upload(&self.scratch.collapsed, f32_as_bytes(em)).map_err(cuda_err)?;
@@ -4301,6 +4344,36 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let (got_l, in_dim, gathered) =
                             rx.recv().map_err(|_| ModelError::Device("engram prefetch thread aborted".into()))??;
                         debug_assert_eq!(got_l, l);
+                        // Once the final Engram layer of this chunk has finished NVMe I/O, start
+                        // prefetching the upcoming chunk's Engram rows behind the remaining GPU layers.
+                        if last_engram_layer == Some(l)
+                            && !is_image
+                            && !next_tokens.is_empty()
+                            && pos0 + batch + next_tokens.len() <= self.max_seq
+                            && next_tokens.iter().all(|&tok| (tok as usize) < self.cfg.vocab_size)
+                        {
+                            if let Some(layout) = &self.engram_layout {
+                                let keep = self.history.len().min(layout.max_ngram_size - 1);
+                                let mut next_hist = Vec::with_capacity(keep + next_tokens.len());
+                                next_hist.extend_from_slice(&self.history[self.history.len() - keep..]);
+                                for &tok in next_tokens {
+                                    next_hist.push(self.token_map[tok as usize]);
+                                }
+                                let mut next_hashes = Vec::with_capacity(next_tokens.len());
+                                for t in 0..next_tokens.len() {
+                                    next_hashes.push(layout.hash_at(&next_hist, keep + t, self.pad_compressed_id));
+                                }
+                                if let Some(next_rx) =
+                                    spawn_engram_prefetch(&self.layers, self.cfg.engram_head_dim, &next_hashes)
+                                {
+                                    next_engram_prefetch = Some(PendingEngramPrefetch {
+                                        start_pos: pos0 + batch,
+                                        tokens: next_tokens.to_vec(),
+                                        rx: next_rx,
+                                    });
+                                }
+                            }
+                        }
                         self.dev.upload(&self.scratch.engram_in, f32_as_bytes(&gathered)).map_err(cuda_err)?;
                         self.launch_linear_batch(
                             &eg.wkv,
@@ -5460,6 +5533,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         }
         self.reduce_host = reduce_host;
         loop_res?;
+        self.pending_engram_prefetch = next_engram_prefetch;
 
         self.pos += batch;
         if seed_mtp && self.dspark.is_some() {
@@ -6474,7 +6548,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ds.pending_verify = None;
         }
         let base_pos = self.pos;
-        let out = self.prefill_batch_inner(tokens, None, LogitsMode::All, false, true)?;
+        let out = self.prefill_batch_inner(tokens, None, LogitsMode::All, false, true, &[])?;
         if let Some(ds) = self.dspark.as_mut() {
             ds.pending_verify = Some(PendingVerifyGpu { base_pos, batch_len: tokens.len() });
         }
@@ -6514,7 +6588,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let world_size = self.comm.world_size();
         let rank = self.comm.rank();
 
-        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true)?;
+        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true, &[])?;
 
         let prof = self.profile.enabled;
         let t_head = if prof {
@@ -6641,7 +6715,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let inv_t_f32 = 1.0f32 / temperature;
         let inv_t_f64 = 1.0 / (temperature as f64);
 
-        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true)?;
+        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true, &[])?;
 
         let prof = self.profile.enabled;
         let t_head = if prof {
@@ -6909,6 +6983,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
     fn reset(&mut self) {
         self.pos = 0;
         self.history.clear();
+        self.pending_engram_prefetch = None;
         let d = self.cfg.head_dim;
         for layer in &self.layers {
             if let Some(c) = &layer.compressor {
@@ -6937,6 +7012,15 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
 
     fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
         DeepseekV41Cuda::prefill_tokens(self, tokens, compute_logits)
+    }
+
+    fn prefill_tokens_with_lookahead(
+        &mut self,
+        tokens: &[u32],
+        lookahead: &[u32],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        DeepseekV41Cuda::prefill_tokens_with_lookahead(self, tokens, lookahead, compute_logits)
     }
 
     fn prefill_image_embeddings(&mut self, embeds: &[f32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
@@ -6981,6 +7065,30 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
         DeepseekV41Cuda::commit_verified(self, keep)
     }
 
+    fn estimate_snapshot_bytes(&self) -> usize {
+        let d = self.cfg.head_dim;
+        let idim = self.cfg.index_head_dim;
+        let win = self.cfg.sliding_window;
+        let f32_bytes = std::mem::size_of::<f32>();
+        let bf16_bytes = std::mem::size_of::<u16>();
+        let win_bytes = self.window_kv.len() * win * d * f32_bytes;
+        let mtp_bytes = self.dspark.as_ref().map_or(0, |ds| ds.mtp_window_kv.len() * win * d * f32_bytes);
+        let comp_bytes: usize =
+            self.layers.iter().filter_map(|l| l.compressor.as_ref()).map(|c| 2 * c.ratio * d * f32_bytes).sum();
+        let ckv_bytes: usize = self
+            .compress_kv
+            .keys()
+            .map(|&owner| self.pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0) * d * bf16_bytes)
+            .sum();
+        let ik_bytes: usize = self
+            .index_k
+            .keys()
+            .map(|&owner| self.pos.checked_div(self.cfg.compress_ratios[owner]).unwrap_or(0) * idim * bf16_bytes)
+            .sum();
+        let hist_bytes = self.history.len() * std::mem::size_of::<i64>();
+        win_bytes + mtp_bytes + comp_bytes + ckv_bytes + ik_bytes + hist_bytes
+    }
+
     fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
         let d = self.cfg.head_dim;
         let idim = self.cfg.index_head_dim;
@@ -7007,7 +7115,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
             if !raw.is_empty() {
                 self.dev.download(b, u16_as_bytes_mut(&mut raw)).map_err(cuda_err)?;
             }
-            compress_kv.insert(owner, raw.into_iter().map(bf16_to_f32).collect());
+            compress_kv.insert(owner, raw);
         }
         let mut index_k = HashMap::with_capacity(self.index_k.len());
         for (&owner, b) in &self.index_k {
@@ -7016,7 +7124,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
             if !raw.is_empty() {
                 self.dev.download(b, u16_as_bytes_mut(&mut raw)).map_err(cuda_err)?;
             }
-            index_k.insert(owner, raw.into_iter().map(bf16_to_f32).collect());
+            index_k.insert(owner, raw);
         }
         let mut compressors = HashMap::new();
         for (l, layer) in self.layers.iter().enumerate() {
@@ -7078,8 +7186,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
                 .get_mut(&owner)
                 .ok_or_else(|| ModelError::Format(format!("snapshot compress_kv owner {owner} missing")))?;
             if !src.is_empty() {
-                let raw: Vec<u16> = src.iter().map(|&v| f32_to_bf16(v)).collect();
-                self.dev.upload(dst, u16_as_bytes(&raw)).map_err(cuda_err)?;
+                self.dev.upload(dst, u16_as_bytes(src)).map_err(cuda_err)?;
             }
         }
         for (&owner, src) in &snap.index_k {
@@ -7088,8 +7195,7 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
                 .get_mut(&owner)
                 .ok_or_else(|| ModelError::Format(format!("snapshot index_k owner {owner} missing")))?;
             if !src.is_empty() {
-                let raw: Vec<u16> = src.iter().map(|&v| f32_to_bf16(v)).collect();
-                self.dev.upload(dst, u16_as_bytes(&raw)).map_err(cuda_err)?;
+                self.dev.upload(dst, u16_as_bytes(src)).map_err(cuda_err)?;
             }
         }
         Ok(())
