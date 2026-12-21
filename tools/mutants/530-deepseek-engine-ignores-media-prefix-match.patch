@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_runs_multinode
+# Bug: skip media SHA-256 prefix check on DeepseekV41Engine live prefix lookup.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2482,7 +2482,6 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+             (k > 0
+                 && k < tokens.len()
+                 && tokens.starts_with(&live.tokens)
+-                && media_prefix_matches(k, &live.media, &prompt.media)
+                 && self.model.next_position() == k)
+                 .then_some(k)
+         });

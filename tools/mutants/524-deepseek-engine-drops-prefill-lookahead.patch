@@ -3,9 +3,9 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -2419,7 +2419,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
-                 let next_end = (end + prefill_chunk).min(tokens.len());
-                 &tokens[end..next_end]
+@@ -2570,7 +2570,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+             } else {
+                 &[][..]
              };
 -            last_logits = if lookahead.is_empty() {
 +            last_logits = if true || lookahead.is_empty() {

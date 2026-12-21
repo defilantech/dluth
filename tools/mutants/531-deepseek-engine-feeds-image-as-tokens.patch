@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_runs_multinode
+# Bug: skip prefill_image_embeddings dispatch and feed placeholder token ids instead.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2532,7 +2532,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+ 
+         let prefill_chunk = self.options.prompt_batch.max(1);
+         let mut last_logits = Vec::new();
+-        let mut img_cursor = 0usize;
++        let mut img_cursor = prompt.images.len();
+         while img_cursor < prompt.images.len() && prompt.images[img_cursor].0.end <= reused {
+             img_cursor += 1;
+         }

@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -2364,7 +2364,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+@@ -2530,7 +2530,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
              }
          };
  
 -        let prefill_chunk = self.options.prompt_batch.max(1);
 +        let prefill_chunk = 16;
          let mut last_logits = Vec::new();
-         let mut fed = reused;
-         while fed < tokens.len() {
+         let mut img_cursor = 0usize;
+         while img_cursor < prompt.images.len() && prompt.images[img_cursor].0.end <= reused {

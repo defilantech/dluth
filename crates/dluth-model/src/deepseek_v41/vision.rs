@@ -3,12 +3,47 @@
 
 use crate::deepseek_v41::config::{validate_vision_weights, DeepseekV41Config, DeepseekV41VisionConfig};
 use crate::error::ModelError;
+use crate::qwen4::image::{MAX_DECODE_ALLOC_BYTES, MAX_DECODE_DIM, MAX_ENCODED_IMAGE_BYTES};
 use crate::weights::Weights;
 use dluth_core::{bf16_to_f32, f32_to_bf16, DType};
 use dluth_kernels::{cpu, vision::gelu_exact};
-use image::{imageops::FilterType, Rgb, RgbImage};
+use image::{imageops::FilterType, ImageReader, Limits, Rgb, RgbImage};
+use std::io::Cursor;
+use std::path::Path;
 
 const VISION_NORM_EPS: f32 = 1e-6;
+
+impl DeepseekV41VisionConfig {
+    /// Returns a copy whose effective image grid area is capped by `cap` pixels
+    /// (refused if `cap` is smaller than one downsampled visual cell `(patch_size * downsample_ratio)^2`).
+    pub fn with_max_pixels(mut self, cap: usize) -> Result<Self, ModelError> {
+        let cell = self.patch_size.saturating_mul(self.downsample_ratio);
+        let min_unit = cell.saturating_mul(cell);
+        if cap < min_unit {
+            return Err(ModelError::Unsupported(format!(
+                "max_image_pixels {cap} is smaller than one visual cell ({min_unit} pixels)"
+            )));
+        }
+        let max_cells = cap / min_unit;
+        // A grid with `h * w <= max_cells` takes `h * (w + 1) + 2` tokens (at most
+        // `max_cells + isqrt(max_cells) + 2` for square grids, or at least 4 for 1x1).
+        let max_tokens = max_cells.saturating_add(max_cells.isqrt()).saturating_add(2).max(4);
+        self.max_image_tokens = self.max_image_tokens.min(max_tokens);
+        self.min_pixels = self.min_pixels.min(cap);
+        Ok(self)
+    }
+}
+
+/// Vision encoder abstraction implemented by both the CPU reference [`DeepseekV41Vision`]
+/// and the GPU `DeepseekV41VisionCuda`.
+pub trait DeepseekV41VisionEncoder {
+    fn config(&self) -> DeepseekV41VisionConfig;
+
+    /// Encodes `[n_vit_h * n_vit_w, 3 * patch_size * patch_size]` patches into the full LLM
+    /// token span including learned delimiters:
+    /// `[image_start] + ([row_tokens, image_newline] * n_llm_h) + [image_end]`.
+    fn encode_image_span(&self, patches: &[f32], n_vit_h: usize, n_vit_w: usize) -> Result<Vec<f32>, ModelError>;
+}
 
 /// Planned ViT patch grid and LLM token grid for one input image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,11 +140,45 @@ pub struct PreparedImage {
     pub plan: ImagePlan,
 }
 
-/// Decodes encoded PNG/JPEG/WebP/GIF/BMP bytes into normalized ViT patches.
+/// Decodes encoded PNG/JPEG/WebP/GIF/BMP bytes into normalized ViT patches, enforcing
+/// encoded size and pixel-dimension limits to prevent decompression bombs.
 pub fn preprocess_image_bytes(bytes: &[u8], cfg: &DeepseekV41VisionConfig) -> Result<PreparedImage, ModelError> {
-    let dyn_img = image::load_from_memory(bytes).map_err(|e| ModelError::Format(format!("image decode: {e}")))?;
+    if bytes.is_empty() {
+        return Err(ModelError::Format("image payload is empty".into()));
+    }
+    if bytes.len() > MAX_ENCODED_IMAGE_BYTES {
+        return Err(ModelError::Format(format!(
+            "image payload is {} bytes, above the {} byte limit",
+            bytes.len(),
+            MAX_ENCODED_IMAGE_BYTES
+        )));
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ModelError::Format(format!("image format detection: {e}")))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let dyn_img = reader.decode().map_err(|e| ModelError::Format(format!("image decode: {e}")))?;
     let rgb = dyn_img.to_rgb8();
     preprocess_rgb_image(&rgb, cfg)
+}
+
+/// Reads an image file from disk and preprocesses it into normalized ViT patches.
+pub fn preprocess_image_file(path: &Path, cfg: &DeepseekV41VisionConfig) -> Result<PreparedImage, ModelError> {
+    let meta = std::fs::metadata(path).map_err(|e| ModelError::Io { path: path.to_path_buf(), source: e })?;
+    if meta.len() as usize > MAX_ENCODED_IMAGE_BYTES {
+        return Err(ModelError::Format(format!(
+            "{}: image is {} bytes, above the {} byte limit",
+            path.display(),
+            meta.len(),
+            MAX_ENCODED_IMAGE_BYTES
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|e| ModelError::Io { path: path.to_path_buf(), source: e })?;
+    preprocess_image_bytes(&bytes, cfg)
 }
 
 /// Resizes/pads an RGB8 image and slices it into `[n_vit_h * n_vit_w, 3 * p * p]` patches,
@@ -463,6 +532,16 @@ impl<'a> DeepseekV41Vision<'a> {
     }
 }
 
+impl DeepseekV41VisionEncoder for DeepseekV41Vision<'_> {
+    fn config(&self) -> DeepseekV41VisionConfig {
+        DeepseekV41Vision::config(self)
+    }
+
+    fn encode_image_span(&self, patches: &[f32], n_vit_h: usize, n_vit_w: usize) -> Result<Vec<f32>, ModelError> {
+        DeepseekV41Vision::encode_image_span(self, patches, n_vit_h, n_vit_w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,5 +604,37 @@ mod tests {
         assert_eq!(prep.plan.n_llm_w, 2);
         assert_eq!(prep.patches.len(), 2 * 3 * 3 * 4 * 4);
         assert!(prep.patches.iter().all(|&v| (-1.01..=1.01).contains(&v)));
+    }
+
+    #[test]
+    fn with_max_pixels_caps_tokens_and_refuses_below_one_cell() {
+        let cfg = real_1214_vcfg();
+        // Default 4,194,304 keeps the checkpoint's 1,024-token cap unchanged.
+        let default_capped = cfg.with_max_pixels(4_194_304).unwrap();
+        assert_eq!(default_capped.max_image_tokens, 1024);
+
+        // Smaller cap shrinks max_image_tokens and bounds resized image area.
+        let small = cfg.with_max_pixels(262_144).unwrap();
+        assert!(small.max_image_tokens < 200, "expected capped tokens < 200, got {}", small.max_image_tokens);
+        let plan = plan_image_grid(3840, 2160, &small).unwrap();
+        assert!(plan.num_image_tokens() <= small.max_image_tokens);
+        assert!(
+            plan.best_width * plan.best_height <= 262_144,
+            "resized area {}x{} exceeded 262144",
+            plan.best_width,
+            plan.best_height
+        );
+
+        // Below one 42x42 visual cell (1764 pixels) must be refused.
+        assert!(cfg.with_max_pixels(1763).is_err());
+        assert!(cfg.with_max_pixels(1764).is_ok());
+    }
+
+    #[test]
+    fn preprocess_image_bytes_rejects_empty_and_oversized_payloads() {
+        let cfg = real_1214_vcfg();
+        assert!(preprocess_image_bytes(&[], &cfg).is_err());
+        let huge = vec![0u8; MAX_ENCODED_IMAGE_BYTES + 1];
+        assert!(preprocess_image_bytes(&huge, &cfg).is_err());
     }
 }

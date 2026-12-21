@@ -11,7 +11,7 @@
 //!   text (`allow_special = false`), while preserving the 8 grounding markers in assistant text.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
+use crate::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall};
 use crate::qwen4::prompt::{encode_segments, Segment};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
@@ -234,15 +234,40 @@ fn push_tool_calls_block(out: &mut Vec<Segment>, calls: &[ToolCall]) {
     out.push(seg_data(" calls>"));
 }
 
-enum UserBlock {
-    Text(String),
-    ToolResult { tool_use_id: Option<String>, content: String },
+/// Token span occupied by one expanded image inside an encoded DeepSeek-V4.1 prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeepseekImageSpan {
+    /// First `image_token_id` index in `tokens`.
+    pub start: usize,
+    /// Exclusive end index right after the final `image_token_id` of this image.
+    pub end: usize,
+    /// SHA-256 digest of the raw encoded image bytes.
+    pub sha256: [u8; 32],
+    /// 0-based image index in prompt order.
+    pub image_index: usize,
+}
+
+/// Tokenized DeepSeek-V4.1 multimodal prompt with recorded image token spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedDeepseekMultimodal {
+    pub tokens: Vec<u32>,
+    pub image_spans: Vec<DeepseekImageSpan>,
+}
+
+enum UserBlock<'a> {
+    Text { content: &'a str, parts: &'a [ContentPart] },
+    ToolResult { tool_use_id: Option<String>, content: &'a str, parts: &'a [ContentPart] },
 }
 
 enum MergedMsg<'a> {
     System { text: String, attach_tools: bool },
-    User { blocks: Vec<UserBlock> },
+    User { blocks: Vec<UserBlock<'a>> },
     Assistant { msg: &'a Message },
+}
+
+enum PromptPiece<'a> {
+    Seg(Segment),
+    Image { bytes: &'a [u8], sha256: [u8; 32] },
 }
 
 fn merge_and_sort<'a>(messages: &'a [Message], tools: &[Tool], initial_tool_calls: &[ToolCall]) -> Vec<MergedMsg<'a>> {
@@ -257,7 +282,7 @@ fn merge_and_sort<'a>(messages: &'a [Message], tools: &[Tool], initial_tool_call
                 merged.push(MergedMsg::System { text: m.content.clone(), attach_tools: idx == 0 && !tools.is_empty() });
             }
             Role::User => {
-                let block = UserBlock::Text(m.content.clone());
+                let block = UserBlock::Text { content: &m.content, parts: &m.parts };
                 if let Some(MergedMsg::User { blocks }) = merged.last_mut() {
                     blocks.push(block);
                 } else {
@@ -265,7 +290,8 @@ fn merge_and_sort<'a>(messages: &'a [Message], tools: &[Tool], initial_tool_call
                 }
             }
             Role::Tool => {
-                let block = UserBlock::ToolResult { tool_use_id: m.tool_call_id.clone(), content: m.content.clone() };
+                let block =
+                    UserBlock::ToolResult { tool_use_id: m.tool_call_id.clone(), content: &m.content, parts: &m.parts };
                 if let Some(MergedMsg::User { blocks }) = merged.last_mut() {
                     blocks.push(block);
                 } else {
@@ -304,7 +330,7 @@ fn merge_and_sort<'a>(messages: &'a [Message], tools: &[Tool], initial_tool_call
                     .filter_map(|(i, b)| matches!(b, UserBlock::ToolResult { .. }).then_some(i))
                     .collect();
                 if tool_positions.len() > 1 {
-                    let mut tool_blocks: Vec<UserBlock> = Vec::with_capacity(tool_positions.len());
+                    let mut tool_blocks: Vec<UserBlock<'a>> = Vec::with_capacity(tool_positions.len());
                     for &pos in tool_positions.iter().rev() {
                         tool_blocks.push(blocks.remove(pos));
                     }
@@ -326,7 +352,7 @@ fn merge_and_sort<'a>(messages: &'a [Message], tools: &[Tool], initial_tool_call
     merged
 }
 
-fn validate_no_image_placeholder(messages: &[Message]) -> Result<(), ModelError> {
+fn validate_messages(messages: &[Message], allow_images: bool) -> Result<(), ModelError> {
     for m in messages {
         if m.content.contains(IMAGE_PLACEHOLDER) {
             return Err(ModelError::Unsupported(format!(
@@ -337,6 +363,32 @@ fn validate_no_image_placeholder(messages: &[Message]) -> Result<(), ModelError>
             return Err(ModelError::Unsupported(format!(
                 "reasoning_content must not contain literal {IMAGE_PLACEHOLDER}"
             )));
+        }
+        for part in &m.parts {
+            match part {
+                ContentPart::Text(t) => {
+                    if t.contains(IMAGE_PLACEHOLDER) {
+                        return Err(ModelError::Unsupported(format!(
+                            "message content must not contain literal {IMAGE_PLACEHOLDER}"
+                        )));
+                    }
+                }
+                ContentPart::Image { .. } => {
+                    if !allow_images {
+                        return Err(ModelError::Unsupported(
+                            "this DeepSeek-V4.1 model does not have a vision encoder".into(),
+                        ));
+                    }
+                    if !matches!(m.role, Role::User | Role::Tool) {
+                        return Err(ModelError::Unsupported(
+                            "images are only supported in user and tool messages".into(),
+                        ));
+                    }
+                }
+                ContentPart::Video { .. } => {
+                    return Err(ModelError::Unsupported("DeepSeek-V4.1 does not support video inputs".into()));
+                }
+            }
         }
     }
     Ok(())
@@ -363,7 +415,13 @@ pub fn encode_single_turn(
 /// protocol segments.
 pub fn conversation_segments(messages: &[Message], tools: &[Tool], effort: DeepseekV41Effort) -> Vec<Segment> {
     let merged = merge_and_sort(messages, tools, &[]);
-    render_merged(&merged, tools, effort, true)
+    render_merged_pieces(&merged, tools, effort, true)
+        .into_iter()
+        .filter_map(|p| match p {
+            PromptPiece::Seg(s) => Some(s),
+            PromptPiece::Image { .. } => None,
+        })
+        .collect()
 }
 
 /// Encodes a full conversation into token ids, rejecting literal image placeholder tokens.
@@ -373,7 +431,7 @@ pub fn encode_chat(
     tools: &[Tool],
     effort: DeepseekV41Effort,
 ) -> Result<Vec<u32>, ModelError> {
-    validate_no_image_placeholder(messages)?;
+    validate_messages(messages, false)?;
     let segs = conversation_segments(messages, tools, effort);
     encode_segments(tokenizer, &segs)
 }
@@ -386,25 +444,134 @@ pub fn encode_more_turns_after(
     prev_tool_calls: &[ToolCall],
     effort: DeepseekV41Effort,
 ) -> Result<Vec<u32>, ModelError> {
-    validate_no_image_placeholder(tail_messages)?;
+    validate_messages(tail_messages, false)?;
     let merged = merge_and_sort(tail_messages, &[], prev_tool_calls);
-    let segs = render_merged(&merged, &[], effort, false);
+    let segs: Vec<Segment> = render_merged_pieces(&merged, &[], effort, false)
+        .into_iter()
+        .filter_map(|p| match p {
+            PromptPiece::Seg(s) => Some(s),
+            PromptPiece::Image { .. } => None,
+        })
+        .collect();
     encode_segments(tokenizer, &segs)
 }
 
-fn render_merged(
-    merged: &[MergedMsg<'_>],
+fn encode_pieces_multimodal(
+    tokenizer: &Tokenizer,
+    image_token_id: u32,
+    pieces: &[PromptPiece<'_>],
+    base_offset: usize,
+    mut image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<EncodedDeepseekMultimodal, ModelError> {
+    let mut tokens = Vec::new();
+    let mut image_spans = Vec::new();
+    let mut pending: Vec<Segment> = Vec::new();
+    let flush = |pending: &mut Vec<Segment>, tokens: &mut Vec<u32>| -> Result<(), ModelError> {
+        if !pending.is_empty() {
+            tokens.extend(encode_segments(tokenizer, pending)?);
+            pending.clear();
+        }
+        Ok(())
+    };
+    for piece in pieces {
+        match piece {
+            PromptPiece::Seg(seg) => {
+                if !seg.allow_special {
+                    if let Some(last) = pending.last_mut().filter(|s| !s.allow_special) {
+                        last.text.push_str(&seg.text);
+                        continue;
+                    }
+                }
+                pending.push(seg.clone());
+            }
+            PromptPiece::Image { bytes, sha256 } => {
+                flush(&mut pending, &mut tokens)?;
+                let count = image_count_for(bytes, *sha256)?;
+                let start = base_offset + tokens.len();
+                tokens.extend(std::iter::repeat_n(image_token_id, count));
+                let end = base_offset + tokens.len();
+                let image_index = image_spans.len();
+                image_spans.push(DeepseekImageSpan { start, end, sha256: *sha256, image_index });
+            }
+        }
+    }
+    flush(&mut pending, &mut tokens)?;
+    Ok(EncodedDeepseekMultimodal { tokens, image_spans })
+}
+
+/// Encodes a full multimodal conversation with optional tools and inline images.
+/// Each image expands to `image_count_for(bytes, sha256)` copies of `image_token_id`,
+/// matching DeepSeek-V4.1's `encoding.py` (`\n\n` part joining) and `image_processor.py`.
+pub fn encode_chat_multimodal(
+    tokenizer: &Tokenizer,
+    image_token_id: u32,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: DeepseekV41Effort,
+    image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<EncodedDeepseekMultimodal, ModelError> {
+    validate_messages(messages, true)?;
+    let merged = merge_and_sort(messages, tools, &[]);
+    let pieces = render_merged_pieces(&merged, tools, effort, true);
+    encode_pieces_multimodal(tokenizer, image_token_id, &pieces, 0, image_count_for)
+}
+
+/// Encodes multimodal continuation turns after an already-encoded assistant turn ending in
+/// `<｜end▁of▁sentence｜>`, shifting recorded image span positions by `base_offset`.
+pub fn encode_more_turns_after_multimodal(
+    tokenizer: &Tokenizer,
+    image_token_id: u32,
+    tail_messages: &[Message],
+    prev_tool_calls: &[ToolCall],
+    effort: DeepseekV41Effort,
+    base_offset: usize,
+    image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+) -> Result<EncodedDeepseekMultimodal, ModelError> {
+    validate_messages(tail_messages, true)?;
+    let merged = merge_and_sort(tail_messages, &[], prev_tool_calls);
+    let pieces = render_merged_pieces(&merged, &[], effort, false);
+    encode_pieces_multimodal(tokenizer, image_token_id, &pieces, base_offset, image_count_for)
+}
+
+fn push_parts_pieces<'a>(out: &mut Vec<PromptPiece<'a>>, content: &'a str, parts: &'a [ContentPart]) {
+    if parts.is_empty() {
+        if !content.is_empty() {
+            out.push(PromptPiece::Seg(seg_data(content)));
+        }
+        return;
+    }
+    // Matches `encoding.py` `process_image_messages`: `_join_prompts(blocks, "\n\n")`.
+    for (pi, part) in parts.iter().enumerate() {
+        if pi > 0 {
+            out.push(PromptPiece::Seg(seg_data("\n\n")));
+        }
+        match part {
+            ContentPart::Text(t) => {
+                if !t.is_empty() {
+                    out.push(PromptPiece::Seg(seg_data(t.as_str())));
+                }
+            }
+            ContentPart::Image { bytes, sha256 } => {
+                out.push(PromptPiece::Image { bytes, sha256: *sha256 });
+            }
+            ContentPart::Video { .. } => {}
+        }
+    }
+}
+
+fn render_merged_pieces<'a>(
+    merged: &[MergedMsg<'a>],
     tools: &[Tool],
     effort: DeepseekV41Effort,
     is_conversation_start: bool,
-) -> Vec<Segment> {
+) -> Vec<PromptPiece<'a>> {
     // Last user-like turn (mid-conversation System counts as user; tool-result-only user does not).
     let last_user_idx = merged
         .iter()
         .enumerate()
         .rev()
         .find_map(|(i, m)| match m {
-            MergedMsg::User { blocks } if blocks.iter().any(|b| matches!(b, UserBlock::Text(_))) => Some(i),
+            MergedMsg::User { blocks } if blocks.iter().any(|b| matches!(b, UserBlock::Text { .. })) => Some(i),
             MergedMsg::System { .. } if i > 0 || !is_conversation_start => Some(i),
             _ => None,
         })
@@ -413,49 +580,53 @@ fn render_merged(
     let thinking = effort.is_thinking();
     let drop_thinking = tools.is_empty();
 
-    let mut out = Vec::new();
+    let mut out: Vec<PromptPiece<'a>> = Vec::new();
+    let push_segs = |out: &mut Vec<PromptPiece<'a>>, f: &dyn Fn(&mut Vec<Segment>)| {
+        let mut tmp = Vec::new();
+        f(&mut tmp);
+        out.extend(tmp.into_iter().map(PromptPiece::Seg));
+    };
+
     if is_conversation_start {
-        out.push(seg_special(BOS_TOKEN));
+        out.push(PromptPiece::Seg(seg_special(BOS_TOKEN)));
     }
     for (idx, item) in merged.iter().enumerate() {
         let effort_text = if is_conversation_start && idx == 0 { effort.effort_prefix() } else { None };
         let is_system = matches!(item, MergedMsg::System { .. });
         if is_conversation_start && idx == 0 && (effort_text.is_some() || is_system) {
-            out.push(seg_special(SYSTEM_TOKEN));
+            out.push(PromptPiece::Seg(seg_special(SYSTEM_TOKEN)));
         }
         if let Some(prefix) = effort_text {
-            out.push(seg_data(prefix));
+            out.push(PromptPiece::Seg(seg_data(prefix)));
         }
 
         match item {
             MergedMsg::System { text, attach_tools } => {
                 if !is_conversation_start || idx > 0 {
-                    out.push(seg_special(SYSTEM_TOKEN));
+                    out.push(PromptPiece::Seg(seg_special(SYSTEM_TOKEN)));
                 }
                 if !text.is_empty() {
-                    out.push(seg_data(text.as_str()));
+                    out.push(PromptPiece::Seg(seg_data(text.as_str())));
                 }
                 if *attach_tools {
-                    out.push(seg_data("\n\n"));
-                    push_tools_block(&mut out, tools);
+                    out.push(PromptPiece::Seg(seg_data("\n\n")));
+                    push_segs(&mut out, &|s| push_tools_block(s, tools));
                 }
             }
             MergedMsg::User { blocks } => {
-                out.push(seg_special(USER_TOKEN));
+                out.push(PromptPiece::Seg(seg_special(USER_TOKEN)));
                 for (bi, b) in blocks.iter().enumerate() {
                     if bi > 0 {
-                        out.push(seg_data("\n\n"));
+                        out.push(PromptPiece::Seg(seg_data("\n\n")));
                     }
                     match b {
-                        UserBlock::Text(t) => {
-                            if !t.is_empty() {
-                                out.push(seg_data(t.as_str()));
-                            }
+                        UserBlock::Text { content, parts } => {
+                            push_parts_pieces(&mut out, content, parts);
                         }
-                        UserBlock::ToolResult { content, .. } => {
-                            out.push(seg_data("<tool_result>"));
-                            out.push(seg_data(content.as_str()));
-                            out.push(seg_data("</tool_result>"));
+                        UserBlock::ToolResult { content, parts, .. } => {
+                            out.push(PromptPiece::Seg(seg_data("<tool_result>")));
+                            push_parts_pieces(&mut out, content, parts);
+                            out.push(PromptPiece::Seg(seg_data("</tool_result>")));
                         }
                     }
                 }
@@ -463,17 +634,17 @@ fn render_merged(
             MergedMsg::Assistant { msg } => {
                 if thinking && (!drop_thinking || (last_user_idx != usize::MAX && idx > last_user_idx)) {
                     if let Some(rc) = &msg.reasoning {
-                        push_assistant_text(&mut out, rc);
+                        push_segs(&mut out, &|s| push_assistant_text(s, rc));
                     }
-                    out.push(seg_special(THINK_END));
+                    out.push(PromptPiece::Seg(seg_special(THINK_END)));
                 }
                 if !msg.content.is_empty() {
-                    push_assistant_text(&mut out, &msg.content);
+                    push_segs(&mut out, &|s| push_assistant_text(s, &msg.content));
                 }
                 if !msg.tool_calls.is_empty() {
-                    push_tool_calls_block(&mut out, &msg.tool_calls);
+                    push_segs(&mut out, &|s| push_tool_calls_block(s, &msg.tool_calls));
                 }
-                out.push(seg_special(EOS_TOKEN));
+                out.push(PromptPiece::Seg(seg_special(EOS_TOKEN)));
             }
         }
 
@@ -484,13 +655,13 @@ fn render_merged(
             let triggers_assistant = matches!(item, MergedMsg::User { .. })
                 || (matches!(item, MergedMsg::System { .. }) && (idx > 0 || !is_conversation_start));
             if triggers_assistant {
-                out.push(seg_special(ASSISTANT_TOKEN));
+                out.push(PromptPiece::Seg(seg_special(ASSISTANT_TOKEN)));
                 let emit_think_start =
                     thinking && (!drop_thinking || last_user_idx == usize::MAX || idx >= last_user_idx);
                 if emit_think_start {
-                    out.push(seg_special(THINK_START));
+                    out.push(PromptPiece::Seg(seg_special(THINK_START)));
                 } else {
-                    out.push(seg_special(THINK_END));
+                    out.push(PromptPiece::Seg(seg_special(THINK_END)));
                 }
             }
         }
@@ -729,5 +900,48 @@ mod tests {
             <｜DSML｜ parameter name=\"x\" string=\"true\">2</｜DSML｜ parameter>\n\
             </｜DSML｜ invoke>";
         assert!(parse_dsml_calls_body(dup_body, "call").is_none());
+    }
+
+    #[test]
+    fn multimodal_chat_expands_image_spans_with_double_newline_separators_and_rejects_video() {
+        use crate::inkling::prompt::VideoSource;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let img_tok = 262u32;
+        let sha_a = [0xAAu8; 32];
+        let msgs = [Message::with_parts(
+            Role::User,
+            vec![
+                ContentPart::Text("first".into()),
+                ContentPart::Image { bytes: vec![1, 2, 3], sha256: sha_a },
+                ContentPart::Text("second".into()),
+            ],
+        )];
+        let enc = encode_chat_multimodal(&tok, img_tok, &msgs, &[], DeepseekV41Effort::Off, |b, sha| {
+            assert_eq!(b, &[1, 2, 3]);
+            assert_eq!(sha, sha_a);
+            Ok(5)
+        })
+        .unwrap();
+        assert_eq!(enc.image_spans.len(), 1);
+        let span = enc.image_spans[0];
+        assert_eq!(span.end - span.start, 5);
+        assert_eq!(span.sha256, sha_a);
+        assert!(enc.tokens[span.start..span.end].iter().all(|&t| t == img_tok));
+        let before = tok.decode(&enc.tokens[..span.start]);
+        let after = tok.decode(&enc.tokens[span.end..]);
+        assert!(before.ends_with("first\n\n"), "before={before:?}");
+        assert!(after.starts_with("\n\nsecond"), "after={after:?}");
+
+        // Video parts must be rejected cleanly on DeepSeek-V4.1.
+        let vid_msgs = [Message::with_parts(
+            Role::User,
+            vec![ContentPart::Video { source: VideoSource::frames(vec![vec![1]], None), sha256: [0; 32] }],
+        )];
+        assert!(encode_chat_multimodal(&tok, img_tok, &vid_msgs, &[], DeepseekV41Effort::Off, |_, _| Ok(4)).is_err());
+
+        // Literal placeholder inside a text part must be rejected.
+        let bad_msgs = [Message::with_parts(Role::User, vec![ContentPart::Text(format!("hi {IMAGE_PLACEHOLDER}"))])];
+        assert!(encode_chat_multimodal(&tok, img_tok, &bad_msgs, &[], DeepseekV41Effort::Off, |_, _| Ok(4)).is_err());
     }
 }
