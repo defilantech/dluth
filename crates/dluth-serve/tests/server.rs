@@ -1431,17 +1431,20 @@ fn queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves() {
     //    `first` is still running, before the assistant reply streams to completion.
     let req_body = chat("hi", r#","stream":true"#);
     let mut queued = TcpStream::connect(addr).unwrap();
-    queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_millis(450);
+    let mut prefix = Vec::new();
+    let mut chunk = [0u8; 256];
     write!(
         queued,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{req_body}",
         req_body.len()
     )
     .unwrap();
-    let mut prefix = Vec::new();
-    let mut chunk = [0u8; 256];
-    let deadline = std::time::Instant::now() + Duration::from_millis(450);
-    while std::time::Instant::now() < deadline {
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        queued.set_read_timeout(Some(remaining)).unwrap();
         let n = queued.read(&mut chunk).unwrap();
         assert!(n > 0, "queued stream closed prematurely");
         prefix.extend_from_slice(&chunk[..n]);
@@ -1453,8 +1456,16 @@ fn queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves() {
     assert!(early.starts_with("HTTP/1.1 200 OK\r\n"), "expected SSE headers while queued: {early:?}");
     assert!(early.contains(": keepalive\n\n"), "expected SSE keepalive while queued: {early:?}");
     assert!(!early.contains("data: "), "first data event should not arrive before slow finishes: {early:?}");
+    let (idle_status, idle_body) = get(addr, "/idle");
+    let idle = json(&idle_body);
+    assert_eq!(
+        (idle_status, idle["answering"].as_u64(), idle["waiting"].as_u64()),
+        (503, Some(1), Some(1)),
+        "keepalive must arrive while the request is still queued behind slow: {idle_body}"
+    );
 
     // Drain the rest of the queued stream after `first` finishes.
+    queued.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut rest = Vec::new();
     queued.read_to_end(&mut rest).unwrap();
     let full = format!("{early}{}", String::from_utf8_lossy(&rest));

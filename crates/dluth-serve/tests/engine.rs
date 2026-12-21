@@ -2944,3 +2944,360 @@ fn deepseek_v41_multinode_prefix_cache_ping_pongs_and_evicts_workers() {
         );
     }
 }
+
+#[test]
+fn deepseek_v41_snapshot_stores_bf16_and_matches_estimated_bytes() {
+    use dluth_model::deepseek_v41::{load_config, DeepseekV41Cpu, DeepseekV41Effort, DeepseekV41Model};
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let ids = dluth_model::deepseek_v41::encode_chat(
+        &tokenizer,
+        &[user("alpha beta gamma delta epsilon zeta")],
+        &[],
+        DeepseekV41Effort::Off,
+    )
+    .unwrap();
+    assert!(ids.len() >= 6, "prompt must be long enough to populate compressed KV slots");
+
+    let mut model = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+    model.prefill_tokens(&ids[..ids.len() - 1], false).unwrap();
+
+    let est = model.estimate_snapshot_bytes();
+    let snap = model.snapshot().unwrap();
+    assert_eq!(est, snap.byte_size(), "estimate_snapshot_bytes must match exact DeepseekV41Snapshot::byte_size");
+
+    let ckv_elems: usize = snap.compress_kv.values().map(Vec::len).sum();
+    let ik_elems: usize = snap.index_k.values().map(Vec::len).sum();
+    assert!(ckv_elems > 0 && ik_elems > 0, "compressed KV and indexer keys must be populated");
+    let non_comp_bytes = snap.window_kv.iter().map(|v| v.len() * 4).sum::<usize>()
+        + snap.mtp_window_kv.iter().map(|v| v.len() * 4).sum::<usize>()
+        + snap.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * 4).sum::<usize>()
+        + snap.history.len() * std::mem::size_of::<i64>();
+    assert_eq!(
+        snap.byte_size() - non_comp_bytes,
+        (ckv_elems + ik_elems) * std::mem::size_of::<u16>(),
+        "compress_kv and index_k must be accounted at 2 bytes/elem (BF16), not 4 bytes/elem (f32)"
+    );
+
+    // Restoring the BF16 snapshot must reproduce the exact continuation logits.
+    let want_logits = model.step_token(*ids.last().unwrap()).unwrap();
+    let mut restored = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, 128).unwrap();
+    restored.restore(&snap).unwrap();
+    let got_logits = restored.step_token(*ids.last().unwrap()).unwrap();
+    assert_eq!(got_logits, want_logits, "BF16 snapshot restore must reproduce bit-identical logits");
+}
+
+#[test]
+fn deepseek_v41_pre_evicts_before_snapshot_and_skips_oversized_capture() {
+    use dluth_model::deepseek_v41::{load_config, DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
+    use dluth_model::ModelError;
+    use dluth_serve::engine::DeepseekV41Engine;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct BudgetSpy {
+        next_id: u64,
+        held: HashMap<u64, usize>,
+        current_bytes: usize,
+        peak_bytes: usize,
+        snapshot_calls: usize,
+        evict_calls: usize,
+        events: Vec<&'static str>,
+    }
+
+    struct TrackedModel<'a> {
+        inner: DeepseekV41Cpu<'a>,
+        spy: Rc<RefCell<BudgetSpy>>,
+    }
+
+    impl DeepseekV41Model for TrackedModel<'_> {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+        fn next_position(&self) -> usize {
+            self.inner.next_position()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+            self.inner.step_token(token)
+        }
+        fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+            self.inner.prefill_tokens(tokens, compute_logits)
+        }
+        fn estimate_snapshot_bytes(&self) -> usize {
+            self.inner.estimate_snapshot_bytes()
+        }
+        fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+            let mut snap = self.inner.snapshot()?;
+            let mut spy = self.spy.borrow_mut();
+            spy.next_id += 1;
+            let id = spy.next_id;
+            snap.id = id;
+            let bytes = snap.byte_size();
+            spy.held.insert(id, bytes);
+            spy.current_bytes += bytes;
+            spy.peak_bytes = spy.peak_bytes.max(spy.current_bytes);
+            spy.snapshot_calls += 1;
+            spy.events.push("snapshot");
+            Ok(snap)
+        }
+        fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+            self.inner.restore(snap)
+        }
+        fn evict_snapshot(&mut self, id: u64) -> Result<(), ModelError> {
+            let mut spy = self.spy.borrow_mut();
+            if let Some(bytes) = spy.held.remove(&id) {
+                spy.current_bytes -= bytes;
+            }
+            spy.evict_calls += 1;
+            spy.events.push("evict");
+            Ok(())
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let make_req = |text: &str| ChatRequest {
+        model: None,
+        messages: vec![user(text)],
+        tools: Vec::new(),
+        max_tokens: Some(1),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    // Size the budget so it holds one short conversation snapshot (not two), and stays strictly
+    // smaller than a long conversation snapshot.
+    let short_req_a = make_req("alpha");
+    let short_req_b = make_req("beta");
+    let short_req_c = make_req("gamma");
+    let probe_bytes = |req: &ChatRequest| -> usize {
+        let mut probe = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+        let ids = dluth_model::deepseek_v41::encode_chat(
+            &tokenizer,
+            &req.messages,
+            &[],
+            dluth_model::deepseek_v41::DeepseekV41Effort::Off,
+        )
+        .unwrap();
+        probe.prefill_tokens(&ids, false).unwrap();
+        probe.estimate_snapshot_bytes() + (ids.len() + 2) * std::mem::size_of::<u32>()
+    };
+    let one_short = probe_bytes(&short_req_a).max(probe_bytes(&short_req_b)).max(probe_bytes(&short_req_c));
+    let long_req = make_req(
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi",
+    );
+    let one_long = probe_bytes(&long_req);
+    assert!(one_long > one_short, "long prompt snapshot must exceed short prompt snapshot");
+    let budget = one_short + (one_long.min(one_short * 2) - one_short) / 2;
+    assert!(budget >= one_short && budget < one_long && budget < one_short * 2);
+
+    let spy = Rc::new(RefCell::new(BudgetSpy::default()));
+    let model =
+        TrackedModel { inner: DeepseekV41Cpu::new(cfg, &weights, &tokenizer, 128).unwrap(), spy: Rc::clone(&spy) };
+    let mut eng = DeepseekV41Engine::new(model, &tokenizer, eos, Options { cache_bytes: budget, ..Options::default() });
+
+    // Turn 1 (A): live = A.
+    eng.chat(&short_req_a, &mut |_| true).unwrap();
+    // Turn 2 (B): flushes A into cache (cache now holds 1 entry).
+    eng.chat(&short_req_b, &mut |_| true).unwrap();
+    assert_eq!(eng.cached_prefixes(), 1);
+    assert_eq!(spy.borrow().events, vec!["snapshot"]);
+
+    // Turn 3 (C): cache miss while full. Must evict A BEFORE snapshotting B so peak_bytes <= budget!
+    eng.chat(&short_req_c, &mut |_| true).unwrap();
+    assert_eq!(eng.cached_prefixes(), 1);
+    assert_eq!(
+        spy.borrow().events,
+        vec!["snapshot", "evict", "snapshot"],
+        "cache-miss flush must evict old snapshot before allocating the new snapshot"
+    );
+    assert!(
+        spy.borrow().peak_bytes <= budget,
+        "peak snapshot host bytes {} exceeded cache budget {}",
+        spy.borrow().peak_bytes,
+        budget
+    );
+
+    // Turn 4 (long prompt), then Turn 5 (A): flushing the oversized long prompt must skip
+    // calling snapshot() altogether and preserve the existing smaller cached entry.
+    eng.chat(&long_req, &mut |_| true).unwrap();
+    let snaps_before_oversized_flush = spy.borrow().snapshot_calls;
+    eng.chat(&short_req_a, &mut |_| true).unwrap();
+    assert_eq!(
+        spy.borrow().snapshot_calls,
+        snaps_before_oversized_flush,
+        "oversized live conversation must not allocate a snapshot before being rejected"
+    );
+    assert_eq!(eng.cached_prefixes(), 1, "oversized flush must not evict existing smaller cached entry");
+}
+
+#[test]
+fn deepseek_v41_multinode_prefill_lookahead_reaches_workers() {
+    use dluth_model::comm::{Comm, TcpBootstrap};
+    use dluth_model::deepseek_v41::{
+        load_config, run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, DeepseekV41Cpu,
+        DeepseekV41Model, DeepseekV41Snapshot,
+    };
+    use dluth_model::ModelError;
+    use dluth_serve::engine::DeepseekV41Engine;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct LookaheadSpy<'a> {
+        inner: DeepseekV41Cpu<'a>,
+        seen_lookaheads: Arc<Mutex<Vec<Vec<u32>>>>,
+    }
+
+    impl DeepseekV41Model for LookaheadSpy<'_> {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+        fn next_position(&self) -> usize {
+            self.inner.next_position()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+            self.inner.step_token(token)
+        }
+        fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+            self.inner.prefill_tokens(tokens, compute_logits)
+        }
+        fn prefill_tokens_with_lookahead(
+            &mut self,
+            tokens: &[u32],
+            lookahead: &[u32],
+            compute_logits: bool,
+        ) -> Result<Vec<f32>, ModelError> {
+            self.seen_lookaheads.lock().unwrap().push(lookahead.to_vec());
+            self.inner.prefill_tokens(tokens, compute_logits)
+        }
+        fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+            self.inner.restore(snap)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user("alpha beta gamma delta epsilon zeta eta theta")],
+        tools: Vec::new(),
+        max_tokens: Some(2),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    // Cold single-rank reference.
+    let mut cold = DeepseekV41Engine::new(
+        DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+        &tokenizer,
+        eos,
+        Options { prompt_batch: 4, cache_bytes: 0, ..Options::default() },
+    );
+    let mut want = String::new();
+    let (_, want_usage) = cold
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                want.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert!(want_usage.prompt_tokens > 8, "prompt must span >= 3 chunks at prompt_batch=4");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let rank0_seen = Arc::new(Mutex::new(Vec::new()));
+    let rank1_seen = Arc::new(Mutex::new(Vec::new()));
+
+    let got = std::thread::scope(|s| {
+        let r1_seen = Arc::clone(&rank1_seen);
+        let cfg_w = cfg.clone();
+        let weights_w = &weights;
+        let tok_w = &tokenizer;
+        let addr_w = addr.clone();
+        let worker = s.spawn(move || {
+            let comm: Arc<dyn Comm> = Arc::new(TcpBootstrap::connect(1, 2, &addr_w, Duration::from_secs(5)).unwrap());
+            let mut spy = LookaheadSpy {
+                inner: DeepseekV41Cpu::new_with_comm(cfg_w, weights_w, tok_w, 128, Arc::clone(&comm)).unwrap(),
+                seen_lookaheads: r1_seen,
+            };
+            run_deepseek_v41_worker(&mut spy, comm.as_ref()).unwrap()
+        });
+
+        let comm: Arc<dyn Comm> = Arc::new(TcpBootstrap::from_listener(listener, 2).unwrap());
+        let spy = LookaheadSpy {
+            inner: DeepseekV41Cpu::new_with_comm(cfg.clone(), &weights, &tokenizer, 128, Arc::clone(&comm)).unwrap(),
+            seen_lookaheads: Arc::clone(&rank0_seen),
+        };
+        let coord = CoordinatedDeepseekV41::new(spy, Arc::clone(&comm));
+        let mut eng = DeepseekV41Engine::new(
+            coord,
+            &tokenizer,
+            eos,
+            Options { prompt_batch: 4, cache_bytes: 0, ..Options::default() },
+        );
+        let mut out = String::new();
+        eng.chat(&req, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+        shutdown_deepseek_v41_workers(comm.as_ref());
+        worker.join().unwrap();
+        out
+    });
+
+    assert_eq!(got, want, "multi-rank lookahead prefill must match single-rank output bit-identically");
+    let r0 = rank0_seen.lock().unwrap().clone();
+    let r1 = rank1_seen.lock().unwrap().clone();
+    assert!(!r0.is_empty(), "rank 0 must receive lookahead chunks during multi-chunk prefill");
+    assert_eq!(r1, r0, "worker rank 1 must receive the exact same lookahead chunks as rank 0");
+}

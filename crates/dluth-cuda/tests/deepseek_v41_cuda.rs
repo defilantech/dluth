@@ -1363,7 +1363,7 @@ fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
             &mut ratu as *mut _ as *mut c_void,
         ];
         // SAFETY: buffers sized for `[sub, ih, 128]`, `[max_comp, 128]`, and `[sub, max_comp]`.
-        unsafe { k_tc.launch(((max_comp as u32).div_ceil(16), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        unsafe { k_tc.launch(((max_comp as u32).div_ceil(64), 1, 1), (256, 1, 1), &mut args) }.unwrap();
     }
 
     let mut gpu_scores_b = vec![0u8; sub * max_comp * 4];
@@ -1450,7 +1450,7 @@ fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
             &mut ssu as *mut _ as *mut c_void,
         ];
         // SAFETY: `d_cands`/`d_ccounts` hold valid indices into `d_ik_bf16`.
-        unsafe { k_tc_cands.launch(((cand_cap as u32).div_ceil(16), sub as u32, 1), (128, 1, 1), &mut args) }.unwrap();
+        unsafe { k_tc_cands.launch(((cand_cap as u32).div_ceil(64), sub as u32, 1), (256, 1, 1), &mut args) }.unwrap();
     }
 
     let k_topk = module.kernel("ds_select_topk_compressed_batch").unwrap();
@@ -3162,4 +3162,268 @@ fn wave8_b8_mxfp4_moe_matches_grouped_oracle() {
     let v_new: Vec<f32> = raw_new.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
     let max_diff = v_ref.iter().zip(&v_new).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_diff < 1e-4, "wave8 b8 MXFP4 MoE max_diff {max_diff}");
+}
+
+#[test]
+fn gpu_packed_fp4_kv_mxf4_indexer_and_64x64_moe_match_oracles() {
+    let dev = CudaDevice::open(0).expect("CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load cubin");
+    let mut rng = 0x51a7_9921_c0de_f00du64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0 * scale
+    };
+    let upload_f32 = |v: &[f32]| -> dluth_core::Buffer {
+        let b = dev.alloc(v.len() * 4).unwrap();
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        dev.upload(&b, &bytes).unwrap();
+        b
+    };
+    let download_f32 = |b: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        dev.download(b, &mut raw).unwrap();
+        raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+
+    // 1. Packed MXFP4 indexer (`ds_act_quant_fp4_ue8m0_pack_rows` + `ds_indexer_scores_mxf4_tc` + `_cands`) vs CPU oracle.
+    let ih = 32usize;
+    let idim = 128usize;
+    let sub = 7usize;
+    let pos0 = 260usize;
+    let ratio = 2usize;
+    let max_comp = (pos0 + sub) / ratio;
+    let iq_host: Vec<f32> = (0..sub * ih * idim).map(|_| next_f32(2.0)).collect();
+    let ik_host: Vec<f32> = (0..max_comp * idim).map(|_| next_f32(2.0)).collect();
+    let iw_host: Vec<f32> = (0..sub * ih).map(|_| next_f32(1.0)).collect();
+
+    let d_iq_f32 = upload_f32(&iq_host);
+    let d_ik_f32 = upload_f32(&ik_host);
+    let d_iw = upload_f32(&iw_host);
+    let d_iq_bf16 = dev.alloc(sub * ih * idim * 2).unwrap();
+    let d_ik_bf16 = dev.alloc(max_comp * idim * 2).unwrap();
+    let d_iq_mxf4 = dev.alloc(sub * ih * 80).unwrap();
+    let d_ik_mxf4 = dev.alloc(max_comp * 80).unwrap();
+    let d_scores_mxf4 = dev.alloc(sub * max_comp * 4).unwrap();
+    let d_scores_bf16 = dev.alloc(sub * max_comp * 4).unwrap();
+
+    // Reference BF16 quantize + BF16 TC scores vs packed MXFP4 quantize + MXFP4 m16n8k64 TC scores.
+    let k_qbf16 = module.kernel("ds_act_quant_fp4_ue8m0_bf16").unwrap();
+    let k_qpack = module.kernel("ds_act_quant_fp4_ue8m0_pack_rows").unwrap();
+    for (src, dst_b, dst_p, rows) in
+        [(&d_iq_f32, &d_iq_bf16, &d_iq_mxf4, sub * ih), (&d_ik_f32, &d_ik_bf16, &d_ik_mxf4, max_comp)]
+    {
+        let mut ip = src.handle;
+        let mut op = dst_b.handle;
+        let mut nu = (rows * idim) as u32;
+        let mut args: [*mut c_void; 3] =
+            [&mut ip as *mut _ as *mut c_void, &mut op as *mut _ as *mut c_void, &mut nu as *mut _ as *mut c_void];
+        // SAFETY: buffers sized for `rows * idim`.
+        unsafe { k_qbf16.launch((nu / 32, 1, 1), (32, 1, 1), &mut args) }.unwrap();
+
+        let mut pp = dst_p.handle;
+        let mut cols = idim as u32;
+        let mut stride = 80u32;
+        let mut pargs: [*mut c_void; 4] = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut cols as *mut _ as *mut c_void,
+            &mut stride as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `dst_p` holds `rows * 80` bytes.
+        unsafe { k_qpack.launch(((rows * (idim / 32)) as u32, 1, 1), (32, 1, 1), &mut pargs) }.unwrap();
+    }
+
+    {
+        let mut iqp = d_iq_bf16.handle;
+        let mut ikp = d_ik_bf16.handle;
+        let mut iwp = d_iw.handle;
+        let mut scp = d_scores_bf16.handle;
+        let mut ihu = ih as u32;
+        let mut idu = idim as u32;
+        let mut subu = sub as u32;
+        let mut ssu = max_comp as u32;
+        let mut p0u = pos0 as u32;
+        let mut ratu = ratio as u32;
+        let mut args: [*mut c_void; 10] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut ikp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut ihu as *mut _ as *mut c_void,
+            &mut idu as *mut _ as *mut c_void,
+            &mut subu as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+            &mut p0u as *mut _ as *mut c_void,
+            &mut ratu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `[sub, ih, 128]` and `[sub, max_comp]`.
+        unsafe {
+            module.kernel("ds_indexer_scores_bf16_tc").unwrap().launch(
+                ((max_comp as u32).div_ceil(64), 1, 1),
+                (256, 1, 1),
+                &mut args,
+            )
+        }
+        .unwrap();
+    }
+    {
+        let mut iqp = d_iq_mxf4.handle;
+        let mut ikp = d_ik_mxf4.handle;
+        let mut iwp = d_iw.handle;
+        let mut scp = d_scores_mxf4.handle;
+        let mut ihu = ih as u32;
+        let mut subu = sub as u32;
+        let mut ssu = max_comp as u32;
+        let mut p0u = pos0 as u32;
+        let mut ratu = ratio as u32;
+        let mut args: [*mut c_void; 9] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut ikp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut ihu as *mut _ as *mut c_void,
+            &mut subu as *mut _ as *mut c_void,
+            &mut ssu as *mut _ as *mut c_void,
+            &mut p0u as *mut _ as *mut c_void,
+            &mut ratu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: packed MXFP4 buffers sized for `[sub, ih, 80]` and `[max_comp, 80]`.
+        unsafe {
+            module.kernel("ds_indexer_scores_mxf4_tc").unwrap().launch(
+                ((max_comp as u32).div_ceil(128), 1, 1),
+                (256, 1, 1),
+                &mut args,
+            )
+        }
+        .unwrap();
+    }
+    let sc_bf16 = download_f32(&d_scores_bf16, sub * max_comp);
+    let sc_mxf4 = download_f32(&d_scores_mxf4, sub * max_comp);
+    for b in 0..sub {
+        let comp_b = (pos0 + b + 1) / ratio;
+        let max_diff = sc_bf16[b * max_comp..b * max_comp + comp_b]
+            .iter()
+            .zip(&sc_mxf4[b * max_comp..b * max_comp + comp_b])
+            .map(|(a, g)| (a - g).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "ds_indexer_scores_mxf4_tc tok {b} max_diff {max_diff}");
+    }
+
+    // 2. Packed NVFP4 FlashMQA (`ds_act_quant_fp4_e4m3_pack_rows` + `ds_sparse_flash_mqa_tc_d512_24h_fp4`) vs BF16 FlashMQA.
+    let d = 512usize;
+    let nh = 22usize;
+    let win = 16usize;
+    let batch = 3usize;
+    let n_comp = 48usize;
+    let n_slots = win + 32;
+    let q_h: Vec<f32> = (0..batch * nh * d).map(|_| next_f32(1.0)).collect();
+    let w_h: Vec<f32> = (0..win * d).map(|_| next_f32(1.0)).collect();
+    let b_h: Vec<f32> = (0..batch * d).map(|_| next_f32(1.0)).collect();
+    let c_h: Vec<f32> = (0..n_comp * d).map(|_| next_f32(1.0)).collect();
+    let sink_h: Vec<f32> = (0..nh).map(|_| next_f32(0.5)).collect();
+    let mut idxs_h = vec![-1i32; batch * n_slots];
+    for t in 0..batch {
+        for s in 0..win {
+            idxs_h[t * n_slots + s] = s as i32;
+        }
+        for s in 0..32 {
+            idxs_h[t * n_slots + win + s] = (win + batch + ((t * 7 + s) % n_comp)) as i32;
+        }
+    }
+    let d_q = upload_f32(&q_h);
+    let d_w = upload_f32(&w_h);
+    let d_b = upload_f32(&b_h);
+    let d_c_f32 = upload_f32(&c_h);
+    let d_sink = upload_f32(&sink_h);
+    let d_idxs = dev.alloc(idxs_h.len() * 4).unwrap();
+    let idx_bytes: Vec<u8> = idxs_h.iter().flat_map(|x| x.to_le_bytes()).collect();
+    dev.upload(&d_idxs, &idx_bytes).unwrap();
+    let d_c_bf16 = dev.alloc(n_comp * d * 2).unwrap();
+    let d_c_fp4 = dev.alloc(n_comp * 288).unwrap();
+    let d_o_bf16 = dev.alloc(batch * nh * d * 4).unwrap();
+    let d_o_fp4 = dev.alloc(batch * nh * d * 4).unwrap();
+    {
+        let mut ip = d_c_f32.handle;
+        let mut ob = d_c_bf16.handle;
+        let mut nu = (n_comp * d) as u32;
+        let mut args: [*mut c_void; 3] =
+            [&mut ip as *mut _ as *mut c_void, &mut ob as *mut _ as *mut c_void, &mut nu as *mut _ as *mut c_void];
+        // SAFETY: `d_c_f32` and `d_c_bf16` hold `n_comp * d` elements.
+        unsafe { module.kernel("ds_act_quant_fp4_e4m3_bf16").unwrap().launch((nu / 16, 1, 1), (16, 1, 1), &mut args) }
+            .unwrap();
+
+        let mut of = d_c_fp4.handle;
+        let mut cols = d as u32;
+        let mut stride = 288u32;
+        let mut pargs: [*mut c_void; 4] = [
+            &mut ip as *mut _ as *mut c_void,
+            &mut of as *mut _ as *mut c_void,
+            &mut cols as *mut _ as *mut c_void,
+            &mut stride as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_c_fp4` holds `n_comp * 288` bytes.
+        unsafe {
+            module.kernel("ds_act_quant_fp4_e4m3_pack_rows").unwrap().launch(
+                ((n_comp * (d / 16)) as u32, 1, 1),
+                (16, 1, 1),
+                &mut pargs,
+            )
+        }
+        .unwrap();
+    }
+    let (mut qp, mut wp, mut bp, mut sp, mut ip) = (d_q.handle, d_w.handle, d_b.handle, d_sink.handle, d_idxs.handle);
+    let (mut cb, mut cf, mut ob, mut of) = (d_c_bf16.handle, d_c_fp4.handle, d_o_bf16.handle, d_o_fp4.handle);
+    let (mut nhu, mut winu, mut bkvu, mut strideu, mut nsu) =
+        (nh as u32, win as u32, batch as u32, n_slots as u32, n_slots as u32);
+    let mut isd = (d as f32).powf(-0.5);
+    let mut args_b: [*mut c_void; 13] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut wp as *mut _ as *mut c_void,
+        &mut bp as *mut _ as *mut c_void,
+        &mut cb as *mut _ as *mut c_void,
+        &mut sp as *mut _ as *mut c_void,
+        &mut ip as *mut _ as *mut c_void,
+        &mut ob as *mut _ as *mut c_void,
+        &mut nhu as *mut _ as *mut c_void,
+        &mut winu as *mut _ as *mut c_void,
+        &mut bkvu as *mut _ as *mut c_void,
+        &mut strideu as *mut _ as *mut c_void,
+        &mut nsu as *mut _ as *mut c_void,
+        &mut isd as *mut _ as *mut c_void,
+    ];
+    let mut args_f: [*mut c_void; 13] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut wp as *mut _ as *mut c_void,
+        &mut bp as *mut _ as *mut c_void,
+        &mut cf as *mut _ as *mut c_void,
+        &mut sp as *mut _ as *mut c_void,
+        &mut ip as *mut _ as *mut c_void,
+        &mut of as *mut _ as *mut c_void,
+        &mut nhu as *mut _ as *mut c_void,
+        &mut winu as *mut _ as *mut c_void,
+        &mut bkvu as *mut _ as *mut c_void,
+        &mut strideu as *mut _ as *mut c_void,
+        &mut nsu as *mut _ as *mut c_void,
+        &mut isd as *mut _ as *mut c_void,
+    ];
+    // SAFETY: buffers sized for `[batch, nh, d]` and `n_comp` compressed slots.
+    unsafe {
+        module.kernel("ds_sparse_flash_mqa_tc_d512_24h").unwrap().launch((1, 1, batch as u32), (256, 1, 1), &mut args_b)
+    }
+    .unwrap();
+    // SAFETY: packed NVFP4 `d_c_fp4` holds `n_comp * 288` bytes.
+    unsafe {
+        module.kernel("ds_sparse_flash_mqa_tc_d512_24h_fp4").unwrap().launch(
+            (1, 1, batch as u32),
+            (256, 1, 1),
+            &mut args_f,
+        )
+    }
+    .unwrap();
+    let diff_fp4 = download_f32(&d_o_bf16, batch * nh * d)
+        .iter()
+        .zip(download_f32(&d_o_fp4, batch * nh * d))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(diff_fp4, 0.0, "packed NVFP4 FlashMQA must be bit-exact with BF16 FlashMQA (max_diff {diff_fp4})");
 }

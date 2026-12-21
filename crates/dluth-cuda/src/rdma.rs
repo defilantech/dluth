@@ -31,7 +31,7 @@ pub struct RdmaConfig {
     pub traffic_class: u8,
     /// InfiniBand/RoCE Service Level (`DLUTH_RDMA_SL`, default `0`).
     pub service_level: u8,
-    /// Maximum single RDMA pipeline chunk payload in bytes (default `4 MiB`; larger buffers pipeline 4-deep).
+    /// Maximum single RDMA pipeline chunk payload in bytes (default `2 MiB`; larger buffers pipeline 4-deep).
     pub max_bytes: usize,
 }
 
@@ -77,22 +77,36 @@ impl RdmaConfig {
     }
 }
 
-/// Matches `(local_idx, remote_idx)` between rank 0's active HCA GIDs and a worker's active HCA GIDs.
-///
-/// Prefers an IPv4-mapped RoCE v2 `/24` match (direct point-to-point fiber links such as `10.10.0.1 <-> 10.10.0.2`
-/// and `10.10.4.2 <-> 10.10.4.1` on a 3-node triangle mesh), then `/16`, then `(0, 0)` for switched/routed fabrics.
-fn match_hca_pair(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> (usize, usize) {
+/// Finds all distinct `(a_idx, b_idx)` pairs whose RoCE v2 IPv4-mapped GIDs share a `/24` subnet
+/// (direct point-to-point rails such as `10.10.0.1 <-> 10.10.0.2` and `10.10.1.1 <-> 10.10.1.2`).
+fn match_direct_hca_pairs(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> Vec<(usize, usize)> {
     const V4_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+    let mut pairs = Vec::new();
+    let mut used_b = vec![false; b_gids.len()];
     for (i, ga) in a_gids.iter().enumerate() {
         if ga[..12] != V4_PREFIX {
             continue;
         }
         for (j, gb) in b_gids.iter().enumerate() {
-            if gb[..12] == V4_PREFIX && ga[12..15] == gb[12..15] && ga[15] != gb[15] {
-                return (i, j);
+            if !used_b[j] && gb[..12] == V4_PREFIX && ga[12..15] == gb[12..15] && ga[15] != gb[15] {
+                pairs.push((i, j));
+                used_b[j] = true;
+                break;
             }
         }
     }
+    pairs
+}
+
+/// Matches `(local_idx, remote_idx)` between rank 0's active HCA GIDs and a worker's active HCA GIDs.
+///
+/// Prefers an IPv4-mapped RoCE v2 `/24` match (direct point-to-point fiber links such as `10.10.0.1 <-> 10.10.0.2`
+/// and `10.10.4.2 <-> 10.10.4.1` on a 3-node triangle mesh), then `/16`, then `(0, 0)` for switched/routed fabrics.
+fn match_hca_pair(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> (usize, usize) {
+    if let Some(&first) = match_direct_hca_pairs(a_gids, b_gids).first() {
+        return first;
+    }
+    const V4_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
     for (i, ga) in a_gids.iter().enumerate() {
         if ga[..12] != V4_PREFIX {
             continue;
@@ -110,9 +124,43 @@ fn match_hca_pair(a_gids: &[[u8; 16]], b_gids: &[[u8; 16]]) -> (usize, usize) {
 #[derive(Clone, Copy)]
 enum PoolJob {
     None,
-    SumF32TwoPeers { dst: *mut f32, r0: *const f32, r1: *const f32, reply: *mut f32, len: usize },
-    SumBf16TwoPeers { dst: *mut u16, r0: *const u16, r1: *const u16, reply: *mut u16, len: usize },
-    CopyBytes { dst: *mut u8, src: *const u8, len: usize },
+    SumF32TwoPeers {
+        dst: *mut f32,
+        r0: *const f32,
+        r1: *const f32,
+        reply: *mut f32,
+        len: usize,
+    },
+    SumBf16TwoPeers {
+        dst: *mut u16,
+        r0: *const u16,
+        r1: *const u16,
+        reply: *mut u16,
+        len: usize,
+    },
+    /// Canonical ordered 3-way F32 sum `((a + b) + c)` written to `out_local` and `out_reply`.
+    SumF32Three {
+        a: *const f32,
+        b: *const f32,
+        c: *const f32,
+        out_local: *mut f32,
+        out_reply: *mut f32,
+        len: usize,
+    },
+    /// Canonical ordered 3-way BF16 sum `f32_to_bf16_rne((bf16(a) + bf16(b)) + bf16(c))` written to `out_local` and `out_reply`.
+    SumBf16Three {
+        a: *const u16,
+        b: *const u16,
+        c: *const u16,
+        out_local: *mut u16,
+        out_reply: *mut u16,
+        len: usize,
+    },
+    CopyBytes {
+        dst: *mut u8,
+        src: *const u8,
+        len: usize,
+    },
 }
 
 // SAFETY: `PoolJob` raw pointers refer exclusively to caller-owned slices whose lifetimes strictly
@@ -137,6 +185,87 @@ struct PoolShared {
 // and published via `epoch.fetch_add(1, SeqCst)` before any worker reads it.
 unsafe impl Sync for PoolShared {}
 
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
+unsafe fn sum_bf16_three_slice(
+    a: *const u16,
+    b: *const u16,
+    c: *const u16,
+    out_local: *mut u16,
+    out_reply: *mut u16,
+    start: usize,
+    end: usize,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vaddq_u32, vandq_u32, vbslq_u32, vcgtq_u32, vdupq_n_u32, vld1_u16, vmovn_u32, vorrq_u32,
+        vreinterpretq_f32_u32, vreinterpretq_u32_f32, vshll_n_u16, vshrq_n_u32, vst1_u16,
+    };
+    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all 5 caller-owned slices and
+    // disjoint across worker threads (`out_local` may alias one of `a`/`b`/`c` at the same index).
+    // Matches `f32_to_bf16_rne((bf16(a) + bf16(b)) + bf16(c))` bit-for-bit including NaN quietening
+    // and ties-to-even rounding.
+    unsafe {
+        let abs_mask = vdupq_n_u32(0x7fff_ffff);
+        let inf_bits = vdupq_n_u32(0x7f80_0000);
+        let one = vdupq_n_u32(1);
+        let round_base = vdupq_n_u32(0x7fff);
+        let qnan_bit = vdupq_n_u32(0x0040);
+
+        let mut i = start;
+        while i + 4 <= end {
+            let d16 = vld1_u16(a.add(i));
+            let a16 = vld1_u16(b.add(i));
+            let b16 = vld1_u16(c.add(i));
+            let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
+            let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
+            let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
+            let sum = vaddq_f32(vaddq_f32(df, af), bf);
+            let bits = vreinterpretq_u32_f32(sum);
+            let hi = vshrq_n_u32::<16>(bits);
+            let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);
+            let lsb = vandq_u32(hi, one);
+            let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, vaddq_u32(round_base, lsb)));
+            let nan_res = vorrq_u32(hi, qnan_bit);
+            let out32 = vbslq_u32(is_nan, nan_res, rounded);
+            let out16 = vmovn_u32(out32);
+            vst1_u16(out_local.add(i), out16);
+            vst1_u16(out_reply.add(i), out16);
+            i += 4;
+        }
+        while i < end {
+            let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+            let out = f32_to_bf16_rne(sum);
+            *out_local.add(i) = out;
+            *out_reply.add(i) = out;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
+unsafe fn sum_bf16_three_slice(
+    a: *const u16,
+    b: *const u16,
+    c: *const u16,
+    out_local: *mut u16,
+    out_reply: *mut u16,
+    start: usize,
+    end: usize,
+) {
+    for i in start..end {
+        // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
+        unsafe {
+            let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+            let out = f32_to_bf16_rne(sum);
+            *out_local.add(i) = out;
+            *out_reply.add(i) = out;
+        }
+    }
+}
+
 #[cfg_attr(not(has_ibverbs), allow(dead_code))]
 fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
     match job {
@@ -158,14 +287,31 @@ fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
             let part = len.div_ceil(total);
             let start = (tid * part).min(len);
             let end = (start + part).min(len);
+            // SAFETY: `[start, end)` is within all 4 caller-owned slices and disjoint across `tid`.
+            unsafe {
+                sum_bf16_three_slice(dst, r0, r1, dst, reply, start, end);
+            }
+        }
+        PoolJob::SumF32Three { a, b, c, out_local, out_reply, len } => {
+            let part = len.div_ceil(total);
+            let start = (tid * part).min(len);
+            let end = (start + part).min(len);
             for i in start..end {
-                // SAFETY: `i < len` is within all 4 slices and disjoint across `tid`.
+                // SAFETY: `i < len` is within all 5 slices and disjoint across `tid`.
                 unsafe {
-                    let sum = (bf16_to_f32(*dst.add(i)) + bf16_to_f32(*r0.add(i))) + bf16_to_f32(*r1.add(i));
-                    let b = f32_to_bf16_rne(sum);
-                    *dst.add(i) = b;
-                    *reply.add(i) = b;
+                    let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
+                    *out_local.add(i) = sum;
+                    *out_reply.add(i) = sum;
                 }
+            }
+        }
+        PoolJob::SumBf16Three { a, b, c, out_local, out_reply, len } => {
+            let part = len.div_ceil(total);
+            let start = (tid * part).min(len);
+            let end = (start + part).min(len);
+            // SAFETY: `[start, end)` is within all 5 caller-owned slices and disjoint across `tid`.
+            unsafe {
+                sum_bf16_three_slice(a, b, c, out_local, out_reply, start, end);
             }
         }
         PoolJob::CopyBytes { dst, src, len } => {
@@ -303,7 +449,46 @@ mod imp {
     const MAX_ADVERTISED_HCAS: usize = 8;
     const PIPE_DEPTH: usize = 4;
     const SEND_RING: usize = PIPE_DEPTH;
-    const RECV_RING: usize = PIPE_DEPTH * 2;
+    const RECV_RING: usize = 16;
+    const DUAL_RAIL_MIN_BYTES: usize = 65_536;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Topology {
+        Star {
+            is_master: bool,
+        },
+        /// Direct 3-node full-mesh triangle (`0<->1`, `0<->2`, `1<->2`) with `n_rails` (1 or 2)
+        /// parallel RoCE v2 rails per peer for 1-hop ReduceScatter + AllGather.
+        Triangle {
+            rank: usize,
+            n_rails: usize,
+        },
+    }
+
+    fn other_ranks_3(rank: usize) -> [usize; 2] {
+        match rank {
+            0 => [1, 2],
+            1 => [0, 2],
+            2 => [0, 1],
+            _ => unreachable!("triangle topology requires world_size == 3"),
+        }
+    }
+
+    /// Splits `len` elements into 3 contiguous 4-aligned owner slices (`cuts[r]..cuts[r+1]` owned by rank `r`).
+    fn triangle_cuts(len: usize) -> [usize; 4] {
+        let third = (len / 3) & !3usize;
+        [0, third, (third * 2).min(len), len]
+    }
+
+    /// Splits a chunk of `n` elements across `active_rails` (`1` or `2`), 4-aligned when split.
+    fn rail_split(n: usize, active_rails: usize) -> [(usize, usize); 2] {
+        if active_rails <= 1 {
+            [(0, n), (n, n)]
+        } else {
+            let half = (n / 2) & !3usize;
+            [(0, half), (half, n)]
+        }
+    }
 
     #[derive(Clone, Copy, Debug, Default)]
     struct QpEndpoint {
@@ -419,6 +604,7 @@ mod imp {
             hca: &ActiveHca,
             psn: u32,
             max_bytes: usize,
+            need_send_bufs: bool,
             shared_replies: Option<&[Box<[u32]>]>,
         ) -> Result<Self, ModelError> {
             let mut count = 0i32;
@@ -454,8 +640,8 @@ mod imp {
                 return Err(ModelError::Device("ibv_alloc_pd failed".into()));
             }
             // SAFETY: `ctx` is valid; separate send/recv CQs avoid SEND/RECV polling races.
-            let send_cq = unsafe { ibv::ibv_create_cq(ctx, 64, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
-            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, 64, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            let send_cq = unsafe { ibv::ibv_create_cq(ctx, 128, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            let recv_cq = unsafe { ibv::ibv_create_cq(ctx, 128, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
             if send_cq.is_null() || recv_cq.is_null() {
                 // SAFETY: cleanup on failure.
                 unsafe {
@@ -475,8 +661,8 @@ mod imp {
             init.send_cq = send_cq;
             init.recv_cq = recv_cq;
             init.qp_type = ibv::IBV_QPT_RC;
-            init.cap.max_send_wr = 32;
-            init.cap.max_recv_wr = 32;
+            init.cap.max_send_wr = 64;
+            init.cap.max_recv_wr = 64;
             init.cap.max_send_sge = 1;
             init.cap.max_recv_sge = 1;
             init.cap.max_inline_data = 64;
@@ -521,7 +707,8 @@ mod imp {
                     }
                     reply_mrs.push(mr);
                 }
-            } else {
+            }
+            if need_send_bufs {
                 send_bufs.reserve(SEND_RING);
                 for _ in 0..SEND_RING {
                     send_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
@@ -625,7 +812,7 @@ mod imp {
         reply_bufs: Vec<Box<[u32]>>,
         pool: SumPool,
         max_bytes: usize,
-        is_master: bool,
+        topo: Topology,
     }
 
     // SAFETY: `RdmaInner` is exclusively synchronized by a `Mutex` inside `RdmaComm`, and all
@@ -878,67 +1065,134 @@ mod imp {
                 }
                 out
             };
-            let rank0_gids = parse_gids(&all_gid_wires[0]);
+            let all_gids: Vec<Vec<[u8; 16]>> = all_gid_wires.iter().map(|w| parse_gids(w)).collect();
+            let force_star = std::env::var_os("DLUTH_RDMA_STAR").is_some();
 
-            let is_master = rank == 0;
-            let reply_words = cfg.max_bytes.div_ceil(4).max(1);
-            let reply_bufs: Vec<Box<[u32]>> = if is_master {
-                (0..SEND_RING).map(|_| vec![0u32; reply_words].into_boxed_slice()).collect()
-            } else {
-                Vec::new()
-            };
-            let mut peers = Vec::new();
-            if is_master {
-                for (worker, wwire) in all_gid_wires.iter().enumerate().skip(1) {
-                    let wgids = parse_gids(wwire);
-                    let (local_idx, _) = match_hca_pair(&rank0_gids, &wgids);
-                    let psn = ((rank as u32 + 1) * 1009 + (worker - 1) as u32) & 0x00ff_ffff;
-                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, Some(&reply_bufs))?);
+            // Auto-detect a 3-node full direct mesh (`0<->1`, `0<->2`, `1<->2`) with 1 or 2 parallel rails per pair.
+            let triangle_pairs = if world_size == 3 && !force_star {
+                let p01 = match_direct_hca_pairs(&all_gids[0], &all_gids[1]);
+                let p02 = match_direct_hca_pairs(&all_gids[0], &all_gids[2]);
+                let p12 = match_direct_hca_pairs(&all_gids[1], &all_gids[2]);
+                let n_rails = p01.len().min(p02.len()).min(p12.len()).min(2);
+                if n_rails >= 1 {
+                    Some((n_rails, p01, p02, p12))
+                } else {
+                    None
                 }
             } else {
-                let my_gids = parse_gids(&all_gid_wires[rank]);
-                let (_, local_idx) = match_hca_pair(&rank0_gids, &my_gids);
-                let psn = ((rank as u32 + 1) * 1009) & 0x00ff_ffff;
-                peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, None)?);
-            }
+                None
+            };
 
-            // Phase 2: exchange per-peer QP endpoints (`lid`, `qpn`, `psn`, `gid`).
-            let slot_count = world_size - 1;
-            let mut wire = vec![0u8; slot_count * EP_WIRE_LEN];
-            if is_master {
+            let reply_words = cfg.max_bytes.div_ceil(4).max(1);
+            let (peers, reply_bufs, topo, hca_name) = if let Some((n_rails, p01, p02, p12)) = triangle_pairs {
+                let reply_bufs: Vec<Box<[u32]>> =
+                    (0..n_rails).map(|_| vec![0u32; reply_words].into_boxed_slice()).collect();
+                let others = other_ranks_3(rank);
+                let mut peers = Vec::with_capacity(2 * n_rails);
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let pair_list: Vec<usize> = match (rank, peer_rank) {
+                        (0, 1) => p01.iter().take(n_rails).map(|&(a, _)| a).collect(),
+                        (1, 0) => p01.iter().take(n_rails).map(|&(_, b)| b).collect(),
+                        (0, 2) => p02.iter().take(n_rails).map(|&(a, _)| a).collect(),
+                        (2, 0) => p02.iter().take(n_rails).map(|&(_, b)| b).collect(),
+                        (1, 2) => p12.iter().take(n_rails).map(|&(a, _)| a).collect(),
+                        (2, 1) => p12.iter().take(n_rails).map(|&(_, b)| b).collect(),
+                        _ => unreachable!(),
+                    };
+                    for (rl, &local_idx) in pair_list.iter().enumerate() {
+                        let psn = ((rank as u32 + 1) * 1009 + (pi * 4 + rl) as u32) & 0x00ff_ffff;
+                        peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, true, Some(&reply_bufs))?);
+                    }
+                }
+
+                // Phase 2 (triangle): exchange `2 * n_rails` QP endpoints per rank.
+                let wire_slots = 2 * n_rails;
+                let mut wire = vec![0u8; wire_slots * EP_WIRE_LEN];
                 for (i, peer) in peers.iter().enumerate() {
                     peer.local_ep.encode(&mut wire[i * EP_WIRE_LEN..(i + 1) * EP_WIRE_LEN]);
                 }
-            } else {
-                peers[0].local_ep.encode(&mut wire[0..EP_WIRE_LEN]);
-            }
-            let gathered = bootstrap.allgather_bytes(&wire)?;
-
-            if is_master {
-                for (i, peer) in peers.iter().enumerate() {
-                    let remote = QpEndpoint::decode(&gathered[i + 1][0..EP_WIRE_LEN]);
-                    transition_qp_to_rts(peer.qp, peer.local_ep.psn, &remote, &cfg, peer.active_mtu)?;
-                    // Pre-post the full RECV ring before barrier so neither AllReduce nor broadcast hits RNR.
-                    for (slot, rb) in peer.recv_bufs.iter().enumerate() {
-                        post_recv(peer.qp, rb, cfg.max_bytes, ((i << 4) | slot) as u64)?;
+                let gathered = bootstrap.allgather_bytes(&wire)?;
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let remote_pi = other_ranks_3(peer_rank).iter().position(|&r| r == rank).expect("symmetric mesh");
+                    for rl in 0..n_rails {
+                        let local_slot = pi * n_rails + rl;
+                        let remote_slot = remote_pi * n_rails + rl;
+                        let off = remote_slot * EP_WIRE_LEN;
+                        let remote = QpEndpoint::decode(&gathered[peer_rank][off..off + EP_WIRE_LEN]);
+                        let link = &peers[local_slot];
+                        transition_qp_to_rts(link.qp, link.local_ep.psn, &remote, &cfg, link.active_mtu)?;
+                        for (rslot, rb) in link.recv_bufs.iter().enumerate() {
+                            post_recv(link.qp, rb, cfg.max_bytes, ((local_slot << 5) | rslot) as u64)?;
+                        }
                     }
                 }
+                bootstrap.barrier()?;
+                let names = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
+                (peers, reply_bufs, Topology::Triangle { rank, n_rails }, format!("triangle-{n_rails}r:{names}"))
             } else {
-                let off = (rank - 1) * EP_WIRE_LEN;
-                let remote = QpEndpoint::decode(&gathered[0][off..off + EP_WIRE_LEN]);
-                transition_qp_to_rts(peers[0].qp, peers[0].local_ep.psn, &remote, &cfg, peers[0].active_mtu)?;
-                for (slot, rb) in peers[0].recv_bufs.iter().enumerate() {
-                    post_recv(peers[0].qp, rb, cfg.max_bytes, slot as u64)?;
+                let rank0_gids = &all_gids[0];
+                let is_master = rank == 0;
+                let reply_bufs: Vec<Box<[u32]>> = if is_master {
+                    (0..SEND_RING).map(|_| vec![0u32; reply_words].into_boxed_slice()).collect()
+                } else {
+                    Vec::new()
+                };
+                let mut peers = Vec::new();
+                if is_master {
+                    for (worker, wgids) in all_gids.iter().enumerate().skip(1) {
+                        let (local_idx, _) = match_hca_pair(rank0_gids, wgids);
+                        let psn = ((rank as u32 + 1) * 1009 + (worker - 1) as u32) & 0x00ff_ffff;
+                        peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, false, Some(&reply_bufs))?);
+                    }
+                } else {
+                    let (_, local_idx) = match_hca_pair(rank0_gids, &all_gids[rank]);
+                    let psn = ((rank as u32 + 1) * 1009) & 0x00ff_ffff;
+                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, true, None)?);
                 }
-            }
-            bootstrap.barrier()?;
 
-            let hca_name = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
-            let pool = SumPool::new(if is_master { 8 } else { 4 });
+                // Phase 2 (star): exchange per-peer QP endpoints (`lid`, `qpn`, `psn`, `gid`).
+                let slot_count = world_size - 1;
+                let mut wire = vec![0u8; slot_count * EP_WIRE_LEN];
+                if is_master {
+                    for (i, peer) in peers.iter().enumerate() {
+                        peer.local_ep.encode(&mut wire[i * EP_WIRE_LEN..(i + 1) * EP_WIRE_LEN]);
+                    }
+                } else {
+                    peers[0].local_ep.encode(&mut wire[0..EP_WIRE_LEN]);
+                }
+                let gathered = bootstrap.allgather_bytes(&wire)?;
+
+                if is_master {
+                    for (i, peer) in peers.iter().enumerate() {
+                        let remote = QpEndpoint::decode(&gathered[i + 1][0..EP_WIRE_LEN]);
+                        transition_qp_to_rts(peer.qp, peer.local_ep.psn, &remote, &cfg, peer.active_mtu)?;
+                        for (slot, rb) in peer.recv_bufs.iter().enumerate() {
+                            post_recv(peer.qp, rb, cfg.max_bytes, ((i << 5) | slot) as u64)?;
+                        }
+                    }
+                } else {
+                    let off = (rank - 1) * EP_WIRE_LEN;
+                    let remote = QpEndpoint::decode(&gathered[0][off..off + EP_WIRE_LEN]);
+                    transition_qp_to_rts(peers[0].qp, peers[0].local_ep.psn, &remote, &cfg, peers[0].active_mtu)?;
+                    for (slot, rb) in peers[0].recv_bufs.iter().enumerate() {
+                        post_recv(peers[0].qp, rb, cfg.max_bytes, slot as u64)?;
+                    }
+                }
+                bootstrap.barrier()?;
+                let names = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
+                (peers, reply_bufs, Topology::Star { is_master }, names)
+            };
+
+            let pool =
+                SumPool::new(if matches!(topo, Topology::Triangle { .. } | Topology::Star { is_master: true }) {
+                    12
+                } else {
+                    8
+                });
             Ok(Self {
                 bootstrap,
                 hca_name,
-                inner: Mutex::new(RdmaInner { peers, reply_bufs, pool, max_bytes: cfg.max_bytes, is_master }),
+                inner: Mutex::new(RdmaInner { peers, reply_bufs, pool, max_bytes: cfg.max_bytes, topo }),
             })
         }
 
@@ -961,10 +1215,14 @@ mod imp {
                 return Ok(());
             }
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            if let Topology::Triangle { rank, n_rails } = inner.topo {
+                return triangle_allreduce_f32(&mut inner, rank, n_rails, buf);
+            }
+            let is_master = matches!(inner.topo, Topology::Star { is_master: true });
             let max_elems = (inner.max_bytes / 4).max(1);
             let max_bytes = inner.max_bytes;
             let n_chunks = buf.len().div_ceil(max_elems);
-            if inner.is_master {
+            if is_master {
                 let mut send_in_flight = 0usize;
                 for c in 0..n_chunks {
                     let start = c * max_elems;
@@ -1078,10 +1336,14 @@ mod imp {
                 return Ok(());
             }
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            if let Topology::Triangle { rank, n_rails } = inner.topo {
+                return triangle_allreduce_bf16(&mut inner, rank, n_rails, buf);
+            }
+            let is_master = matches!(inner.topo, Topology::Star { is_master: true });
             let max_elems = (inner.max_bytes / 2).max(1);
             let max_bytes = inner.max_bytes;
             let n_chunks = buf.len().div_ceil(max_elems);
-            if inner.is_master {
+            if is_master {
                 let mut send_in_flight = 0usize;
                 for c in 0..n_chunks {
                     let start = c * max_elems;
@@ -1202,27 +1464,58 @@ mod imp {
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
             let max_elems = (inner.max_bytes / 4).max(1);
             let max_bytes = inner.max_bytes;
-            for chunk in buf.chunks_mut(max_elems) {
-                let n = chunk.len();
-                let byte_len = n * 4;
-                if inner.is_master {
-                    inner.reply_bufs[0][..n].copy_from_slice(chunk);
-                    let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
-                    for (i, peer) in inner.peers.iter_mut().enumerate() {
-                        post_send_raw(peer.qp, reply_addr, peer.reply_lkey(0), byte_len, 2000 + i as u64)?;
+            match inner.topo {
+                Topology::Triangle { rank, n_rails } => {
+                    for chunk in buf.chunks_mut(max_elems) {
+                        let n = chunk.len();
+                        let byte_len = n * 4;
+                        if rank == 0 {
+                            inner.reply_bufs[0][..n].copy_from_slice(chunk);
+                            let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
+                            for pi in 0..2 {
+                                let link = &inner.peers[pi * n_rails];
+                                post_send_raw(link.qp, reply_addr, link.reply_lkey(0), byte_len, 2000 + pi as u64)?;
+                            }
+                            for pi in 0..2 {
+                                poll_completions(inner.peers[pi * n_rails].send_cq, 1)?;
+                            }
+                        } else {
+                            // On ranks 1 and 2, `others[0]` is always rank 0 (`peers[0]` = rail 0 to rank 0).
+                            let peer = &mut inner.peers[0];
+                            poll_completions(peer.recv_cq, 1)?;
+                            let slot = peer.recv_idx;
+                            for (dst, &src) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
+                                *dst = src.to_bits();
+                            }
+                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
+                            peer.recv_idx = (slot + 1) % RECV_RING;
+                        }
                     }
-                    for peer in &inner.peers {
-                        poll_completions(peer.send_cq, 1)?;
+                }
+                Topology::Star { is_master } => {
+                    for chunk in buf.chunks_mut(max_elems) {
+                        let n = chunk.len();
+                        let byte_len = n * 4;
+                        if is_master {
+                            inner.reply_bufs[0][..n].copy_from_slice(chunk);
+                            let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
+                            for (i, peer) in inner.peers.iter_mut().enumerate() {
+                                post_send_raw(peer.qp, reply_addr, peer.reply_lkey(0), byte_len, 2000 + i as u64)?;
+                            }
+                            for peer in &inner.peers {
+                                poll_completions(peer.send_cq, 1)?;
+                            }
+                        } else {
+                            let peer = &mut inner.peers[0];
+                            poll_completions(peer.recv_cq, 1)?;
+                            let slot = peer.recv_idx;
+                            for (dst, &src) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
+                                *dst = src.to_bits();
+                            }
+                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
+                            peer.recv_idx = (slot + 1) % RECV_RING;
+                        }
                     }
-                } else {
-                    let peer = &mut inner.peers[0];
-                    poll_completions(peer.recv_cq, 1)?;
-                    let slot = peer.recv_idx;
-                    for (dst, &src) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
-                        *dst = src.to_bits();
-                    }
-                    post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
-                    peer.recv_idx = (slot + 1) % RECV_RING;
                 }
             }
             Ok(())
@@ -1231,6 +1524,296 @@ mod imp {
         fn barrier(&self) -> Result<(), ModelError> {
             self.bootstrap.barrier()
         }
+    }
+
+    /// 1-hop direct-mesh 3-node ReduceScatter + AllGather for F32 preserving exact `(r0 + r1) + r2` order.
+    fn triangle_allreduce_f32(
+        inner: &mut RdmaInner,
+        rank: usize,
+        n_rails: usize,
+        buf: &mut [f32],
+    ) -> Result<(), ModelError> {
+        let max_bytes = inner.max_bytes;
+        let cuts = triangle_cuts(buf.len());
+        let others = other_ranks_3(rank);
+        let active_rails = if n_rails >= 2 && buf.len() * 4 >= DUAL_RAIL_MIN_BYTES * 3 { 2 } else { 1 };
+        let rail_cap_elems = (max_bytes / 4).max(1);
+        let chunk_cap_elems = rail_cap_elems * active_rails;
+        let max_chunks = (0..3).map(|r| (cuts[r + 1] - cuts[r]).div_ceil(chunk_cap_elems)).max().unwrap_or(0);
+
+        let RdmaInner { peers, reply_bufs, pool, .. } = inner;
+        for c in 0..max_chunks {
+            let mut rs_sent = [[false; 2]; 2];
+            let mut ag_sent = [false; 2];
+
+            for (pi, &peer_rank) in others.iter().enumerate() {
+                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                if s0 >= s1 {
+                    continue;
+                }
+                let n = s1 - s0;
+                let splits = rail_split(n, active_rails);
+                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                    if r_lo >= r_hi {
+                        continue;
+                    }
+                    let byte_len = (r_hi - r_lo) * 4;
+                    let link = &mut peers[pi * n_rails + rl];
+                    // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8, byte_len)
+                    };
+                    pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                    post_send(link.qp, &link.send_bufs[0], byte_len, 100 + (pi * 4 + rl) as u64)?;
+                    rs_sent[pi][rl] = true;
+                }
+            }
+
+            let m0 = cuts[rank] + c * chunk_cap_elems;
+            let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
+            if m0 < m1 {
+                let n = m1 - m0;
+                let splits = rail_split(n, active_rails);
+                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                    if r_lo >= r_hi {
+                        continue;
+                    }
+                    let rn = r_hi - r_lo;
+                    let byte_len = rn * 4;
+                    let idx0 = rl;
+                    let idx1 = n_rails + rl;
+                    poll_completions(peers[idx0].recv_cq, 1)?;
+                    poll_completions(peers[idx1].recv_cq, 1)?;
+                    let rslot0 = peers[idx0].recv_idx;
+                    let rslot1 = peers[idx1].recv_idx;
+                    let p0_ptr = peers[idx0].recv_bufs[rslot0].data.as_ptr();
+                    let p1_ptr = peers[idx1].recv_bufs[rslot1].data.as_ptr();
+                    let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
+                    let reply_ptr = reply_bufs[rl].as_mut_ptr() as *mut f32;
+                    let (a, b, c_ptr) = match rank {
+                        0 => (local_ptr as *const f32, p0_ptr, p1_ptr),
+                        1 => (p0_ptr, local_ptr as *const f32, p1_ptr),
+                        2 => (p0_ptr, p1_ptr, local_ptr as *const f32),
+                        _ => unreachable!(),
+                    };
+                    if rn >= 32768 {
+                        pool.execute(PoolJob::SumF32Three {
+                            a,
+                            b,
+                            c: c_ptr,
+                            out_local: local_ptr,
+                            out_reply: reply_ptr,
+                            len: rn,
+                        });
+                    } else {
+                        for i in 0..rn {
+                            // SAFETY: `i < rn` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
+                            unsafe {
+                                let sum = (*a.add(i) + *b.add(i)) + *c_ptr.add(i);
+                                *local_ptr.add(i) = sum;
+                                *reply_ptr.add(i) = sum;
+                            }
+                        }
+                    }
+                    post_recv(
+                        peers[idx0].qp,
+                        &peers[idx0].recv_bufs[rslot0],
+                        max_bytes,
+                        ((idx0 << 5) | rslot0) as u64,
+                    )?;
+                    peers[idx0].recv_idx = (rslot0 + 1) % RECV_RING;
+                    post_recv(
+                        peers[idx1].qp,
+                        &peers[idx1].recv_bufs[rslot1],
+                        max_bytes,
+                        ((idx1 << 5) | rslot1) as u64,
+                    )?;
+                    peers[idx1].recv_idx = (rslot1 + 1) % RECV_RING;
+
+                    let reply_addr = reply_bufs[rl].as_ptr() as u64;
+                    post_send_raw(peers[idx0].qp, reply_addr, peers[idx0].reply_lkey(rl), byte_len, 200 + rl as u64)?;
+                    post_send_raw(peers[idx1].qp, reply_addr, peers[idx1].reply_lkey(rl), byte_len, 210 + rl as u64)?;
+                    ag_sent[rl] = true;
+                }
+            }
+
+            for (pi, &peer_rank) in others.iter().enumerate() {
+                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                if s0 < s1 {
+                    let n = s1 - s0;
+                    let splits = rail_split(n, active_rails);
+                    for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                        if r_lo >= r_hi {
+                            continue;
+                        }
+                        let byte_len = (r_hi - r_lo) * 4;
+                        let lidx = pi * n_rails + rl;
+                        let link = &mut peers[lidx];
+                        poll_completions(link.recv_cq, 1)?;
+                        let rslot = link.recv_idx;
+                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8, byte_len)
+                        };
+                        pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
+                        link.recv_idx = (rslot + 1) % RECV_RING;
+                    }
+                }
+                for rl in 0..active_rails {
+                    let expected = usize::from(rs_sent[pi][rl]) + usize::from(ag_sent[rl]);
+                    if expected > 0 {
+                        poll_completions(peers[pi * n_rails + rl].send_cq, expected)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 1-hop direct-mesh 3-node ReduceScatter + AllGather for BF16 preserving exact `(r0 + r1) + r2` order.
+    fn triangle_allreduce_bf16(
+        inner: &mut RdmaInner,
+        rank: usize,
+        n_rails: usize,
+        buf: &mut [u16],
+    ) -> Result<(), ModelError> {
+        let max_bytes = inner.max_bytes;
+        let cuts = triangle_cuts(buf.len());
+        let others = other_ranks_3(rank);
+        let active_rails = if n_rails >= 2 && buf.len() * 2 >= DUAL_RAIL_MIN_BYTES * 3 { 2 } else { 1 };
+        let rail_cap_elems = (max_bytes / 2).max(1);
+        let chunk_cap_elems = rail_cap_elems * active_rails;
+        let max_chunks = (0..3).map(|r| (cuts[r + 1] - cuts[r]).div_ceil(chunk_cap_elems)).max().unwrap_or(0);
+
+        let RdmaInner { peers, reply_bufs, pool, .. } = inner;
+        for c in 0..max_chunks {
+            let mut rs_sent = [[false; 2]; 2];
+            let mut ag_sent = [false; 2];
+
+            for (pi, &peer_rank) in others.iter().enumerate() {
+                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                if s0 >= s1 {
+                    continue;
+                }
+                let n = s1 - s0;
+                let splits = rail_split(n, active_rails);
+                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                    if r_lo >= r_hi {
+                        continue;
+                    }
+                    let byte_len = (r_hi - r_lo) * 2;
+                    let link = &mut peers[pi * n_rails + rl];
+                    // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8, byte_len)
+                    };
+                    pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                    post_send(link.qp, &link.send_bufs[0], byte_len, 300 + (pi * 4 + rl) as u64)?;
+                    rs_sent[pi][rl] = true;
+                }
+            }
+
+            let m0 = cuts[rank] + c * chunk_cap_elems;
+            let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
+            if m0 < m1 {
+                let n = m1 - m0;
+                let splits = rail_split(n, active_rails);
+                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                    if r_lo >= r_hi {
+                        continue;
+                    }
+                    let rn = r_hi - r_lo;
+                    let byte_len = rn * 2;
+                    let idx0 = rl;
+                    let idx1 = n_rails + rl;
+                    poll_completions(peers[idx0].recv_cq, 1)?;
+                    poll_completions(peers[idx1].recv_cq, 1)?;
+                    let rslot0 = peers[idx0].recv_idx;
+                    let rslot1 = peers[idx1].recv_idx;
+                    let p0_ptr = peers[idx0].recv_bufs[rslot0].as_u16_slice().as_ptr();
+                    let p1_ptr = peers[idx1].recv_bufs[rslot1].as_u16_slice().as_ptr();
+                    let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
+                    let reply_ptr = reply_bufs[rl].as_mut_ptr() as *mut u16;
+                    let (a, b, c_ptr) = match rank {
+                        0 => (local_ptr as *const u16, p0_ptr, p1_ptr),
+                        1 => (p0_ptr, local_ptr as *const u16, p1_ptr),
+                        2 => (p0_ptr, p1_ptr, local_ptr as *const u16),
+                        _ => unreachable!(),
+                    };
+                    if rn >= 32768 {
+                        pool.execute(PoolJob::SumBf16Three {
+                            a,
+                            b,
+                            c: c_ptr,
+                            out_local: local_ptr,
+                            out_reply: reply_ptr,
+                            len: rn,
+                        });
+                    } else {
+                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
+                        unsafe {
+                            sum_bf16_three_slice(a, b, c_ptr, local_ptr, reply_ptr, 0, rn);
+                        }
+                    }
+                    post_recv(
+                        peers[idx0].qp,
+                        &peers[idx0].recv_bufs[rslot0],
+                        max_bytes,
+                        ((idx0 << 5) | rslot0) as u64,
+                    )?;
+                    peers[idx0].recv_idx = (rslot0 + 1) % RECV_RING;
+                    post_recv(
+                        peers[idx1].qp,
+                        &peers[idx1].recv_bufs[rslot1],
+                        max_bytes,
+                        ((idx1 << 5) | rslot1) as u64,
+                    )?;
+                    peers[idx1].recv_idx = (rslot1 + 1) % RECV_RING;
+
+                    let reply_addr = reply_bufs[rl].as_ptr() as u64;
+                    post_send_raw(peers[idx0].qp, reply_addr, peers[idx0].reply_lkey(rl), byte_len, 400 + rl as u64)?;
+                    post_send_raw(peers[idx1].qp, reply_addr, peers[idx1].reply_lkey(rl), byte_len, 410 + rl as u64)?;
+                    ag_sent[rl] = true;
+                }
+            }
+
+            for (pi, &peer_rank) in others.iter().enumerate() {
+                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                if s0 < s1 {
+                    let n = s1 - s0;
+                    let splits = rail_split(n, active_rails);
+                    for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                        if r_lo >= r_hi {
+                            continue;
+                        }
+                        let byte_len = (r_hi - r_lo) * 2;
+                        let lidx = pi * n_rails + rl;
+                        let link = &mut peers[lidx];
+                        poll_completions(link.recv_cq, 1)?;
+                        let rslot = link.recv_idx;
+                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8, byte_len)
+                        };
+                        pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
+                        link.recv_idx = (rslot + 1) % RECV_RING;
+                    }
+                }
+                for rl in 0..active_rails {
+                    let expected = usize::from(rs_sent[pi][rl]) + usize::from(ag_sent[rl]);
+                    if expected > 0 {
+                        poll_completions(peers[pi * n_rails + rl].send_cq, expected)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1282,7 +1865,7 @@ pub use imp::RdmaComm;
 
 #[cfg(test)]
 mod tests {
-    use super::{match_hca_pair, PoolJob, SumPool};
+    use super::{match_direct_hca_pairs, match_hca_pair, PoolJob, SumPool};
     use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 
     fn v4_gid(a: u8, b: u8, c: u8, d: u8) -> [u8; 16] {
@@ -1291,11 +1874,14 @@ mod tests {
 
     #[test]
     fn match_hca_pair_selects_direct_mesh_subnets_on_3_node_triangle() {
-        let dgx1 = [v4_gid(10, 10, 0, 1), v4_gid(10, 10, 4, 2)];
-        let dgx2 = [v4_gid(10, 10, 0, 2), v4_gid(10, 10, 2, 1)];
-        let dgx3 = [v4_gid(10, 10, 2, 2), v4_gid(10, 10, 4, 1)];
+        let dgx1 = [v4_gid(10, 10, 0, 1), v4_gid(10, 10, 1, 1), v4_gid(10, 10, 4, 2), v4_gid(10, 10, 5, 2)];
+        let dgx2 = [v4_gid(10, 10, 0, 2), v4_gid(10, 10, 1, 2), v4_gid(10, 10, 2, 1), v4_gid(10, 10, 3, 1)];
+        let dgx3 = [v4_gid(10, 10, 2, 2), v4_gid(10, 10, 3, 2), v4_gid(10, 10, 4, 1), v4_gid(10, 10, 5, 1)];
         assert_eq!(match_hca_pair(&dgx1, &dgx2), (0, 0));
-        assert_eq!(match_hca_pair(&dgx1, &dgx3), (1, 1));
+        assert_eq!(match_hca_pair(&dgx1, &dgx3), (2, 2));
+        assert_eq!(match_direct_hca_pairs(&dgx1, &dgx2), vec![(0, 0), (1, 1)]);
+        assert_eq!(match_direct_hca_pairs(&dgx1, &dgx3), vec![(2, 2), (3, 3)]);
+        assert_eq!(match_direct_hca_pairs(&dgx2, &dgx3), vec![(2, 0), (3, 1)]);
     }
 
     #[test]
@@ -1321,9 +1907,21 @@ mod tests {
             assert_eq!(reply[i].to_bits(), want.to_bits());
         }
 
-        let b0: Vec<u16> = a_init.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let br0: Vec<u16> = r0.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let br1: Vec<u16> = r1.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut b0: Vec<u16> = a_init.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut br0: Vec<u16> = r0.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut br1: Vec<u16> = r1.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        // Exercise exact NaN quietening, infinities, negative zero, and ties-to-even under NEON.
+        let special = [
+            (0x7f80u16, 0xff80u16, 0x0000u16), // +inf + -inf = NaN
+            (0x7f81u16, 0x3f80u16, 0x0000u16), // signaling NaN
+            (0x3f80u16, 0x3b80u16, 0x0000u16), // tie to even (1.0 + 2^-8)
+            (0x3f81u16, 0x3b80u16, 0x0000u16), // tie to even (odd LSB rounds up)
+        ];
+        for (idx, &(x, y, z)) in special.iter().enumerate() {
+            b0[idx] = x;
+            br0[idx] = y;
+            br1[idx] = z;
+        }
         let mut bdst = b0.clone();
         let mut breply = vec![0u16; n];
         pool.execute(PoolJob::SumBf16TwoPeers {
@@ -1337,6 +1935,38 @@ mod tests {
             let want = f32_to_bf16_rne((bf16_to_f32(b0[i]) + bf16_to_f32(br0[i])) + bf16_to_f32(br1[i]));
             assert_eq!(bdst[i], want);
             assert_eq!(breply[i], want);
+        }
+
+        let mut f_local = vec![0.0f32; n];
+        let mut f_reply = vec![0.0f32; n];
+        pool.execute(PoolJob::SumF32Three {
+            a: a_init.as_ptr(),
+            b: r0.as_ptr(),
+            c: r1.as_ptr(),
+            out_local: f_local.as_mut_ptr(),
+            out_reply: f_reply.as_mut_ptr(),
+            len: n,
+        });
+        for i in 0..n {
+            let want = (a_init[i] + r0[i]) + r1[i];
+            assert_eq!(f_local[i].to_bits(), want.to_bits());
+            assert_eq!(f_reply[i].to_bits(), want.to_bits());
+        }
+
+        let mut b_local = vec![0u16; n];
+        let mut b_reply = vec![0u16; n];
+        pool.execute(PoolJob::SumBf16Three {
+            a: b0.as_ptr(),
+            b: br0.as_ptr(),
+            c: br1.as_ptr(),
+            out_local: b_local.as_mut_ptr(),
+            out_reply: b_reply.as_mut_ptr(),
+            len: n,
+        });
+        for i in 0..n {
+            let want = f32_to_bf16_rne((bf16_to_f32(b0[i]) + bf16_to_f32(br0[i])) + bf16_to_f32(br1[i]));
+            assert_eq!(b_local[i], want);
+            assert_eq!(b_reply[i], want);
         }
 
         let src_bytes: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();

@@ -16,7 +16,7 @@ pub use config::{
 pub use coord::{run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, WorkerStats};
 pub use engram::build_compressed_token_map;
 pub use engram_io::{EngramMode, EngramOpts, EngramTable};
-pub use model::{DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
+pub use model::{trim_host_heap, DeepseekV41Cpu, DeepseekV41Model, DeepseekV41Snapshot};
 pub use prompt::{
     conversation_segments, encode_chat, encode_more_turns_after, encode_single_turn, parse_completion,
     parse_dsml_calls_body, single_turn_segments, DeepseekV41Effort, ParsedCompletion,

@@ -3,12 +3,13 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -2360,8 +2360,8 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+@@ -2379,8 +2379,8 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                  // Remove the target entry before flushing the live conversation so a tight cache
                  // budget cannot evict the entry we are about to restore (or shift its index).
                  let idx = cache_idx.expect("cache_prefix came from cache_idx");
 -                let entry = self.cache.remove(idx);
-                 self.flush_live();
+-                self.flush_live(entry.bytes);
++                self.flush_live(0);
 +                let entry = self.cache.remove(idx);
                  let n = entry.state.snapshot.pos;
                  let restore_res = self.model.restore(&entry.state.snapshot);

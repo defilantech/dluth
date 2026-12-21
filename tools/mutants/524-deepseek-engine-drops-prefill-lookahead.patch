@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_multinode_prefill_lookahead_reaches_workers
+# Bug: DeepseekV41Engine drops lookahead tokens during multi-chunk prefill, preventing cross-chunk Engram NVMe prefetch.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2419,7 +2419,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+                 let next_end = (end + prefill_chunk).min(tokens.len());
+                 &tokens[end..next_end]
+             };
+-            last_logits = if lookahead.is_empty() {
++            last_logits = if true || lookahead.is_empty() {
+                 self.model.prefill_tokens(&tokens[fed..end], is_last)?
+             } else {
+                 self.model.prefill_tokens_with_lookahead(&tokens[fed..end], lookahead, is_last)?

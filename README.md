@@ -71,9 +71,19 @@ per second at batch 1 to 72.1 at batch 2 (36.1 per slot), 124.8 at batch 4 (31.2
 only one request is active. On a 3-node NVIDIA GB10 cluster (`ahazidgx1/2/3`, 200GbE direct-mesh RoCE v2,
 `TP=3` across attention, routed MoE, shared expert, and `lm_head`, Engram on disk), DeepSeek-V4.1-Flash
 (476 GB FP8+MXFP4 checkpoint) loads in 81.7 s at `--context 8192` (96.37 GiB estimated device footprint per
-node) and in 83.2 to 84.7 s at `--context 524288` (97.88 GiB estimated device footprint per node, 1.58 GiB for
-lossless BF16 compressed KV, indexer keys, and scratch, leaving 12.2 to 14.1 GiB free plus reclaimable host
-headroom per node). With 5 DSpark guesses per sweep (using 1-round Gumbel-Max probabilistic DSpark drafting and distributed GPU rejection sampling for unfiltered `temperature > 0` requests, zero-copy mapped RDMA collectives, coalesced `mxf8f6f4` `B<=8` FP8 and MXFP4 routed MoE kernels, and per-layer CUDA Graph capture) and default `--prompt-batch 2048`, it serves at 972.2 to 1,080.8 prompt tokens per second at `--context 524288` (2,030-token cold prompt in 2.00 s at 1,012.6 prompt tokens per second; 2,817-token prompt in 2.87 s at 982.1 prompt tokens per second; 21,686-token needle-in-a-haystack prompt in 21.38 s at 1,014.5 prompt tokens per second with exact needle recall; 29,417-token prompt in 29.21 s at 1,007.0 prompt tokens per second; 62,486-token needle-in-a-haystack prompt in 64.27 s at 972.2 prompt tokens per second with exact needle recall) and decodes at 66.2 to 68.9 ms per sweep: 69.0 generated tokens per second greedy on code (`400/551` accepted drafts), 52.7 to 59.1 generated tokens per second at `temperature=1.0` (`reasoning_effort: "off"`), and 46.5 generated tokens per second on `reasoning_effort: "high"` at `temperature=1.0`, with zero RoCE v2 RNR or sequence errors.
+node) and in 83.5 s at `--context 524288` (96.77 GiB estimated device footprint per node using lossless packed
+NVFP4-E4M3 compressed KV and MXFP4-UE8M0 indexer keys, leaving 13+ GiB free plus reclaimable host headroom per
+node). With 5 DSpark guesses per sweep (using 1-round Gumbel-Max probabilistic DSpark drafting and distributed
+GPU rejection sampling for unfiltered `temperature > 0` requests, 1-hop dual-rail 3-node triangle RDMA
+ReduceScatter/AllGather collectives, native Blackwell `m16n8k64` MXFP4 indexer Tensor Core scoring, 64x64
+double-buffered MXFP4 routed MoE prefill tiles, coalesced `mxf8f6f4` `B<=8` FP8 and MXFP4 decode kernels,
+cross-chunk BF16 Engram prefetch, and per-layer CUDA Graph capture) and default `--prompt-batch 4096`, it
+prefills a 222,271-token cold codebase prompt at `--context 524288` in 185.81 s (1,196.2 prompt tokens per
+second) with exact needle recall, answers warm 222,294-token follow-ups in 0.17 s live or 0.50 s after a
+222,331-token host prefix snapshot restore (928 to 935 MiB host `RssAnon` per rank), and decodes at 66.2 to
+68.9 ms per sweep (51.6 to 69.0 generated tokens per second greedy, 52.7 to 59.1 at `temperature=1.0` with
+`reasoning_effort: "off"`, and 46.5 on `reasoning_effort: "high"` at `temperature=1.0`) with zero RoCE v2 RNR
+or sequence errors.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -99,7 +109,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 2,048 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 2048 (DeepSeek-V4.1) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 4096 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
@@ -162,8 +172,12 @@ What to know before relying on it:
   (the same messages, declared tools, effort, and reply apart from outer whitespace, then more) reuses that
   prefix and only reads the new tokens; `usage.prompt_tokens_details.cached_tokens` reports how many tokens
   were reused. DeepSeek-V4.1 uses the same `--cache-mb` budget for turn-boundary prefix snapshots across both
-  single-rank and multi-node expert-parallel serving, keeping each rank's snapshots in local host memory and
-  restoring or evicting them in lockstep without transferring KV caches over the network. While waiting in the
+  single-rank and multi-node expert-parallel serving, storing compressed KV and indexer keys in compact packed
+  FP4 (NVFP4-E4M3 / MXFP4-UE8M0, or lossless BF16 on smaller configs), evicting older entries (and trimming
+  freed glibc heap pages on Linux) before capturing a new snapshot, and keeping each rank's snapshots in local
+  host memory in lockstep without transferring KV caches over the network. During multi-chunk prompt reads,
+  DeepSeek-V4.1 overlaps the next chunk's sorted NVMe Engram lookups and BF16 packing with the current chunk's
+  GPU forward pass. While waiting in the
   queue or during long prompt reads, the server checks for client disconnect, drops or cancels closed peers
   early, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
   disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when

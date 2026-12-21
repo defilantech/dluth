@@ -123,6 +123,23 @@ impl<S> PrefixCache<S> {
         removed
     }
 
+    /// Evicts oldest entries until `used + reserved + incoming <= budget` (or the cache is empty),
+    /// returning the evicted entries so callers can free their host/worker memory before
+    /// allocating `incoming`.
+    ///
+    /// When `budget == 0` or `incoming > budget`, evicts nothing and returns an empty vector.
+    pub fn evict_to_fit(&mut self, incoming: usize, reserved: usize) -> Vec<CacheEntry<S>> {
+        if self.budget == 0 || incoming > self.budget {
+            return Vec::new();
+        }
+        let target = self.budget.saturating_sub(incoming).saturating_sub(reserved);
+        let mut evicted = Vec::new();
+        while self.used > target && !self.entries.is_empty() {
+            evicted.push(self.remove(0));
+        }
+        evicted
+    }
+
     /// Inserts `(tokens, state)` with no media spans, evicting the oldest entries first when
     /// needed to stay within `budget`. Returns `true` if the entry was stored.
     pub fn insert(&mut self, tokens: Vec<u32>, state: S, bytes: usize) -> bool {
@@ -223,6 +240,25 @@ mod tests {
         let mut disabled = PrefixCache::new(0);
         assert!(!disabled.insert(vec![1], "x", 10));
         assert!(disabled.is_empty());
+    }
+
+    #[test]
+    fn evict_to_fit_respects_reserved_and_skips_oversized() {
+        let mut cache = PrefixCache::new(300);
+        cache.insert(vec![1], "a", 100);
+        cache.insert(vec![2], "b", 100);
+        cache.insert(vec![3], "c", 100);
+
+        // Oversized incoming entry must not evict existing entries.
+        assert!(cache.evict_to_fit(301, 0).is_empty());
+        assert_eq!((cache.len(), cache.used_bytes()), (3, 300));
+
+        // Incoming 100 + reserved 100 requires freeing down to 100 bytes (evicting "a" and "b").
+        let evicted = cache.evict_to_fit(100, 100);
+        let states: Vec<&str> = evicted.into_iter().map(|e| e.state).collect();
+        assert_eq!(states, vec!["a", "b"]);
+        assert_eq!((cache.len(), cache.used_bytes()), (1, 100));
+        assert!(cache.find_longest_prefix(&[3, 9]).is_some());
     }
 
     #[test]

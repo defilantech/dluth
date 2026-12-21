@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_snapshot_stores_bf16_and_matches_estimated_bytes
+# Bug: DeepseekV41Snapshot::byte_size counts BF16 compress_kv and index_k at 4 bytes/elem (f32) instead of 2 bytes/elem (u16).
+diff --git a/crates/dluth-model/src/deepseek_v41/model.rs b/crates/dluth-model/src/deepseek_v41/model.rs
+--- a/crates/dluth-model/src/deepseek_v41/model.rs
++++ b/crates/dluth-model/src/deepseek_v41/model.rs
+@@ -192,8 +192,8 @@ impl DeepseekV41Snapshot {
+         let win: usize = self.window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+         let mtp: usize = self.mtp_window_kv.iter().map(|v| v.len() * f32_bytes).sum();
+         let comp: usize = self.compressors.values().map(|c| (c.kv_state.len() + c.score_state.len()) * f32_bytes).sum();
+-        let ckv: usize = self.compress_kv.values().map(|v| v.len() * bf16_bytes).sum();
+-        let ik: usize = self.index_k.values().map(|v| v.len() * bf16_bytes).sum();
++        let ckv: usize = self.compress_kv.values().map(|v| v.len() * f32_bytes).sum();
++        let ik: usize = self.index_k.values().map(|v| v.len() * f32_bytes).sum();
+         let hist = self.history.len() * std::mem::size_of::<i64>();
+         win + mtp + comp + ckv + ik + hist
+     }
