@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.9](https://github.com/defilantech/dluth/compare/v0.1.8...v0.1.9) (2026-12-21)
+
+
+### Features
+
+* **deepseek_v41:** wire vision serving, rank-0 GPU ViT, and media prefix caching ([#186](https://github.com/defilantech/dluth/issues/186)) ([05504d2](https://github.com/defilantech/dluth/commit/05504d25228c5979d353d1c37b7f08398cf5000c))
+
+
+### Performance Improvements
+
+* **deepseek_v41:** bound snapshot memory and accelerate long-context prefill ([#184](https://github.com/defilantech/dluth/issues/184)) ([a762d59](https://github.com/defilantech/dluth/commit/a762d5906a1727aae101e5b48e8c62b41a439f79))
+
 ## [0.1.8](https://github.com/defilantech/dluth/compare/v0.1.7...v0.1.8) (2026-12-16)
 
 
