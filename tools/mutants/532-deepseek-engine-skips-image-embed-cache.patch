@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_runs_multinode
+# Bug: skip SHA-256 ImageEmbedCache lookup on prefix miss in DeepseekV41Engine::feed.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -2647,7 +2647,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+                         DeepseekPreparedImageSource::Patches { key, .. } => *key,
+                         DeepseekPreparedImageSource::Cached { key, .. } => *key,
+                     };
+-                    let span = if let Some(cached) = self.image_cache.get_f32(&embed_key) {
++                    let span = if let Some(cached) = Option::<Vec<f32>>::None {
+                         cached
+                     } else {
+                         let vision = self.vision.as_deref().ok_or_else(|| {

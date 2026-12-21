@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_vit_tc_linear_and_d64_flash_attn_match_scalar_oracles
+# needs: gpu
+# Bug: skip the second K=16 MMA half in ds_vit_bf16_linear_tc.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -6615,7 +6615,7 @@ extern "C" __global__ void ds_vit_bf16_linear_tc(
+         unsigned int m0 = warp_m * 16u + group;
+         unsigned int m1 = m0 + 8u;
+         #pragma unroll
+-        for (unsigned int kt = 0u; kt < 2u; ++kt) {
++        for (unsigned int kt = 0u; kt < 1u; ++kt) {
+             unsigned int k0 = kt * 16u + (tin << 1);
+             unsigned int k1 = k0 + 8u;
+             unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smem_x[m0][k0]);

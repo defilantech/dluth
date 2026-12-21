@@ -65,8 +65,10 @@ struct DevVisionBlock {
 struct VisionKernels<'m> {
     rmsnorm: Kernel<'m>,
     bf16_linear: Kernel<'m>,
+    bf16_linear_tc: Kernel<'m>,
     qkv_rope: Kernel<'m>,
     attn: Kernel<'m>,
+    attn_tc_d64: Kernel<'m>,
     swiglu: Kernel<'m>,
     aligner_unfold: Kernel<'m>,
     gelu_exact_inplace: Kernel<'m>,
@@ -141,8 +143,10 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
         let k = VisionKernels {
             rmsnorm: fk("ds_rmsnorm")?,
             bf16_linear: fk("ds_vit_bf16_linear")?,
+            bf16_linear_tc: fk("ds_vit_bf16_linear_tc")?,
             qkv_rope: fk("ds_vit_qkv_rope")?,
             attn: fk("ds_vit_attn")?,
+            attn_tc_d64: fk("ds_vit_attn_tc_d64")?,
             swiglu: fk("ds_vit_swiglu")?,
             aligner_unfold: fk("ds_vit_aligner_unfold")?,
             gelu_exact_inplace: fk("ds_vit_gelu_exact_inplace")?,
@@ -236,9 +240,17 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
             &mut nu as *mut _ as *mut c_void,
             &mut res as *mut _ as *mut c_void,
         ];
-        // SAFETY: `weight` is `[rows, cols]` BF16, `x` is `[n_tokens, cols]` f32, `out` is `[n_tokens, rows]` f32.
-        unsafe { self.k.bf16_linear.launch((ru.div_ceil(32), nu.div_ceil(16), 1), (16, 16, 1), &mut args) }
-            .map_err(cuda_err)
+        // Use Blackwell BF16 Tensor Core GEMM for real ViT/Aligner shapes (`n_tokens >= 32` and
+        // `cols >= 64`); keep scalar FP32-activation fallback for tiny test fixtures.
+        if n_tokens >= 32 && cols >= 64 {
+            // SAFETY: `weight` is `[rows, cols]` BF16, `x` is `[n_tokens, cols]` f32, `out` is `[n_tokens, rows]` f32.
+            unsafe { self.k.bf16_linear_tc.launch((ru.div_ceil(64), nu.div_ceil(64), 1), (256, 1, 1), &mut args) }
+                .map_err(cuda_err)
+        } else {
+            // SAFETY: `weight` is `[rows, cols]` BF16, `x` is `[n_tokens, cols]` f32, `out` is `[n_tokens, rows]` f32.
+            unsafe { self.k.bf16_linear.launch((ru.div_ceil(32), nu.div_ceil(16), 1), (16, 16, 1), &mut args) }
+                .map_err(cuda_err)
+        }
     }
 
     fn launch_rmsnorm(
@@ -341,7 +353,27 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
                     unsafe { self.k.qkv_rope.launch((nhu, n as u32, 1), ((hdu / 2).max(1), 1, 1), &mut args) }
                         .map_err(cuda_err)?;
                 }
-                {
+                if hd == 64 {
+                    let mut q_p = d_q.handle;
+                    let mut k_p = d_k.handle;
+                    let mut v_p = d_v.handle;
+                    let mut o_p = d_attn_o.handle;
+                    let mut nu = n as u32;
+                    let mut nhu = nh as u32;
+                    let mut sc = scale;
+                    let mut args: [*mut c_void; 7] = [
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut k_p as *mut _ as *mut c_void,
+                        &mut v_p as *mut _ as *mut c_void,
+                        &mut o_p as *mut _ as *mut c_void,
+                        &mut nu as *mut _ as *mut c_void,
+                        &mut nhu as *mut _ as *mut c_void,
+                        &mut sc as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `q`/`k`/`v`/`attn_o` hold `[n, num_heads * 64]` f32.
+                    unsafe { self.k.attn_tc_d64.launch((nhu, nu.div_ceil(128), 1), (256, 1, 1), &mut args) }
+                        .map_err(cuda_err)?;
+                } else {
                     let mut q_p = d_q.handle;
                     let mut k_p = d_k.handle;
                     let mut v_p = d_v.handle;

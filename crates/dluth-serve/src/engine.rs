@@ -11,6 +11,7 @@ use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{
     DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
 };
+use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 use dluth_model::deepseek_v41::{
     encode_chat as encode_deepseek_chat, encode_chat_multimodal as encode_deepseek_chat_multimodal,
     encode_more_turns_after as encode_deepseek_more_turns_after,
@@ -2232,10 +2233,106 @@ struct DeepseekV41Cached {
     served: Option<DeepseekV41Served>,
 }
 
+/// Upper bound on rank-0 host memory used to cache BF16-packed DeepSeek-V4.1 image
+/// embeddings across prefix misses (256 MiB holds ~25 full-resolution 1,024-token images).
+const MAX_IMAGE_EMBED_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageEmbedKey {
+    sha256: [u8; 32],
+    max_image_tokens: usize,
+    min_pixels: usize,
+    patch_size: usize,
+    downsample_ratio: usize,
+    max_wh_ratio: Option<usize>,
+}
+
+impl ImageEmbedKey {
+    fn new(sha256: [u8; 32], cfg: &DeepseekV41VisionConfig) -> Self {
+        Self {
+            sha256,
+            max_image_tokens: cfg.max_image_tokens,
+            min_pixels: cfg.min_pixels,
+            patch_size: cfg.patch_size,
+            downsample_ratio: cfg.downsample_ratio,
+            max_wh_ratio: cfg.max_wh_ratio,
+        }
+    }
+}
+
+struct ImageEmbedEntry {
+    key: ImageEmbedKey,
+    num_tokens: usize,
+    embeds_bf16: Vec<u16>,
+    bytes: usize,
+}
+
+/// Bounded host-memory LRU cache of BF16-packed ViT + Aligner image spans keyed by raw-image
+/// SHA-256 and preprocessing parameters. Avoids re-decoding and re-encoding historical images
+/// whenever a text prefix diverges (for example, Build <-> Plan mode switches).
+struct ImageEmbedCache {
+    budget: usize,
+    used: usize,
+    entries: Vec<ImageEmbedEntry>,
+}
+
+impl ImageEmbedCache {
+    fn new(budget: usize) -> Self {
+        Self { budget, used: 0, entries: Vec::new() }
+    }
+
+    fn get_num_tokens(&self, key: &ImageEmbedKey) -> Option<usize> {
+        self.entries.iter().find(|e| &e.key == key).map(|e| e.num_tokens)
+    }
+
+    fn get_f32(&mut self, key: &ImageEmbedKey) -> Option<Vec<f32>> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        let bf16 = &self.entries.last().expect("non-empty").embeds_bf16;
+        Some(bf16.iter().map(|&b| bf16_to_f32(b)).collect())
+    }
+
+    fn insert(&mut self, key: ImageEmbedKey, num_tokens: usize, embeds_f32: &[f32]) {
+        if self.budget == 0 || embeds_f32.is_empty() {
+            return;
+        }
+        let bytes = embeds_f32.len() * std::mem::size_of::<u16>();
+        if bytes > self.budget {
+            return;
+        }
+        let mut evicted_any = false;
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            let old = self.entries.remove(pos);
+            self.used = self.used.saturating_sub(old.bytes);
+            evicted_any = true;
+        }
+        while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
+            let old = self.entries.remove(0);
+            self.used = self.used.saturating_sub(old.bytes);
+            evicted_any = true;
+        }
+        if evicted_any {
+            trim_host_heap();
+        }
+        let embeds_bf16: Vec<u16> = embeds_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        self.used += bytes;
+        self.entries.push(ImageEmbedEntry { key, num_tokens, embeds_bf16, bytes });
+    }
+}
+
+enum DeepseekPreparedImageSource {
+    Patches { key: ImageEmbedKey, prep: DeepseekPreparedImage },
+    Cached { key: ImageEmbedKey, raw_bytes: Vec<u8> },
+}
+
 struct DeepseekPreparedPrompt {
     tokens: Vec<u32>,
     media: Vec<MediaKey>,
-    images: Vec<(MediaKey, DeepseekPreparedImage)>,
+    images: Vec<(MediaKey, DeepseekPreparedImageSource)>,
 }
 
 /// A DeepSeek-V4.1-Flash model answering chat requests, with prefix caching over the
@@ -2252,6 +2349,7 @@ pub struct DeepseekV41Engine<'t, M: DeepseekV41Model> {
     options: Options,
     live: Option<DeepseekV41Live>,
     cache: PrefixCache<DeepseekV41Cached>,
+    image_cache: ImageEmbedCache,
     requests: u64,
 }
 
@@ -2259,6 +2357,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
     pub fn new(model: M, tokenizer: &'t Tokenizer, eos: u32, options: Options) -> Self {
         let markers = DeepseekV41Markers::of(tokenizer);
         let cache = PrefixCache::new(options.cache_bytes);
+        let img_budget = (options.cache_bytes / 4).min(MAX_IMAGE_EMBED_CACHE_BYTES);
         Self {
             model,
             tokenizer,
@@ -2270,6 +2369,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             options,
             live: None,
             cache,
+            image_cache: ImageEmbedCache::new(img_budget),
             requests: 0,
         }
     }
@@ -2405,7 +2505,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             }
             let image_token_id = self.image_token_id.expect("checked vision above");
             let vis_cfg = self.vision_cfg.expect("checked vision above");
-            let mut decoded_images: Vec<DeepseekPreparedImage> = Vec::new();
+            let mut decoded_images: Vec<DeepseekPreparedImageSource> = Vec::new();
             let encoded = encode_deepseek_more_turns_after_multimodal(
                 self.tokenizer,
                 image_token_id,
@@ -2413,10 +2513,15 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 &served.tool_calls,
                 effort,
                 served.text.len(),
-                |bytes, _sha| {
+                |bytes, sha| {
+                    let key = ImageEmbedKey::new(sha, &vis_cfg);
+                    if let Some(count) = self.image_cache.get_num_tokens(&key) {
+                        decoded_images.push(DeepseekPreparedImageSource::Cached { key, raw_bytes: bytes.to_vec() });
+                        return Ok(count);
+                    }
                     let prep = preprocess_deepseek_image_bytes(bytes, &vis_cfg)?;
                     let count = prep.plan.num_image_tokens();
-                    decoded_images.push(prep);
+                    decoded_images.push(DeepseekPreparedImageSource::Patches { key, prep });
                     Ok(count)
                 },
             )
@@ -2425,10 +2530,10 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
             tokens.extend(encoded.tokens);
             let mut media = served.media.clone();
             let mut images = Vec::with_capacity(decoded_images.len());
-            for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+            for (span, src) in encoded.image_spans.into_iter().zip(decoded_images) {
                 let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
                 media.push(key);
-                images.push((key, prep));
+                images.push((key, src));
             }
             media.sort_by_key(|k| k.start);
             return Ok(DeepseekPreparedPrompt { tokens, media, images });
@@ -2442,27 +2547,32 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
 
         let image_token_id = self.image_token_id.expect("checked vision above");
         let vis_cfg = self.vision_cfg.expect("checked vision above");
-        let mut decoded_images: Vec<DeepseekPreparedImage> = Vec::new();
+        let mut decoded_images: Vec<DeepseekPreparedImageSource> = Vec::new();
         let encoded = encode_deepseek_chat_multimodal(
             self.tokenizer,
             image_token_id,
             &request.messages,
             &request.tools,
             effort,
-            |bytes, _sha| {
+            |bytes, sha| {
+                let key = ImageEmbedKey::new(sha, &vis_cfg);
+                if let Some(count) = self.image_cache.get_num_tokens(&key) {
+                    decoded_images.push(DeepseekPreparedImageSource::Cached { key, raw_bytes: bytes.to_vec() });
+                    return Ok(count);
+                }
                 let prep = preprocess_deepseek_image_bytes(bytes, &vis_cfg)?;
                 let count = prep.plan.num_image_tokens();
-                decoded_images.push(prep);
+                decoded_images.push(DeepseekPreparedImageSource::Patches { key, prep });
                 Ok(count)
             },
         )
         .map_err(refused)?;
         let mut media = Vec::with_capacity(decoded_images.len());
         let mut images = Vec::with_capacity(decoded_images.len());
-        for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+        for (span, src) in encoded.image_spans.into_iter().zip(decoded_images) {
             let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
             media.push(key);
-            images.push((key, prep));
+            images.push((key, src));
         }
         media.sort_by_key(|k| k.start);
         Ok(DeepseekPreparedPrompt { tokens: encoded.tokens, media, images })
@@ -2548,12 +2658,33 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 }
                 return Ok((Vec::new(), reused, true));
             }
-            if let Some((key, prep)) = prompt.images.get(img_cursor) {
+            if let Some((key, src)) = prompt.images.get(img_cursor) {
                 if key.start == fed {
-                    let vision = self.vision.as_deref().ok_or_else(|| {
-                        ModelError::Unsupported("this DeepSeek-V4.1 model has no vision encoder".into())
-                    })?;
-                    let span = vision.encode_image_span(&prep.patches, prep.plan.n_vit_h, prep.plan.n_vit_w)?;
+                    let embed_key = match src {
+                        DeepseekPreparedImageSource::Patches { key, .. } => *key,
+                        DeepseekPreparedImageSource::Cached { key, .. } => *key,
+                    };
+                    let span = if let Some(cached) = self.image_cache.get_f32(&embed_key) {
+                        cached
+                    } else {
+                        let vision = self.vision.as_deref().ok_or_else(|| {
+                            ModelError::Unsupported("this DeepSeek-V4.1 model has no vision encoder".into())
+                        })?;
+                        let computed = match src {
+                            DeepseekPreparedImageSource::Patches { prep, .. } => {
+                                vision.encode_image_span(&prep.patches, prep.plan.n_vit_h, prep.plan.n_vit_w)?
+                            }
+                            DeepseekPreparedImageSource::Cached { raw_bytes, .. } => {
+                                let vis_cfg = self.vision_cfg.ok_or_else(|| {
+                                    ModelError::Unsupported("this DeepSeek-V4.1 model has no vision encoder".into())
+                                })?;
+                                let prep = preprocess_deepseek_image_bytes(raw_bytes, &vis_cfg)?;
+                                vision.encode_image_span(&prep.patches, prep.plan.n_vit_h, prep.plan.n_vit_w)?
+                            }
+                        };
+                        self.image_cache.insert(embed_key, key.end - key.start, &computed);
+                        computed
+                    };
                     let is_last = key.end == tokens.len();
                     last_logits = self.model.prefill_image_embeddings(&span, is_last)?;
                     fed = key.end;
@@ -2966,7 +3097,8 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_prefill_chunk, INTERLEAVED_PREFILL_CHUNK};
+    use super::{effective_prefill_chunk, ImageEmbedCache, ImageEmbedKey, INTERLEAVED_PREFILL_CHUNK};
+    use dluth_model::deepseek_v41::DeepseekV41VisionConfig;
 
     #[test]
     fn interleaved_prefill_chunk_caps_when_decoders_are_active() {
@@ -2976,5 +3108,48 @@ mod tests {
         assert_eq!(effective_prefill_chunk(1024, true), INTERLEAVED_PREFILL_CHUNK);
         assert_eq!(effective_prefill_chunk(64, true), 64);
         assert_eq!(effective_prefill_chunk(0, true), 1);
+    }
+
+    #[test]
+    fn image_embed_cache_lru_evicts_respects_zero_budget_and_keys_by_config() {
+        let cfg_a = DeepseekV41VisionConfig {
+            num_hidden_layers: 2,
+            hidden_size: 32,
+            num_attention_heads: 4,
+            intermediate_size: 64,
+            patch_size: 2,
+            rope_theta: 10000.0,
+            downsample_ratio: 2,
+            max_image_tokens: 32,
+            min_pixels: 16,
+            max_wh_ratio: None,
+        };
+        let mut cfg_b = cfg_a;
+        cfg_b.max_image_tokens = 16;
+
+        // Zero budget disables caching completely.
+        let mut zero = ImageEmbedCache::new(0);
+        let k1 = ImageEmbedKey::new([1u8; 32], &cfg_a);
+        zero.insert(k1, 8, &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(zero.get_num_tokens(&k1), None);
+        assert_eq!(zero.get_f32(&k1), None);
+
+        // Budget of 16 bytes fits two 4-element BF16 spans (8 bytes each).
+        let mut cache = ImageEmbedCache::new(16);
+        let k2 = ImageEmbedKey::new([2u8; 32], &cfg_a);
+        let k3 = ImageEmbedKey::new([3u8; 32], &cfg_a);
+        let k1_diff_cfg = ImageEmbedKey::new([1u8; 32], &cfg_b);
+
+        cache.insert(k1, 8, &[1.0, 2.0, 3.0, 4.0]);
+        cache.insert(k2, 6, &[5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(cache.get_num_tokens(&k1), Some(8));
+        assert_eq!(cache.get_num_tokens(&k1_diff_cfg), None, "different max_image_tokens must miss");
+
+        // Touch k1 so k2 becomes LRU, then insert k3 -> k2 must be evicted, k1 and k3 remain.
+        assert_eq!(cache.get_f32(&k1), Some(vec![1.0, 2.0, 3.0, 4.0]));
+        cache.insert(k3, 4, &[9.0, 10.0, 11.0, 12.0]);
+        assert_eq!(cache.get_num_tokens(&k2), None, "LRU entry k2 must be evicted");
+        assert_eq!(cache.get_num_tokens(&k1), Some(8), "touched entry k1 must stay");
+        assert_eq!(cache.get_f32(&k3), Some(vec![9.0, 10.0, 11.0, 12.0]));
     }
 }
