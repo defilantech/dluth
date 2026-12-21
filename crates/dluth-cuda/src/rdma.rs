@@ -31,13 +31,13 @@ pub struct RdmaConfig {
     pub traffic_class: u8,
     /// InfiniBand/RoCE Service Level (`DLUTH_RDMA_SL`, default `0`).
     pub service_level: u8,
-    /// Maximum single RDMA pipeline chunk payload in bytes (default `4 MiB`; larger buffers pipeline 4-deep).
+    /// Maximum single RDMA pipeline chunk payload in bytes (default `2 MiB`; larger buffers pipeline 4-deep).
     pub max_bytes: usize,
 }
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 4 * 1024 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 2 * 1024 * 1024 }
     }
 }
 
@@ -137,6 +137,84 @@ struct PoolShared {
 // and published via `epoch.fetch_add(1, SeqCst)` before any worker reads it.
 unsafe impl Sync for PoolShared {}
 
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
+unsafe fn sum_bf16_two_peers_slice(
+    dst: *mut u16,
+    r0: *const u16,
+    r1: *const u16,
+    reply: *mut u16,
+    start: usize,
+    end: usize,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vaddq_u32, vandq_u32, vbslq_u32, vcgtq_u32, vdupq_n_u32, vld1_u16, vmovn_u32, vorrq_u32,
+        vreinterpretq_f32_u32, vreinterpretq_u32_f32, vshll_n_u16, vshrq_n_u32, vst1_u16,
+    };
+    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all 4 caller-owned slices and
+    // disjoint across worker threads. Matches `f32_to_bf16_rne((bf16(dst) + bf16(r0)) + bf16(r1))`
+    // bit-for-bit including NaN quietening and ties-to-even rounding.
+    unsafe {
+        let abs_mask = vdupq_n_u32(0x7fff_ffff);
+        let inf_bits = vdupq_n_u32(0x7f80_0000);
+        let one = vdupq_n_u32(1);
+        let round_base = vdupq_n_u32(0x7fff);
+        let qnan_bit = vdupq_n_u32(0x0040);
+
+        let mut i = start;
+        while i + 4 <= end {
+            let d16 = vld1_u16(dst.add(i));
+            let a16 = vld1_u16(r0.add(i));
+            let b16 = vld1_u16(r1.add(i));
+            let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
+            let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
+            let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
+            let sum = vaddq_f32(vaddq_f32(df, af), bf);
+            let bits = vreinterpretq_u32_f32(sum);
+            let hi = vshrq_n_u32::<16>(bits);
+            let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);
+            let lsb = vandq_u32(hi, one);
+            let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, vaddq_u32(round_base, lsb)));
+            let nan_res = vorrq_u32(hi, qnan_bit);
+            let out32 = vbslq_u32(is_nan, nan_res, rounded);
+            let out16 = vmovn_u32(out32);
+            vst1_u16(dst.add(i), out16);
+            vst1_u16(reply.add(i), out16);
+            i += 4;
+        }
+        while i < end {
+            let sum = (bf16_to_f32(*dst.add(i)) + bf16_to_f32(*r0.add(i))) + bf16_to_f32(*r1.add(i));
+            let b = f32_to_bf16_rne(sum);
+            *dst.add(i) = b;
+            *reply.add(i) = b;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
+unsafe fn sum_bf16_two_peers_slice(
+    dst: *mut u16,
+    r0: *const u16,
+    r1: *const u16,
+    reply: *mut u16,
+    start: usize,
+    end: usize,
+) {
+    for i in start..end {
+        // SAFETY: `i < end <= len` is within all 4 slices and disjoint across worker threads.
+        unsafe {
+            let sum = (bf16_to_f32(*dst.add(i)) + bf16_to_f32(*r0.add(i))) + bf16_to_f32(*r1.add(i));
+            let b = f32_to_bf16_rne(sum);
+            *dst.add(i) = b;
+            *reply.add(i) = b;
+        }
+    }
+}
+
 #[cfg_attr(not(has_ibverbs), allow(dead_code))]
 fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
     match job {
@@ -158,14 +236,9 @@ fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
             let part = len.div_ceil(total);
             let start = (tid * part).min(len);
             let end = (start + part).min(len);
-            for i in start..end {
-                // SAFETY: `i < len` is within all 4 slices and disjoint across `tid`.
-                unsafe {
-                    let sum = (bf16_to_f32(*dst.add(i)) + bf16_to_f32(*r0.add(i))) + bf16_to_f32(*r1.add(i));
-                    let b = f32_to_bf16_rne(sum);
-                    *dst.add(i) = b;
-                    *reply.add(i) = b;
-                }
+            // SAFETY: `[start, end)` is within all 4 caller-owned slices and disjoint across `tid`.
+            unsafe {
+                sum_bf16_two_peers_slice(dst, r0, r1, reply, start, end);
             }
         }
         PoolJob::CopyBytes { dst, src, len } => {
@@ -934,7 +1007,7 @@ mod imp {
             bootstrap.barrier()?;
 
             let hca_name = peers.iter().map(|p| p.hca_name.as_str()).collect::<Vec<_>>().join("+");
-            let pool = SumPool::new(if is_master { 8 } else { 4 });
+            let pool = SumPool::new(if is_master { 12 } else { 8 });
             Ok(Self {
                 bootstrap,
                 hca_name,
@@ -1321,9 +1394,21 @@ mod tests {
             assert_eq!(reply[i].to_bits(), want.to_bits());
         }
 
-        let b0: Vec<u16> = a_init.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let br0: Vec<u16> = r0.iter().map(|&v| f32_to_bf16_rne(v)).collect();
-        let br1: Vec<u16> = r1.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut b0: Vec<u16> = a_init.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut br0: Vec<u16> = r0.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        let mut br1: Vec<u16> = r1.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        // Exercise exact NaN quietening, infinities, negative zero, and ties-to-even under NEON.
+        let special = [
+            (0x7f80u16, 0xff80u16, 0x0000u16), // +inf + -inf = NaN
+            (0x7f81u16, 0x3f80u16, 0x0000u16), // signaling NaN
+            (0x3f80u16, 0x3b80u16, 0x0000u16), // tie to even (1.0 + 2^-8)
+            (0x3f81u16, 0x3b80u16, 0x0000u16), // tie to even (odd LSB rounds up)
+        ];
+        for (idx, &(x, y, z)) in special.iter().enumerate() {
+            b0[idx] = x;
+            br0[idx] = y;
+            br1[idx] = z;
+        }
         let mut bdst = b0.clone();
         let mut breply = vec![0u16; n];
         pool.execute(PoolJob::SumBf16TwoPeers {

@@ -648,16 +648,21 @@ struct SampledDraftGpu {
     prob_q: Vec<f64>,
 }
 
-/// Opt-in per-phase sweep wall-time accumulator (enabled via `DLUTH_PROFILE_SWEEP=1`).
+/// Opt-in per-phase sweep wall-time accumulator (`DLUTH_PROFILE_SWEEP=1` for decode/verify,
+/// `DLUTH_PROFILE_PREFILL=1` for batched prefill chunks).
 #[derive(Default)]
 struct SweepProfile {
     enabled: bool,
+    prefill_enabled: bool,
     sweeps: u64,
     dspark_layers_us: u64,
     dspark_head_us: u64,
     verify_engram_us: u64,
     verify_attn_proj_us: u64,
     verify_indexer_us: u64,
+    idx_scores_us: u64,
+    idx_cands_us: u64,
+    idx_topk_us: u64,
     verify_flashmqa_us: u64,
     verify_attn_rdma_us: u64,
     verify_moe_routed_us: u64,
@@ -668,6 +673,58 @@ struct SweepProfile {
 }
 
 impl SweepProfile {
+    fn reset_prefill_phases(&mut self) {
+        self.verify_engram_us = 0;
+        self.verify_attn_proj_us = 0;
+        self.verify_indexer_us = 0;
+        self.idx_scores_us = 0;
+        self.idx_cands_us = 0;
+        self.idx_topk_us = 0;
+        self.verify_flashmqa_us = 0;
+        self.verify_attn_rdma_us = 0;
+        self.verify_moe_routed_us = 0;
+        self.verify_moe_shared_us = 0;
+        self.verify_moe_rdma_us = 0;
+        self.verify_mtp_seed_us = 0;
+    }
+
+    fn report_prefill(&mut self, rank: usize, pos0: usize, batch: usize) {
+        if rank == 0 {
+            let ms = |us: u64| us as f64 / 1000.0;
+            let tot = self.verify_engram_us
+                + self.verify_attn_proj_us
+                + self.verify_indexer_us
+                + self.verify_flashmqa_us
+                + self.verify_attn_rdma_us
+                + self.verify_moe_routed_us
+                + self.verify_moe_shared_us
+                + self.verify_moe_rdma_us
+                + self.verify_mtp_seed_us;
+            let tps = if tot > 0 { (batch as f64) * 1_000_000.0 / (tot as f64) } else { 0.0 };
+            eprintln!(
+                "prefill profile (pos={}..{}, B={}): engram={:.1}ms attn_proj={:.1}ms indexer={:.1}ms (sc={:.1} cb={:.1} tk={:.1}) flashmqa={:.1}ms attn_rdma={:.1}ms moe_routed={:.1}ms moe_shared={:.1}ms moe_rdma={:.1}ms mtp_seed={:.1}ms | total={:.1}ms ({:.1} tok/s)",
+                pos0,
+                pos0 + batch,
+                batch,
+                ms(self.verify_engram_us),
+                ms(self.verify_attn_proj_us),
+                ms(self.verify_indexer_us),
+                ms(self.idx_scores_us),
+                ms(self.idx_cands_us),
+                ms(self.idx_topk_us),
+                ms(self.verify_flashmqa_us),
+                ms(self.verify_attn_rdma_us),
+                ms(self.verify_moe_routed_us),
+                ms(self.verify_moe_shared_us),
+                ms(self.verify_moe_rdma_us),
+                ms(self.verify_mtp_seed_us),
+                ms(tot),
+                tps,
+            );
+        }
+        self.reset_prefill_phases();
+    }
+
     fn maybe_report(&mut self, rank: usize) {
         if !self.enabled {
             return;
@@ -760,7 +817,7 @@ enum LogitsMode {
 const MAX_PREFILL_BATCH: usize = 2048;
 const MAX_MOE_GROUP_SLOTS: usize = 16384;
 const MAX_ATTN_PARTIAL_SLOTS: usize = 256;
-const INDEX_SCORE_SUB_BATCH: usize = 32;
+const INDEX_SCORE_SUB_BATCH: usize = 96;
 
 struct Kernels<'m> {
     embed_replicate: Kernel<'m>,
@@ -1622,8 +1679,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let max_comp_slots =
             cfg.kv_source_layer_ids.iter().map(|&l| max_seq / cfg.compress_ratios[l].max(1) + 1).max().unwrap_or(1);
         let cand_cap = cfg.candidate_topk_blocks.saturating_mul(cfg.candidate_block_size).min(max_comp_slots).max(1);
-        let score_stride = max_comp_slots.max(cand_cap);
-        let block_score_stride = (max_comp_slots / cfg.candidate_block_size.max(1) + 2).max(1);
+        let score_stride = max_comp_slots.max(cand_cap).next_multiple_of(4);
+        let block_score_stride = (max_comp_slots / cfg.candidate_block_size.max(1) + 2).max(1).next_multiple_of(4);
         let all_idxs_stride = cfg.sliding_window + cfg.index_topk.max(cfg.dspark_block_size) + 1;
         let can_smem_mxf4 = matches!(fmt, DeepseekV41WeightFormat::Fp8Mxfp4)
             && h.is_multiple_of(128)
@@ -1755,7 +1812,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             graphs_enabled: std::env::var_os("DLUTH_NO_GRAPHS").is_none(),
             verify_graphs: HashMap::new(),
             dspark_graphs: None,
-            profile: SweepProfile { enabled: std::env::var_os("DLUTH_PROFILE_SWEEP").is_some(), ..Default::default() },
+            profile: SweepProfile {
+                enabled: std::env::var_os("DLUTH_PROFILE_SWEEP").is_some(),
+                prefill_enabled: std::env::var_os("DLUTH_PROFILE_PREFILL").is_some(),
+                ..Default::default()
+            },
         })
     }
 
@@ -2232,6 +2293,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             0,
                             topk_len,
                             &mut has_candidates,
+                            false,
                         )?;
                         shared_topk_len = topk_len;
                     }
@@ -2899,7 +2961,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
     }
 
     /// Batched BF16 indexer scoring (native `m16n8k16` Tensor Core when `idim == 128 && ih <= 32`)
-    /// + compact candidate block selection + 512-thread per-warp-histogram radix top-k selection.
+    /// + compact candidate block selection + 512-thread 2-pass radix top-k selection.
     #[allow(clippy::too_many_arguments)]
     fn launch_indexer_select_batch(
         &self,
@@ -2912,7 +2974,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         out_stride: usize,
         pad_to: usize,
         has_candidates: &mut bool,
-    ) -> Result<(), ModelError> {
+        prof_idx: bool,
+    ) -> Result<(u64, u64, u64), ModelError> {
         let win = self.cfg.sliding_window;
         let idim = self.cfg.index_head_dim;
         let ih = self.cfg.index_n_heads;
@@ -2920,18 +2983,45 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let is_cand_src = self.cfg.candidate_source_layer_id == Some(layer);
         let use_cands = self.cfg.candidate_source_layer_id.is_some_and(|src| layer > src) && *has_candidates;
         let ik_ptr_base = self.index_k[&owner].handle;
+        let mut sc_us = 0u64;
+        let mut cb_us = 0u64;
+        let mut tk_us = 0u64;
+
+        // Keep the active `scores` working set inside L2 cache (~18 MiB) while staying a multiple of
+        // 48 SMs (48 blocks = 1 full wave for `select_topk_compressed_batch`, 96 = 2 full waves).
+        let max_comp_end = (pos0 + batch) / ratio;
+        let eff_len = if use_cands { self.cand_cap.min(max_comp_end) } else { max_comp_end };
+        let sub_limit = if eff_len > 48_000 { 48 } else { INDEX_SCORE_SUB_BATCH };
 
         let mut t0 = 0usize;
         while t0 < batch {
-            let sub = (batch - t0).min(INDEX_SCORE_SUB_BATCH);
+            let sub = (batch - t0).min(sub_limit);
             let sub_pos0 = pos0 + t0;
             let max_comp = (sub_pos0 + sub) / ratio;
+            let cand_grid = self.cand_cap.min(max_comp);
+            let active_cols = if use_cands { cand_grid } else { max_comp };
+            // Compact 16-byte-aligned row stride avoids 2 MiB power-of-2 L2 set aliasing while
+            // strictly staying within `INDEX_SCORE_SUB_BATCH * self.score_stride`.
+            let mut dyn_score_stride = active_cols.max(4).next_multiple_of(4);
+            if dyn_score_stride.is_multiple_of(1024) && dyn_score_stride + 4 <= self.score_stride {
+                dyn_score_stride += 4;
+            }
+            dyn_score_stride = dyn_score_stride.min(self.score_stride);
+            let num_blks = max_comp.div_ceil(self.cfg.candidate_block_size.max(1)).max(4);
+            let dyn_block_stride = num_blks.next_multiple_of(4).min(self.block_score_stride);
+
             let iq_sub = self.scratch.iq_bf16.handle + (t0 * ih * idim * 2) as u64;
             let iw_sub = self.scratch.iw.handle + (t0 * ih * 4) as u64;
             let cand_idxs_sub = self.scratch.cand_idxs.handle + (t0 * self.cand_cap * 4) as u64;
             let cand_counts_sub = self.scratch.cand_counts.handle + (t0 * 4) as u64;
             let out_sub = self.scratch.all_idxs.handle + ((t0 * out_stride + win) * 4) as u64;
 
+            let t_sc = if prof_idx {
+                self.dev.synchronize().map_err(cuda_err)?;
+                Some(Instant::now())
+            } else {
+                None
+            };
             if max_comp > 0 {
                 if !use_cands {
                     if use_tc {
@@ -2942,7 +3032,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut ihu = ih as u32;
                         let mut idu = idim as u32;
                         let mut subu = sub as u32;
-                        let mut ssu = self.score_stride as u32;
+                        let mut ssu = dyn_score_stride as u32;
                         let mut p0u = sub_pos0 as u32;
                         let mut ratu = ratio as u32;
                         let mut args: [*mut c_void; 10] = [
@@ -2957,11 +3047,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             &mut p0u as *mut _ as *mut c_void,
                             &mut ratu as *mut _ as *mut c_void,
                         ];
-                        // SAFETY: `iq_bf16` holds `[sub, ih, 128]` BF16, `index_k` holds `[>=max_comp, 128]` BF16, `scores` holds `[sub, score_stride]`.
+                        // SAFETY: `iq_bf16` holds `[sub, ih, 128]` BF16, `index_k` holds `[>=max_comp, 128]` BF16, `scores` holds `[sub, dyn_score_stride]`.
                         unsafe {
                             self.k.indexer_scores_bf16_tc.launch(
-                                ((max_comp as u32).div_ceil(16), 1, 1),
-                                (128, 1, 1),
+                                ((max_comp as u32).div_ceil(64), 1, 1),
+                                (256, 1, 1),
                                 &mut args,
                             )
                         }
@@ -2976,7 +3066,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut ihu = ih as u32;
                         let mut idu = idim as u32;
                         let mut ccap = self.cand_cap as u32;
-                        let mut ssu = self.score_stride as u32;
+                        let mut ssu = dyn_score_stride as u32;
                         let mut p0u = sub_pos0 as u32;
                         let mut ratu = ratio as u32;
                         let mut args: [*mut c_void; 12] = [
@@ -3004,7 +3094,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         .map_err(cuda_err)?;
                     }
                 } else {
-                    let cand_grid = self.cand_cap.min(max_comp) as u32;
+                    let cand_grid_u = cand_grid as u32;
                     if use_tc {
                         let mut iq_p = iq_sub;
                         let mut ik_p = ik_ptr_base;
@@ -3015,7 +3105,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut ihu = ih as u32;
                         let mut idu = idim as u32;
                         let mut ccap = self.cand_cap as u32;
-                        let mut ssu = self.score_stride as u32;
+                        let mut ssu = dyn_score_stride as u32;
                         let mut args: [*mut c_void; 10] = [
                             &mut iq_p as *mut _ as *mut c_void,
                             &mut ik_p as *mut _ as *mut c_void,
@@ -3031,8 +3121,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         // SAFETY: `cand_idxs`/`cand_counts` hold `[sub, cand_cap]` valid indices into `index_k`.
                         unsafe {
                             self.k.indexer_scores_bf16_tc_cands.launch(
-                                (cand_grid.div_ceil(16), sub as u32, 1),
-                                (128, 1, 1),
+                                (cand_grid_u.div_ceil(64), sub as u32, 1),
+                                (256, 1, 1),
                                 &mut args,
                             )
                         }
@@ -3047,7 +3137,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         let mut ihu = ih as u32;
                         let mut idu = idim as u32;
                         let mut ccap = self.cand_cap as u32;
-                        let mut ssu = self.score_stride as u32;
+                        let mut ssu = dyn_score_stride as u32;
                         let mut p0u = sub_pos0 as u32;
                         let mut ratu = ratio as u32;
                         let mut args: [*mut c_void; 12] = [
@@ -3067,7 +3157,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         // SAFETY: `cand_idxs`/`cand_counts` hold `[sub, cand_cap]` valid indices into `index_k`.
                         unsafe {
                             self.k.indexer_scores_bf16_batch.launch(
-                                (cand_grid.div_ceil(8), sub as u32, 1),
+                                (cand_grid_u.div_ceil(8), sub as u32, 1),
                                 (32, 8, 1),
                                 &mut args,
                             )
@@ -3076,14 +3166,19 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     }
                 }
             }
+            if let Some(t0_sc) = t_sc {
+                self.dev.synchronize().map_err(cuda_err)?;
+                sc_us += t0_sc.elapsed().as_micros() as u64;
+            }
 
+            let t_cb = if prof_idx && is_cand_src { Some(Instant::now()) } else { None };
             if is_cand_src {
                 let mut sc_p = self.scratch.scores.handle;
                 let mut bs_p = self.scratch.block_scores.handle;
                 let mut ci_p = cand_idxs_sub;
                 let mut cc_p = cand_counts_sub;
-                let mut ssu = self.score_stride as u32;
-                let mut bsu = self.block_score_stride as u32;
+                let mut ssu = dyn_score_stride as u32;
+                let mut bsu = dyn_block_stride as u32;
                 let mut ccap = self.cand_cap as u32;
                 let mut p0u = sub_pos0 as u32;
                 let mut ratu = ratio as u32;
@@ -3106,13 +3201,18 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 unsafe { self.k.select_candidate_blocks_batch.launch((sub as u32, 1, 1), (512, 1, 1), &mut args) }
                     .map_err(cuda_err)?;
             }
+            if let Some(t0_cb) = t_cb {
+                self.dev.synchronize().map_err(cuda_err)?;
+                cb_us += t0_cb.elapsed().as_micros() as u64;
+            }
 
+            let t_tk = if prof_idx { Some(Instant::now()) } else { None };
             if max_comp > 0 || pad_to > 0 {
                 let mut sc_p = self.scratch.scores.handle;
                 let mut ci_p = if use_cands { cand_idxs_sub } else { 0u64 };
                 let mut cc_p = if use_cands { cand_counts_sub } else { 0u64 };
                 let mut out_p = out_sub;
-                let mut ssu = self.score_stride as u32;
+                let mut ssu = dyn_score_stride as u32;
                 let mut ccap = self.cand_cap as u32;
                 let mut osu = out_stride as u32;
                 let mut p0u = sub_pos0 as u32;
@@ -3138,13 +3238,17 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 unsafe { self.k.select_topk_compressed_batch.launch((sub as u32, 1, 1), (512, 1, 1), &mut args) }
                     .map_err(cuda_err)?;
             }
+            if let Some(t0_tk) = t_tk {
+                self.dev.synchronize().map_err(cuda_err)?;
+                tk_us += t0_tk.elapsed().as_micros() as u64;
+            }
 
             t0 += sub;
         }
         if is_cand_src {
             *has_candidates = true;
         }
-        Ok(())
+        Ok((sc_us, cb_us, tk_us))
     }
 
     fn launch_kv_scatter_batch(
@@ -4308,7 +4412,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             ScoringFunc::Softmax => 2,
         };
 
-        let prof = self.profile.enabled && record_rollback;
+        let prof_prefill = self.profile.prefill_enabled && !record_rollback && batch >= 64;
+        let prof = (self.profile.enabled && record_rollback) || prof_prefill;
+        if prof_prefill {
+            self.profile.reset_prefill_phases();
+        }
         let use_graphs =
             self.graphs_enabled && !prof && !is_image && !self.dev.timing() && batch <= MAX_MAPPED_F32_BATCH;
         if use_graphs {
@@ -4960,7 +5068,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         if self.layers[l].indexer.is_some() {
                             let max_topk = ((pos0 + batch) / nz_ratio).min(self.cfg.index_topk);
                             shared_max_topk_len = max_topk;
-                            self.launch_indexer_select_batch(
+                            let (sc_us, cb_us, tk_us) = self.launch_indexer_select_batch(
                                 l,
                                 owner,
                                 pos0,
@@ -4970,7 +5078,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                                 self.all_idxs_stride,
                                 max_topk,
                                 &mut has_candidates,
+                                self.profile.prefill_enabled,
                             )?;
+                            if self.profile.prefill_enabled {
+                                self.profile.idx_scores_us += sc_us;
+                                self.profile.idx_cands_us += cb_us;
+                                self.profile.idx_topk_us += tk_us;
+                            }
                         }
                     }
                     (self.compress_kv[&owner].handle, win + shared_max_topk_len)
@@ -5542,6 +5656,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if prof {
             self.dev.synchronize().map_err(cuda_err)?;
             self.profile.verify_mtp_seed_us += t_mark.elapsed().as_micros() as u64;
+            if prof_prefill {
+                self.profile.report_prefill(self.comm.rank(), pos0, batch);
+            }
         }
 
         match logits_mode {

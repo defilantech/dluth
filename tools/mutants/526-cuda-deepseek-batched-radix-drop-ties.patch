@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle
+# needs: gpu
+# Bug: omit boundary tie entries (`tie_rank < eq_budget`) in fast-path 2-pass batched radix top-k.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -2715,7 +2715,7 @@ extern "C" __global__ void ds_select_topk_compressed_batch(
+                     tie_rank = tie_so_far + ds_block512_excl_scan_u32(is_eq, tid, warp_totals, &sh_total);
+                     tie_so_far += sh_total;
+                 }
+-                unsigned int take = (is_gt || (is_eq && tie_rank < eq_budget)) ? 1u : 0u;
++                unsigned int take = is_gt ? 1u : 0u;
+                 if (__syncthreads_or(take)) {
+                     unsigned int dst = kept_so_far + ds_block512_excl_scan_u32(take, tid, warp_totals, &sh_total);
+                     kept_so_far += sh_total;

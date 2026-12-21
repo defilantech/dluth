@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --lib sum_pool_f32_bf16_and_copy_match_scalar_order
+# needs: gpu
+# Bug: drop second peer `bf` in AArch64 NEON two-peer BF16 reduction.
+diff --git a/crates/dluth-cuda/src/rdma.rs b/crates/dluth-cuda/src/rdma.rs
+--- a/crates/dluth-cuda/src/rdma.rs
++++ b/crates/dluth-cuda/src/rdma.rs
+@@ -169,7 +169,7 @@ unsafe fn sum_bf16_two_peers_slice(
+             let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
+             let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
+             let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
+-            let sum = vaddq_f32(vaddq_f32(df, af), bf);
++            let sum = vaddq_f32(df, af);
+             let bits = vreinterpretq_u32_f32(sum);
+             let hi = vshrq_n_u32::<16>(bits);
+             let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);

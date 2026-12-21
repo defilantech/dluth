@@ -1363,7 +1363,7 @@ fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
             &mut ratu as *mut _ as *mut c_void,
         ];
         // SAFETY: buffers sized for `[sub, ih, 128]`, `[max_comp, 128]`, and `[sub, max_comp]`.
-        unsafe { k_tc.launch(((max_comp as u32).div_ceil(16), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        unsafe { k_tc.launch(((max_comp as u32).div_ceil(64), 1, 1), (256, 1, 1), &mut args) }.unwrap();
     }
 
     let mut gpu_scores_b = vec![0u8; sub * max_comp * 4];
@@ -1450,7 +1450,7 @@ fn gpu_wave4_bf16_tc_indexer_and_batched_radix_match_cpu_oracle() {
             &mut ssu as *mut _ as *mut c_void,
         ];
         // SAFETY: `d_cands`/`d_ccounts` hold valid indices into `d_ik_bf16`.
-        unsafe { k_tc_cands.launch(((cand_cap as u32).div_ceil(16), sub as u32, 1), (128, 1, 1), &mut args) }.unwrap();
+        unsafe { k_tc_cands.launch(((cand_cap as u32).div_ceil(64), sub as u32, 1), (256, 1, 1), &mut args) }.unwrap();
     }
 
     let k_topk = module.kernel("ds_select_topk_compressed_batch").unwrap();
