@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_packed_fp4_kv_mxf4_indexer_and_64x64_moe_match_oracles
+# needs: gpu
+# Bug: skip the second K=64 MXFP4 MMA half in ds_indexer_scores_mxf4_tc.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -2375,7 +2375,6 @@ extern "C" __global__ void ds_indexer_scores_mxf4_tc(
+             for (unsigned int kt = 0u; kt < 4u; ++kt) {
+                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                 ds_mma_mxf4_m16n8k64<0>(d0, d1, d2, d3, a0, a1, a2, a3, kb0[kt], kb1[kt], sfa, ksf[kt]);
+-                ds_mma_mxf4_m16n8k64<2>(d0, d1, d2, d3, a4, a5, a6, a7, kb2[kt], kb3[kt], sfa, ksf[kt]);
+                 float s_c0 = fmaxf(d0, 0.0f) * w0 + fmaxf(d2, 0.0f) * w1;
+                 float s_c1 = fmaxf(d1, 0.0f) * w0 + fmaxf(d3, 0.0f) * w1;
+                 s_c0 += __shfl_xor_sync(0xffffffffu, s_c0, 16);
