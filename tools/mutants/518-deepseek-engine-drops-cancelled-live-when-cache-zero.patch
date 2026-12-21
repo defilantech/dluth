@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -2387,7 +2387,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
+@@ -2539,7 +2539,7 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
          let mut fed = reused;
          while fed < tokens.len() {
              if !on_progress() {
 -                if fed > 0 && self.model.next_position() == fed {
 +                if fed > 0 && self.cache.budget_bytes() > 0 && self.model.next_position() == fed {
-                     self.live = Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), served: None });
-                 } else {
-                     self.model.reset();
+                     let live_media: Vec<MediaKey> = prompt.media.iter().copied().filter(|m| m.end <= fed).collect();
+                     self.live =
+                         Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), media: live_media, served: None });

@@ -7,6 +7,7 @@
 //! request does not pay for that.
 
 use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes, DeepseekV41Cuda};
+use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::ops::CudaOps;
@@ -295,14 +296,29 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
         return Err("--draft is not supported for DeepSeek-V4.1 models".into());
     }
-    if args.max_image_pixels_given || args.max_video_frames_given {
-        return Err("DeepSeek-V4.1 vision serving is not yet implemented".into());
+    if args.max_video_frames_given {
+        return Err("--max-video-frames is only supported with Qwen4 vision models".into());
     }
     if args.max_batch > 1 {
         return Err("--max-batch > 1 is not yet supported for DeepSeek-V4.1 models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let cfg = deepseek_v41::load_config(&args.model).map_err(|e| text(&e))?;
+    if cfg.vision.is_none() && args.max_image_pixels_given {
+        return Err("--max-image-pixels requires a vision-capable model".into());
+    }
+    let vision_plan = if args.rank == 0 {
+        if let Some(vis_cfg) = cfg.vision {
+            let effective_cfg = vis_cfg.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+            let image_token_id =
+                cfg.image_token_id.ok_or_else(|| "config.json has vision_config but no image_token_id".to_string())?;
+            Some((image_token_id, effective_cfg))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let eos = cfg.eos_token_id;
     let context = if args.context_given {
         args.context
@@ -323,9 +339,23 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     let started = Instant::now();
     // Drop `Weights` immediately after device upload so all 48 safetensors mmaps are unmapped
     // before serving starts, freeing unified memory page-cache headroom on GB10.
-    let mut model = {
+    // Vision encoder weights (~0.91 GiB BF16) are loaded on rank 0 only; worker ranks receive
+    // encoded image embeddings from rank 0 over `comm`.
+    let (mut model, vision) = {
         let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
-        DeepseekV41Cuda::load_with_comm(
+        let vision = match vision_plan {
+            Some((image_token_id, effective_cfg)) => {
+                let enc = DeepseekV41VisionCuda::load(&dev, &module, &cfg, &weights).map_err(|e| text(&e))?;
+                eprintln!(
+                    "rank 0/{}: loaded DeepSeek-V4.1 vision encoder ({:.2} GiB on device)",
+                    args.world_size,
+                    enc.weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0)
+                );
+                Some((enc, image_token_id, effective_cfg))
+            }
+            None => None,
+        };
+        let model = DeepseekV41Cuda::load_with_comm(
             &dev,
             &module,
             &args.model,
@@ -336,7 +366,8 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
             Arc::clone(&comm),
             EngramOpts::default(),
         )
-        .map_err(|e| text(&e))?
+        .map_err(|e| text(&e))?;
+        (model, vision)
     };
     comm.barrier().map_err(|e| text(&e))?;
     eprintln!(
@@ -365,13 +396,20 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     } else {
         options.guesses = options.guesses.min(dspark_block);
     }
-    let summary = if options.guesses > 0 {
+    let has_vision = vision.is_some();
+    let mut summary = if options.guesses > 0 {
         format!("context {context} tokens, {} DSpark guesses per sweep, {comm_desc}", options.guesses)
     } else {
         format!("context {context} tokens, {comm_desc}")
     };
+    if has_vision {
+        summary.push_str(", vision enabled");
+    }
     let coordinated = CoordinatedDeepseekV41::new(model, Arc::clone(&comm));
     let mut engine = DeepseekV41Engine::new(coordinated, &tokenizer, eos, options);
+    if let Some((enc, image_token_id, effective_cfg)) = vision {
+        engine = engine.with_vision(Box::new(enc), image_token_id, effective_cfg);
+    }
     let result = cli::serve_engine(&mut engine, &args, &summary);
     shutdown_deepseek_v41_workers(comm.as_ref());
     result

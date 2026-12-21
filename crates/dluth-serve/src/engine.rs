@@ -12,8 +12,11 @@ use crate::reply::{
     DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
 };
 use dluth_model::deepseek_v41::{
-    encode_chat as encode_deepseek_chat, encode_more_turns_after as encode_deepseek_more_turns_after, trim_host_heap,
-    DeepseekV41Effort, DeepseekV41Model, DeepseekV41Snapshot,
+    encode_chat as encode_deepseek_chat, encode_chat_multimodal as encode_deepseek_chat_multimodal,
+    encode_more_turns_after as encode_deepseek_more_turns_after,
+    encode_more_turns_after_multimodal as encode_deepseek_more_turns_after_multimodal,
+    preprocess_image_bytes as preprocess_deepseek_image_bytes, trim_host_heap, DeepseekV41Effort, DeepseekV41Model,
+    DeepseekV41Snapshot, DeepseekV41VisionConfig, DeepseekV41VisionEncoder, PreparedImage as DeepseekPreparedImage,
 };
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
 use dluth_model::inkling::sample::{Sampler, Sampling};
@@ -2212,6 +2215,7 @@ struct DeepseekV41Served {
     tools: Vec<Tool>,
     effort: DeepseekV41Effort,
     text: Vec<u32>,
+    media: Vec<MediaKey>,
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
@@ -2219,6 +2223,7 @@ struct DeepseekV41Served {
 
 struct DeepseekV41Live {
     tokens: Vec<u32>,
+    media: Vec<MediaKey>,
     served: Option<DeepseekV41Served>,
 }
 
@@ -2227,12 +2232,21 @@ struct DeepseekV41Cached {
     served: Option<DeepseekV41Served>,
 }
 
+struct DeepseekPreparedPrompt {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    images: Vec<(MediaKey, DeepseekPreparedImage)>,
+}
+
 /// A DeepSeek-V4.1-Flash model answering chat requests, with prefix caching over the
 /// sliding-window KV, compressed KV, indexer key cache, compressor partial groups, and
 /// Engram token history.
 pub struct DeepseekV41Engine<'t, M: DeepseekV41Model> {
     model: M,
     tokenizer: &'t Tokenizer,
+    vision: Option<Box<dyn DeepseekV41VisionEncoder + 't>>,
+    image_token_id: Option<u32>,
+    vision_cfg: Option<DeepseekV41VisionConfig>,
     markers: DeepseekV41Markers,
     eos: u32,
     options: Options,
@@ -2245,7 +2259,33 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
     pub fn new(model: M, tokenizer: &'t Tokenizer, eos: u32, options: Options) -> Self {
         let markers = DeepseekV41Markers::of(tokenizer);
         let cache = PrefixCache::new(options.cache_bytes);
-        Self { model, tokenizer, markers, eos, options, live: None, cache, requests: 0 }
+        Self {
+            model,
+            tokenizer,
+            vision: None,
+            image_token_id: None,
+            vision_cfg: None,
+            markers,
+            eos,
+            options,
+            live: None,
+            cache,
+            requests: 0,
+        }
+    }
+
+    /// Attaches a vision encoder and effective vision preprocessing configuration so the
+    /// engine accepts inline `image_url` content parts in chat requests.
+    pub fn with_vision(
+        mut self,
+        vision: Box<dyn DeepseekV41VisionEncoder + 't>,
+        image_token_id: u32,
+        vision_cfg: DeepseekV41VisionConfig,
+    ) -> Self {
+        self.vision = Some(vision);
+        self.image_token_id = Some(image_token_id);
+        self.vision_cfg = Some(vision_cfg);
+        self
     }
 
     pub fn next_position(&self) -> usize {
@@ -2284,7 +2324,13 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
         }
     }
 
-    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<DeepseekV41Served>, reserved_bytes: usize) {
+    fn save_snapshot(
+        &mut self,
+        tokens: Vec<u32>,
+        media: Vec<MediaKey>,
+        served: Option<DeepseekV41Served>,
+        reserved_bytes: usize,
+    ) {
         let budget = self.cache.budget_bytes();
         if budget == 0 || tokens.is_empty() {
             return;
@@ -2302,7 +2348,8 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
         if let Ok(snapshot) = self.model.snapshot() {
             let snap_id = snapshot.id;
             let bytes = snapshot.byte_size() + tok_bytes;
-            let (stored, evicted) = self.cache.insert_evicting(tokens, DeepseekV41Cached { snapshot, served }, bytes);
+            let (stored, evicted) =
+                self.cache.insert_with_media_evicting(tokens, media, DeepseekV41Cached { snapshot, served }, bytes);
             if !stored {
                 trim_host_heap();
                 let _ = self.model.evict_snapshot(snap_id);
@@ -2314,16 +2361,19 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
     fn flush_live(&mut self, reserved_bytes: usize) {
         if let Some(live) = self.live.take() {
             if self.model.next_position() == live.tokens.len() {
-                self.save_snapshot(live.tokens, live.served, reserved_bytes);
+                self.save_snapshot(live.tokens, live.media, live.served, reserved_bytes);
             }
         }
     }
 
-    fn prepare_prompt(&self, request: &ChatRequest, effort: DeepseekV41Effort) -> Result<Vec<u32>, EngineError> {
-        if request.messages.iter().any(Message::has_media) {
-            return Err(EngineError::Refused(
-                "this DeepSeek-V4.1 model does not yet support image or video inputs".into(),
-            ));
+    fn prepare_prompt(
+        &self,
+        request: &ChatRequest,
+        effort: DeepseekV41Effort,
+    ) -> Result<DeepseekPreparedPrompt, EngineError> {
+        let has_media = request.messages.iter().any(Message::has_media);
+        if has_media && (self.vision.is_none() || self.image_token_id.is_none() || self.vision_cfg.is_none()) {
+            return Err(EngineError::Refused("this DeepSeek-V4.1 model has no vision encoder".into()));
         }
 
         let live_served =
@@ -2345,28 +2395,102 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
         if let Some(served) = matched {
             let n = served.messages.len();
             let tail = &request.messages[n + 1..];
-            let more =
-                encode_deepseek_more_turns_after(self.tokenizer, tail, &served.tool_calls, effort).map_err(refused)?;
+            let tail_has_media = tail.iter().any(Message::has_media);
+            if !tail_has_media {
+                let more = encode_deepseek_more_turns_after(self.tokenizer, tail, &served.tool_calls, effort)
+                    .map_err(refused)?;
+                let mut tokens = served.text.clone();
+                tokens.extend(more);
+                return Ok(DeepseekPreparedPrompt { tokens, media: served.media.clone(), images: Vec::new() });
+            }
+            let image_token_id = self.image_token_id.expect("checked vision above");
+            let vis_cfg = self.vision_cfg.expect("checked vision above");
+            let mut decoded_images: Vec<DeepseekPreparedImage> = Vec::new();
+            let encoded = encode_deepseek_more_turns_after_multimodal(
+                self.tokenizer,
+                image_token_id,
+                tail,
+                &served.tool_calls,
+                effort,
+                served.text.len(),
+                |bytes, _sha| {
+                    let prep = preprocess_deepseek_image_bytes(bytes, &vis_cfg)?;
+                    let count = prep.plan.num_image_tokens();
+                    decoded_images.push(prep);
+                    Ok(count)
+                },
+            )
+            .map_err(refused)?;
             let mut tokens = served.text.clone();
-            tokens.extend(more);
-            return Ok(tokens);
+            tokens.extend(encoded.tokens);
+            let mut media = served.media.clone();
+            let mut images = Vec::with_capacity(decoded_images.len());
+            for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                images.push((key, prep));
+            }
+            media.sort_by_key(|k| k.start);
+            return Ok(DeepseekPreparedPrompt { tokens, media, images });
         }
-        encode_deepseek_chat(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)
+
+        if !has_media {
+            let tokens =
+                encode_deepseek_chat(self.tokenizer, &request.messages, &request.tools, effort).map_err(refused)?;
+            return Ok(DeepseekPreparedPrompt { tokens, media: Vec::new(), images: Vec::new() });
+        }
+
+        let image_token_id = self.image_token_id.expect("checked vision above");
+        let vis_cfg = self.vision_cfg.expect("checked vision above");
+        let mut decoded_images: Vec<DeepseekPreparedImage> = Vec::new();
+        let encoded = encode_deepseek_chat_multimodal(
+            self.tokenizer,
+            image_token_id,
+            &request.messages,
+            &request.tools,
+            effort,
+            |bytes, _sha| {
+                let prep = preprocess_deepseek_image_bytes(bytes, &vis_cfg)?;
+                let count = prep.plan.num_image_tokens();
+                decoded_images.push(prep);
+                Ok(count)
+            },
+        )
+        .map_err(refused)?;
+        let mut media = Vec::with_capacity(decoded_images.len());
+        let mut images = Vec::with_capacity(decoded_images.len());
+        for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            images.push((key, prep));
+        }
+        media.sort_by_key(|k| k.start);
+        Ok(DeepseekPreparedPrompt { tokens: encoded.tokens, media, images })
     }
 
-    /// Feeds `tokens` into the model, reusing a live or cached strict prefix when available,
-    /// and returns `(last_logits, reused, cancelled)`.
+    /// Feeds `prompt` into the model, reusing a live or cached strict prefix when available
+    /// (verifying media SHA-256 spans match), and returns `(last_logits, reused, cancelled)`.
     fn feed(
         &mut self,
-        tokens: &[u32],
+        prompt: &DeepseekPreparedPrompt,
         on_progress: &mut dyn FnMut() -> bool,
     ) -> Result<(Vec<f32>, usize, bool), ModelError> {
+        let tokens = &prompt.tokens;
         let live_prefix = self.live.as_ref().and_then(|live| {
             let k = live.tokens.len();
-            (k > 0 && k < tokens.len() && tokens.starts_with(&live.tokens) && self.model.next_position() == k)
+            (k > 0
+                && k < tokens.len()
+                && tokens.starts_with(&live.tokens)
+                && media_prefix_matches(k, &live.media, &prompt.media)
+                && self.model.next_position() == k)
                 .then_some(k)
         });
-        let cache_idx = self.cache.find_longest_prefix(tokens);
+        let cache_idx = self.cache.find_best(|entry| {
+            !entry.tokens.is_empty()
+                && tokens.len() > entry.tokens.len()
+                && tokens.starts_with(&entry.tokens)
+                && media_prefix_matches(entry.tokens.len(), &entry.media, &prompt.media)
+        });
         let cache_prefix = cache_idx.and_then(|i| self.cache.get(i)).map(|e| e.tokens.len());
 
         let reused = match (live_prefix, cache_prefix) {
@@ -2387,7 +2511,8 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
                 let n = entry.state.snapshot.pos;
                 let restore_res = self.model.restore(&entry.state.snapshot);
                 if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
-                    let (_, evicted) = self.cache.insert_evicting(entry.tokens, entry.state, entry.bytes);
+                    let (_, evicted) =
+                        self.cache.insert_with_media_evicting(entry.tokens, entry.media, entry.state, entry.bytes);
                     self.evict_entries(evicted);
                 } else {
                     let snap_id = entry.state.snapshot.id;
@@ -2407,23 +2532,43 @@ impl<'t, M: DeepseekV41Model> DeepseekV41Engine<'t, M> {
 
         let prefill_chunk = self.options.prompt_batch.max(1);
         let mut last_logits = Vec::new();
+        let mut img_cursor = 0usize;
+        while img_cursor < prompt.images.len() && prompt.images[img_cursor].0.end <= reused {
+            img_cursor += 1;
+        }
         let mut fed = reused;
         while fed < tokens.len() {
             if !on_progress() {
                 if fed > 0 && self.model.next_position() == fed {
-                    self.live = Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), served: None });
+                    let live_media: Vec<MediaKey> = prompt.media.iter().copied().filter(|m| m.end <= fed).collect();
+                    self.live =
+                        Some(DeepseekV41Live { tokens: tokens[..fed].to_vec(), media: live_media, served: None });
                 } else {
                     self.model.reset();
                 }
                 return Ok((Vec::new(), reused, true));
             }
-            let end = (fed + prefill_chunk).min(tokens.len());
+            if let Some((key, prep)) = prompt.images.get(img_cursor) {
+                if key.start == fed {
+                    let vision = self.vision.as_deref().ok_or_else(|| {
+                        ModelError::Unsupported("this DeepSeek-V4.1 model has no vision encoder".into())
+                    })?;
+                    let span = vision.encode_image_span(&prep.patches, prep.plan.n_vit_h, prep.plan.n_vit_w)?;
+                    let is_last = key.end == tokens.len();
+                    last_logits = self.model.prefill_image_embeddings(&span, is_last)?;
+                    fed = key.end;
+                    img_cursor += 1;
+                    continue;
+                }
+            }
+            let next_img_start = prompt.images.get(img_cursor).map_or(tokens.len(), |(k, _)| k.start);
+            let end = (fed + prefill_chunk).min(next_img_start);
             let is_last = end == tokens.len();
-            let lookahead = if is_last {
-                &[][..]
-            } else {
-                let next_end = (end + prefill_chunk).min(tokens.len());
+            let lookahead = if end < next_img_start {
+                let next_end = (end + prefill_chunk).min(next_img_start);
                 &tokens[end..next_end]
+            } else {
+                &[][..]
             };
             last_logits = if lookahead.is_empty() {
                 self.model.prefill_tokens(&tokens[fed..end], is_last)?
@@ -2459,13 +2604,13 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let effort = DeepseekV41Effort::from_effort(request.effort.unwrap_or(self.options.effort));
         let prompt = self.prepare_prompt(request, effort)?;
         let capacity = self.model.capacity();
-        if prompt.len() >= capacity {
+        if prompt.tokens.len() >= capacity {
             return Err(EngineError::Refused(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
-                prompt.len()
+                prompt.tokens.len()
             )));
         }
-        let room = capacity - prompt.len();
+        let room = capacity - prompt.tokens.len();
         let max_new = request.max_tokens.unwrap_or(room).min(room);
         if max_new == 0 {
             return Err(EngineError::Refused("no new tokens were asked for".into()));
@@ -2476,7 +2621,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let prompt_seconds = started.elapsed().as_secs_f64();
         if cancelled {
             let usage = Usage {
-                prompt_tokens: prompt.len(),
+                prompt_tokens: prompt.tokens.len(),
                 completion_tokens: 0,
                 reused_tokens: reused,
                 prompt_seconds,
@@ -2508,7 +2653,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             DeepseekV41ReplyReader::new(self.tokenizer, self.markers, effort.is_thinking(), tools_enabled, call_prefix);
         let mut stops = StopFilter::new(&request.stop);
 
-        let mut all_tokens = prompt.clone();
+        let mut all_tokens = prompt.tokens.clone();
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
@@ -2781,14 +2926,17 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                 tools: request.tools.clone(),
                 effort,
                 text: all_tokens.clone(),
+                media: prompt.media.clone(),
                 content,
                 reasoning,
                 tool_calls: tool_calls.clone(),
             };
-            self.live = Some(DeepseekV41Live { tokens: all_tokens, served: Some(served) });
+            self.live = Some(DeepseekV41Live { tokens: all_tokens, media: prompt.media, served: Some(served) });
         } else if self.model.next_position() > 0 && self.model.next_position() <= all_tokens.len() {
             let committed = self.model.next_position();
-            self.live = Some(DeepseekV41Live { tokens: all_tokens[..committed].to_vec(), served: None });
+            let live_media: Vec<MediaKey> = prompt.media.into_iter().filter(|m| m.end <= committed).collect();
+            self.live =
+                Some(DeepseekV41Live { tokens: all_tokens[..committed].to_vec(), media: live_media, served: None });
         } else {
             self.live = None;
             self.model.reset();
@@ -2802,7 +2950,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             Finish::Length
         };
         let usage = Usage {
-            prompt_tokens: prompt.len(),
+            prompt_tokens: prompt.tokens.len(),
             completion_tokens: generated,
             reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,

@@ -119,7 +119,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 and DeepSeek-V4.1 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
-| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 models | 4194304 |
+| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 and DeepSeek-V4.1 models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
 | `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
@@ -177,7 +177,10 @@ What to know before relying on it:
   freed glibc heap pages on Linux) before capturing a new snapshot, and keeping each rank's snapshots in local
   host memory in lockstep without transferring KV caches over the network. During multi-chunk prompt reads,
   DeepSeek-V4.1 overlaps the next chunk's sorted NVMe Engram lookups and BF16 packing with the current chunk's
-  GPU forward pass. While waiting in the
+  GPU forward pass. When the checkpoint includes `vision_config`, DeepSeek-V4.1 also accepts inline `image_url`
+  content parts, loading the ViT and Aligner encoder on rank 0 only in multi-node serving and broadcasting image
+  embeddings to worker ranks while keying prefix snapshots on each image's SHA-256 digest so follow-up turns skip
+  re-encoding and same-size images never collide. While waiting in the
   queue or during long prompt reads, the server checks for client disconnect, drops or cancels closed peers
   early, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
   disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when

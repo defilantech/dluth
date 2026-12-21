@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --lib with_max_pixels_caps_tokens_and_refuses_below_one_cell
+# Bug: ignore max_tokens cap in DeepseekV41VisionConfig::with_max_pixels.
+diff --git a/crates/dluth-model/src/deepseek_v41/vision.rs b/crates/dluth-model/src/deepseek_v41/vision.rs
+--- a/crates/dluth-model/src/deepseek_v41/vision.rs
++++ b/crates/dluth-model/src/deepseek_v41/vision.rs
+@@ -29,7 +29,6 @@ impl DeepseekV41VisionConfig {
+         // A grid with `h * w <= max_cells` takes `h * (w + 1) + 2` tokens (at most
+         // `max_cells + isqrt(max_cells) + 2` for square grids, or at least 4 for 1x1).
+         let max_tokens = max_cells.saturating_add(max_cells.isqrt()).saturating_add(2).max(4);
+-        self.max_image_tokens = self.max_image_tokens.min(max_tokens);
+         self.min_pixels = self.min_pixels.min(cap);
+         Ok(self)
+     }

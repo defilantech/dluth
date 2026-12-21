@@ -5,7 +5,7 @@ use crate::device::CudaDevice;
 use crate::module::{Kernel, Module};
 use dluth_core::{bf16_to_f32, Backend, Buffer};
 use dluth_model::deepseek_v41::config::{validate_vision_weights, DeepseekV41Config, DeepseekV41VisionConfig};
-use dluth_model::deepseek_v41::vision::{num_image_tokens, vision_cos_sin};
+use dluth_model::deepseek_v41::vision::{num_image_tokens, vision_cos_sin, DeepseekV41VisionEncoder};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::ffi::c_void;
@@ -120,6 +120,7 @@ pub struct DeepseekV41VisionCuda<'d, 'm> {
     image_start: Vec<f32>,
     image_end: Vec<f32>,
     image_newline: Vec<f32>,
+    weight_bytes: usize,
 }
 
 impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
@@ -147,42 +148,62 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
             gelu_exact_inplace: fk("ds_vit_gelu_exact_inplace")?,
         };
 
+        let mut weight_bytes = 0usize;
+        let mut up = |bytes: &[u8]| -> Result<Buffer, ModelError> {
+            weight_bytes += bytes.len();
+            alloc_upload(dev, bytes)
+        };
+
         let mut blocks = Vec::with_capacity(vcfg.num_hidden_layers);
         for l in 0..vcfg.num_hidden_layers {
             let p = format!("vision.blocks.{l}");
             blocks.push(DevVisionBlock {
-                norm1: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.norm1.weight"))?)?,
-                norm2: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.norm2.weight"))?)?,
-                wqkv_w: alloc_upload(dev, weights.bytes(&format!("{p}.attn.wqkv.weight"))?)?,
-                wqkv_b: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.attn.wqkv.bias"))?)?,
-                wo_w: alloc_upload(dev, weights.bytes(&format!("{p}.attn.wo.weight"))?)?,
-                wo_b: alloc_upload_f32(dev, &load_f32_vec(weights, &format!("{p}.attn.wo.bias"))?)?,
-                mlp_w1: alloc_upload(dev, weights.bytes(&format!("{p}.mlp.w1.weight"))?)?,
-                mlp_w2: alloc_upload(dev, weights.bytes(&format!("{p}.mlp.w2.weight"))?)?,
+                norm1: up(f32_as_bytes(&load_f32_vec(weights, &format!("{p}.norm1.weight"))?))?,
+                norm2: up(f32_as_bytes(&load_f32_vec(weights, &format!("{p}.norm2.weight"))?))?,
+                wqkv_w: up(weights.bytes(&format!("{p}.attn.wqkv.weight"))?)?,
+                wqkv_b: up(f32_as_bytes(&load_f32_vec(weights, &format!("{p}.attn.wqkv.bias"))?))?,
+                wo_w: up(weights.bytes(&format!("{p}.attn.wo.weight"))?)?,
+                wo_b: up(f32_as_bytes(&load_f32_vec(weights, &format!("{p}.attn.wo.bias"))?))?,
+                mlp_w1: up(weights.bytes(&format!("{p}.mlp.w1.weight"))?)?,
+                mlp_w2: up(weights.bytes(&format!("{p}.mlp.w2.weight"))?)?,
             });
         }
+
+        let patch_w = up(weights.bytes("vision.patch_embed.proj.weight")?)?;
+        let patch_b = up(f32_as_bytes(&load_f32_vec(weights, "vision.patch_embed.proj.bias")?))?;
+        let norm = up(f32_as_bytes(&load_f32_vec(weights, "vision.norm.weight")?))?;
+        let aligner_w1 = up(weights.bytes("aligner.w1.weight")?)?;
+        let aligner_b1 = up(f32_as_bytes(&load_f32_vec(weights, "aligner.w1.bias")?))?;
+        let aligner_w2 = up(weights.bytes("aligner.w2.weight")?)?;
+        let aligner_b2 = up(f32_as_bytes(&load_f32_vec(weights, "aligner.w2.bias")?))?;
 
         Ok(Self {
             dev,
             k,
             vcfg,
             llm_dim: cfg.hidden_size,
-            patch_w: alloc_upload(dev, weights.bytes("vision.patch_embed.proj.weight")?)?,
-            patch_b: alloc_upload_f32(dev, &load_f32_vec(weights, "vision.patch_embed.proj.bias")?)?,
+            patch_w,
+            patch_b,
             blocks,
-            norm: alloc_upload_f32(dev, &load_f32_vec(weights, "vision.norm.weight")?)?,
-            aligner_w1: alloc_upload(dev, weights.bytes("aligner.w1.weight")?)?,
-            aligner_b1: alloc_upload_f32(dev, &load_f32_vec(weights, "aligner.w1.bias")?)?,
-            aligner_w2: alloc_upload(dev, weights.bytes("aligner.w2.weight")?)?,
-            aligner_b2: alloc_upload_f32(dev, &load_f32_vec(weights, "aligner.w2.bias")?)?,
+            norm,
+            aligner_w1,
+            aligner_b1,
+            aligner_w2,
+            aligner_b2,
             image_start: load_f32_vec(weights, "image_start")?,
             image_end: load_f32_vec(weights, "image_end")?,
             image_newline: load_f32_vec(weights, "image_newline")?,
+            weight_bytes,
         })
     }
 
     pub fn config(&self) -> DeepseekV41VisionConfig {
         self.vcfg
+    }
+
+    /// Total device bytes occupied by the uploaded ViT and Aligner weights.
+    pub fn weight_bytes(&self) -> usize {
+        self.weight_bytes
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -270,98 +291,107 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
 
         let (cos_h, sin_h) = vision_cos_sin(n_vit_h, n_vit_w, hd, self.vcfg.rope_theta);
 
-        let mut g = Guard::new(self.dev);
-        let d_patches = g.upload_f32(patches)?;
-        let d_cos = g.upload_f32(&cos_h)?;
-        let d_sin = g.upload_f32(&sin_h)?;
-        let d_x = g.alloc(n * vd * 4)?;
-        let d_norm = g.alloc(n * vd * 4)?;
-        let d_qkv = g.alloc(n * 3 * vd * 4)?;
-        let d_q = g.alloc(n * vd * 4)?;
-        let d_k = g.alloc(n * vd * 4)?;
-        let d_v = g.alloc(n * vd * 4)?;
-        let d_attn_o = g.alloc(n * vd * 4)?;
-        let d_gate_up = g.alloc(n * 2 * inter * 4)?;
-        let d_act = g.alloc(n * inter * 4)?;
-        let d_unfold = g.alloc(n_llm * align_in_dim * 4)?;
-        let d_mid = g.alloc(n_llm * self.llm_dim * 4)?;
-        let d_out = g.alloc(n_llm * self.llm_dim * 4)?;
+        let mut g_out = Guard::new(self.dev);
+        let d_norm = g_out.alloc(n * vd * 4)?;
 
-        // 1. PatchEmbed.
-        self.launch_linear(&self.patch_w, Some(&self.patch_b), &d_patches, &d_x, vd, patch_dim, n, false)?;
+        // Run PatchEmbed + 32 ViT blocks + final RMSNorm inside an inner Guard so the large
+        // ViT scratch buffers are freed before allocating the Aligner buffers (cutting peak
+        // transient VRAM on rank 0). `d_wide` is shared between `qkv` and `gate_up`.
+        {
+            let mut g_vit = Guard::new(self.dev);
+            let d_patches = g_vit.upload_f32(patches)?;
+            let d_cos = g_vit.upload_f32(&cos_h)?;
+            let d_sin = g_vit.upload_f32(&sin_h)?;
+            let d_x = g_vit.alloc(n * vd * 4)?;
+            let d_wide = g_vit.alloc(n * (3 * vd).max(2 * inter) * 4)?;
+            let d_q = g_vit.alloc(n * vd * 4)?;
+            let d_k = g_vit.alloc(n * vd * 4)?;
+            let d_v = g_vit.alloc(n * vd * 4)?;
+            let d_attn_o = g_vit.alloc(n * vd * 4)?;
+            let d_act = g_vit.alloc(n * inter * 4)?;
 
-        // 2. 32 ViT blocks.
-        let scale = (hd as f32).powf(-0.5);
-        for blk in &self.blocks {
-            self.launch_rmsnorm(&d_x, &blk.norm1, &d_norm, vd, n)?;
-            self.launch_linear(&blk.wqkv_w, Some(&blk.wqkv_b), &d_norm, &d_qkv, 3 * vd, vd, n, false)?;
-            {
-                let mut qkv_p = d_qkv.handle;
-                let mut cos_p = d_cos.handle;
-                let mut sin_p = d_sin.handle;
-                let mut q_p = d_q.handle;
-                let mut k_p = d_k.handle;
-                let mut v_p = d_v.handle;
-                let mut nhu = nh as u32;
-                let mut hdu = hd as u32;
-                let mut args: [*mut c_void; 8] = [
-                    &mut qkv_p as *mut _ as *mut c_void,
-                    &mut cos_p as *mut _ as *mut c_void,
-                    &mut sin_p as *mut _ as *mut c_void,
-                    &mut q_p as *mut _ as *mut c_void,
-                    &mut k_p as *mut _ as *mut c_void,
-                    &mut v_p as *mut _ as *mut c_void,
-                    &mut nhu as *mut _ as *mut c_void,
-                    &mut hdu as *mut _ as *mut c_void,
-                ];
-                // SAFETY: `qkv` is `[n, 3*vd]`, `cos`/`sin` are `[n, hd/2]`, `q`/`k`/`v` are `[n, vd]`.
-                unsafe { self.k.qkv_rope.launch((nhu, n as u32, 1), ((hdu / 2).max(1), 1, 1), &mut args) }
-                    .map_err(cuda_err)?;
-            }
-            {
-                let mut q_p = d_q.handle;
-                let mut k_p = d_k.handle;
-                let mut v_p = d_v.handle;
-                let mut o_p = d_attn_o.handle;
-                let mut nu = n as u32;
-                let mut nhu = nh as u32;
-                let mut hdu = hd as u32;
-                let mut sc = scale;
-                let mut args: [*mut c_void; 8] = [
-                    &mut q_p as *mut _ as *mut c_void,
-                    &mut k_p as *mut _ as *mut c_void,
-                    &mut v_p as *mut _ as *mut c_void,
-                    &mut o_p as *mut _ as *mut c_void,
-                    &mut nu as *mut _ as *mut c_void,
-                    &mut nhu as *mut _ as *mut c_void,
-                    &mut hdu as *mut _ as *mut c_void,
-                    &mut sc as *mut _ as *mut c_void,
-                ];
-                // SAFETY: `q`/`k`/`v`/`attn_o` hold `[n, vd]` with `hd <= 128`.
-                unsafe { self.k.attn.launch((nhu, nu, 1), (32, 1, 1), &mut args) }.map_err(cuda_err)?;
-            }
-            self.launch_linear(&blk.wo_w, Some(&blk.wo_b), &d_attn_o, &d_x, vd, vd, n, true)?;
+            // 1. PatchEmbed.
+            self.launch_linear(&self.patch_w, Some(&self.patch_b), &d_patches, &d_x, vd, patch_dim, n, false)?;
 
-            self.launch_rmsnorm(&d_x, &blk.norm2, &d_norm, vd, n)?;
-            self.launch_linear(&blk.mlp_w1, None, &d_norm, &d_gate_up, 2 * inter, vd, n, false)?;
-            {
-                let mut gu_p = d_gate_up.handle;
-                let mut a_p = d_act.handle;
-                let mut iu = inter as u32;
-                let mut args: [*mut c_void; 3] = [
-                    &mut gu_p as *mut _ as *mut c_void,
-                    &mut a_p as *mut _ as *mut c_void,
-                    &mut iu as *mut _ as *mut c_void,
-                ];
-                // SAFETY: `gate_up` is `[n, 2*inter]`, `act` is `[n, inter]`.
-                unsafe { self.k.swiglu.launch((iu.div_ceil(256), n as u32, 1), (256, 1, 1), &mut args) }
-                    .map_err(cuda_err)?;
+            // 2. 32 ViT blocks.
+            let scale = (hd as f32).powf(-0.5);
+            for blk in &self.blocks {
+                self.launch_rmsnorm(&d_x, &blk.norm1, &d_norm, vd, n)?;
+                self.launch_linear(&blk.wqkv_w, Some(&blk.wqkv_b), &d_norm, &d_wide, 3 * vd, vd, n, false)?;
+                {
+                    let mut qkv_p = d_wide.handle;
+                    let mut cos_p = d_cos.handle;
+                    let mut sin_p = d_sin.handle;
+                    let mut q_p = d_q.handle;
+                    let mut k_p = d_k.handle;
+                    let mut v_p = d_v.handle;
+                    let mut nhu = nh as u32;
+                    let mut hdu = hd as u32;
+                    let mut args: [*mut c_void; 8] = [
+                        &mut qkv_p as *mut _ as *mut c_void,
+                        &mut cos_p as *mut _ as *mut c_void,
+                        &mut sin_p as *mut _ as *mut c_void,
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut k_p as *mut _ as *mut c_void,
+                        &mut v_p as *mut _ as *mut c_void,
+                        &mut nhu as *mut _ as *mut c_void,
+                        &mut hdu as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `d_wide` holds at least `[n, 3*vd]`, `cos`/`sin` are `[n, hd/2]`, `q`/`k`/`v` are `[n, vd]`.
+                    unsafe { self.k.qkv_rope.launch((nhu, n as u32, 1), ((hdu / 2).max(1), 1, 1), &mut args) }
+                        .map_err(cuda_err)?;
+                }
+                {
+                    let mut q_p = d_q.handle;
+                    let mut k_p = d_k.handle;
+                    let mut v_p = d_v.handle;
+                    let mut o_p = d_attn_o.handle;
+                    let mut nu = n as u32;
+                    let mut nhu = nh as u32;
+                    let mut hdu = hd as u32;
+                    let mut sc = scale;
+                    let mut args: [*mut c_void; 8] = [
+                        &mut q_p as *mut _ as *mut c_void,
+                        &mut k_p as *mut _ as *mut c_void,
+                        &mut v_p as *mut _ as *mut c_void,
+                        &mut o_p as *mut _ as *mut c_void,
+                        &mut nu as *mut _ as *mut c_void,
+                        &mut nhu as *mut _ as *mut c_void,
+                        &mut hdu as *mut _ as *mut c_void,
+                        &mut sc as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `q`/`k`/`v`/`attn_o` hold `[n, vd]` with `hd <= 128`.
+                    unsafe { self.k.attn.launch((nhu, nu, 1), (32, 1, 1), &mut args) }.map_err(cuda_err)?;
+                }
+                self.launch_linear(&blk.wo_w, Some(&blk.wo_b), &d_attn_o, &d_x, vd, vd, n, true)?;
+
+                self.launch_rmsnorm(&d_x, &blk.norm2, &d_norm, vd, n)?;
+                self.launch_linear(&blk.mlp_w1, None, &d_norm, &d_wide, 2 * inter, vd, n, false)?;
+                {
+                    let mut gu_p = d_wide.handle;
+                    let mut a_p = d_act.handle;
+                    let mut iu = inter as u32;
+                    let mut args: [*mut c_void; 3] = [
+                        &mut gu_p as *mut _ as *mut c_void,
+                        &mut a_p as *mut _ as *mut c_void,
+                        &mut iu as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `d_wide` holds at least `[n, 2*inter]`, `act` is `[n, inter]`.
+                    unsafe { self.k.swiglu.launch((iu.div_ceil(256), n as u32, 1), (256, 1, 1), &mut args) }
+                        .map_err(cuda_err)?;
+                }
+                self.launch_linear(&blk.mlp_w2, None, &d_act, &d_x, vd, inter, n, true)?;
             }
-            self.launch_linear(&blk.mlp_w2, None, &d_act, &d_x, vd, inter, n, true)?;
+
+            // 3. Final vision RMSNorm into `d_norm` before dropping ViT scratch.
+            self.launch_rmsnorm(&d_x, &self.norm, &d_norm, vd, n)?;
+            self.dev.synchronize().map_err(cuda_err)?;
         }
 
-        // 3. Final vision RMSNorm + 3x3 unfold Aligner.
-        self.launch_rmsnorm(&d_x, &self.norm, &d_norm, vd, n)?;
+        // 4. 3x3 unfold Aligner.
+        let d_unfold = g_out.alloc(n_llm * align_in_dim * 4)?;
+        let d_mid = g_out.alloc(n_llm * self.llm_dim * 4)?;
+        let d_out = g_out.alloc(n_llm * self.llm_dim * 4)?;
         {
             let mut x_p = d_norm.handle;
             let mut o_p = d_unfold.handle;
@@ -441,6 +471,16 @@ impl<'d, 'm> DeepseekV41VisionCuda<'d, 'm> {
         }
         span.extend_from_slice(&self.image_end);
         Ok(span)
+    }
+}
+
+impl DeepseekV41VisionEncoder for DeepseekV41VisionCuda<'_, '_> {
+    fn config(&self) -> DeepseekV41VisionConfig {
+        DeepseekV41VisionCuda::config(self)
+    }
+
+    fn encode_image_span(&self, patches: &[f32], n_vit_h: usize, n_vit_w: usize) -> Result<Vec<f32>, ModelError> {
+        DeepseekV41VisionCuda::encode_image_span(self, patches, n_vit_h, n_vit_w)
     }
 }
 

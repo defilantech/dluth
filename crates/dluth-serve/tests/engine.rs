@@ -3301,3 +3301,339 @@ fn deepseek_v41_multinode_prefill_lookahead_reaches_workers() {
     assert!(!r0.is_empty(), "rank 0 must receive lookahead chunks during multi-chunk prefill");
     assert_eq!(r1, r0, "worker rank 1 must receive the exact same lookahead chunks as rank 0");
 }
+
+#[test]
+fn deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_runs_multinode() {
+    use dluth_model::comm::{f32_to_bf16_rne, Comm, TcpBootstrap};
+    use dluth_model::deepseek_v41::{
+        self, run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, DeepseekV41Cpu,
+        DeepseekV41Model, DeepseekV41Vision, DeepseekV41VisionConfig, DeepseekV41VisionEncoder,
+    };
+    use dluth_model::inkling::prompt::ContentPart;
+    use dluth_model::ModelError;
+    use dluth_serve::engine::DeepseekV41Engine;
+    use serde_json::{json, Value};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // Build a tiny DeepSeek-V4.1 vision fixture with a 2-layer ViT + Aligner + bias_vl.
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let dst = std::env::temp_dir().join(format!("dluth-serve-dsv41-vis-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dst);
+    std::fs::create_dir_all(&dst).unwrap();
+
+    let mut cfg_json: Value = serde_json::from_slice(&std::fs::read(base.join("config.json")).unwrap()).unwrap();
+    cfg_json["image_token_id"] = json!(262);
+    cfg_json["vision_config"] = json!({
+        "model_type": "deepseek_v41_vision",
+        "num_hidden_layers": 2,
+        "hidden_size": 32,
+        "num_attention_heads": 4,
+        "intermediate_size": 64,
+        "patch_size": 2,
+        "rope_theta": 10000,
+        "downsample_ratio": 2,
+        "max_image_tokens": 32,
+        "min_pixels": 16,
+        "max_wh_ratio": null
+    });
+    std::fs::write(dst.join("config.json"), serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+    std::fs::copy(base.join("tokenizer.json"), dst.join("tokenizer.json")).unwrap();
+    std::fs::copy(base.join("model.safetensors"), dst.join("model-00001-of-00002.safetensors")).unwrap();
+
+    let mut seed = 0x5649_5349_4F4E_3431u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((seed >> 32) as f32) / (u32::MAX as f32) * 2.0 - 1.0) * scale
+    };
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for l in 0..5 {
+        let start = data.len();
+        for v in [3.0f32, -3.0, 0.0, 0.0, 0.0, 0.0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let end = data.len();
+        header.insert(
+            format!("layers.{l}.ffn.gate.bias_vl"),
+            json!({"dtype": "F32", "shape": [6], "data_offsets": [start, end]}),
+        );
+    }
+    let mut push_bf16 = |name: String, shape: Vec<usize>, scale: f32, bias: f32| {
+        let n: usize = shape.iter().product();
+        let start = data.len();
+        for _ in 0..n {
+            data.extend_from_slice(&f32_to_bf16_rne(bias + next_f32(scale)).to_le_bytes());
+        }
+        let end = data.len();
+        header.insert(name, json!({"dtype": "BF16", "shape": shape, "data_offsets": [start, end]}));
+    };
+    push_bf16("vision.patch_embed.proj.weight".into(), vec![32, 12], 0.25, 0.0);
+    push_bf16("vision.patch_embed.proj.bias".into(), vec![32], 0.05, 0.0);
+    for l in 0..2 {
+        let p = format!("vision.blocks.{l}");
+        push_bf16(format!("{p}.norm1.weight"), vec![32], 0.05, 1.0);
+        push_bf16(format!("{p}.norm2.weight"), vec![32], 0.05, 1.0);
+        push_bf16(format!("{p}.attn.wqkv.weight"), vec![96, 32], 0.25, 0.0);
+        push_bf16(format!("{p}.attn.wqkv.bias"), vec![96], 0.05, 0.0);
+        push_bf16(format!("{p}.attn.wo.weight"), vec![32, 32], 0.25, 0.0);
+        push_bf16(format!("{p}.attn.wo.bias"), vec![32], 0.05, 0.0);
+        push_bf16(format!("{p}.mlp.w1.weight"), vec![128, 32], 0.25, 0.0);
+        push_bf16(format!("{p}.mlp.w2.weight"), vec![32, 64], 0.25, 0.0);
+    }
+    push_bf16("vision.norm.weight".into(), vec![32], 0.05, 1.0);
+    push_bf16("aligner.w1.weight".into(), vec![32, 128], 0.25, 0.0);
+    push_bf16("aligner.w1.bias".into(), vec![32], 0.05, 0.0);
+    push_bf16("aligner.w2.weight".into(), vec![32, 32], 0.25, 0.0);
+    push_bf16("aligner.w2.bias".into(), vec![32], 0.05, 0.0);
+    push_bf16("image_start".into(), vec![32], 0.3, 0.0);
+    push_bf16("image_end".into(), vec![32], 0.3, 0.0);
+    push_bf16("image_newline".into(), vec![32], 0.3, 0.0);
+
+    let hbytes = serde_json::to_vec(&Value::Object(header.clone())).unwrap();
+    let mut st = Vec::with_capacity(8 + hbytes.len() + data.len());
+    st.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&hbytes);
+    st.extend_from_slice(&data);
+    std::fs::write(dst.join("model-00002-of-00002.safetensors"), st).unwrap();
+
+    let w1 = Weights::open_dir(&base).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for name in w1.names() {
+        weight_map.insert(name.to_string(), json!("model-00001-of-00002.safetensors"));
+    }
+    for name in header.keys() {
+        weight_map.insert(name.clone(), json!("model-00002-of-00002.safetensors"));
+    }
+    std::fs::write(
+        dst.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "metadata": {}, "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+
+    // Two distinct 6x6 BMP images (identical resolution -> identical image_token_id count).
+    let make_bmp = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let (w, h) = (6u32, 6u32);
+        let row_bytes = (w * 3).div_ceil(4) * 4;
+        let pixel_bytes = row_bytes * h;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&[0; 24]);
+        for _ in 0..h {
+            for _ in 0..w {
+                out.extend_from_slice(&[b, g, r]);
+            }
+            out.resize(out.len() + (row_bytes - w * 3) as usize, 0);
+        }
+        out
+    };
+    let img_a = make_bmp(240, 10, 10);
+    let img_b = make_bmp(10, 10, 240);
+    let sha_a = [0x11u8; 32];
+    let sha_b = [0x22u8; 32];
+
+    struct CountingVision<'a> {
+        inner: DeepseekV41Vision<'a>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl DeepseekV41VisionEncoder for CountingVision<'_> {
+        fn config(&self) -> DeepseekV41VisionConfig {
+            self.inner.config()
+        }
+        fn encode_image_span(&self, patches: &[f32], n_vit_h: usize, n_vit_w: usize) -> Result<Vec<f32>, ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.encode_image_span(patches, n_vit_h, n_vit_w)
+        }
+    }
+
+    let cfg = deepseek_v41::load_config(&dst).unwrap();
+    let eos = cfg.eos_token_id;
+    let image_token_id = cfg.image_token_id.unwrap();
+    let vis_cfg = cfg.vision.unwrap();
+    let weights = Weights::open_dir(&dst).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dst).unwrap();
+
+    let encode_calls = Arc::new(AtomicUsize::new(0));
+    let mut engine = DeepseekV41Engine::new(
+        DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+        &tokenizer,
+        eos,
+        Options { guesses: 0, prompt_batch: 16, cache_bytes: 16 * 1024 * 1024, ..Options::default() },
+    )
+    .with_vision(
+        Box::new(CountingVision {
+            inner: DeepseekV41Vision::load(&cfg, &weights).unwrap(),
+            calls: Arc::clone(&encode_calls),
+        }),
+        image_token_id,
+        vis_cfg,
+    );
+
+    let msg_a = Message::with_parts(
+        Role::User,
+        vec![ContentPart::Image { bytes: img_a.clone(), sha256: sha_a }, ContentPart::Text("what color?".into())],
+    );
+    let msg_b = Message::with_parts(
+        Role::User,
+        vec![ContentPart::Image { bytes: img_b.clone(), sha256: sha_b }, ContentPart::Text("what color?".into())],
+    );
+
+    let make_req = |msgs: Vec<Message>, max_tokens: usize| ChatRequest {
+        model: None,
+        messages: msgs,
+        tools: Vec::new(),
+        max_tokens: Some(max_tokens),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+
+    let run_chat = |eng: &mut dyn Engine, req: &ChatRequest| -> (String, dluth_serve::api::Usage) {
+        let mut out = String::new();
+        let (_, usage) = eng
+            .chat(req, &mut |d| {
+                if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                    out.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        (out, usage)
+    };
+
+    // 1. Cold multimodal turn with image A encodes once (`max_tokens=1` keeps exact prompt prefix).
+    let req_a1 = make_req(vec![msg_a.clone()], 1);
+    let (reply_a1, u_a1) = run_chat(&mut engine, &req_a1);
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(u_a1.reused_tokens, 0);
+
+    // 2. Follow-up turn on image A reuses the live prefix with ZERO additional vision encodings.
+    let req_a2 = make_req(vec![msg_a.clone(), assistant_msg(&reply_a1), user("more")], 1);
+    let (reply_a2, u_a2) = run_chat(&mut engine, &req_a2);
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 1, "cached follow-up must skip vision encoder");
+    assert!(u_a2.reused_tokens > 0, "follow-up after image turn must reuse prefix");
+
+    // 3. Same-resolution DIFFERENT image B with identical token prefix (strictly longer than
+    //    `req_a2`'s live prefix!) must NOT reuse image A's prefix!
+    let req_b1 = make_req(
+        vec![msg_b.clone(), assistant_msg(&reply_a1), user("more"), assistant_msg(&reply_a2), user("diff")],
+        1,
+    );
+    let (reply_b1, u_b1) = run_chat(&mut engine, &req_b1);
+    assert_eq!(u_b1.reused_tokens, 0, "same-size different image must not collide with live prefix");
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 2, "image B must run vision encoder");
+
+    // 4. Ping-pong back to image A restores from host prefix snapshot with ZERO re-encoding.
+    let req_a3 = make_req(
+        vec![msg_a.clone(), assistant_msg(&reply_a1), user("more"), assistant_msg(&reply_a2), user("again")],
+        4,
+    );
+    let (reply_a3, u_a3) = run_chat(&mut engine, &req_a3);
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 2, "snapshot restore must not re-encode image A");
+    assert!(u_a3.reused_tokens > 0, "returning to image A must restore host snapshot");
+
+    // 4b. A strictly-longer prompt with image B must also not collide with image A in the host cache!
+    let req_b2 = make_req(
+        vec![
+            msg_b.clone(),
+            assistant_msg(&reply_a1),
+            user("more"),
+            assistant_msg(&reply_a2),
+            user("again"),
+            assistant_msg(&reply_a3),
+            user("cache-check"),
+        ],
+        1,
+    );
+    let (_, u_b2) = run_chat(&mut engine, &req_b2);
+    assert_eq!(u_b2.reused_tokens, 0, "same-size different image must not collide with cached snapshot");
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 3, "uncached image B must run vision encoder");
+    // Verify restored reply matches a cold uncached run bit-for-bit.
+    let mut cold_eng = DeepseekV41Engine::new(
+        DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+        &tokenizer,
+        eos,
+        Options { guesses: 0, prompt_batch: 16, cache_bytes: 0, ..Options::default() },
+    )
+    .with_vision(Box::new(DeepseekV41Vision::load(&cfg, &weights).unwrap()), image_token_id, vis_cfg);
+    let (cold_a3, _) = run_chat(&mut cold_eng, &req_a3);
+    assert_eq!(reply_a3, cold_a3, "snapshot-restored multimodal reply must match cold run bit-for-bit");
+
+    // 5. Verify image embeddings actually affected model output vs feeding placeholder token ids.
+    let mut text_only_cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+    let enc_a = deepseek_v41::encode_chat_multimodal(
+        &tokenizer,
+        image_token_id,
+        std::slice::from_ref(&msg_a),
+        &[],
+        deepseek_v41::DeepseekV41Effort::Off,
+        |_, _| Ok(8),
+    )
+    .unwrap();
+    let bad_logits = text_only_cpu.prefill_tokens(&enc_a.tokens, true).unwrap();
+    let mut vis_cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+    let prep_a = deepseek_v41::preprocess_image_bytes(&img_a, &vis_cfg).unwrap();
+    let vis_ref = DeepseekV41Vision::load(&cfg, &weights).unwrap();
+    let span_a = vis_ref.encode_image_span(&prep_a.patches, prep_a.plan.n_vit_h, prep_a.plan.n_vit_w).unwrap();
+    let sp = enc_a.image_spans[0];
+    vis_cpu.prefill_tokens(&enc_a.tokens[..sp.start], false).unwrap();
+    vis_cpu.prefill_image_embeddings(&span_a, false).unwrap();
+    let cur_logits = vis_cpu.prefill_tokens(&enc_a.tokens[sp.end..], true).unwrap();
+    let diff = bad_logits.iter().zip(&cur_logits).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(diff > 1e-3, "prefill_image_embeddings must diverge from token-id lookup (diff={diff})");
+    let want_first =
+        cur_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+    assert_eq!(reply_a1, tokenizer.decode(&[want_first]), "engine multimodal reply must match direct vision prefill");
+    let _ = reply_b1;
+
+    // 6. Multi-node EP=2 with vision encoder loaded on rank 0 ONLY matches single-rank bit-identically.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let ep_reply = std::thread::scope(|s| {
+        let cfg_w = cfg.clone();
+        let weights_w = &weights;
+        let tok_w = &tokenizer;
+        let addr_w = addr.clone();
+        let worker = s.spawn(move || {
+            let comm: Arc<dyn Comm> = Arc::new(TcpBootstrap::connect(1, 2, &addr_w, Duration::from_secs(5)).unwrap());
+            let mut m = DeepseekV41Cpu::new_with_comm(cfg_w, weights_w, tok_w, 128, Arc::clone(&comm)).unwrap();
+            run_deepseek_v41_worker(&mut m, comm.as_ref()).unwrap()
+        });
+        let comm: Arc<dyn Comm> = Arc::new(TcpBootstrap::from_listener(listener, 2).unwrap());
+        let m0 = DeepseekV41Cpu::new_with_comm(cfg.clone(), &weights, &tokenizer, 128, Arc::clone(&comm)).unwrap();
+        let coord = CoordinatedDeepseekV41::new(m0, Arc::clone(&comm));
+        let mut eng = DeepseekV41Engine::new(
+            coord,
+            &tokenizer,
+            eos,
+            Options { guesses: 0, prompt_batch: 16, cache_bytes: 0, ..Options::default() },
+        )
+        .with_vision(Box::new(DeepseekV41Vision::load(&cfg, &weights).unwrap()), image_token_id, vis_cfg);
+        let (out, _) = run_chat(&mut eng, &req_a1);
+        shutdown_deepseek_v41_workers(comm.as_ref());
+        worker.join().unwrap();
+        out
+    });
+    assert_eq!(ep_reply, reply_a1, "EP=2 rank-0-only vision must match single-rank output bit-identically");
+
+    let _ = std::fs::remove_dir_all(&dst);
+}

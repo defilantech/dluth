@@ -1,8 +1,9 @@
 //! The `dluth` command-line program.
 
 use dluth_model::config::load_config;
-use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort, DeepseekV41Model};
+use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort, DeepseekV41Model, DeepseekV41Vision};
 use dluth_model::inkling::prompt::{single_turn, Effort};
+use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
 use dluth_model::qwen3::Qwen3Cpu;
 use dluth_model::qwen4::prompt::Qwen4Effort;
@@ -99,6 +100,60 @@ impl Generator for DeepseekV41Cpu<'_> {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<Vec<u32>, ModelError> {
         self.generate(prompt, max_new, eos, &mut |t| on_token(t))
+    }
+}
+
+struct DeepseekV41Multimodal<'w> {
+    model: DeepseekV41Cpu<'w>,
+    image_spans: Vec<(usize, usize, Vec<f32>)>,
+}
+
+impl Generator for DeepseekV41Multimodal<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        if prompt.is_empty() {
+            return Err(ModelError::Capacity("prompt must not be empty".into()));
+        }
+        if prompt.len() + max_new > self.model.capacity() {
+            return Err(ModelError::Capacity(format!(
+                "prompt ({}) + max_new ({max_new}) exceeds capacity ({})",
+                prompt.len(),
+                self.model.capacity()
+            )));
+        }
+        let mut logits = Vec::new();
+        let mut pos = 0usize;
+        let mut span_idx = 0usize;
+        while pos < prompt.len() {
+            if let Some((start, end, embeds)) = self.image_spans.get(span_idx) {
+                if *start == pos {
+                    logits = self.model.prefill_image_embeddings(embeds, *end == prompt.len())?;
+                    pos = *end;
+                    span_idx += 1;
+                    continue;
+                }
+            }
+            let next_start = self.image_spans.get(span_idx).map_or(prompt.len(), |(s, _, _)| *s);
+            logits = self.model.prefill_tokens(&prompt[pos..next_start], next_start == prompt.len())?;
+            pos = next_start;
+        }
+        let mut out = Vec::with_capacity(max_new);
+        for _ in 0..max_new {
+            let next =
+                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(eos);
+            out.push(next);
+            on_token(next);
+            if next == eos || out.len() == max_new {
+                break;
+            }
+            logits = self.model.step_token(next)?;
+        }
+        Ok(out)
     }
 }
 
@@ -306,18 +361,63 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             }
         }
         ModelKind::DeepseekV41 => {
-            if !args.images.is_empty() || args.max_image_pixels.is_some() {
-                return Err(Failure::Refused("--image is not yet supported for DeepSeek-V4.1".into()));
-            }
             if !args.videos.is_empty() || args.max_video_frames.is_some() {
                 return Err(Failure::Refused("--video is only supported with Qwen4 vision models".into()));
             }
             let effort = DeepseekV41Effort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
             let cfg = deepseek_v41::load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos_token_id;
-            let ids = deepseek_v41::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?;
-            let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, args.max_seq).map_err(refused)?;
-            (Box::new(model), eos, ids, vec![eos])
+            if args.images.is_empty() {
+                if args.max_image_pixels.is_some() {
+                    return Err(Failure::Refused("--max-image-pixels requires --image".into()));
+                }
+                let ids = deepseek_v41::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?;
+                let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, args.max_seq).map_err(refused)?;
+                (Box::new(model), eos, ids, vec![eos])
+            } else {
+                let mut vis_cfg = cfg
+                    .vision
+                    .ok_or_else(|| Failure::Refused("this DeepSeek-V4.1 model has no vision encoder".into()))?;
+                if let Some(cap) = args.max_image_pixels {
+                    vis_cfg = vis_cfg.with_max_pixels(cap).map_err(refused)?;
+                }
+                let image_token_id = cfg
+                    .image_token_id
+                    .ok_or_else(|| Failure::Refused("config.json has vision_config but no image_token_id".into()))?;
+                let vision = DeepseekV41Vision::load(&cfg, &weights).map_err(refused)?;
+                let mut parts = Vec::with_capacity(args.images.len() + 1);
+                let mut encoded_spans = Vec::with_capacity(args.images.len());
+                for path in &args.images {
+                    let bytes =
+                        std::fs::read(path).map_err(|source| refused(ModelError::Io { path: path.clone(), source }))?;
+                    let prep = deepseek_v41::preprocess_image_bytes(&bytes, &vis_cfg).map_err(refused)?;
+                    let embeds = vision
+                        .encode_image_span(&prep.patches, prep.plan.n_vit_h, prep.plan.n_vit_w)
+                        .map_err(refused)?;
+                    encoded_spans.push((prep.plan.num_image_tokens(), embeds));
+                    parts.push(ContentPart::Image { bytes, sha256: [0; 32] });
+                }
+                if !args.prompt.is_empty() {
+                    parts.push(ContentPart::Text(args.prompt.clone()));
+                }
+                let msgs = [Message::with_parts(Role::User, parts)];
+                let mut span_idx = 0usize;
+                let encoded =
+                    deepseek_v41::encode_chat_multimodal(&tokenizer, image_token_id, &msgs, &[], effort, |_, _| {
+                        let count = encoded_spans[span_idx].0;
+                        span_idx += 1;
+                        Ok(count)
+                    })
+                    .map_err(refused)?;
+                let image_spans: Vec<(usize, usize, Vec<f32>)> = encoded
+                    .image_spans
+                    .into_iter()
+                    .zip(encoded_spans)
+                    .map(|(s, (_, embeds))| (s.start, s.end, embeds))
+                    .collect();
+                let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, args.max_seq).map_err(refused)?;
+                (Box::new(DeepseekV41Multimodal { model, image_spans }), eos, encoded.tokens, vec![eos])
+            }
         }
     };
 
@@ -492,13 +592,16 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.draft.is_some() {
                 return Err(Failure::Refused("--draft is not supported for DeepSeek-V4.1 models".into()));
             }
-            if args.max_image_pixels_given || args.max_video_frames_given {
-                return Err(Failure::Refused("DeepSeek-V4.1 vision serving is not yet implemented".into()));
+            if args.max_video_frames_given {
+                return Err(Failure::Refused("--max-video-frames is only supported with Qwen4 vision models".into()));
             }
             if args.max_batch > 1 {
                 return Err(Failure::Refused("--max-batch > 1 is not yet supported for DeepSeek-V4.1 models".into()));
             }
             let cfg = deepseek_v41::load_config(&args.model).map_err(refused)?;
+            if cfg.vision.is_none() && args.max_image_pixels_given {
+                return Err(Failure::Refused("--max-image-pixels requires a vision-capable model".into()));
+            }
             let eos = cfg.eos_token_id;
             let context = if args.context_given {
                 args.context
@@ -507,6 +610,17 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             };
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let vision = if let Some(vis_cfg) = cfg.vision {
+                let effective_cfg = vis_cfg.with_max_pixels(args.max_image_pixels).map_err(refused)?;
+                let image_token_id = cfg
+                    .image_token_id
+                    .ok_or_else(|| Failure::Refused("config.json has vision_config but no image_token_id".into()))?;
+                let enc = DeepseekV41Vision::load(&cfg, &weights).map_err(refused)?;
+                Some((enc, image_token_id, effective_cfg))
+            } else {
+                None
+            };
+            let has_vision = vision.is_some();
             let model = DeepseekV41Cpu::new(cfg, &weights, &tokenizer, context).map_err(refused)?;
             let mut options = args.options.clone();
             let dspark_block = model.dspark_block_size();
@@ -517,12 +631,18 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             } else {
                 options.guesses = options.guesses.min(dspark_block);
             }
-            let summary = if options.guesses > 0 {
+            let mut summary = if options.guesses > 0 {
                 format!("context {context} tokens, {} DSpark guesses per sweep", options.guesses)
             } else {
                 format!("context {context} tokens")
             };
+            if has_vision {
+                summary.push_str(", vision enabled");
+            }
             let mut engine = dluth_serve::engine::DeepseekV41Engine::new(model, &tokenizer, eos, options);
+            if let Some((enc, image_token_id, effective_cfg)) = vision {
+                engine = engine.with_vision(Box::new(enc), image_token_id, effective_cfg);
+            }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }

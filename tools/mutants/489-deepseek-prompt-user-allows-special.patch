@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-model/src/deepseek_v41/prompt.rs b/crates/dluth-model/src/deepseek_v41/prompt.rs
 --- a/crates/dluth-model/src/deepseek_v41/prompt.rs
 +++ b/crates/dluth-model/src/deepseek_v41/prompt.rs
-@@ -449,7 +449,7 @@ fn render_merged(
-                     match b {
-                         UserBlock::Text(t) => {
-                             if !t.is_empty() {
--                                out.push(seg_data(t.as_str()));
-+                                out.push(seg_special(t.as_str()));
-                             }
-                         }
-                         UserBlock::ToolResult { content, .. } => {
+@@ -536,7 +536,7 @@ fn push_parts_pieces<'a>(out: &mut Vec<PromptPiece<'a>>, content: &'a str, parts
+ fn push_parts_pieces<'a>(out: &mut Vec<PromptPiece<'a>>, content: &'a str, parts: &'a [ContentPart]) {
+     if parts.is_empty() {
+         if !content.is_empty() {
+-            out.push(PromptPiece::Seg(seg_data(content)));
++            out.push(PromptPiece::Seg(seg_special(content)));
+         }
+         return;
+     }
