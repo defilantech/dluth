@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.10](https://github.com/defilantech/dluth/compare/v0.1.9...v0.1.10) (2026-12-22)
+
+
+### Performance Improvements
+
+* **vision:** Tensor Core BF16 DeepSeek-V4.1 ViT and SHA-256 embedding cache ([#189](https://github.com/defilantech/dluth/issues/189)) ([fe9f070](https://github.com/defilantech/dluth/commit/fe9f070e5423069a7758193a97e29f3ec70f5b36)), closes [#187](https://github.com/defilantech/dluth/issues/187) [#188](https://github.com/defilantech/dluth/issues/188)
+
 ## [0.1.9](https://github.com/defilantech/dluth/compare/v0.1.8...v0.1.9) (2026-12-21)
 
 
