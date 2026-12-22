@@ -6512,6 +6512,395 @@ extern "C" __global__ void ds_vit_attn(
     }
 }
 
+__device__ __forceinline__ unsigned int ds_vit_pack_bf16x2(float lo, float hi) {
+    unsigned int r;
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(lo), "f"(hi));
+    return r;
+}
+
+// Blackwell BF16 Tensor Core GEMM (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`) for ViT
+// and Aligner linear projections: `out[n_tokens, rows] = x[n_tokens, cols] @ weight[rows, cols]^T + bias`.
+// Each 256-thread block (8 warps = 4 M-warps x 2 N-warps) computes a 64-token x 64-row tile with
+// BK = 32 through bank-conflict-free shared memory (`smem_x[64][40]`, `smem_w[64][40]`).
+// Supports arbitrary `rows`, `cols`, and `n_tokens` (using vectorized `float4`/`uint4` loads when
+// `cols % 8 == 0` and bounds-checked scalar loads otherwise).
+// Grid: `(ceil(rows / 64), ceil(n_tokens / 64), 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_vit_bf16_linear_tc(
+    const unsigned short* __restrict__ weight,
+    const float* __restrict__ bias,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int n_tokens,
+    unsigned int add_residual
+) {
+    __shared__ __align__(16) unsigned short smem_x[64][40];
+    __shared__ __align__(16) unsigned short smem_w[64][40];
+
+    unsigned int row_base = blockIdx.x * 64u;
+    unsigned int tok_base = blockIdx.y * 64u;
+    if (row_base >= rows || tok_base >= n_tokens) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int group = lane >> 2;
+    unsigned int tin = lane & 3u;
+    unsigned int warp_m = warp >> 1;   // 0..3 -> 16 tokens per warp
+    unsigned int warp_n = warp & 1u;   // 0..1 -> 32 output rows per warp (4 n8 tiles)
+
+    unsigned int ld_row = tid >> 2;    // 0..63
+    unsigned int ld_seg = tid & 3u;    // 0..3 -> 8 cols per thread
+    unsigned int x_abs_row = tok_base + ld_row;
+    unsigned int w_abs_row = row_base + ld_row;
+    bool aligned8 = (cols & 7u) == 0u;
+
+    float acc[4][4];
+    #pragma unroll
+    for (unsigned int nt = 0u; nt < 4u; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    for (unsigned int c_base = 0u; c_base < cols; c_base += 32u) {
+        unsigned int c_off = c_base + (ld_seg << 3);
+        unsigned int* sx_u32 = reinterpret_cast<unsigned int*>(&smem_x[ld_row][ld_seg << 3]);
+        unsigned int* sw_u32 = reinterpret_cast<unsigned int*>(&smem_w[ld_row][ld_seg << 3]);
+
+        if (aligned8 && c_off + 8u <= cols) {
+            if (x_abs_row < n_tokens) {
+                const float4* xp4 = reinterpret_cast<const float4*>(x + (size_t)x_abs_row * cols + c_off);
+                float4 v0 = __ldg(&xp4[0]);
+                float4 v1 = __ldg(&xp4[1]);
+                sx_u32[0] = ds_vit_pack_bf16x2(v0.x, v0.y);
+                sx_u32[1] = ds_vit_pack_bf16x2(v0.z, v0.w);
+                sx_u32[2] = ds_vit_pack_bf16x2(v1.x, v1.y);
+                sx_u32[3] = ds_vit_pack_bf16x2(v1.z, v1.w);
+            } else {
+                sx_u32[0] = 0u; sx_u32[1] = 0u; sx_u32[2] = 0u; sx_u32[3] = 0u;
+            }
+            if (w_abs_row < rows) {
+                uint4 wv = __ldg(reinterpret_cast<const uint4*>(weight + (size_t)w_abs_row * cols + c_off));
+                sw_u32[0] = wv.x; sw_u32[1] = wv.y; sw_u32[2] = wv.z; sw_u32[3] = wv.w;
+            } else {
+                sw_u32[0] = 0u; sw_u32[1] = 0u; sw_u32[2] = 0u; sw_u32[3] = 0u;
+            }
+        } else {
+            #pragma unroll
+            for (unsigned int j = 0u; j < 4u; ++j) {
+                unsigned int c0 = c_off + (j << 1);
+                unsigned int c1 = c0 + 1u;
+                float x0 = (x_abs_row < n_tokens && c0 < cols) ? __ldg(&x[(size_t)x_abs_row * cols + c0]) : 0.0f;
+                float x1 = (x_abs_row < n_tokens && c1 < cols) ? __ldg(&x[(size_t)x_abs_row * cols + c1]) : 0.0f;
+                sx_u32[j] = ds_vit_pack_bf16x2(x0, x1);
+                unsigned short w0 = (w_abs_row < rows && c0 < cols) ? __ldg(&weight[(size_t)w_abs_row * cols + c0]) : 0u;
+                unsigned short w1 = (w_abs_row < rows && c1 < cols) ? __ldg(&weight[(size_t)w_abs_row * cols + c1]) : 0u;
+                sw_u32[j] = (unsigned int)w0 | ((unsigned int)w1 << 16);
+            }
+        }
+        __syncthreads();
+
+        unsigned int m0 = warp_m * 16u + group;
+        unsigned int m1 = m0 + 8u;
+        #pragma unroll
+        for (unsigned int kt = 0u; kt < 2u; ++kt) {
+            unsigned int k0 = kt * 16u + (tin << 1);
+            unsigned int k1 = k0 + 8u;
+            unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smem_x[m0][k0]);
+            unsigned int a1 = *reinterpret_cast<const unsigned int*>(&smem_x[m1][k0]);
+            unsigned int a2 = *reinterpret_cast<const unsigned int*>(&smem_x[m0][k1]);
+            unsigned int a3 = *reinterpret_cast<const unsigned int*>(&smem_x[m1][k1]);
+            #pragma unroll
+            for (unsigned int nt = 0u; nt < 4u; ++nt) {
+                unsigned int w_r = warp_n * 32u + nt * 8u + group;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&smem_w[w_r][k0]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&smem_w[w_r][k1]);
+                ds_mma_m16n8k16_bf16(acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    unsigned int t0 = tok_base + warp_m * 16u + group;
+    unsigned int t1 = t0 + 8u;
+    #pragma unroll
+    for (unsigned int nt = 0u; nt < 4u; ++nt) {
+        unsigned int r0 = row_base + warp_n * 32u + nt * 8u + (tin << 1);
+        unsigned int r1 = r0 + 1u;
+        float b0 = (bias && r0 < rows) ? __ldg(&bias[r0]) : 0.0f;
+        float b1 = (bias && r1 < rows) ? __ldg(&bias[r1]) : 0.0f;
+        if (t0 < n_tokens) {
+            if (r0 < rows) {
+                size_t off = (size_t)t0 * rows + r0;
+                float v = acc[nt][0] + b0;
+                out[off] = add_residual ? (out[off] + v) : v;
+            }
+            if (r1 < rows) {
+                size_t off = (size_t)t0 * rows + r1;
+                float v = acc[nt][1] + b1;
+                out[off] = add_residual ? (out[off] + v) : v;
+            }
+        }
+        if (t1 < n_tokens) {
+            if (r0 < rows) {
+                size_t off = (size_t)t1 * rows + r0;
+                float v = acc[nt][2] + b0;
+                out[off] = add_residual ? (out[off] + v) : v;
+            }
+            if (r1 < rows) {
+                size_t off = (size_t)t1 * rows + r1;
+                float v = acc[nt][3] + b1;
+                out[off] = add_residual ? (out[off] + v) : v;
+            }
+        }
+    }
+}
+
+// Blackwell BF16 Tensor Core bidirectional FlashAttention-2 specialized for `head_dim == 64`
+// (DeepSeek-V4.1 ViT: `hidden_size=1024`, `num_heads=16`, `head_dim=64`).
+// Each 256-thread block covers `BM = 128` queries (8 warps x 16 rows) of one head and streams
+// KV tiles of `BN = 32` tokens through bank-conflict-free `k_sh[32][72]` and `v_sh[64][40]`.
+// Grid: `(num_heads, ceil(n_tokens / 128), 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ void ds_vit_attn_tc_d64(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    unsigned int n_tokens,
+    unsigned int num_heads,
+    float scale
+) {
+    constexpr unsigned int D = 64u;
+    constexpr unsigned int BM = 128u;
+    constexpr unsigned int BN = 32u;
+
+    __shared__ __align__(16) unsigned short k_sh[BN][72];
+    __shared__ __align__(16) unsigned short v_sh[D][40];
+
+    unsigned int head = blockIdx.x;
+    unsigned int q_block_start = blockIdx.y * BM;
+    if (q_block_start >= n_tokens) return;
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int group = lane >> 2;
+    unsigned int tin = lane & 3u;
+
+    size_t token_stride = (size_t)num_heads * D;
+    size_t head_off = (size_t)head * D;
+
+    unsigned int q_row0 = q_block_start + warp * 16u + group;
+    unsigned int q_row1 = q_row0 + 8u;
+    const float* q_ptr0 = (q_row0 < n_tokens) ? (q + (size_t)q_row0 * token_stride + head_off) : nullptr;
+    const float* q_ptr1 = (q_row1 < n_tokens) ? (q + (size_t)q_row1 * token_stride + head_off) : nullptr;
+
+    // Load Q into MMA A-fragments once for the entire image (4 exact k16 tiles covering D = 64).
+    unsigned int q_reg[4][4];
+    #pragma unroll
+    for (unsigned int kt = 0u; kt < 4u; ++kt) {
+        unsigned int d_lo = kt * 16u + (tin << 1);
+        unsigned int d_hi = d_lo + 8u;
+        float a0_0 = q_ptr0 ? __ldg(&q_ptr0[d_lo]) : 0.0f;
+        float a0_1 = q_ptr0 ? __ldg(&q_ptr0[d_lo + 1u]) : 0.0f;
+        float a1_0 = q_ptr1 ? __ldg(&q_ptr1[d_lo]) : 0.0f;
+        float a1_1 = q_ptr1 ? __ldg(&q_ptr1[d_lo + 1u]) : 0.0f;
+        float a2_0 = q_ptr0 ? __ldg(&q_ptr0[d_hi]) : 0.0f;
+        float a2_1 = q_ptr0 ? __ldg(&q_ptr0[d_hi + 1u]) : 0.0f;
+        float a3_0 = q_ptr1 ? __ldg(&q_ptr1[d_hi]) : 0.0f;
+        float a3_1 = q_ptr1 ? __ldg(&q_ptr1[d_hi + 1u]) : 0.0f;
+        q_reg[kt][0] = ds_vit_pack_bf16x2(a0_0, a0_1);
+        q_reg[kt][1] = ds_vit_pack_bf16x2(a1_0, a1_1);
+        q_reg[kt][2] = ds_vit_pack_bf16x2(a2_0, a2_1);
+        q_reg[kt][3] = ds_vit_pack_bf16x2(a3_0, a3_1);
+    }
+
+    float m0 = -INFINITY;
+    float l0 = 0.0f;
+    float m1 = -INFINITY;
+    float l1 = 0.0f;
+    float o_acc[8][4];
+    #pragma unroll
+    for (unsigned int dt = 0u; dt < 8u; ++dt) {
+        o_acc[dt][0] = 0.0f;
+        o_acc[dt][1] = 0.0f;
+        o_acc[dt][2] = 0.0f;
+        o_acc[dt][3] = 0.0f;
+    }
+
+    // Cooperative K[32, 64] and V^T[64, 32] staging: 256 threads x 8 floats = exact 32 x 64 tile.
+    unsigned int kv_row = tid >> 3;     // 0..31
+    unsigned int kv_seg = tid & 7u;     // 0..7 -> 8 dims per thread (2 float4s)
+    unsigned int kv_d0 = kv_seg << 3;
+
+    for (unsigned int k_base = 0u; k_base < n_tokens; k_base += BN) {
+        unsigned int k_tok = k_base + kv_row;
+        unsigned int* ks_u32 = reinterpret_cast<unsigned int*>(&k_sh[kv_row][kv_d0]);
+        if (k_tok < n_tokens) {
+            const float4* kp4 = reinterpret_cast<const float4*>(k + (size_t)k_tok * token_stride + head_off + kv_d0);
+            float4 k0 = __ldg(&kp4[0]);
+            float4 k1 = __ldg(&kp4[1]);
+            ks_u32[0] = ds_vit_pack_bf16x2(k0.x, k0.y);
+            ks_u32[1] = ds_vit_pack_bf16x2(k0.z, k0.w);
+            ks_u32[2] = ds_vit_pack_bf16x2(k1.x, k1.y);
+            ks_u32[3] = ds_vit_pack_bf16x2(k1.z, k1.w);
+
+            const float4* vp4 = reinterpret_cast<const float4*>(v + (size_t)k_tok * token_stride + head_off + kv_d0);
+            float4 v0 = __ldg(&vp4[0]);
+            float4 v1 = __ldg(&vp4[1]);
+            unsigned int pv0 = ds_vit_pack_bf16x2(v0.x, v0.y);
+            unsigned int pv1 = ds_vit_pack_bf16x2(v0.z, v0.w);
+            unsigned int pv2 = ds_vit_pack_bf16x2(v1.x, v1.y);
+            unsigned int pv3 = ds_vit_pack_bf16x2(v1.z, v1.w);
+            v_sh[kv_d0 + 0u][kv_row] = (unsigned short)(pv0 & 0xffffu);
+            v_sh[kv_d0 + 1u][kv_row] = (unsigned short)(pv0 >> 16);
+            v_sh[kv_d0 + 2u][kv_row] = (unsigned short)(pv1 & 0xffffu);
+            v_sh[kv_d0 + 3u][kv_row] = (unsigned short)(pv1 >> 16);
+            v_sh[kv_d0 + 4u][kv_row] = (unsigned short)(pv2 & 0xffffu);
+            v_sh[kv_d0 + 5u][kv_row] = (unsigned short)(pv2 >> 16);
+            v_sh[kv_d0 + 6u][kv_row] = (unsigned short)(pv3 & 0xffffu);
+            v_sh[kv_d0 + 7u][kv_row] = (unsigned short)(pv3 >> 16);
+        } else {
+            ks_u32[0] = 0u; ks_u32[1] = 0u; ks_u32[2] = 0u; ks_u32[3] = 0u;
+            #pragma unroll
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                v_sh[kv_d0 + j][kv_row] = 0u;
+            }
+        }
+        __syncthreads();
+
+        // S = Q @ K^T: 16 rows x 32 cols (4 n8 tiles, 4 exact k16 steps).
+        float s_acc[4][4];
+        #pragma unroll
+        for (unsigned int nt = 0u; nt < 4u; ++nt) {
+            s_acc[nt][0] = 0.0f;
+            s_acc[nt][1] = 0.0f;
+            s_acc[nt][2] = 0.0f;
+            s_acc[nt][3] = 0.0f;
+        }
+        #pragma unroll
+        for (unsigned int kt = 0u; kt < 4u; ++kt) {
+            unsigned int k_off0 = kt * 16u + (tin << 1);
+            unsigned int k_off1 = k_off0 + 8u;
+            #pragma unroll
+            for (unsigned int nt = 0u; nt < 4u; ++nt) {
+                unsigned int k_row = nt * 8u + group;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&k_sh[k_row][k_off0]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&k_sh[k_row][k_off1]);
+                ds_mma_m16n8k16_bf16(
+                    s_acc[nt][0], s_acc[nt][1], s_acc[nt][2], s_acc[nt][3],
+                    q_reg[kt][0], q_reg[kt][1], q_reg[kt][2], q_reg[kt][3], b0, b1
+                );
+            }
+        }
+
+        float tile_m0 = -INFINITY;
+        float tile_m1 = -INFINITY;
+        #pragma unroll
+        for (unsigned int nt = 0u; nt < 4u; ++nt) {
+            unsigned int col0 = k_base + nt * 8u + (tin << 1);
+            unsigned int col1 = col0 + 1u;
+            s_acc[nt][0] = (col0 < n_tokens) ? (s_acc[nt][0] * scale) : -INFINITY;
+            s_acc[nt][1] = (col1 < n_tokens) ? (s_acc[nt][1] * scale) : -INFINITY;
+            s_acc[nt][2] = (col0 < n_tokens) ? (s_acc[nt][2] * scale) : -INFINITY;
+            s_acc[nt][3] = (col1 < n_tokens) ? (s_acc[nt][3] * scale) : -INFINITY;
+            tile_m0 = fmaxf(tile_m0, fmaxf(s_acc[nt][0], s_acc[nt][1]));
+            tile_m1 = fmaxf(tile_m1, fmaxf(s_acc[nt][2], s_acc[nt][3]));
+        }
+        tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 1));
+        tile_m0 = fmaxf(tile_m0, __shfl_xor_sync(0xffffffffu, tile_m0, 2));
+        tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 1));
+        tile_m1 = fmaxf(tile_m1, __shfl_xor_sync(0xffffffffu, tile_m1, 2));
+
+        float new_m0 = fmaxf(m0, tile_m0);
+        float new_m1 = fmaxf(m1, tile_m1);
+        float alpha0 = expf(m0 - new_m0);
+        float alpha1 = expf(m1 - new_m1);
+        l0 *= alpha0;
+        l1 *= alpha1;
+        #pragma unroll
+        for (unsigned int dt = 0u; dt < 8u; ++dt) {
+            o_acc[dt][0] *= alpha0;
+            o_acc[dt][1] *= alpha0;
+            o_acc[dt][2] *= alpha1;
+            o_acc[dt][3] *= alpha1;
+        }
+
+        float tile_l0 = 0.0f;
+        float tile_l1 = 0.0f;
+        float p_val[4][4];
+        #pragma unroll
+        for (unsigned int nt = 0u; nt < 4u; ++nt) {
+            p_val[nt][0] = expf(s_acc[nt][0] - new_m0);
+            p_val[nt][1] = expf(s_acc[nt][1] - new_m0);
+            p_val[nt][2] = expf(s_acc[nt][2] - new_m1);
+            p_val[nt][3] = expf(s_acc[nt][3] - new_m1);
+            tile_l0 += p_val[nt][0] + p_val[nt][1];
+            tile_l1 += p_val[nt][2] + p_val[nt][3];
+        }
+        tile_l0 += __shfl_xor_sync(0xffffffffu, tile_l0, 1);
+        tile_l0 += __shfl_xor_sync(0xffffffffu, tile_l0, 2);
+        tile_l1 += __shfl_xor_sync(0xffffffffu, tile_l1, 1);
+        tile_l1 += __shfl_xor_sync(0xffffffffu, tile_l1, 2);
+        l0 += tile_l0;
+        l1 += tile_l1;
+        m0 = new_m0;
+        m1 = new_m1;
+
+        unsigned int p_a[2][4];
+        p_a[0][0] = ds_vit_pack_bf16x2(p_val[0][0], p_val[0][1]);
+        p_a[0][1] = ds_vit_pack_bf16x2(p_val[0][2], p_val[0][3]);
+        p_a[0][2] = ds_vit_pack_bf16x2(p_val[1][0], p_val[1][1]);
+        p_a[0][3] = ds_vit_pack_bf16x2(p_val[1][2], p_val[1][3]);
+        p_a[1][0] = ds_vit_pack_bf16x2(p_val[2][0], p_val[2][1]);
+        p_a[1][1] = ds_vit_pack_bf16x2(p_val[2][2], p_val[2][3]);
+        p_a[1][2] = ds_vit_pack_bf16x2(p_val[3][0], p_val[3][1]);
+        p_a[1][3] = ds_vit_pack_bf16x2(p_val[3][2], p_val[3][3]);
+
+        // O += P @ V: 16 rows x 64 cols (8 exact n8 tiles, 2 k16 steps).
+        #pragma unroll
+        for (unsigned int kp = 0u; kp < 2u; ++kp) {
+            unsigned int v_off0 = kp * 16u + (tin << 1);
+            unsigned int v_off1 = v_off0 + 8u;
+            #pragma unroll
+            for (unsigned int dt = 0u; dt < 8u; ++dt) {
+                unsigned int d_row = dt * 8u + group;
+                unsigned int b0 = *reinterpret_cast<const unsigned int*>(&v_sh[d_row][v_off0]);
+                unsigned int b1 = *reinterpret_cast<const unsigned int*>(&v_sh[d_row][v_off1]);
+                ds_mma_m16n8k16_bf16(
+                    o_acc[dt][0], o_acc[dt][1], o_acc[dt][2], o_acc[dt][3],
+                    p_a[kp][0], p_a[kp][1], p_a[kp][2], p_a[kp][3], b0, b1
+                );
+            }
+        }
+        __syncthreads();
+    }
+
+    float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    if (q_row0 < n_tokens) {
+        float* dst0 = out + (size_t)q_row0 * token_stride + head_off;
+        #pragma unroll
+        for (unsigned int dt = 0u; dt < 8u; ++dt) {
+            unsigned int d = dt * 8u + (tin << 1);
+            dst0[d] = o_acc[dt][0] * inv0;
+            dst0[d + 1u] = o_acc[dt][1] * inv0;
+        }
+    }
+    if (q_row1 < n_tokens) {
+        float* dst1 = out + (size_t)q_row1 * token_stride + head_off;
+        #pragma unroll
+        for (unsigned int dt = 0u; dt < 8u; ++dt) {
+            unsigned int d = dt * 8u + (tin << 1);
+            dst1[d] = o_acc[dt][2] * inv1;
+            dst1[d + 1u] = o_acc[dt][3] * inv1;
+        }
+    }
+}
+
 // SwiGLU activation for ViT MLP: `gate_up` is `[n_tokens, 2 * inter]`, writes `act[n_tokens, inter]`.
 // Grid: `(ceil(inter / 256), n_tokens, 1)`, Block: `(256, 1, 1)`.
 extern "C" __global__ void ds_vit_swiglu(

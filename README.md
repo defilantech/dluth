@@ -83,7 +83,11 @@ second) with exact needle recall, answers warm 222,294-token follow-ups in 0.17 
 222,331-token host prefix snapshot restore (928 to 935 MiB host `RssAnon` per rank), and decodes at 66.2 to
 68.9 ms per sweep (51.6 to 69.0 generated tokens per second greedy, 52.7 to 59.1 at `temperature=1.0` with
 `reasoning_effort: "off"`, and 46.5 on `reasoning_effort: "high"` at `temperature=1.0`) with zero RoCE v2 RNR
-or sequence errors.
+or sequence errors. With Blackwell BF16 Tensor Core ViT linear and `head_dim=64` FlashAttention-2 kernels on
+rank 0 and a bounded host-memory BF16 image-embedding LRU cache keyed by SHA-256, the same 3-node GB10 cluster
+prefills a cold full-resolution screenshot (1,012 prompt tokens) in 4.35 s (down from 22.65 s with scalar ViT
+kernels), re-prefills the same screenshot across a system-prompt switch (0 KV reuse) in 1.43 s with zero ViT
+re-encoding, and answers warm KV-cached follow-ups in 0.05 s.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -178,9 +182,12 @@ What to know before relying on it:
   host memory in lockstep without transferring KV caches over the network. During multi-chunk prompt reads,
   DeepSeek-V4.1 overlaps the next chunk's sorted NVMe Engram lookups and BF16 packing with the current chunk's
   GPU forward pass. When the checkpoint includes `vision_config`, DeepSeek-V4.1 also accepts inline `image_url`
-  content parts, loading the ViT and Aligner encoder on rank 0 only in multi-node serving and broadcasting image
-  embeddings to worker ranks while keying prefix snapshots on each image's SHA-256 digest so follow-up turns skip
-  re-encoding and same-size images never collide. While waiting in the
+  content parts, loading the ViT and Aligner encoder on rank 0 only in multi-node serving (using Blackwell BF16
+  Tensor Core GEMM and `head_dim=64` FlashAttention-2 kernels on GB10), broadcasting image embeddings to worker
+  ranks, keying prefix snapshots on each image's SHA-256 digest so follow-up turns skip re-encoding and same-size
+  images never collide, and caching encoded image embeddings in a bounded host-memory BF16 LRU (up to
+  `min(cache_bytes / 4, 256 MiB)`, disabled when `--cache-mb 0`) so prefix misses such as system-prompt or mode
+  switches reuse historical image embeddings without re-running the ViT encoder. While waiting in the
   queue or during long prompt reads, the server checks for client disconnect, drops or cancels closed peers
   early, and emits periodic SSE comment keepalives (`: keepalive`) on streamed requests. When a client
   disconnects during or right after prefill, Qwen4 retains the prefilled prefix snapshot in the LRU cache (when

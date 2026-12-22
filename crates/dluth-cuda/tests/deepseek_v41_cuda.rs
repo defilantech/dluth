@@ -3427,3 +3427,138 @@ fn gpu_packed_fp4_kv_mxf4_indexer_and_64x64_moe_match_oracles() {
         .fold(0.0f32, f32::max);
     assert_eq!(diff_fp4, 0.0, "packed NVFP4 FlashMQA must be bit-exact with BF16 FlashMQA (max_diff {diff_fp4})");
 }
+
+#[test]
+fn gpu_vit_tc_linear_and_d64_flash_attn_match_scalar_oracles() {
+    use dluth_core::f32_to_bf16;
+
+    let dev = CudaDevice::open(0).expect("CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load cubin");
+    let mut rng = 0x7170_c0de_1214_f00du64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((rng >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 2.0 * scale
+    };
+    let upload_f32 = |v: &[f32]| -> dluth_core::Buffer {
+        let b = dev.alloc(v.len() * 4).unwrap();
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        dev.upload(&b, &bytes).unwrap();
+        b
+    };
+    let upload_bf16 = |v: &[f32]| -> dluth_core::Buffer {
+        let b = dev.alloc(v.len() * 2).unwrap();
+        let bytes: Vec<u8> = v.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
+        dev.upload(&b, &bytes).unwrap();
+        b
+    };
+    let download_f32 = |b: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        dev.download(b, &mut raw).unwrap();
+        raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+
+    // 1. `ds_vit_bf16_linear_tc` vs `ds_vit_bf16_linear` on BOTH aligned (real ViT `3072 x 1024`,
+    //    residual=true) and unaligned (`patch_embed`-like `1024 x 588`, cols % 8 != 0, residual=false).
+    let k_lin_ref = module.kernel("ds_vit_bf16_linear").unwrap();
+    let k_lin_tc = module.kernel("ds_vit_bf16_linear_tc").unwrap();
+    for (rows, cols, n_tokens, add_res) in [(1024usize, 588usize, 77usize, 0u32), (3072, 1024, 195, 1)] {
+        let w_h: Vec<f32> = (0..rows * cols).map(|_| next_f32(0.15)).collect();
+        let b_h: Vec<f32> = (0..rows).map(|_| next_f32(0.1)).collect();
+        // Round x_h to BF16 once so scalar FP32 oracle and TC BF16 kernel multiply identical operands.
+        let x_h: Vec<f32> = (0..n_tokens * cols).map(|_| dluth_core::bf16_to_f32(f32_to_bf16(next_f32(1.0)))).collect();
+        let init_out: Vec<f32> = (0..n_tokens * rows).map(|_| next_f32(0.5)).collect();
+
+        let d_w = upload_bf16(&w_h);
+        let d_b = upload_f32(&b_h);
+        let d_x = upload_f32(&x_h);
+        let d_ref = upload_f32(&init_out);
+        let d_tc = upload_f32(&init_out);
+
+        let (mut wp, mut bp, mut xp) = (d_w.handle, d_b.handle, d_x.handle);
+        let (mut rp, mut tp) = (d_ref.handle, d_tc.handle);
+        let (mut ru, mut cu, mut nu, mut resu) = (rows as u32, cols as u32, n_tokens as u32, add_res);
+        let mut args_ref: [*mut c_void; 8] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut rp as *mut _ as *mut c_void,
+            &mut ru as *mut _ as *mut c_void,
+            &mut cu as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut resu as *mut _ as *mut c_void,
+        ];
+        let mut args_tc: [*mut c_void; 8] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut ru as *mut _ as *mut c_void,
+            &mut cu as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut resu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `[rows, cols]`, `[n_tokens, cols]`, `[n_tokens, rows]`.
+        unsafe { k_lin_ref.launch((ru.div_ceil(32), nu.div_ceil(16), 1), (16, 16, 1), &mut args_ref) }.unwrap();
+        // SAFETY: buffers sized for `[rows, cols]`, `[n_tokens, cols]`, `[n_tokens, rows]`.
+        unsafe { k_lin_tc.launch((ru.div_ceil(64), nu.div_ceil(64), 1), (256, 1, 1), &mut args_tc) }.unwrap();
+
+        let v_ref = download_f32(&d_ref, n_tokens * rows);
+        let v_tc = download_f32(&d_tc, n_tokens * rows);
+        let max_diff = v_ref.iter().zip(&v_tc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 5e-4,
+            "ds_vit_bf16_linear_tc ({rows}x{cols}, n={n_tokens}, res={add_res}) max_diff {max_diff}"
+        );
+    }
+
+    // 2. `ds_vit_attn_tc_d64` vs `ds_vit_attn` on real DeepSeek-V4.1 ViT head shape (`nh=16, hd=64`,
+    //    `n_tokens=291` non-multiple of both 128 and 32 to exercise partial-tile bounds).
+    let nh = 16usize;
+    let hd = 64usize;
+    let n_tokens = 291usize;
+    let scale = (hd as f32).powf(-0.5);
+    let q_h: Vec<f32> = (0..n_tokens * nh * hd).map(|_| next_f32(1.0)).collect();
+    let k_h: Vec<f32> = (0..n_tokens * nh * hd).map(|_| next_f32(1.0)).collect();
+    let v_h: Vec<f32> = (0..n_tokens * nh * hd).map(|_| next_f32(1.0)).collect();
+
+    let d_q = upload_f32(&q_h);
+    let d_k = upload_f32(&k_h);
+    let d_v = upload_f32(&v_h);
+    let d_o_ref = dev.alloc(n_tokens * nh * hd * 4).unwrap();
+    let d_o_tc = dev.alloc(n_tokens * nh * hd * 4).unwrap();
+
+    let (mut qp, mut kp, mut vp) = (d_q.handle, d_k.handle, d_v.handle);
+    let (mut orp, mut otp) = (d_o_ref.handle, d_o_tc.handle);
+    let (mut nu, mut nhu, mut hdu, mut sc) = (n_tokens as u32, nh as u32, hd as u32, scale);
+    let mut args_ref: [*mut c_void; 8] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kp as *mut _ as *mut c_void,
+        &mut vp as *mut _ as *mut c_void,
+        &mut orp as *mut _ as *mut c_void,
+        &mut nu as *mut _ as *mut c_void,
+        &mut nhu as *mut _ as *mut c_void,
+        &mut hdu as *mut _ as *mut c_void,
+        &mut sc as *mut _ as *mut c_void,
+    ];
+    let mut args_tc: [*mut c_void; 7] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kp as *mut _ as *mut c_void,
+        &mut vp as *mut _ as *mut c_void,
+        &mut otp as *mut _ as *mut c_void,
+        &mut nu as *mut _ as *mut c_void,
+        &mut nhu as *mut _ as *mut c_void,
+        &mut sc as *mut _ as *mut c_void,
+    ];
+    // SAFETY: `q`/`k`/`v`/`out` hold `[n_tokens, nh * hd]` f32.
+    unsafe { module.kernel("ds_vit_attn").unwrap().launch((nhu, nu, 1), (32, 1, 1), &mut args_ref) }.unwrap();
+    // SAFETY: `q`/`k`/`v`/`out` hold `[n_tokens, nh * 64]` f32.
+    unsafe {
+        module.kernel("ds_vit_attn_tc_d64").unwrap().launch((nhu, nu.div_ceil(128), 1), (256, 1, 1), &mut args_tc)
+    }
+    .unwrap();
+
+    let o_ref = download_f32(&d_o_ref, n_tokens * nh * hd);
+    let o_tc = download_f32(&d_o_tc, n_tokens * nh * hd);
+    let max_diff = o_ref.iter().zip(&o_tc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 5e-3, "ds_vit_attn_tc_d64 max_diff {max_diff}");
+}

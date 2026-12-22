@@ -3551,7 +3551,8 @@ fn deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_r
     assert_eq!(encode_calls.load(Ordering::SeqCst), 2, "snapshot restore must not re-encode image A");
     assert!(u_a3.reused_tokens > 0, "returning to image A must restore host snapshot");
 
-    // 4b. A strictly-longer prompt with image B must also not collide with image A in the host cache!
+    // 4b. A strictly-longer prompt with image B must also not collide with image A in the host cache,
+    //     while reusing image B's cached embeddings (no extra ViT encoding!).
     let req_b2 = make_req(
         vec![
             msg_b.clone(),
@@ -3566,7 +3567,24 @@ fn deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_r
     );
     let (_, u_b2) = run_chat(&mut engine, &req_b2);
     assert_eq!(u_b2.reused_tokens, 0, "same-size different image must not collide with cached snapshot");
-    assert_eq!(encode_calls.load(Ordering::SeqCst), 3, "uncached image B must run vision encoder");
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 2, "image B must hit ImageEmbedCache across prefix miss");
+
+    // 4c. Mode switch / system-prompt divergence carrying image A misses the KV prefix cache
+    //     (`reused_tokens == 0`) but MUST reuse image A from `ImageEmbedCache` (0 extra ViT runs).
+    let req_mode_switch = make_req(vec![Message::text(Role::System, "Plan mode."), msg_a.clone()], 1);
+    let (_, u_mode) = run_chat(&mut engine, &req_mode_switch);
+    assert_eq!(u_mode.reused_tokens, 0, "diverged system prompt must miss KV prefix cache");
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 2, "mode switch must reuse cached image A embeddings");
+
+    // 4d. A brand-new unseen image C must still invoke the vision encoder.
+    let img_c = make_bmp(10, 240, 10);
+    let msg_c = Message::with_parts(
+        Role::User,
+        vec![ContentPart::Image { bytes: img_c, sha256: [0x33u8; 32] }, ContentPart::Text("what color?".into())],
+    );
+    let (_, u_c) = run_chat(&mut engine, &make_req(vec![msg_c], 1));
+    assert_eq!(u_c.reused_tokens, 0);
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 3, "unseen image C must run vision encoder");
     // Verify restored reply matches a cold uncached run bit-for-bit.
     let mut cold_eng = DeepseekV41Engine::new(
         DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),

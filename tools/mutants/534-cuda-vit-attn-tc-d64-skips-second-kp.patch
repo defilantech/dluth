@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda gpu_vit_tc_linear_and_d64_flash_attn_match_scalar_oracles
+# needs: gpu
+# Bug: skip the second K=16 P@V MMA half in ds_vit_attn_tc_d64.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -6867,7 +6867,7 @@ extern "C" __global__ void ds_vit_attn_tc_d64(
+ 
+         // O += P @ V: 16 rows x 64 cols (8 exact n8 tiles, 2 k16 steps).
+         #pragma unroll
+-        for (unsigned int kp = 0u; kp < 2u; ++kp) {
++        for (unsigned int kp = 0u; kp < 1u; ++kp) {
+             unsigned int v_off0 = kp * 16u + (tin << 1);
+             unsigned int v_off1 = v_off0 + 8u;
+             #pragma unroll
