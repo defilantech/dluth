@@ -419,6 +419,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
                 (Box::new(DeepseekV41Multimodal { model, image_spans }), eos, encoded.tokens, vec![eos])
             }
         }
+        ModelKind::MuseGlimmer => {
+            return Err(Failure::Refused("Muse-Glimmer generation is not wired yet (tracked in #192)".into()));
+        }
     };
 
     let started = Instant::now();
@@ -644,6 +647,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                 engine = engine.with_vision(Box::new(enc), image_token_id, effective_cfg);
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
+        }
+        ModelKind::MuseGlimmer => {
+            Err(Failure::Refused("Muse-Glimmer serving is not wired yet (tracked in #192)".into()))
         }
     }
 }

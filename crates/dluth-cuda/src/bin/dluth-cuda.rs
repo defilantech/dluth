@@ -436,6 +436,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::Qwen4Moe => serve_qwen4(args),
         ModelKind::Qwen3 => Err("serve takes an Inkling 2, Qwen4 or DeepSeek-V4.1 model".into()),
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
+        ModelKind::MuseGlimmer => Err("Muse-Glimmer serving is not wired yet (tracked in #192)".into()),
     }
 }
 
