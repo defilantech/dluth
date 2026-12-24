@@ -14,9 +14,10 @@ A lean, from-scratch LLM inference engine in Rust. Planned targets: Apple Silico
 GB10 and B200. The engine contains no Python and does no just-in-time compilation; kernels are compiled ahead
 of time.
 
-Status: early, and usable for one model on one machine. Inkling 2 Mini and Qwen4-35B-A3B run on an NVIDIA GB10
-with every value of the forward pass on the GPU, and can be served in the chat-completions format. All three
-supported models run on the CPU, slowly, as the reference each faster path is checked against.
+Status: early, and usable for one model on one machine. Inkling 2 Mini, Qwen4-35B-A3B, DeepSeek-V4.1-Flash,
+and Muse-Glimmer-1.5-30B run on an NVIDIA GB10 with every value of the forward pass on the GPU, and can be
+served in the chat-completions format. All supported models run on the CPU, slowly, as the reference each
+faster path is checked against.
 
 - **Qwen3-8B** (dense), CPU only. Its output matches the reference implementation token for token.
 - **Inkling 2 Mini** (text input only, no images): a looped mixture-of-experts model with 4-bit and 8-bit
@@ -44,6 +45,16 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   routed MoE with parallel token grouping, overlapped background Engram prefetch, 8-thread slab weight
   loading, GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over direct-mesh
   `libibverbs` RoCE v2 inline control and 8 MiB single-round collective RDMA or TCP (no NCCL).
+
+- **Muse-Glimmer-1.5-30B** (`muse_glimmer`, text backbone in BF16 or ModelOpt `MIXED_PRECISION` NVFP4): a
+  52-layer dense transformer with a 3:1 `[sliding_attention, sliding_attention, sliding_attention, full_attention]`
+  pattern (2,048-token RoPE sliding window on local layers, NoPE on global layers), centered pre/post norms,
+  weightless Q/K RMSNorm with `qk_scale_factor`, sigmoid attention gating, logit softcapping, Harmony
+  reasoning (`to=self` / `to=user` / `to=commentary`) and ATEM `<atem:function_calls>` tool calling. Runs on
+  the CPU reference oracle (`dluth generate` and `dluth serve`, verified against a pure-Python tiny fixture
+  and a recorded 30B greedy golden) and on an NVIDIA GB10 via `dluth-cuda serve` (`16.6 GB` device footprint
+  at `--context 65536`, booting in `11 s`, `sm_121a` BF16 Tensor Core W4A16 NVFP4 prefill at `137` to `155`
+  cold prompt tokens/s and `13.1` generated tokens/s at empty context without speculative decoding).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -94,20 +105,21 @@ Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
 The program reads the model type from the directory's `config.json`. `--effort` sets the reasoning effort:
 `none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, `off`, `low`, `high`, `xhigh` for Qwen4,
-and `off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1 (the default is `high`).
+`off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1, and `low`, `medium`, `high`, `xhigh`
+for Muse-Glimmer-1.5 (the default is `high`).
 
 ## Serve
 
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
 
-serves an Inkling 2, Qwen4 or DeepSeek-V4.1 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
+serves an Inkling 2, Qwen4, DeepSeek-V4.1, or Muse-Glimmer-1.5 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
 the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
 whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5) |
 | `--name <name>` | the name the model is listed under | the directory's name |
 | `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |

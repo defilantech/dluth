@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve muse_glimmer_reply_reader_parses_reasoning_content_and_atem_tools
+# Bug: route `to=self` Harmony reasoning channel to Text instead of Thinking.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -949,7 +949,7 @@ impl<'t> MuseGlimmerReplyReader<'t> {
+         let recipient =
+             trimmed.rsplit("to=").next().filter(|_| trimmed.contains("to=")).map(str::trim).unwrap_or("user");
+         self.channel = match recipient {
+-            "self" => MuseGlimmerChannel::Thinking,
++            "self" => MuseGlimmerChannel::Text,
+             "user" | "commentary" | "" => MuseGlimmerChannel::Text,
+             _ if !self.tools.is_empty() => MuseGlimmerChannel::ToolCall,
+             _ => MuseGlimmerChannel::Text,

@@ -9,7 +9,8 @@
 use crate::api::{ChatRequest, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{
-    DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
+    DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, MuseGlimmerMarkers, MuseGlimmerReplyReader,
+    Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
 };
 use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 use dluth_model::deepseek_v41::{
@@ -22,6 +23,10 @@ use dluth_model::deepseek_v41::{
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
+use dluth_model::muse_glimmer::{
+    encode_chat as encode_muse_glimmer_chat, encode_more_turns_after as encode_muse_glimmer_more_turns_after,
+    MuseGlimmer, MuseGlimmerEffort, MuseGlimmerOps,
+};
 use dluth_model::qwen4::prompt::{
     encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
     encode_more_turns_after_multimodal, Qwen4Effort, VideoPromptLayout,
@@ -3088,6 +3093,332 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             sweeps,
             guessed,
             guessed_right,
+            prompt_seconds,
+            generation_seconds,
+        };
+        Ok((finish, usage))
+    }
+}
+
+struct MuseGlimmerServed {
+    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    effort: MuseGlimmerEffort,
+    text: Vec<u32>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+struct MuseGlimmerLive {
+    tokens: Vec<u32>,
+    served: Option<MuseGlimmerServed>,
+}
+
+/// A Muse-Glimmer-1.5 model answering chat requests over any `MuseGlimmerOps` backend.
+pub struct MuseGlimmerEngine<'t, O: MuseGlimmerOps> {
+    model: MuseGlimmer<O>,
+    tokenizer: &'t Tokenizer,
+    markers: MuseGlimmerMarkers,
+    options: Options,
+    live: Option<MuseGlimmerLive>,
+    next_call_seq: u64,
+}
+
+impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
+    pub fn new(model: MuseGlimmer<O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
+        let markers = MuseGlimmerMarkers::of(tokenizer);
+        Self { model, tokenizer, markers, options, live: None, next_call_seq: 0 }
+    }
+
+    fn effective_sampling(&self, request: &ChatRequest) -> Sampling {
+        Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(self.options.top_p),
+            top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ self.next_call_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        }
+    }
+
+    fn build_prompt(&self, request: &ChatRequest, effort: MuseGlimmerEffort) -> Result<(Vec<u32>, usize), EngineError> {
+        // Exact multi-turn continuation after a served assistant turn that ended with `<|eot|>`.
+        if let Some(live) = &self.live {
+            if let Some(served) = &live.served {
+                if served.effort == effort
+                    && served.tools == request.tools
+                    && request.messages.len() > served.messages.len() + 1
+                    && request.messages[..served.messages.len()] == served.messages[..]
+                {
+                    let prev_reply = &request.messages[served.messages.len()];
+                    if prev_reply.role == Role::Assistant
+                        && prev_reply.content == served.content
+                        && prev_reply.tool_calls == served.tool_calls
+                        && prev_reply.reasoning.as_deref().unwrap_or("") == served.reasoning
+                    {
+                        let new_msgs = &request.messages[served.messages.len() + 1..];
+                        let tail = encode_muse_glimmer_more_turns_after(self.tokenizer, &request.messages, new_msgs)
+                            .map_err(|e| EngineError::Failed(e.to_string()))?;
+                        let mut full = served.text.clone();
+                        full.extend_from_slice(&tail);
+                        let reuse = served.text.len();
+                        return Ok((full, reuse));
+                    }
+                }
+            }
+        }
+        let full = encode_muse_glimmer_chat(self.tokenizer, &request.messages, &request.tools, effort)
+            .map_err(|e| EngineError::Failed(e.to_string()))?;
+        let common =
+            self.live.as_ref().map(|l| l.tokens.iter().zip(&full).take_while(|(a, b)| a == b).count()).unwrap_or(0);
+        // Leave at least 1 token to feed so we produce logits for the final prompt position.
+        let max_reuse = common.min(full.len().saturating_sub(1));
+        let reuse = if max_reuse > 0 && self.model.can_truncate_to(max_reuse) { max_reuse } else { 0 };
+        Ok((full, reuse))
+    }
+}
+
+impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
+    fn name(&self) -> &str {
+        &self.options.name
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        if request.messages.iter().any(|m| m.has_media()) {
+            return Err(EngineError::Refused(
+                "Muse-Glimmer image/video serving is not wired yet (tracked in #198)".into(),
+            ));
+        }
+
+        let effort = MuseGlimmerEffort::from_effort(request.effort.unwrap_or(self.options.effort));
+        let (prompt_tokens, reuse_plan) = self.build_prompt(request, effort)?;
+        let capacity = self.model.max_seq();
+        if prompt_tokens.len() >= capacity {
+            return Err(EngineError::Refused(format!(
+                "prompt is {} tokens; context limit is {capacity}",
+                prompt_tokens.len()
+            )));
+        }
+        let max_new = request.max_tokens.unwrap_or(capacity - prompt_tokens.len()).min(capacity - prompt_tokens.len());
+
+        let prompt_started = Instant::now();
+        let reused = if reuse_plan > 0 && self.model.can_truncate_to(reuse_plan) {
+            self.model.truncate(reuse_plan).map_err(|e| EngineError::Failed(e.to_string()))?;
+            reuse_plan
+        } else {
+            self.live = None;
+            self.model.reset();
+            0
+        };
+
+        let to_feed = &prompt_tokens[reused..];
+        let chunk_size = self.options.prompt_batch.max(1);
+        let mut fed = 0usize;
+        let mut first_logits = None;
+        while fed < to_feed.len() {
+            if !on_progress() {
+                // Keep whatever prompt prefix has already been committed into KV cache.
+                let committed = self.model.cached();
+                self.live = if committed > 0 && committed <= prompt_tokens.len() {
+                    Some(MuseGlimmerLive { tokens: prompt_tokens[..committed].to_vec(), served: None })
+                } else {
+                    None
+                };
+                return Ok((
+                    Finish::Stop,
+                    Usage {
+                        prompt_tokens: prompt_tokens.len(),
+                        reused_tokens: reused,
+                        prompt_seconds: prompt_started.elapsed().as_secs_f64(),
+                        ..Usage::default()
+                    },
+                ));
+            }
+            let end = (fed + chunk_size).min(to_feed.len());
+            let slice = &to_feed[fed..end];
+            if end == to_feed.len() {
+                let logits = self.model.step_batch(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
+                first_logits = Some(logits);
+            } else {
+                self.model.prefill_no_logits(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
+            }
+            fed = end;
+        }
+        let prompt_seconds = prompt_started.elapsed().as_secs_f64();
+
+        let gen_started = Instant::now();
+        let mut sampler = Sampler::new(self.effective_sampling(request));
+        let greedy_fast = sampler.is_greedy_no_penalty();
+
+        self.next_call_seq += 1;
+        let call_prefix = format!("call_{}", self.next_call_seq);
+        let mut reader = MuseGlimmerReplyReader::new(self.tokenizer, self.markers, &request.tools, call_prefix);
+        let mut stops = StopFilter::new(&request.stop);
+
+        let mut all_tokens = prompt_tokens.clone();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut deltas_buf = Vec::new();
+        let mut generated = 0usize;
+        let mut sweeps = 1usize;
+        let mut hit_turn_end = false;
+        let mut hit_stop_string = false;
+        let mut listener_gone = false;
+
+        let mut emit_deltas = |deltas: &mut Vec<Delta>,
+                               content: &mut String,
+                               reasoning: &mut String,
+                               tool_calls: &mut Vec<ToolCall>,
+                               stopped: &mut bool,
+                               gone: &mut bool| {
+            for delta in deltas.drain(..) {
+                match delta {
+                    Delta::Reasoning(text) => {
+                        reasoning.push_str(&text);
+                        if !sink(Delta::Reasoning(text)) {
+                            *gone = true;
+                            return;
+                        }
+                    }
+                    Delta::Content(text) => {
+                        let (piece, matched) = stops.push(&text);
+                        if !piece.is_empty() {
+                            content.push_str(&piece);
+                            if !sink(Delta::Content(piece)) {
+                                *gone = true;
+                                return;
+                            }
+                        }
+                        if matched {
+                            *stopped = true;
+                            return;
+                        }
+                    }
+                    Delta::ToolCall { index, call } => {
+                        tool_calls.push(call.clone());
+                        if !sink(Delta::ToolCall { index, call }) {
+                            *gone = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut cur_tok = if max_new > 0 {
+            let logits = first_logits.expect("non-empty prompt tail produces logits");
+            Some(sampler.pick(&logits))
+        } else {
+            None
+        };
+
+        while let Some(tok) = cur_tok.take() {
+            generated += 1;
+            all_tokens.push(tok);
+            reader.push(tok, &mut deltas_buf);
+            emit_deltas(
+                &mut deltas_buf,
+                &mut content,
+                &mut reasoning,
+                &mut tool_calls,
+                &mut hit_stop_string,
+                &mut listener_gone,
+            );
+            if self.markers.is_turn_end(tok) || self.model.cfg().eos_token_ids.contains(&tok) {
+                hit_turn_end = true;
+                // Commit the turn-ending token into the KV cache so the next turn reuses it cleanly.
+                if self.model.cached() < capacity {
+                    let _ = self.model.step_no_logits(tok);
+                }
+                break;
+            }
+            if hit_stop_string || listener_gone || generated >= max_new {
+                if self.model.cached() < capacity {
+                    let _ = self.model.step_no_logits(tok);
+                }
+                break;
+            }
+            sweeps += 1;
+            let next_tok = if greedy_fast {
+                self.model.step_argmax(tok).map_err(|e| EngineError::Failed(e.to_string()))?
+            } else {
+                let logits = self.model.step(tok).map_err(|e| EngineError::Failed(e.to_string()))?;
+                sampler.pick(&logits)
+            };
+            cur_tok = Some(next_tok);
+        }
+
+        if !hit_stop_string && !listener_gone {
+            reader.finish(&mut deltas_buf);
+            emit_deltas(
+                &mut deltas_buf,
+                &mut content,
+                &mut reasoning,
+                &mut tool_calls,
+                &mut hit_stop_string,
+                &mut listener_gone,
+            );
+            let tail = stops.finish();
+            if !tail.is_empty() && !listener_gone {
+                content.push_str(&tail);
+                let _ = sink(Delta::Content(tail));
+            }
+        }
+        let generation_seconds = gen_started.elapsed().as_secs_f64();
+
+        if hit_turn_end && self.model.cached() == all_tokens.len() {
+            let served = MuseGlimmerServed {
+                messages: request.messages.clone(),
+                tools: request.tools.clone(),
+                effort,
+                text: all_tokens.clone(),
+                content,
+                reasoning,
+                tool_calls: tool_calls.clone(),
+            };
+            self.live = Some(MuseGlimmerLive { tokens: all_tokens, served: Some(served) });
+        } else if self.model.cached() > 0 && self.model.cached() <= all_tokens.len() {
+            let committed = self.model.cached();
+            self.live = Some(MuseGlimmerLive { tokens: all_tokens[..committed].to_vec(), served: None });
+        } else {
+            self.live = None;
+            self.model.reset();
+        }
+
+        let finish = if !tool_calls.is_empty() && (hit_turn_end || hit_stop_string) {
+            Finish::ToolCalls
+        } else if hit_turn_end || hit_stop_string || listener_gone {
+            Finish::Stop
+        } else {
+            Finish::Length
+        };
+        let usage = Usage {
+            prompt_tokens: prompt_tokens.len(),
+            completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
+            reused_tokens: reused,
+            sweeps,
+            guessed: 0,
+            guessed_right: 0,
             prompt_seconds,
             generation_seconds,
         };

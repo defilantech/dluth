@@ -10,6 +10,7 @@ use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes,
 use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
+use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
 use dluth_cuda::rdma::{RdmaComm, RdmaConfig};
@@ -22,11 +23,12 @@ use dluth_model::deepseek_v41::{
 };
 use dluth_model::inkling::mtp::load_mtp_config;
 use dluth_model::inkling::{load_config, model_kind, Drafter, Inkling, ModelKind};
+use dluth_model::muse_glimmer::{self, MuseGlimmer};
 use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
-use dluth_serve::engine::{DeepseekV41Engine, Qwen4Engine};
+use dluth_serve::engine::{DeepseekV41Engine, MuseGlimmerEngine, Qwen4Engine};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -415,6 +417,69 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     result
 }
 
+fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.draft.is_some() {
+        return Err("--draft is not yet supported for Muse-Glimmer models (tracked in #197)".into());
+    }
+    if args.max_image_pixels_given || args.max_video_frames_given {
+        return Err("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into());
+    }
+    if args.max_batch_given && args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for Muse-Glimmer models".into());
+    }
+    if args.world_size > 1 {
+        return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = muse_glimmer::load_config(&args.model).map_err(|e| text(&e))?;
+    let context = if args.context_given {
+        args.context
+    } else {
+        cfg.max_position_embeddings.min(cli::MUSE_GLIMMER_DEFAULT_CONTEXT)
+    };
+    if context == 0 || context > cfg.max_position_embeddings {
+        return Err(format!("--context {context} must be between 1 and {}", cfg.max_position_embeddings));
+    }
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 128;
+    }
+    if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
+        if !args.temperature_given {
+            if let Some(t) = gen_defaults.temperature {
+                args.options.temperature = t;
+            }
+        }
+        if !args.top_p_given {
+            if let Some(p) = gen_defaults.top_p {
+                args.options.top_p = p;
+            }
+        }
+        if !args.top_k_given {
+            if let Some(k) = gen_defaults.top_k {
+                args.options.top_k = k;
+            }
+        }
+    }
+    args.options.guesses = 0;
+
+    let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+
+    let started = Instant::now();
+    let ops = CudaMuseGlimmerOps::new(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
+    eprintln!(
+        "{:.1} GB of weights and KV cache on the device after {:.0} s",
+        ops.weight_bytes() as f64 / 1e9,
+        started.elapsed().as_secs_f64()
+    );
+    let model = MuseGlimmer::from_ops(ops);
+    let mut engine = MuseGlimmerEngine::new(model, &tokenizer, args.options.clone());
+    let summary = format!("context {context} tokens");
+    cli::serve_engine(&mut engine, &args, &summary)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -436,7 +501,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::Qwen4Moe => serve_qwen4(args),
         ModelKind::Qwen3 => Err("serve takes an Inkling 2, Qwen4 or DeepSeek-V4.1 model".into()),
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
-        ModelKind::MuseGlimmer => Err("Muse-Glimmer serving is not wired yet (tracked in #192)".into()),
+        ModelKind::MuseGlimmer => serve_muse_glimmer(args),
     }
 }
 

@@ -14,8 +14,11 @@ use dluth_model::ModelError;
 use std::ffi::c_void;
 
 /// Maximum tokens processed in one batched prefill pass through the layers.
-const PREFILL_CHUNK: usize = 64;
+const PREFILL_CHUNK: usize = 128;
 const TILE_B: u32 = 8;
+/// Minimum batch size where Tensor Core `mg_nvfp4_gemm_tc` beats warp-per-row `mg_nvfp4_gemm`.
+const TC_MIN_BATCH: usize = 8;
+const ARGMAX_BLOCKS: usize = 256;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -120,13 +123,18 @@ pub struct CudaMuseGlimmerOps<'m> {
     nvfp4_gemv_b1: Kernel<'m>,
     nvfp4_gate_up_swiglu_b1: Kernel<'m>,
     nvfp4_gemm: Kernel<'m>,
+    nvfp4_gemm_tc: Kernel<'m>,
     nvfp4_gate_up_swiglu: Kernel<'m>,
+    silu_mul_inplace: Kernel<'m>,
     bf16_gemm: Kernel<'m>,
     bf16_gate_up_swiglu: Kernel<'m>,
     qk_norm_rope_kv_write: Kernel<'m>,
     attn_ring_gated: Kernel<'m>,
     lm_head_nvfp4_softcap: Kernel<'m>,
+    lm_head_nvfp4_softcap_vec4: Kernel<'m>,
     lm_head_bf16_softcap: Kernel<'m>,
+    argmax_stage1: Kernel<'m>,
+    argmax_stage2: Kernel<'m>,
 
     // Device weights
     embed: DevLinear,
@@ -145,7 +153,11 @@ pub struct CudaMuseGlimmerOps<'m> {
     attended_buf: Buffer,
     delta_buf: Buffer,
     mlp_gated_buf: Buffer,
+    mlp_up_buf: Buffer,
     logits_buf: Buffer,
+    argmax_vals_buf: Buffer,
+    argmax_ids_buf: Buffer,
+    argmax_out_buf: Buffer,
 
     /// Every device allocation owned by this struct, freed on `Drop`.
     owned: Vec<Buffer>,
@@ -181,13 +193,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let nvfp4_gemv_b1 = k("mg_nvfp4_gemv_b1")?;
         let nvfp4_gate_up_swiglu_b1 = k("mg_nvfp4_gate_up_swiglu_b1")?;
         let nvfp4_gemm = k("mg_nvfp4_gemm")?;
+        let nvfp4_gemm_tc = k("mg_nvfp4_gemm_tc")?;
         let nvfp4_gate_up_swiglu = k("mg_nvfp4_gate_up_swiglu")?;
+        let silu_mul_inplace = k("mg_silu_mul_inplace")?;
         let bf16_gemm = k("mg_bf16_gemm")?;
         let bf16_gate_up_swiglu = k("mg_bf16_gate_up_swiglu")?;
         let qk_norm_rope_kv_write = k("mg_qk_norm_rope_kv_write")?;
         let attn_ring_gated = k("mg_attn_ring_gated")?;
         let lm_head_nvfp4_softcap = k("mg_lm_head_nvfp4_softcap")?;
+        let lm_head_nvfp4_softcap_vec4 = k("mg_lm_head_nvfp4_softcap_vec4")?;
         let lm_head_bf16_softcap = k("mg_lm_head_bf16_softcap")?;
+        let argmax_stage1 = k("mg_argmax_stage1")?;
+        let argmax_stage2 = k("mg_argmax_stage2")?;
 
         let mut owned = Vec::new();
         let build = (|| -> Result<_, ModelError> {
@@ -257,7 +274,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let attended_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * q_dim * 4)?;
             let delta_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * h * 4)?;
             let mlp_gated_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * inter * 4)?;
+            let mlp_up_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * inter * 4)?;
             let logits_buf = alloc_zeroed(dev, &mut owned, cfg.vocab_size * 4)?;
+            let argmax_vals_buf = alloc_zeroed(dev, &mut owned, ARGMAX_BLOCKS * 4)?;
+            let argmax_ids_buf = alloc_zeroed(dev, &mut owned, ARGMAX_BLOCKS * 4)?;
+            let argmax_out_buf = alloc_zeroed(dev, &mut owned, 4)?;
 
             dev.synchronize().map_err(failed)?;
 
@@ -277,7 +298,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 attended_buf,
                 delta_buf,
                 mlp_gated_buf,
+                mlp_up_buf,
                 logits_buf,
+                argmax_vals_buf,
+                argmax_ids_buf,
+                argmax_out_buf,
             ))
         })();
 
@@ -297,7 +322,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             attended_buf,
             delta_buf,
             mlp_gated_buf,
+            mlp_up_buf,
             logits_buf,
+            argmax_vals_buf,
+            argmax_ids_buf,
+            argmax_out_buf,
         ) = match build {
             Ok(v) => v,
             Err(e) => {
@@ -321,13 +350,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             nvfp4_gemv_b1,
             nvfp4_gate_up_swiglu_b1,
             nvfp4_gemm,
+            nvfp4_gemm_tc,
             nvfp4_gate_up_swiglu,
+            silu_mul_inplace,
             bf16_gemm,
             bf16_gate_up_swiglu,
             qk_norm_rope_kv_write,
             attn_ring_gated,
             lm_head_nvfp4_softcap,
+            lm_head_nvfp4_softcap_vec4,
             lm_head_bf16_softcap,
+            argmax_stage1,
+            argmax_stage2,
             embed,
             lm_head,
             final_norm,
@@ -342,7 +376,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             attended_buf,
             delta_buf,
             mlp_gated_buf,
+            mlp_up_buf,
             logits_buf,
+            argmax_vals_buf,
+            argmax_ids_buf,
+            argmax_out_buf,
             owned,
         })
     }
@@ -377,6 +415,25 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // SAFETY: `codes`, `scales`, `x_handle`, and `y_handle` are valid device allocations
                 // sized for `(rows, cols)` NVFP4 weights with `cols % 32 == 0` and 1 activation row.
                 unsafe { self.nvfp4_gemv_b1.launch((r.div_ceil(8), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+            }
+            DevLinear::Nvfp4 { codes, scales, scale2 } if batch >= TC_MIN_BATCH => {
+                let mut ch = codes.handle;
+                let mut sh = scales.handle;
+                let mut s2 = scale2;
+                let mut args = [
+                    ptr(&mut ch),
+                    ptr(&mut sh),
+                    real(&mut s2),
+                    ptr(&mut xh),
+                    ptr(&mut yh),
+                    num(&mut r),
+                    num(&mut c),
+                    num(&mut b),
+                ];
+                // SAFETY: `codes`, `scales`, `x_handle`, and `y_handle` are valid device allocations
+                // sized for `(rows, cols)` NVFP4 weights (`cols % 16 == 0`) and `(batch, cols/rows)` activations.
+                unsafe { self.nvfp4_gemm_tc.launch((r.div_ceil(128), b.div_ceil(16), 1), (256, 1, 1), &mut args) }
+                    .map_err(failed)
             }
             DevLinear::Nvfp4 { codes, scales, scale2 } => {
                 let mut ch = codes.handle;
@@ -669,8 +726,27 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 unsafe { self.post_norm_res_pre_norm.launch((b_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
             }
 
-            // 6. Fused SwiGLU MLP (gate + up + silu_mul) and down projection.
-            self.launch_gate_up_swiglu(layer, self.normed_buf.handle, self.mlp_gated_buf.handle, batch)?;
+            // 6. SwiGLU MLP (Tensor Core gate + up + silu_mul for prefill, fused B<=7 GEMV otherwise) and down projection.
+            if batch >= TC_MIN_BATCH && self.cfg.weight_format == MuseGlimmerWeightFormat::ModelOptNvfp4 {
+                self.launch_linear(
+                    layer.mlp_gate_proj,
+                    self.normed_buf.handle,
+                    self.mlp_gated_buf.handle,
+                    inter,
+                    h,
+                    batch,
+                )?;
+                self.launch_linear(layer.mlp_up_proj, self.normed_buf.handle, self.mlp_up_buf.handle, inter, h, batch)?;
+                let mut gh = self.mlp_gated_buf.handle;
+                let mut uh = self.mlp_up_buf.handle;
+                let mut n = (batch * inter) as u32;
+                let mut args = [ptr(&mut gh), ptr(&mut uh), num(&mut n)];
+                // SAFETY: `mlp_gated_buf` and `mlp_up_buf` both hold `batch * inter` floats.
+                unsafe { self.silu_mul_inplace.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+                    .map_err(failed)?;
+            } else {
+                self.launch_gate_up_swiglu(layer, self.normed_buf.handle, self.mlp_gated_buf.handle, batch)?;
+            }
             self.launch_linear(layer.mlp_down_proj, self.mlp_gated_buf.handle, self.delta_buf.handle, h, inter, batch)?;
 
             // 7. Fused post-FFN centered RMSNorm + residual + next layer input_norm (or final plain norm).
@@ -709,6 +785,16 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         }
 
         // LM head on the LAST token row (`normed_buf + (batch - 1) * hidden * 4`) + softcap.
+        self.launch_lm_head(batch)?;
+        let mut raw = vec![0u8; self.cfg.vocab_size * 4];
+        self.dev.download(&self.logits_buf, &mut raw).map_err(failed)?;
+        let logits: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+        Ok(Some(logits))
+    }
+
+    fn launch_lm_head(&self, batch: usize) -> Result<(), ModelError> {
+        let h = self.cfg.hidden_size;
+        let mut h_u32 = h as u32;
         let mut last_x = self.normed_buf.handle + ((batch - 1) * h * 4) as u64;
         let mut lh = self.logits_buf.handle;
         let mut vocab = self.cfg.vocab_size as u32;
@@ -716,6 +802,24 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut softcap = self.cfg.final_logit_softcapping;
         let grid = (vocab.div_ceil(8), 1, 1);
         match self.lm_head {
+            DevLinear::Nvfp4 { codes, scales, scale2 } if h.is_multiple_of(32) => {
+                let mut ch = codes.handle;
+                let mut sh = scales.handle;
+                let mut s2 = scale2;
+                let mut args = [
+                    ptr(&mut ch),
+                    ptr(&mut sh),
+                    real(&mut s2),
+                    ptr(&mut last_x),
+                    ptr(&mut lh),
+                    num(&mut vocab),
+                    num(&mut h_u32),
+                    real(&mut out_mult),
+                    real(&mut softcap),
+                ];
+                // SAFETY: `codes`, `scales`, `last_x`, and `logits_buf` are valid device allocations (`hidden % 32 == 0`).
+                unsafe { self.lm_head_nvfp4_softcap_vec4.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)
+            }
             DevLinear::Nvfp4 { codes, scales, scale2 } => {
                 let mut ch = codes.handle;
                 let mut sh = scales.handle;
@@ -732,7 +836,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     real(&mut softcap),
                 ];
                 // SAFETY: `codes`, `scales`, `last_x`, and `logits_buf` are valid device allocations.
-                unsafe { self.lm_head_nvfp4_softcap.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)?;
+                unsafe { self.lm_head_nvfp4_softcap.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)
             }
             DevLinear::Bf16 { weight } => {
                 let mut wh = weight.handle;
@@ -746,14 +850,27 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     real(&mut softcap),
                 ];
                 // SAFETY: `weight`, `last_x`, and `logits_buf` are valid device allocations.
-                unsafe { self.lm_head_bf16_softcap.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)?;
+                unsafe { self.lm_head_bf16_softcap.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)
             }
         }
+    }
 
-        let mut raw = vec![0u8; self.cfg.vocab_size * 4];
-        self.dev.download(&self.logits_buf, &mut raw).map_err(failed)?;
-        let logits: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
-        Ok(Some(logits))
+    fn launch_argmax(&self) -> Result<u32, ModelError> {
+        let mut lh = self.logits_buf.handle;
+        let mut bvh = self.argmax_vals_buf.handle;
+        let mut bih = self.argmax_ids_buf.handle;
+        let mut outh = self.argmax_out_buf.handle;
+        let mut vocab = self.cfg.vocab_size as u32;
+        let mut n_blocks = ARGMAX_BLOCKS as u32;
+        let mut args1 = [ptr(&mut lh), ptr(&mut bvh), ptr(&mut bih), num(&mut vocab)];
+        // SAFETY: `logits_buf`, `argmax_vals_buf`, and `argmax_ids_buf` are valid device allocations.
+        unsafe { self.argmax_stage1.launch((n_blocks, 1, 1), (256, 1, 1), &mut args1) }.map_err(failed)?;
+        let mut args2 = [ptr(&mut bvh), ptr(&mut bih), ptr(&mut outh), num(&mut n_blocks)];
+        // SAFETY: `argmax_vals_buf`, `argmax_ids_buf`, and `argmax_out_buf` are valid device allocations.
+        unsafe { self.argmax_stage2.launch((1, 1, 1), (256, 1, 1), &mut args2) }.map_err(failed)?;
+        let mut bytes = [0u8; 4];
+        self.dev.download(&self.argmax_out_buf, &mut bytes).map_err(failed)?;
+        Ok(u32::from_le_bytes(bytes))
     }
 }
 
@@ -780,6 +897,26 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
 
     fn reset(&mut self) {
         self.cached = 0;
+    }
+
+    fn can_truncate_to(&self, pos: usize) -> bool {
+        if pos > self.cached {
+            return false;
+        }
+        self.layers
+            .iter()
+            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap))
+    }
+
+    fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
+        if !self.can_truncate_to(pos) {
+            return Err(ModelError::Capacity(format!(
+                "cannot truncate Muse-Glimmer KV cache from {} to {pos}",
+                self.cached
+            )));
+        }
+        self.cached = pos;
+        Ok(())
     }
 
     fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
@@ -833,6 +970,37 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         }
         self.launch_embed(&[token], self.x_buf.handle, true)?;
         let _ = self.forward_chunk(1, false)?;
+        Ok(())
+    }
+
+    fn step_token_argmax(&mut self, token: u32) -> Result<u32, ModelError> {
+        if self.cached >= self.max_seq {
+            return Err(ModelError::Capacity(format!("sequence length exceeds max_seq {}", self.max_seq)));
+        }
+        self.launch_embed(&[token], self.x_buf.handle, true)?;
+        let _ = self.forward_chunk(1, false)?;
+        self.launch_lm_head(1)?;
+        self.launch_argmax()
+    }
+
+    fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.cached + tokens.len() > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached + tokens.len(),
+                self.max_seq
+            )));
+        }
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
+            self.launch_embed(&tokens[offset..offset + chunk_len], self.x_buf.handle, true)?;
+            let _ = self.forward_chunk(chunk_len, false)?;
+            offset += chunk_len;
+        }
         Ok(())
     }
 

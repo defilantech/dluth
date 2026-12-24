@@ -4,7 +4,7 @@
 diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
 --- a/crates/dluth-cuda/kernels/muse_glimmer.cu
 +++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
-@@ -723,8 +723,7 @@ extern "C" __global__ void mg_attn_ring_gated(const float* q, const unsigned sho
+@@ -751,8 +751,7 @@ extern "C" __global__ void mg_attn_ring_gated(const float* q, const unsigned sho
                  val += s_acc[w][tid] * scale;
              }
          }

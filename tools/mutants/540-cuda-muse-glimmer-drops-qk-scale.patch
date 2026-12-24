@@ -4,7 +4,7 @@
 diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
 --- a/crates/dluth-cuda/kernels/muse_glimmer.cu
 +++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
-@@ -604,7 +604,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write(float* q, const float* k, co
+@@ -632,7 +632,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write(float* q, const float* k, co
      __syncthreads();
  
      if (tid < head_dim) {

@@ -543,6 +543,29 @@ prompt tokens) after a warm-up request.
   BF16, `bf16_tiles_g128` keeps exact two-piece BF16 arithmetic, and the real-model NVFP4 batched prefill, MTP,
   and DFlash2 tests match `--guesses 0` with zero leaked device buffers.
 
+## Muse-Glimmer-1.5-30B ModelOpt NVFP4 initial serving baseline on a GB10, 2026-12-24 (UTC)
+
+Measured on the GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8088`) with `dluth-cuda serve --context 65536`
+on `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`16.6 GB` of device weights and BF16 KV cache loaded in `11 s`,
+`sm_121a` BF16 Tensor Core W4A16 NVFP4 prefill GEMM `mg_nvfp4_gemm_tc`, vectorized `uint4` `lm_head`, GPU-side
+2-stage `argmax`, no speculative decoding yet). Requests used temperature `0`, reasoning effort `low`, `--cold`,
+`--max-tokens 128` (every answer cut at the limit), after one warm-up request, with the first `16,000` and
+`31,500` characters of `docs/learning/*.md` prepended for the 4K and 8K cases.
+
+| case | runs | prompt tokens | reused tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 3 | 170 | 149 | 0.56 | 304.3 | 13.1 |
+| 4K context | 1 | 3,992 | 141 | 26.76 | 149.2 | 9.5 |
+| 8K context | 1 | 7,520 | 0 | 54.82 | 137.2 | 8.6 |
+
+- **System-prompt prefix reuse works automatically within the sliding window.** Because Muse-Glimmer-1.5 places
+  the system prompt before the user message, empty-context and 4K `--cold` runs reused `138` to `149` live
+  system-prompt tokens while the live sequence stayed within the 2,048-token sliding window.
+- **This is the pre-DFlash-2, pre-FlashDecoding baseline.** Solo decode runs without CUDA Graphs or DFlash-2
+  speculation, and the 13 global NoPE layers scan their BF16 KV cache with one warp per head. NVFP4 DFlash-2
+  drafting, CUDA Graphs, and optional NVFP4 global KV compression are tracked in
+  [#197](https://github.com/defilantech/dluth/issues/197).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

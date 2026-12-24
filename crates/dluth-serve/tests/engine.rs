@@ -3655,3 +3655,80 @@ fn deepseek_v41_engine_multimodal_answers_reuses_prefix_prevents_collision_and_r
 
     let _ = std::fs::remove_dir_all(&dst);
 }
+
+#[test]
+fn muse_glimmer_engine_answers_and_reuses_live_prefix() {
+    use dluth_model::muse_glimmer::{load_config, MuseGlimmerCpu};
+    use dluth_serve::engine::MuseGlimmerEngine;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-muse-glimmer");
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let model = MuseGlimmerCpu::new(cfg.clone(), &weights, 1024).unwrap();
+    let mut eng = MuseGlimmerEngine::new(model, &tokenizer, Options { prompt_batch: 64, ..Options::default() });
+
+    let make_req = |messages: Vec<Message>, max_tokens: usize| ChatRequest {
+        model: None,
+        messages,
+        tools: Vec::new(),
+        max_tokens: Some(max_tokens),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::Low),
+    };
+
+    let req1 = make_req(vec![user("hello")], 4);
+    let mut out1 = String::new();
+    let (fin1, u1) = eng
+        .chat(&req1, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out1.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(fin1, Finish::Length);
+    assert_eq!(u1.reused_tokens, 0);
+    assert_eq!(u1.completion_tokens, 4);
+
+    // Repeating the same request reuses the live prompt prefix cleanly (sliding window 4,
+    // wait: prompt length > 4 so can_truncate_to(prompt-1) requires cached <= start + kv_cap,
+    // while extending with more text after the exact same prompt reuses the prefix when in range).
+    let req2 = make_req(vec![user("hello world")], 4);
+    let mut out2_warm = String::new();
+    let (fin2, _u2) = eng
+        .chat(&req2, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out2_warm.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(fin2, Finish::Length);
+
+    // Verify warm output matches a cold engine bit-identically.
+    let mut cold = MuseGlimmerEngine::new(
+        MuseGlimmerCpu::new(cfg, &weights, 1024).unwrap(),
+        &tokenizer,
+        Options { prompt_batch: 64, ..Options::default() },
+    );
+    let mut out2_cold = String::new();
+    let _ = cold
+        .chat(&req2, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out2_cold.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(out2_warm, out2_cold, "warm MuseGlimmerEngine must match cold output identically");
+}

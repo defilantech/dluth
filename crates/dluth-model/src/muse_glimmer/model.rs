@@ -76,6 +76,13 @@ pub trait MuseGlimmerOps {
     fn cached(&self) -> usize;
     fn reset(&mut self);
 
+    /// Whether the live KV cache can safely rewind from `self.cached()` to `pos` without
+    /// having overwritten any sliding-window slots needed by positions `>= pos`.
+    fn can_truncate_to(&self, pos: usize) -> bool;
+
+    /// Rewinds the live KV cache to `pos` (requiring `can_truncate_to(pos)`).
+    fn truncate(&mut self, pos: usize) -> Result<(), ModelError>;
+
     /// Reads one raw (un-normed) token embedding row of length `cfg.hidden_size`.
     /// Kept un-normed so DFlash-2 can share `embed_tokens` directly.
     fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError>;
@@ -100,6 +107,21 @@ pub trait MuseGlimmerOps {
         let mut normed = vec![0.0f32; self.cfg().hidden_size];
         cpu::rmsnorm_plain(&raw, self.cfg().rms_norm_eps, &mut normed);
         let _ = self.step_embed(&normed, false)?;
+        Ok(())
+    }
+
+    /// Advances the model by one token id and returns the greedy argmax token id.
+    /// Backends can override this to avoid downloading the full `[vocab_size]` logits vector.
+    fn step_token_argmax(&mut self, token: u32) -> Result<u32, ModelError> {
+        let logits = self.step_token(token)?;
+        Ok(argmax(&logits))
+    }
+
+    /// Feeds a slice of tokens without running `lm_head`.
+    fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        for &tok in tokens {
+            self.step_token_no_logits(tok)?;
+        }
         Ok(())
     }
 
@@ -327,6 +349,26 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
         self.cached = 0;
     }
 
+    fn can_truncate_to(&self, pos: usize) -> bool {
+        if pos > self.cached {
+            return false;
+        }
+        self.layers
+            .iter()
+            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap))
+    }
+
+    fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
+        if !self.can_truncate_to(pos) {
+            return Err(ModelError::Capacity(format!(
+                "cannot truncate Muse-Glimmer KV cache from {} to {pos}",
+                self.cached
+            )));
+        }
+        self.cached = pos;
+        Ok(())
+    }
+
     fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
         let tid = token as usize;
         if tid >= self.cfg.vocab_size {
@@ -492,6 +534,14 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
         self.ops.reset();
     }
 
+    pub fn can_truncate_to(&self, pos: usize) -> bool {
+        self.ops.can_truncate_to(pos)
+    }
+
+    pub fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
+        self.ops.truncate(pos)
+    }
+
     pub fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
         self.ops.raw_embed(token, out)
     }
@@ -500,8 +550,31 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
         self.ops.step_token(token)
     }
 
+    pub fn step_argmax(&mut self, token: u32) -> Result<u32, ModelError> {
+        self.ops.step_token_argmax(token)
+    }
+
+    pub fn step_no_logits(&mut self, token: u32) -> Result<(), ModelError> {
+        self.ops.step_token_no_logits(token)
+    }
+
     pub fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.ops.step_batch(tokens)
+    }
+
+    /// Feeds `tokens` without computing logits (used for chunked prefill before the final chunk).
+    pub fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.cached() + tokens.len() > self.max_seq() {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached() + tokens.len(),
+                self.max_seq()
+            )));
+        }
+        self.ops.prefill_no_logits(tokens)
     }
 
     /// Runs greedy decoding from `prompt`, stopping after `max_new` tokens or when any token
@@ -524,16 +597,16 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
             )));
         }
         self.reset();
-        let mut logits = self.step_batch(prompt)?;
+        let first_logits = self.step_batch(prompt)?;
         let mut out = Vec::with_capacity(max_new);
-        for _ in 0..max_new {
-            let next = argmax(&logits);
+        let mut next = argmax(&first_logits);
+        for step_idx in 0..max_new {
             out.push(next);
             on_token(next);
-            if stops.contains(&next) || out.len() == max_new {
+            if stops.contains(&next) || step_idx + 1 == max_new {
                 break;
             }
-            logits = self.step(next)?;
+            next = self.step_argmax(next)?;
         }
         Ok(out)
     }

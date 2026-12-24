@@ -59,6 +59,34 @@ static __device__ __forceinline__ float2 mg_decode_e4m3x2(unsigned char a, unsig
     return __half22float2(*reinterpret_cast<const __half2*>(&h2));
 }
 
+// Native sm_121a hardware E2M1x2 (1 byte -> 2 floats, low nibble first).
+static __device__ __forceinline__ float2 mg_decode_e2m1x2(unsigned char b) {
+    unsigned int h2;
+    unsigned short bs = (unsigned short)b;
+    asm("{\n\t"
+        ".reg .b8 bb;\n\t"
+        "cvt.u8.u16 bb, %1;\n\t"
+        "cvt.rn.f16x2.e2m1x2 %0, bb;\n\t"
+        "}"
+        : "=r"(h2)
+        : "h"(bs));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+}
+
+static __device__ __forceinline__ unsigned int mg_pack_bf16x2(float a, float b) {
+    return (unsigned int)mg_f32_to_bf16(a) | ((unsigned int)mg_f32_to_bf16(b) << 16);
+}
+
+static __device__ __forceinline__ void mg_mma_m16n8k16_bf16(float& d0, float& d1, float& d2, float& d3,
+                                                            unsigned int a0, unsigned int a1, unsigned int a2,
+                                                            unsigned int a3, unsigned int b0, unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
 // Decodes `batch` rows of NVFP4 `embed_tokens` into `out[batch, hidden]`, optionally applying
 // weightless RMSNorm (`apply_norm != 0`) matching `MuseGlimmerTextNormedEmbedding`.
 // Grid: (batch, 1, 1), Block: (256, 1, 1).
@@ -728,6 +756,118 @@ extern "C" __global__ void mg_attn_ring_gated(const float* q, const unsigned sho
     }
 }
 
+// Native sm_121a Tensor Core W4A16 NVFP4 prefill GEMM (`m16n8k16.row.col.f32.bf16.bf16.f32`).
+// Each 256-thread block (8 warps) computes a 16-token x 128-row output tile (16 rows per warp),
+// sharing a 16 x 64 BF16 activation tile in shared memory and decoding each 16-weight NVFP4 block
+// directly into the `m16n8k16` B operand registers with zero shared memory for weights.
+// Requires `cols % 16 == 0`. Grid: (ceil(rows / 128), ceil(batch / 16), 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_nvfp4_gemm_tc(const unsigned char* codes, const unsigned char* scales, float scale2,
+                                            const float* x, float* y, unsigned int rows, unsigned int cols,
+                                            unsigned int batch) {
+    __shared__ unsigned short a_sh[16][68];
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int t = (lane & 3u) << 1;
+
+    unsigned int m_base = blockIdx.y * 16u;
+    unsigned int n_base = blockIdx.x * 128u + warp * 16u;
+
+    float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+    float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+
+    unsigned int row0 = n_base + g;
+    unsigned int row1 = n_base + 8u + g;
+    size_t code_stride = cols / 2u;
+    size_t scale_stride = cols / 16u;
+    const unsigned char* r0_codes = (row0 < rows) ? (codes + (size_t)row0 * code_stride) : nullptr;
+    const unsigned char* r0_scales = (row0 < rows) ? (scales + (size_t)row0 * scale_stride) : nullptr;
+    const unsigned char* r1_codes = (row1 < rows) ? (codes + (size_t)row1 * code_stride) : nullptr;
+    const unsigned char* r1_scales = (row1 < rows) ? (scales + (size_t)row1 * scale_stride) : nullptr;
+
+    unsigned int m_ld = tid >> 4;
+    unsigned int k_ld = (tid & 15u) << 2;
+
+    for (unsigned int k0 = 0u; k0 < cols; k0 += 64u) {
+        if (m_base + m_ld < batch && k0 + k_ld < cols) {
+            float4 fv = *reinterpret_cast<const float4*>(x + (size_t)(m_base + m_ld) * cols + k0 + k_ld);
+            a_sh[m_ld][k_ld] = mg_f32_to_bf16(fv.x);
+            a_sh[m_ld][k_ld + 1u] = mg_f32_to_bf16(fv.y);
+            a_sh[m_ld][k_ld + 2u] = mg_f32_to_bf16(fv.z);
+            a_sh[m_ld][k_ld + 3u] = mg_f32_to_bf16(fv.w);
+        } else {
+            a_sh[m_ld][k_ld] = 0;
+            a_sh[m_ld][k_ld + 1u] = 0;
+            a_sh[m_ld][k_ld + 2u] = 0;
+            a_sh[m_ld][k_ld + 3u] = 0;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (unsigned int sub = 0u; sub < 4u; ++sub) {
+            unsigned int k = k0 + sub * 16u;
+            if (k >= cols) break;
+            unsigned int blk = k >> 4;
+            unsigned int ks = sub * 16u;
+
+            unsigned int a0 = (unsigned int)a_sh[g][ks + t] | ((unsigned int)a_sh[g][ks + t + 1u] << 16);
+            unsigned int a1 = (unsigned int)a_sh[g + 8u][ks + t] | ((unsigned int)a_sh[g + 8u][ks + t + 1u] << 16);
+            unsigned int a2 = (unsigned int)a_sh[g][ks + 8u + t] | ((unsigned int)a_sh[g][ks + 9u + t] << 16);
+            unsigned int a3 =
+                (unsigned int)a_sh[g + 8u][ks + 8u + t] | ((unsigned int)a_sh[g + 8u][ks + 9u + t] << 16);
+
+            unsigned int b0 = 0u, b1 = 0u;
+            if (r0_codes != nullptr) {
+                float sc = mg_decode_e4m3(r0_scales[blk]);
+                float2 p0 = mg_decode_e2m1x2(r0_codes[blk * 8u + (lane & 3u)]);
+                float2 p1 = mg_decode_e2m1x2(r0_codes[blk * 8u + 4u + (lane & 3u)]);
+                b0 = mg_pack_bf16x2(p0.x * sc, p0.y * sc);
+                b1 = mg_pack_bf16x2(p1.x * sc, p1.y * sc);
+            }
+            mg_mma_m16n8k16_bf16(d00, d01, d02, d03, a0, a1, a2, a3, b0, b1);
+
+            unsigned int c0 = 0u, c1 = 0u;
+            if (r1_codes != nullptr) {
+                float sc = mg_decode_e4m3(r1_scales[blk]);
+                float2 p0 = mg_decode_e2m1x2(r1_codes[blk * 8u + (lane & 3u)]);
+                float2 p1 = mg_decode_e2m1x2(r1_codes[blk * 8u + 4u + (lane & 3u)]);
+                c0 = mg_pack_bf16x2(p0.x * sc, p0.y * sc);
+                c1 = mg_pack_bf16x2(p1.x * sc, p1.y * sc);
+            }
+            mg_mma_m16n8k16_bf16(d10, d11, d12, d13, a0, a1, a2, a3, c0, c1);
+        }
+        __syncthreads();
+    }
+
+    unsigned int n0 = n_base + t;
+    unsigned int n1 = n_base + 8u + t;
+    if (m_base + g < batch) {
+        float* yrow = y + (size_t)(m_base + g) * rows;
+        if (n0 < rows) yrow[n0] = d00 * scale2;
+        if (n0 + 1u < rows) yrow[n0 + 1u] = d01 * scale2;
+        if (n1 < rows) yrow[n1] = d10 * scale2;
+        if (n1 + 1u < rows) yrow[n1 + 1u] = d11 * scale2;
+    }
+    if (m_base + g + 8u < batch) {
+        float* yrow = y + (size_t)(m_base + g + 8u) * rows;
+        if (n0 < rows) yrow[n0] = d02 * scale2;
+        if (n0 + 1u < rows) yrow[n0 + 1u] = d03 * scale2;
+        if (n1 < rows) yrow[n1] = d12 * scale2;
+        if (n1 + 1u < rows) yrow[n1 + 1u] = d13 * scale2;
+    }
+}
+
+// Elementwise SwiGLU activation: `gate_inout[i] = silu(gate_inout[i]) * up[i]`.
+// Grid: (ceil(n / 256), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_silu_mul_inplace(float* gate_inout, const float* up, unsigned int n) {
+    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate_inout[i];
+        gate_inout[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
 // Fused NVFP4 `lm_head` matvec + `output_multiplier` + `final_logit_softcapping` tanh softcap.
 // Grid: (ceil(vocab / 8), 1, 1), Block: (256, 1, 1).
 extern "C" __global__ void mg_lm_head_nvfp4_softcap(const unsigned char* codes, const unsigned char* scales,
@@ -781,5 +921,134 @@ extern "C" __global__ void mg_lm_head_bf16_softcap(const unsigned short* w, cons
     float sum = mg_warp_sum(acc);
     if (lane == 0u) {
         logits[row] = softcap * tanhf((sum * out_mult) / softcap);
+    }
+}
+
+// High-bandwidth uint4 (32 weights/lane) NVFP4 `lm_head` + softcap. Requires `hidden % 32 == 0`.
+// Grid: (ceil(vocab / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_lm_head_nvfp4_softcap_vec4(const unsigned char* codes, const unsigned char* scales,
+                                                         float scale2, const float* x, float* logits,
+                                                         unsigned int vocab, unsigned int hidden, float out_mult,
+                                                         float softcap) {
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.x * 8u + warp;
+    if (row >= vocab) return;
+
+    unsigned int pairs = hidden / 32u;
+    const uint4* row_codes = reinterpret_cast<const uint4*>(codes + (size_t)row * (hidden / 2u));
+    const unsigned short* row_scales = reinterpret_cast<const unsigned short*>(scales + (size_t)row * (hidden / 16u));
+
+    float acc = 0.0f;
+    for (unsigned int p = lane; p < pairs; p += 32u) {
+        uint4 c = row_codes[p];
+        unsigned short sc2 = row_scales[p];
+        float2 sc = mg_decode_e4m3x2((unsigned char)(sc2 & 0xffu), (unsigned char)(sc2 >> 8));
+        const float4* xb = reinterpret_cast<const float4*>(x + p * 32u);
+
+        float2 a0, a1, a2, a3, a4, a5, a6, a7;
+        mg_decode_e2m1x8(c.x, a0, a1, a2, a3);
+        mg_decode_e2m1x8(c.y, a4, a5, a6, a7);
+        float4 f0 = xb[0], f1 = xb[1], f2 = xb[2], f3 = xb[3];
+        float p0 = (a0.x * f0.x + a0.y * f0.y + a1.x * f0.z + a1.y * f0.w) +
+                   (a2.x * f1.x + a2.y * f1.y + a3.x * f1.z + a3.y * f1.w) +
+                   (a4.x * f2.x + a4.y * f2.y + a5.x * f2.z + a5.y * f2.w) +
+                   (a6.x * f3.x + a6.y * f3.y + a7.x * f3.z + a7.y * f3.w);
+
+        mg_decode_e2m1x8(c.z, a0, a1, a2, a3);
+        mg_decode_e2m1x8(c.w, a4, a5, a6, a7);
+        float4 f4 = xb[4], f5 = xb[5], f6 = xb[6], f7 = xb[7];
+        float p1 = (a0.x * f4.x + a0.y * f4.y + a1.x * f4.z + a1.y * f4.w) +
+                   (a2.x * f5.x + a2.y * f5.y + a3.x * f5.z + a3.y * f5.w) +
+                   (a4.x * f6.x + a4.y * f6.y + a5.x * f6.z + a5.y * f6.w) +
+                   (a6.x * f7.x + a6.y * f7.y + a7.x * f7.z + a7.y * f7.w);
+        acc += p0 * sc.x + p1 * sc.y;
+    }
+    float sum = mg_warp_sum(acc) * scale2;
+    if (lane == 0u) {
+        logits[row] = softcap * tanhf((sum * out_mult) / softcap);
+    }
+}
+
+// 2-stage deterministic GPU argmax (ties break to lowest index).
+// Stage 1: Grid (n_blocks, 1, 1), Block (256, 1, 1), each block reduces a chunk into block_vals/block_ids.
+extern "C" __global__ void mg_argmax_stage1(const float* x, float* block_vals, unsigned int* block_ids,
+                                            unsigned int n) {
+    __shared__ float s_val[8];
+    __shared__ unsigned int s_id[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    unsigned int stride = gridDim.x * 256u;
+
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0xffffffffu;
+    for (unsigned int i = blockIdx.x * 256u + tid; i < n; i += stride) {
+        float v = x[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_val[warp] = best_v;
+        s_id[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = s_val[0];
+        unsigned int bi = s_id[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
+                bv = s_val[w];
+                bi = s_id[w];
+            }
+        }
+        block_vals[blockIdx.x] = bv;
+        block_ids[blockIdx.x] = bi;
+    }
+}
+
+// Stage 2: Grid (1, 1, 1), Block (256, 1, 1). Reduces `n_blocks <= 256` into `out_id[0]`.
+extern "C" __global__ void mg_argmax_stage2(const float* block_vals, const unsigned int* block_ids,
+                                            unsigned int* out_id, unsigned int n_blocks) {
+    __shared__ float s_val[8];
+    __shared__ unsigned int s_id[8];
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31u;
+    unsigned int warp = tid >> 5;
+    float best_v = (tid < n_blocks) ? block_vals[tid] : -3.402823466e+38f;
+    unsigned int best_i = (tid < n_blocks) ? block_ids[tid] : 0xffffffffu;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+        unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_val[warp] = best_v;
+        s_id[warp] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = s_val[0];
+        unsigned int bi = s_id[0];
+        for (int w = 1; w < 8; ++w) {
+            if (s_val[w] > bv || (s_val[w] == bv && s_id[w] < bi)) {
+                bv = s_val[w];
+                bi = s_id[w];
+            }
+        }
+        out_id[0] = bi;
     }
 }

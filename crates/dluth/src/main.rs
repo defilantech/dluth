@@ -684,7 +684,48 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::MuseGlimmer => {
-            Err(Failure::Refused("Muse-Glimmer serving is not wired yet (tracked in #192)".into()))
+            if args.draft.is_some() {
+                return Err(Failure::Refused(
+                    "--draft is not yet supported for Muse-Glimmer models (tracked in #197)".into(),
+                ));
+            }
+            if args.max_image_pixels_given || args.max_video_frames_given {
+                return Err(Failure::Refused("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into()));
+            }
+            if args.max_batch > 1 {
+                return Err(Failure::Refused("--max-batch > 1 is not yet supported for Muse-Glimmer models".into()));
+            }
+            let cfg = muse_glimmer::load_config(&args.model).map_err(refused)?;
+            let context = if args.context_given {
+                args.context
+            } else {
+                cfg.max_position_embeddings.min(dluth_serve::cli::MUSE_GLIMMER_DEFAULT_CONTEXT)
+            };
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let model = MuseGlimmerCpu::new(cfg, &weights, context).map_err(refused)?;
+            let mut options = args.options.clone();
+            if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
+                if !args.temperature_given {
+                    if let Some(t) = gen_defaults.temperature {
+                        options.temperature = t;
+                    }
+                }
+                if !args.top_p_given {
+                    if let Some(p) = gen_defaults.top_p {
+                        options.top_p = p;
+                    }
+                }
+                if !args.top_k_given {
+                    if let Some(k) = gen_defaults.top_k {
+                        options.top_k = k;
+                    }
+                }
+            }
+            options.guesses = 0;
+            let summary = format!("context {context} tokens");
+            let mut engine = dluth_serve::engine::MuseGlimmerEngine::new(model, &tokenizer, options);
+            dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }
 }
