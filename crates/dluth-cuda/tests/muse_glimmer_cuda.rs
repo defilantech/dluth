@@ -132,7 +132,7 @@ fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
         "tie_word_embeddings": false,
         "is_causal": false,
         "num_target_layers": cfg.num_hidden_layers,
-        "sliding_window": 4,
+        "sliding_window": 6,
         "use_sliding_window": true,
         "layer_types": ["sliding_attention", "sliding_attention"],
         "dflash_config": {
@@ -180,16 +180,25 @@ fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
                      prefix: &str,
                      rows: usize,
                      cols: usize,
-                     seed: u8| {
-        let codes: Vec<u8> = (0..rows * (cols / 2)).map(|i| ((i as u8).wrapping_add(seed)) & 0x77).collect();
+                     seed: u8,
+                     s2: f32| {
+        let codes: Vec<u8> = (0..rows * (cols / 2))
+            .map(|i| {
+                let row = i / (cols / 2);
+                let col = i % (cols / 2);
+                let lo = ((row * 13 + col * 7 + seed as usize * 5) % 16) as u8;
+                let hi = ((row * 17 + col * 11 + seed as usize * 3) % 16) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
         let scales = vec![0x38u8; rows * (cols / 16)];
-        let scale2 = 0.05f32.to_le_bytes();
+        let scale2 = s2.to_le_bytes();
         add_raw(header, data, &format!("{prefix}.weight"), "U8", &[rows, cols / 2], &codes);
         add_raw(header, data, &format!("{prefix}.weight_scale"), "F8_E4M3", &[rows, cols / 16], &scales);
         add_raw(header, data, &format!("{prefix}.weight_scale_2"), "F32", &[], &scale2);
     };
 
-    add_nvfp4(&mut header, &mut data, "fc", h, taps.len() * h, 1);
+    add_nvfp4(&mut header, &mut data, "fc", h, taps.len() * h, 1, 0.25);
     add_bf16(&mut header, &mut data, "hidden_norm.weight", &[h], 1.0);
     add_bf16(&mut header, &mut data, "norm.weight", &[h], 1.0);
     add_bf16(&mut header, &mut data, "candidate_selector.hidden_projection.weight", &[rank, h], 0.02);
@@ -199,17 +208,17 @@ fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
         let p = format!("layers.{i}");
         add_bf16(&mut header, &mut data, &format!("{p}.input_layernorm.weight"), &[h], 1.0);
         add_bf16(&mut header, &mut data, &format!("{p}.post_attention_layernorm.weight"), &[h], 1.0);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 2 + i as u8);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 3 + i as u8);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 4 + i as u8);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.o_proj"), h, q_w, 5 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 2 + i as u8, 0.25);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 3 + i as u8, 0.25);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 4 + i as u8, 1.0);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.o_proj"), h, q_w, 5 + i as u8, 1.0);
         add_bf16(&mut header, &mut data, &format!("{p}.self_attn.q_norm.weight"), &[hd], 1.0);
         add_bf16(&mut header, &mut data, &format!("{p}.self_attn.k_norm.weight"), &[hd], 1.0);
         add_bf16(&mut header, &mut data, &format!("{p}.attention_conv.base_kernel"), &[2, ksz, h], 0.5);
         add_bf16(&mut header, &mut data, &format!("{p}.attention_conv.kernel_projection.weight"), &[conv_out, h], 0.01);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.gate_proj"), inter, h, 6 + i as u8);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.up_proj"), inter, h, 7 + i as u8);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.down_proj"), h, inter, 8 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.gate_proj"), inter, h, 6 + i as u8, 0.05);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.up_proj"), inter, h, 7 + i as u8, 0.05);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.down_proj"), h, inter, 8 + i as u8, 0.05);
         add_bf16(&mut header, &mut data, &format!("{p}.mlp_conv.base_kernel"), &[2, ksz, h], 0.5);
         add_bf16(&mut header, &mut data, &format!("{p}.mlp_conv.kernel_projection.weight"), &[conv_out, h], 0.01);
     }
@@ -229,7 +238,7 @@ fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
     let mut cpu = MuseGlimmer::from_ops(cpu_ops);
 
     let mut gpu_ops = CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &target_w, 64).unwrap();
-    gpu_ops.attach_dflash2(&module, dcfg, &draft_w).unwrap();
+    gpu_ops.attach_dflash2(&module, dcfg.clone(), &draft_w).unwrap();
     let mut gpu = MuseGlimmer::from_ops(gpu_ops);
 
     let prompt = [1u32, 2, 3, 4, 5, 6];
@@ -252,6 +261,42 @@ fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
     cpu.commit_verified(start_pos, 1).unwrap();
     gpu.commit_verified(start_pos, 1).unwrap();
     assert_eq!(gpu.draft_step(gpu_ver[0], 3).unwrap(), cpu.draft_step(cpu_ver[0], 3).unwrap());
+
+    // Skip drafter ingest on positions `0..6` (leaving ring slots `0..6` zeroed) and ingest
+    // `6..12` into slots `6..12` (`ring_cap = window + slack`). Then advance 4 more tokens and
+    // rewind to `12`: GPU must index modulo `ring_cap` (not `window`) and match the CPU oracle.
+    let mut cpu2_ops = CpuMuseGlimmerOps::new(cfg.clone(), &target_w, 64).unwrap();
+    let cpu2_d = CpuMuseGlimmerDFlash::new(dcfg.clone(), &draft_w, &cfg, &target_w).unwrap();
+    cpu2_ops.attach_drafter(cpu2_d).unwrap();
+    let mut cpu2 = MuseGlimmer::from_ops(cpu2_ops);
+
+    let mut gpu2_ops = CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &target_w, 64).unwrap();
+    gpu2_ops.attach_dflash2(&module, dcfg, &draft_w).unwrap();
+    let mut gpu2 = MuseGlimmer::from_ops(gpu2_ops);
+
+    let long_prompt = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    cpu2.set_skip_drafter_ingest(true);
+    gpu2.set_skip_drafter_ingest(true);
+    cpu2.prefill_no_logits(&long_prompt[..6]).unwrap();
+    gpu2.prefill_no_logits(&long_prompt[..6]).unwrap();
+    cpu2.set_skip_drafter_ingest(false);
+    gpu2.set_skip_drafter_ingest(false);
+    let _ = cpu2.step_batch(&long_prompt[6..]).unwrap();
+    let _ = gpu2.step_batch(&long_prompt[6..]).unwrap();
+    let rewind_pos = gpu2.cached();
+    let expected_draft = cpu2.draft_step(anchor, 3).unwrap();
+    assert_eq!(gpu2.draft_step(anchor, 3).unwrap(), expected_draft);
+
+    for tok in [anchor, 7u32, 8, 9] {
+        let _ = cpu2.step(tok).unwrap();
+        let _ = gpu2.step(tok).unwrap();
+    }
+    assert!(cpu2.can_truncate_to(rewind_pos));
+    assert!(gpu2.can_truncate_to(rewind_pos));
+    cpu2.truncate(rewind_pos).unwrap();
+    gpu2.truncate(rewind_pos).unwrap();
+    assert_eq!(gpu2.draft_step(anchor, 3).unwrap(), expected_draft);
+    assert_eq!(cpu2.draft_step(anchor, 3).unwrap(), expected_draft);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -767,6 +812,149 @@ fn nvfp4_quantize_acts_smem_matches_wide_bit_for_bit() {
     assert_eq!(out_cw, out_cs, "codes mismatch between smem and wide quantizers");
 
     for b in [x_buf, c_wide, s_wide, g_wide, c_smem, s_smem, g_smem] {
+        dev.free(b).unwrap();
+    }
+}
+
+#[test]
+fn mg_dflash2_attend_ring_cap_matches_cpu() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16, Backend};
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+    let attend = module.kernel("mg_dflash2_attend").unwrap();
+
+    let (heads, kv_heads, hd) = (4usize, 2usize, 16usize);
+    let (window, ring_cap, pos, bs) = (8usize, 20usize, 14usize, 4usize);
+    let (q_w, kv_w) = (heads * hd, kv_heads * hd);
+    let group = heads / kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    let q: Vec<f32> = (0..bs * q_w).map(|i| (((i * 29 + 7) % 31) as f32 - 15.0) * 0.08).collect();
+    let k_draft: Vec<f32> = (0..bs * kv_w).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08).collect();
+    let v_draft: Vec<f32> = (0..bs * kv_w).map(|i| (((i * 13 + 11) % 23) as f32 - 11.0) * 0.08).collect();
+    // Distinct values per ring slot so indexing modulo `window` instead of `ring_cap` at `pos = 14`
+    // reads slots `0..6` instead of `8..14` and diverges strongly.
+    let k_ring_bf16: Vec<u16> = (0..ring_cap * kv_w)
+        .map(|i| {
+            let slot = i / kv_w;
+            let col = i % kv_w;
+            let v = (((slot * 41 + col * 19 + 5) % 37) as f32 - 18.0) * 0.09;
+            f32_to_bf16(v)
+        })
+        .collect();
+    let v_ring_bf16: Vec<u16> = (0..ring_cap * kv_w)
+        .map(|i| {
+            let slot = i / kv_w;
+            let col = i % kv_w;
+            let v = (((slot * 53 + col * 23 + 13) % 41) as f32 - 20.0) * 0.11;
+            f32_to_bf16(v)
+        })
+        .collect();
+
+    let to_f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let to_u16_bytes = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+    let q_buf = dev.alloc(q.len() * 4).unwrap();
+    let kr_buf = dev.alloc(k_ring_bf16.len() * 2).unwrap();
+    let vr_buf = dev.alloc(v_ring_bf16.len() * 2).unwrap();
+    let kd_buf = dev.alloc(k_draft.len() * 4).unwrap();
+    let vd_buf = dev.alloc(v_draft.len() * 4).unwrap();
+    let out_buf = dev.alloc(bs * q_w * 4).unwrap();
+    dev.upload(&q_buf, &to_f32_bytes(&q)).unwrap();
+    dev.upload(&kr_buf, &to_u16_bytes(&k_ring_bf16)).unwrap();
+    dev.upload(&vr_buf, &to_u16_bytes(&v_ring_bf16)).unwrap();
+    dev.upload(&kd_buf, &to_f32_bytes(&k_draft)).unwrap();
+    dev.upload(&vd_buf, &to_f32_bytes(&v_draft)).unwrap();
+
+    let mut qh = q_buf.handle;
+    let mut krh = kr_buf.handle;
+    let mut vrh = vr_buf.handle;
+    let mut kdh = kd_buf.handle;
+    let mut vdh = vd_buf.handle;
+    let mut oh = out_buf.handle;
+    let mut nh = heads as u32;
+    let mut nkv = kv_heads as u32;
+    let mut hdv = hd as u32;
+    let mut wv = window as u32;
+    let mut rcv = ring_cap as u32;
+    let mut pv = pos as u32;
+    let mut bsv = bs as u32;
+    let mut ic = 0u32;
+    let mut null_ptr = 0u64;
+    let mut args: [*mut c_void; 15] = [
+        std::ptr::from_mut(&mut qh).cast(),
+        std::ptr::from_mut(&mut krh).cast(),
+        std::ptr::from_mut(&mut vrh).cast(),
+        std::ptr::from_mut(&mut kdh).cast(),
+        std::ptr::from_mut(&mut vdh).cast(),
+        std::ptr::from_mut(&mut oh).cast(),
+        std::ptr::from_mut(&mut nh).cast(),
+        std::ptr::from_mut(&mut nkv).cast(),
+        std::ptr::from_mut(&mut hdv).cast(),
+        std::ptr::from_mut(&mut wv).cast(),
+        std::ptr::from_mut(&mut rcv).cast(),
+        std::ptr::from_mut(&mut pv).cast(),
+        std::ptr::from_mut(&mut bsv).cast(),
+        std::ptr::from_mut(&mut ic).cast(),
+        std::ptr::from_mut(&mut null_ptr).cast(),
+    ];
+    // SAFETY: all device buffers match `(heads, kv_heads, head_dim, ring_cap, block_size)` and `d_pos == null`.
+    unsafe { attend.launch((nh, bsv, 1), (128, 1, 1), &mut args) }.unwrap();
+
+    let mut out_raw = vec![0u8; bs * q_w * 4];
+    dev.download(&out_buf, &mut out_raw).unwrap();
+    let gpu_out: Vec<f32> = out_raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+
+    let mut cpu_out = vec![0.0f32; bs * q_w];
+    for t in 0..bs {
+        let q_pos = pos + t;
+        let ctx_start = (q_pos + 1).saturating_sub(window).min(pos);
+        let ctx_len = pos - ctx_start;
+        let total = ctx_len + bs;
+        let mut scores = vec![0.0f32; total];
+        for head in 0..heads {
+            let kvh = head / group;
+            let qv = &q[t * q_w + head * hd..t * q_w + (head + 1) * hd];
+            for (idx, p) in (ctx_start..pos).enumerate() {
+                let slot = p % ring_cap;
+                let kr = &k_ring_bf16[slot * kv_w + kvh * hd..slot * kv_w + (kvh + 1) * hd];
+                scores[idx] = qv.iter().zip(kr).map(|(&a, &b)| a * bf16_to_f32(b)).sum::<f32>() * scale;
+            }
+            for j in 0..bs {
+                let kd = &k_draft[j * kv_w + kvh * hd..j * kv_w + (kvh + 1) * hd];
+                scores[ctx_len + j] = qv.iter().zip(kd).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+            }
+            let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum += *s;
+            }
+            let dst = &mut cpu_out[t * q_w + head * hd..t * q_w + (head + 1) * hd];
+            for (idx, p) in (ctx_start..pos).enumerate() {
+                let slot = p % ring_cap;
+                let vr = &v_ring_bf16[slot * kv_w + kvh * hd..slot * kv_w + (kvh + 1) * hd];
+                let w = scores[idx] / sum;
+                for (o, &v) in dst.iter_mut().zip(vr) {
+                    *o += w * bf16_to_f32(v);
+                }
+            }
+            for j in 0..bs {
+                let vd = &v_draft[j * kv_w + kvh * hd..j * kv_w + (kvh + 1) * hd];
+                let w = scores[ctx_len + j] / sum;
+                for (o, &v) in dst.iter_mut().zip(vd) {
+                    *o += w * v;
+                }
+            }
+        }
+    }
+
+    let max_diff = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff <= 1e-4, "mg_dflash2_attend ring_cap max_diff={max_diff}");
+
+    for b in [q_buf, kr_buf, vr_buf, kd_buf, vd_buf, out_buf] {
         dev.free(b).unwrap();
     }
 }

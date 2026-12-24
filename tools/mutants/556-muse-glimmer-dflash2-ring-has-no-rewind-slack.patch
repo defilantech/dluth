@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model muse_glimmer::dflash2::tests::drafter_ring_slack_allows_truncate_rewind_and_matches_oracle
+# Bug: CpuMuseGlimmerDFlash allocates only sliding_window slots with no rewind slack, preventing prefix truncation after generation.
+diff --git a/crates/dluth-model/src/muse_glimmer/dflash2.rs b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+--- a/crates/dluth-model/src/muse_glimmer/dflash2.rs
++++ b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+@@ -629,7 +629,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
+         }
+ 
+         let kv_width = cfg.kv_dim();
+-        let ring_cap = cfg.sliding_window + MUSE_GLIMMER_DFLASH_RING_SLACK;
++        let ring_cap = cfg.sliding_window;
+         let ring_len = ring_cap * kv_width;
+         let k_ring = (0..cfg.num_hidden_layers).map(|_| vec![0.0f32; ring_len]).collect();
+         let v_ring = (0..cfg.num_hidden_layers).map(|_| vec![0.0f32; ring_len]).collect();

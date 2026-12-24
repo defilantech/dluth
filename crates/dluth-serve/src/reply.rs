@@ -836,6 +836,27 @@ fn tool_param_is_string(tools: &[Tool], tool_name: &str, param_name: &str) -> bo
         == Some("string")
 }
 
+fn resolve_atem_tool_name(raw: &str, tools: &[Tool]) -> String {
+    if tools.iter().any(|t| t.name == raw) {
+        return raw.to_string();
+    }
+    // Muse-Glimmer's chat template includes dotted `namespace.function` examples, so with flat
+    // OpenAI tools the model occasionally emits `shell.shell`, `glob.glob`, or `functions.shell`.
+    // When `raw` is not a registered tool, strip a single namespace prefix if `suffix` is a
+    // registered flat tool and either the prefix is doubled/generic or no dotted tool shares that
+    // suffix.
+    if let Some((prefix, suffix)) = raw.rsplit_once('.') {
+        if !suffix.is_empty() && tools.iter().any(|t| t.name == suffix) {
+            let dot_suffix = format!(".{suffix}");
+            let generic_or_doubled = prefix == suffix || matches!(prefix, "functions" | "tools" | "default_api");
+            if generic_or_doubled || !tools.iter().any(|t| t.name.ends_with(&dot_suffix)) {
+                return suffix.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
 /// Parses one ATEM `<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`
 /// block into `(tool_name, json_arguments)`.
 fn parse_atem_tool_call(body: &str, tools: &[Tool]) -> Option<(String, String)> {
@@ -843,7 +864,8 @@ fn parse_atem_tool_call(body: &str, tools: &[Tool]) -> Option<(String, String)> 
     let after_open = &body[invoke_open + "<atem:invoke".len()..];
     let gt = after_open.find('>')?;
     let invoke_attrs = &after_open[..gt];
-    let name = unescape_xml_attr(find_attr_value(invoke_attrs, "name")?);
+    let raw_name = unescape_xml_attr(find_attr_value(invoke_attrs, "name")?);
+    let name = resolve_atem_tool_name(&raw_name, tools);
     let inner_start = &after_open[gt + 1..];
     let invoke_close = inner_start.find("</atem:invoke>")?;
     let mut rest = &inner_start[..invoke_close];
@@ -1526,5 +1548,97 @@ mod tests {
         let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
         assert_eq!(parsed["expr"], Value::String(" 2 + 2 ".into()));
         assert_eq!(parsed["precision"], serde_json::json!(4));
+    }
+
+    #[test]
+    fn muse_glimmer_reply_normalizes_hallucinated_namespace_prefixes() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-muse-glimmer/tokenizer.json");
+        let tok = Tokenizer::from_file(&path).unwrap();
+        let markers = MuseGlimmerMarkers::of(&tok);
+        let tools = vec![
+            Tool {
+                name: "shell".into(),
+                definition: serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "command": { "type": "string" }
+                            }
+                        }
+                    }
+                }),
+            },
+            Tool {
+                name: "glob".into(),
+                definition: serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": "glob",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "pattern": { "type": "string" }
+                            }
+                        }
+                    }
+                }),
+            },
+            Tool {
+                name: "search".into(),
+                definition: serde_json::json!({ "type": "function", "function": { "name": "search" } }),
+            },
+            Tool {
+                name: "mcp.search".into(),
+                definition: serde_json::json!({ "type": "function", "function": { "name": "mcp.search" } }),
+            },
+        ];
+
+        // Doubled, generic, and unambiguous namespace prefixes resolve to the registered flat tool.
+        assert_eq!(resolve_atem_tool_name("shell.shell", &tools), "shell");
+        assert_eq!(resolve_atem_tool_name("glob.glob", &tools), "glob");
+        assert_eq!(resolve_atem_tool_name("functions.shell", &tools), "shell");
+        assert_eq!(resolve_atem_tool_name("tools.glob", &tools), "glob");
+        assert_eq!(resolve_atem_tool_name("default_api.shell", &tools), "shell");
+        assert_eq!(resolve_atem_tool_name("example_ns.glob", &tools), "glob");
+        // Exact dotted tools, ambiguous namespaces, and unknown tools are preserved verbatim.
+        assert_eq!(resolve_atem_tool_name("mcp.search", &tools), "mcp.search");
+        assert_eq!(resolve_atem_tool_name("mcp_b.search", &tools), "mcp_b.search");
+        assert_eq!(resolve_atem_tool_name("foo.bar", &tools), "foo.bar");
+
+        // End-to-end streaming reader normalizes `shell.shell` before looking up parameter schemas.
+        let reply = " to=shell.shell<|message|><atem:function_calls>\n\
+            <atem:invoke name=\"shell.shell\">\n\
+            <atem:parameter name=\"command\">12345</atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls><|eom|><|start|>assistant to=functions.glob<|message|><atem:function_calls>\n\
+            <atem:invoke name=\"functions.glob\">\n\
+            <atem:parameter name=\"pattern\">**/*.rs</atem:parameter>\n\
+            </atem:invoke>\n\
+            </atem:function_calls><|eot|>";
+        let mut reader = MuseGlimmerReplyReader::new(&tok, markers, &tools, "call");
+        let mut deltas = Vec::new();
+        for id in tok.encode(reply).unwrap() {
+            reader.push(id, &mut deltas);
+        }
+        reader.finish(&mut deltas);
+        let calls: Vec<&ToolCall> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "shell");
+        let shell_args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        // Normalized name matches the `shell` schema so numeric-looking text stays a JSON string.
+        assert_eq!(shell_args["command"], Value::String("12345".into()));
+        assert_eq!(calls[1].name, "glob");
+        let glob_args: Value = serde_json::from_str(&calls[1].arguments).unwrap();
+        assert_eq!(glob_args["pattern"], Value::String("**/*.rs".into()));
     }
 }

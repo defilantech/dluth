@@ -25,6 +25,10 @@ use std::path::Path;
 /// Maximum `block_size - 1` draft proposals supported per sweep.
 pub const MUSE_GLIMMER_MAX_DRAFT: usize = 15;
 
+/// Extra KV ring slots kept beyond `sliding_window` so multi-turn prefix truncation can rewind
+/// past rejected or divergent assistant turns without discarding the full prompt cache.
+pub const MUSE_GLIMMER_DFLASH_RING_SLACK: usize = 1024;
+
 /// Linear weight storage format for a Muse-Glimmer DFlash-2 drafter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MuseGlimmerDFlashWeightFormat {
@@ -576,6 +580,7 @@ pub struct CpuMuseGlimmerDFlash<'w> {
     succ_codebook: &'w [u8],
     k_ring: Vec<Vec<f32>>,
     v_ring: Vec<Vec<f32>>,
+    ring_cap: usize,
     written: usize,
     /// Lowest position whose KV ring entry has been populated without a subsequent skip.
     valid_from: usize,
@@ -624,7 +629,8 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
         }
 
         let kv_width = cfg.kv_dim();
-        let ring_len = cfg.sliding_window * kv_width;
+        let ring_cap = cfg.sliding_window + MUSE_GLIMMER_DFLASH_RING_SLACK;
+        let ring_len = ring_cap * kv_width;
         let k_ring = (0..cfg.num_hidden_layers).map(|_| vec![0.0f32; ring_len]).collect();
         let v_ring = (0..cfg.num_hidden_layers).map(|_| vec![0.0f32; ring_len]).collect();
 
@@ -641,6 +647,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
             target_unembed,
             k_ring,
             v_ring,
+            ring_cap,
             written: 0,
             valid_from: 0,
         })
@@ -657,7 +664,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
     pub fn can_truncate_to(&self, pos: usize) -> bool {
         pos <= self.written
             && self.valid_from <= pos.saturating_sub(self.cfg.sliding_window)
-            && self.written <= pos.saturating_sub(self.cfg.sliding_window) + self.cfg.sliding_window
+            && self.written <= pos.saturating_sub(self.cfg.sliding_window) + self.ring_cap
     }
 
     pub fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
@@ -708,16 +715,16 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
         let kv_w = self.cfg.kv_dim();
         let kv_heads = self.cfg.num_key_value_heads;
         let hd = self.cfg.head_dim;
-        let win = self.cfg.sliding_window;
+        let ring_cap = self.ring_cap;
         let mut proj = vec![0.0f32; h];
         let mut ctx = vec![0.0f32; h];
         let mut kt = vec![0.0f32; kv_w];
         let mut vt = vec![0.0f32; kv_w];
 
-        let skip = count.saturating_sub(win);
+        let skip = count.saturating_sub(ring_cap);
         for t in skip..count {
             let p = pos + t;
-            let slot = p % win;
+            let slot = p % ring_cap;
             self.fc.matvec(h, in_width, &tapped[t * in_width..(t + 1) * in_width], &mut proj);
             cpu::rmsnorm(&proj, &self.hidden_norm, self.cfg.rms_norm_eps, &mut ctx);
             for (li, layer) in self.layers.iter().enumerate() {
@@ -856,6 +863,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
 
             let k_ctx = &self.k_ring[li];
             let v_ctx = &self.v_ring[li];
+            let ring_cap = self.ring_cap;
             for t in 0..bs {
                 let q_pos = pos + t;
                 let min_pos = (q_pos + 1).saturating_sub(win);
@@ -868,7 +876,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
                     let kvh = head / group;
                     let qv = &q[t * q_w + head * hd..t * q_w + (head + 1) * hd];
                     for (idx, p) in (ctx_start..pos).enumerate() {
-                        let slot = p % win;
+                        let slot = p % ring_cap;
                         let kv = &k_ctx[slot * kv_w + kvh * hd..slot * kv_w + (kvh + 1) * hd];
                         scores[idx] = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() * scale;
                     }
@@ -880,7 +888,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
                     let out_h = &mut attn_raw[t * q_w + head * hd..t * q_w + (head + 1) * hd];
                     out_h.fill(0.0);
                     for (idx, p) in (ctx_start..pos).enumerate() {
-                        let slot = p % win;
+                        let slot = p % ring_cap;
                         let vv = &v_ctx[slot * kv_w + kvh * hd..slot * kv_w + (kvh + 1) * hd];
                         let w = scores[idx];
                         for (o, &v) in out_h.iter_mut().zip(vv) {
@@ -1264,5 +1272,45 @@ mod tests {
         assert!(skipped.can_truncate_to(prompt.len()));
         let skip_guesses = skipped.draft_step(anchor, 3).unwrap();
         assert_eq!(skip_guesses, full_guesses);
+    }
+
+    #[test]
+    fn drafter_ring_slack_allows_truncate_rewind_and_matches_oracle() {
+        use crate::muse_glimmer::{CpuMuseGlimmerOps, MuseGlimmer};
+
+        let target_dir = tiny_target_dir();
+        let target_cfg = load_config(&target_dir).unwrap();
+        let target_w = Weights::open_dir(&target_dir).unwrap();
+        let draft_dir = build_tiny_draft_dir(true, false);
+        let draft_cfg = load_dflash2_config(draft_dir.path(), &target_cfg).unwrap();
+        let draft_w = Weights::open_dir(draft_dir.path()).unwrap();
+        let win = draft_cfg.sliding_window; // 4
+
+        let prompt = [1u32, 2, 3, 4, 5, 6];
+        assert!(prompt.len() > win);
+
+        let make_model = || {
+            let drafter = CpuMuseGlimmerDFlash::new(draft_cfg.clone(), &draft_w, &target_cfg, &target_w).unwrap();
+            let mut ops = CpuMuseGlimmerOps::new(target_cfg.clone(), &target_w, 64).unwrap();
+            ops.attach_drafter(drafter).unwrap();
+            MuseGlimmer::from_ops(ops)
+        };
+
+        let mut oracle = make_model();
+        let oracle_logits = oracle.step_batch(&prompt).unwrap();
+        let anchor = oracle_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        let expected_guesses = oracle.draft_step(anchor, 3).unwrap();
+
+        let mut rewound = make_model();
+        let _ = rewound.step_batch(&prompt).unwrap();
+        // Advance past `prompt.len()` (which is already > sliding_window): without ring slack,
+        // `written > prompt.len()` would overwrite slots inside `[prompt.len() - win, prompt.len())`.
+        for tok in [anchor, 7u32, 8, 9] {
+            let _ = rewound.step(tok).unwrap();
+        }
+        assert!(rewound.can_truncate_to(prompt.len()));
+        rewound.truncate(prompt.len()).unwrap();
+        let rewound_guesses = rewound.draft_step(anchor, 3).unwrap();
+        assert_eq!(rewound_guesses, expected_guesses);
     }
 }
