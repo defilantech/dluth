@@ -633,6 +633,94 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
 }
 
 #[test]
+fn nvfp4_quantize_acts_smem_matches_wide_bit_for_bit() {
+    use dluth_core::Backend;
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+    let wide = module.kernel("mg_nvfp4_quantize_acts_3p_wide").unwrap();
+    let smem = module.kernel("mg_nvfp4_quantize_acts_3p_smem").unwrap();
+    let cols: usize = 24_576;
+    let n_vecs: usize = 4;
+    smem.set_max_dynamic_shared_bytes((cols * 4) as u32).unwrap();
+
+    let mut host_x = Vec::with_capacity(n_vecs * cols * 4);
+    for v in 0..n_vecs {
+        for c in 0..cols {
+            let base = (((v * 131 + c * 17) % 97) as f32 - 48.0) * 0.03;
+            let spike = if c % 257 == v { 14.5 * if c % 2 == 0 { 1.0 } else { -1.0 } } else { 0.0 };
+            host_x.extend_from_slice(&(base + spike).to_le_bytes());
+        }
+    }
+
+    let x_buf = dev.alloc(host_x.len()).unwrap();
+    dev.upload(&x_buf, &host_x).unwrap();
+
+    let codes_bytes = 3 * n_vecs * (cols / 2);
+    let scales_bytes = 3 * n_vecs * (cols / 16);
+    let gscales_bytes = n_vecs * 2 * 4;
+    let c_wide = dev.alloc(codes_bytes).unwrap();
+    let s_wide = dev.alloc(scales_bytes).unwrap();
+    let g_wide = dev.alloc(gscales_bytes).unwrap();
+    let c_smem = dev.alloc(codes_bytes).unwrap();
+    let s_smem = dev.alloc(scales_bytes).unwrap();
+    let g_smem = dev.alloc(gscales_bytes).unwrap();
+
+    let mut xh = x_buf.handle;
+    let mut nv = n_vecs as u32;
+    let mut c_u32 = cols as u32;
+    let mut cw = c_wide.handle;
+    let mut sw = s_wide.handle;
+    let mut gw = g_wide.handle;
+    let mut args_w: [*mut c_void; 6] = [
+        std::ptr::from_mut(&mut xh).cast(),
+        std::ptr::from_mut(&mut cw).cast(),
+        std::ptr::from_mut(&mut sw).cast(),
+        std::ptr::from_mut(&mut gw).cast(),
+        std::ptr::from_mut(&mut nv).cast(),
+        std::ptr::from_mut(&mut c_u32).cast(),
+    ];
+    // SAFETY: device buffers cover `n_vecs * cols` inputs and 3-piece NVFP4 outputs.
+    unsafe { wide.launch((nv, 1, 1), (512, 1, 1), &mut args_w) }.unwrap();
+
+    let mut cs = c_smem.handle;
+    let mut ss = s_smem.handle;
+    let mut gs = g_smem.handle;
+    let mut args_s: [*mut c_void; 6] = [
+        std::ptr::from_mut(&mut xh).cast(),
+        std::ptr::from_mut(&mut cs).cast(),
+        std::ptr::from_mut(&mut ss).cast(),
+        std::ptr::from_mut(&mut gs).cast(),
+        std::ptr::from_mut(&mut nv).cast(),
+        std::ptr::from_mut(&mut c_u32).cast(),
+    ];
+    // SAFETY: device buffers cover `n_vecs * cols` inputs and 3-piece NVFP4 outputs; dynamic smem is `cols * 4`.
+    unsafe { smem.launch_with_smem((nv, 1, 1), (512, 1, 1), (cols * 4) as u32, &mut args_s) }.unwrap();
+
+    let mut out_cw = vec![0u8; codes_bytes];
+    let mut out_sw = vec![0u8; scales_bytes];
+    let mut out_gw = vec![0u8; gscales_bytes];
+    let mut out_cs = vec![0u8; codes_bytes];
+    let mut out_ss = vec![0u8; scales_bytes];
+    let mut out_gs = vec![0u8; gscales_bytes];
+    dev.download(&c_wide, &mut out_cw).unwrap();
+    dev.download(&s_wide, &mut out_sw).unwrap();
+    dev.download(&g_wide, &mut out_gw).unwrap();
+    dev.download(&c_smem, &mut out_cs).unwrap();
+    dev.download(&s_smem, &mut out_ss).unwrap();
+    dev.download(&g_smem, &mut out_gs).unwrap();
+
+    assert_eq!(out_gs, out_gw, "global_scales mismatch between smem and wide quantizers");
+    assert_eq!(out_sw, out_ss, "block scales mismatch between smem and wide quantizers");
+    assert_eq!(out_cw, out_cs, "codes mismatch between smem and wide quantizers");
+
+    for b in [x_buf, c_wide, s_wide, g_wide, c_smem, s_smem, g_smem] {
+        dev.free(b).unwrap();
+    }
+}
+
+#[test]
 #[ignore]
 fn real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10() {
     let Ok(dir) = std::env::var("DLUTH_MUSE_GLIMMER_30B") else {

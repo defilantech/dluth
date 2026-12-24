@@ -94,6 +94,21 @@ impl Kernel<'_> {
         check("cuFuncSetAttribute", code, &format!("kernel {} ({bytes} B dynamic smem)", self.name))
     }
 
+    /// Requests the maximum L1/shared carveout for shared memory so multiple ~46 KB blocks can
+    /// co-reside on a single SM without falling back to the 64 KB default carveout.
+    pub fn set_preferred_smem_carveout_max(&self) -> Result<(), CudaError> {
+        self.dev.make_current()?;
+        // SAFETY: `self.function` belongs to a live loaded module and 100 is `CU_SHAREDMEM_CARVEOUT_MAX_SHARED`.
+        let code = unsafe {
+            sys::cuFuncSetAttribute(
+                self.function,
+                sys::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100 as std::ffi::c_int,
+            )
+        };
+        check("cuFuncSetAttribute", code, &format!("kernel {} (max smem carveout)", self.name))
+    }
+
     /// Starts the kernel on a grid of `grid` blocks of `block` threads each and returns
     /// without waiting for it; `Backend::synchronize` waits.
     ///

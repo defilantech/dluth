@@ -1281,6 +1281,102 @@ extern "C" __global__ void mg_nvfp4_quantize_acts_3p_wide(const float* x, unsign
     }
 }
 
+// Single-DRAM-read dynamic-shared-memory 3-piece NVFP4 activation quantizer (`8192 < cols <= 24576`,
+// `cols % 64 == 0`). Caches the row (up to `24,576 * 4 = 98,304 B <= 99 KB` opt-in smem on sm_121a)
+// once from DRAM, writes piece-0 residuals back into smem, and quantizes pieces 1 and 2 from smem
+// without re-reading DRAM or re-decoding piece 0. Bit-identical to `mg_nvfp4_quantize_acts_3p_wide`.
+// Grid: (n_vecs, 1, 1), Block: (512, 1, 1), Dynamic smem: `cols * 4` bytes.
+extern "C" __global__ void mg_nvfp4_quantize_acts_3p_smem(const float* x, unsigned char* codes, unsigned char* scales,
+                                                          float* global_scales, unsigned int n_vecs,
+                                                          unsigned int cols) {
+    extern __shared__ __align__(16) float s_x[];
+    __shared__ float smax[16];
+    unsigned int v = blockIdx.x;
+    if (v >= n_vecs) return;
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int lane = tid & 31u;
+    unsigned int n_warps = blockDim.x >> 5;
+    const float* xv = x + (size_t)v * cols;
+    unsigned int blocks = cols >> 4;
+    size_t piece_code_stride = (size_t)n_vecs * (cols >> 1);
+    size_t piece_scale_stride = (size_t)n_vecs * blocks;
+
+    // 1. Single coalesced global float4 read into smem + row max `g0`.
+    float local_max = 0.0f;
+    const float4* x4 = reinterpret_cast<const float4*>(xv);
+    float4* sx4 = reinterpret_cast<float4*>(s_x);
+    unsigned int n4 = cols >> 2;
+    for (unsigned int i = tid; i < n4; i += blockDim.x) {
+        float4 f = x4[i];
+        sx4[i] = f;
+        local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w))));
+    }
+    for (int o = 16; o > 0; o >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    if (lane == 0u) smax[warp] = local_max;
+    __syncthreads();
+    if (tid == 0u) {
+        float m0 = 0.0f;
+        for (unsigned int w = 0u; w < n_warps; ++w) m0 = fmaxf(m0, smax[w]);
+        float g0 = (m0 > 0.0f) ? (m0 / (6.0f * 448.0f)) : 1.0f;
+        smax[0] = g0;
+        global_scales[2 * (size_t)v] = g0;
+    }
+    __syncthreads();
+    float g0 = smax[0];
+
+    // 2. Quantize piece 0 from smem, overwrite smem with residual, and compute residual max `g1`.
+    float local_rmax = 0.0f;
+    unsigned long long* code0_base = reinterpret_cast<unsigned long long*>(codes + (size_t)v * (cols >> 1));
+    unsigned char* scale0_base = scales + (size_t)v * blocks;
+    for (unsigned int b = tid; b < blocks; b += blockDim.x) {
+        float4* sb = sx4 + 4u * b;
+        float4 f0 = sb[0], f1 = sb[1], f2 = sb[2], f3 = sb[3];
+        float vals[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w,
+                          f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
+        float bmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) bmax = fmaxf(bmax, fabsf(vals[i]));
+        float rm = mg_act_quantize_block16_p0(vals, bmax, g0, scale0_base + b, code0_base + b);
+        sb[0] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        sb[1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
+        sb[2] = make_float4(vals[8], vals[9], vals[10], vals[11]);
+        sb[3] = make_float4(vals[12], vals[13], vals[14], vals[15]);
+        local_rmax = fmaxf(local_rmax, rm);
+    }
+    for (int o = 16; o > 0; o >>= 1) local_rmax = fmaxf(local_rmax, __shfl_xor_sync(0xffffffffu, local_rmax, o));
+    if (lane == 0u) smax[warp] = local_rmax;
+    __syncthreads();
+    if (tid == 0u) {
+        float m1 = 0.0f;
+        for (unsigned int w = 0u; w < n_warps; ++w) m1 = fmaxf(m1, smax[w]);
+        float g1 = (m1 > 0.0f) ? (m1 / (6.0f * 448.0f)) : 1.0f;
+        smax[0] = g1;
+        global_scales[2 * (size_t)v + 1] = g1;
+    }
+    __syncthreads();
+    float g1 = smax[0];
+
+    // 3. Quantize pieces 1 and 2 directly from cached residuals in smem.
+    unsigned long long* code1_base =
+        reinterpret_cast<unsigned long long*>(codes + piece_code_stride + (size_t)v * (cols >> 1));
+    unsigned char* scale1_base = scales + piece_scale_stride + (size_t)v * blocks;
+    unsigned long long* code2_base =
+        reinterpret_cast<unsigned long long*>(codes + 2u * piece_code_stride + (size_t)v * (cols >> 1));
+    unsigned char* scale2_base = scales + 2u * piece_scale_stride + (size_t)v * blocks;
+    for (unsigned int b = tid; b < blocks; b += blockDim.x) {
+        const float4* sb = sx4 + 4u * b;
+        float4 f0 = sb[0], f1 = sb[1], f2 = sb[2], f3 = sb[3];
+        float vals[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w,
+                          f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
+        float rmax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) rmax = fmaxf(rmax, fabsf(vals[i]));
+        float rmax2 = mg_act_quantize_block16_p0(vals, rmax, g1, scale1_base + b, code1_base + b);
+        mg_act_quantize_block16_p1(vals, rmax2, g1, scale2_base + b, code2_base + b);
+    }
+}
+
 // Fused post-sublayer centered RMSNorm + residual update + pre-sublayer RMSNorm + 3-piece
 // residual NVFP4 activation quantization (`cols <= 8192`, `cols % 64 == 0`).
 // Eliminates writing and re-reading the `[batch, hidden]` F32 `normed_buf` between sublayers
@@ -2157,20 +2253,28 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128_qkvg(
                                         dst_stride, m_tile, cols, batch);
 }
 
-// 256-thread 3-stage dynamic-smem (84,480 B <= 99 KB opt-in on GB10) M = 128, N = 64, K = 128
-// native sm_121a NVFP4 MMA dense GEMM for prefill (`batch > 32`, `rows % 128 == 0`, `cols % 128 == 0`).
-// 8 warps arranged as 4 M-warps (32 rows each) x 2 N-warps (32 tokens each) share weights across
-// 64 tokens (2x higher A-tile reuse than N = 32) and activations across 128 rows (4x B-tile reuse)
-// with full 3-stage cp.async pipelining and identical ~94 regs/thread.
-// Grid: (ceil(batch / 64), rows / 128, 1), Block: (256, 1, 1), Dynamic smem: 84,480 B.
+// 256-thread 2-stage XOR-swizzled dynamic-smem (46,080 B -> 2 CTAs/SM = 16 warps/SM on GB10)
+// M = 128, N = 64, K = 128 native sm_121a NVFP4 MMA dense GEMM with `ldmatrix.m8n8.x4` for
+// prefill (`batch > 32`, `rows % 128 == 0`, `cols % 128 == 0`).
+// Zero-padding XOR swizzle (`q_swz = q ^ ((row >> 1) & 3)`) guarantees conflict-free 16B
+// `cp.async` stores and `ldmatrix.m8n8.x4` loads while halving smem so 2 CTAs/SM fit in 99 KB.
+// Grid: (ceil(batch / 64), rows / 128, 1), Block: (256, 1, 1), Dynamic smem: 46,080 B.
+__device__ __forceinline__ void mg_ldmatrix_x4(unsigned int& r0, unsigned int& r1, unsigned int& r2, unsigned int& r3,
+                                               const void* smem_ptr) {
+    unsigned int addr = static_cast<unsigned int>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
 struct MgNvfp4GemmM128N64K128Stage {
-    unsigned int a_codes[2][64][20];
+    unsigned int a_codes[2][64][16];
     unsigned int a_scales[2][64][2];
-    unsigned int b_codes[MG_NVFP4_ACT_PIECES][64][20];
+    unsigned int b_codes[MG_NVFP4_ACT_PIECES][64][16];
     unsigned int b_scales[MG_NVFP4_ACT_PIECES][64][2];
 };
 union MgNvfp4GemmM128N64K128Smem {
-    MgNvfp4GemmM128N64K128Stage st[3];
+    MgNvfp4GemmM128N64K128Stage st[2];
     float epi[64][132];
 };
 
@@ -2183,7 +2287,6 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
     unsigned int count = batch - n_base;
     if (count > 64u) count = 64u;
     unsigned int n_tiles_total = (count + 7u) >> 3; // 1..8
-    unsigned int active_n = n_tiles_total << 3;
 
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     MgNvfp4GemmM128N64K128Smem& smem = *reinterpret_cast<MgNvfp4GemmM128N64K128Smem*>(dyn_smem);
@@ -2216,13 +2319,13 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
     const unsigned char* wc_hi = wc_lo + (size_t)64u * code_row_stride;
     const unsigned char* ws_hi = ws_lo + (size_t)64u * scale_row_stride;
 
-    // 256 threads = 64 rows x 4 contiguous 16B chunks (64B/row) in a single pass per 64-row block.
+    // 256 threads = 64 rows x 4 contiguous 16B chunks (XOR-swizzled into 16 uint32/row).
     unsigned int ar = tid >> 2; // 0..63
     unsigned int aq = tid & 3u; // 0..3
+    unsigned int aq_swz = aq ^ ((ar >> 1) & 3u);
     const unsigned char* a0_ptr = wc_lo + (size_t)ar * code_row_stride + aq * 16u;
     const unsigned char* a1_ptr = wc_hi + (size_t)ar * code_row_stride + aq * 16u;
 
-    bool b_active = ar < active_n;
     bool b_live = ar < count;
     const unsigned char* b0_ptr = act_codes + (size_t)(n_base + (b_live ? ar : 0u)) * code_row_stride + aq * 16u;
 
@@ -2231,30 +2334,27 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
     unsigned int as_r = tid & 63u;
     const unsigned char* as_ptr = (tid < 128u) ? (((as_h == 0u) ? ws_lo : ws_hi) + (size_t)as_r * scale_row_stride) : nullptr;
 
-    // tid < 192: 3 pieces x 64 tokens of activation scales (8B each).
+    // tid < 192: 3 pieces x 64 tokens of activation scales (8B each; zero-filled when >= count).
     unsigned int bs_p = tid >> 6; // 0, 1, 2
     unsigned int bs_n = tid & 63u;
-    bool bs_active = (tid < 192u) && (bs_n < active_n);
     bool bs_live = bs_n < count;
     const unsigned char* bs_ptr =
-        bs_active
+        (tid < 192u)
             ? (act_scales + (size_t)bs_p * piece_scale_stride + (size_t)(n_base + (bs_live ? bs_n : 0u)) * scale_row_stride)
             : nullptr;
 
     auto load_stage = [&](unsigned int st_idx, unsigned int kt) {
         size_t coff = (size_t)kt * 64u;
         size_t soff = (size_t)kt * 8u;
-        mg_cp_async_16(&smem.st[st_idx].a_codes[0][ar][aq * 4u], a0_ptr + coff, true);
-        mg_cp_async_16(&smem.st[st_idx].a_codes[1][ar][aq * 4u], a1_ptr + coff, true);
-        if (b_active) {
-            mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar][aq * 4u], b0_ptr + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar][aq * 4u], b0_ptr + piece_code_stride + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar][aq * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
-        }
+        mg_cp_async_16(&smem.st[st_idx].a_codes[0][ar][aq_swz * 4u], a0_ptr + coff, true);
+        mg_cp_async_16(&smem.st[st_idx].a_codes[1][ar][aq_swz * 4u], a1_ptr + coff, true);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar][aq_swz * 4u], b0_ptr + coff, b_live);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar][aq_swz * 4u], b0_ptr + piece_code_stride + coff, b_live);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar][aq_swz * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
         if (tid < 128u) {
             mg_cp_async_8(&smem.st[st_idx].a_scales[as_h][as_r][0], as_ptr + soff, true);
         }
-        if (bs_active) {
+        if (tid < 192u) {
             mg_cp_async_8(&smem.st[st_idx].b_scales[bs_p][bs_n][0], bs_ptr + soff, bs_live);
         }
         mg_cp_async_commit();
@@ -2271,18 +2371,42 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
 
     unsigned int k_tiles = cols >> 7;
     load_stage(0u, 0u);
-    if (k_tiles > 1u) load_stage(1u, 1u);
 
     unsigned int r0_smem = m_warp * 16u + g;
     unsigned int r1_smem = r0_smem + 8u;
     unsigned int n_tile_base = n_warp * 4u;
 
+    // Precompute conflict-free XOR-swizzled ldmatrix.m8n8.x4 indices for A and B pairs.
+    unsigned int r_a_ld = m_warp * 16u + (lane & 15u);
+    unsigned int q_a_swz[2] = {
+        ((lane >> 4) ^ ((r_a_ld >> 1) & 3u)) * 4u,
+        ((2u + (lane >> 4)) ^ ((r_a_ld >> 1) & 3u)) * 4u,
+    };
+    unsigned int r_b_ld[2] = {
+        (n_tile_base + (lane >> 4)) * 8u + (lane & 7u),
+        (n_tile_base + 2u + (lane >> 4)) * 8u + (lane & 7u),
+    };
+    unsigned int q_b_swz[2][2] = {
+        {
+            (((lane >> 3) & 1u) ^ ((r_b_ld[0] >> 1) & 3u)) * 4u,
+            (((lane >> 3) & 1u) ^ ((r_b_ld[1] >> 1) & 3u)) * 4u,
+        },
+        {
+            ((2u + ((lane >> 3) & 1u)) ^ ((r_b_ld[0] >> 1) & 3u)) * 4u,
+            ((2u + ((lane >> 3) & 1u)) ^ ((r_b_ld[1] >> 1) & 3u)) * 4u,
+        },
+    };
+    unsigned int bn_s[4] = {
+        (n_tile_base + 0u) * 8u + g,
+        (n_tile_base + 1u) * 8u + g,
+        (n_tile_base + 2u) * 8u + g,
+        (n_tile_base + 3u) * 8u + g,
+    };
+
     for (unsigned int kt = 0u; kt < k_tiles; ++kt) {
-        unsigned int cur = kt % 3u;
-        if (kt + 2u < k_tiles) {
-            load_stage((kt + 2u) % 3u, kt + 2u);
-            mg_cp_async_wait<2>();
-        } else if (kt + 1u < k_tiles) {
+        unsigned int cur = kt & 1u;
+        if (kt + 1u < k_tiles) {
+            load_stage(cur ^ 1u, kt + 1u);
             mg_cp_async_wait<1>();
         } else {
             mg_cp_async_wait<0>();
@@ -2291,50 +2415,57 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
 
 #pragma unroll
         for (unsigned int sub = 0u; sub < 2u; ++sub) {
-            unsigned int sc = sub * 8u;
-            unsigned int a00 = smem.st[cur].a_codes[0][r0_smem][sc + t];
-            unsigned int a01 = smem.st[cur].a_codes[0][r1_smem][sc + t];
-            unsigned int a02 = smem.st[cur].a_codes[0][r0_smem][sc + 4u + t];
-            unsigned int a03 = smem.st[cur].a_codes[0][r1_smem][sc + 4u + t];
+            unsigned int a00, a01, a02, a03;
+            mg_ldmatrix_x4(a00, a01, a02, a03, &smem.st[cur].a_codes[0][r_a_ld][q_a_swz[sub]]);
             unsigned int sa0 = (t == 0u) ? smem.st[cur].a_scales[0][r0_smem][sub]
                              : ((t == 1u) ? smem.st[cur].a_scales[0][r1_smem][sub] : 0u);
 
-            unsigned int a10 = smem.st[cur].a_codes[1][r0_smem][sc + t];
-            unsigned int a11 = smem.st[cur].a_codes[1][r1_smem][sc + t];
-            unsigned int a12 = smem.st[cur].a_codes[1][r0_smem][sc + 4u + t];
-            unsigned int a13 = smem.st[cur].a_codes[1][r1_smem][sc + 4u + t];
+            unsigned int a10, a11, a12, a13;
+            mg_ldmatrix_x4(a10, a11, a12, a13, &smem.st[cur].a_codes[1][r_a_ld][q_a_swz[sub]]);
             unsigned int sa1 = (t == 0u) ? smem.st[cur].a_scales[1][r0_smem][sub]
                              : ((t == 1u) ? smem.st[cur].a_scales[1][r1_smem][sub] : 0u);
 
 #pragma unroll
-            for (unsigned int nt = 0u; nt < 4u; ++nt) {
-                unsigned int g_nt = n_tile_base + nt;
-                if (g_nt < n_tiles_total) {
-                    unsigned int bn = g_nt * 8u + g;
-                    unsigned int b0 = smem.st[cur].b_codes[0][bn][sc + t];
-                    unsigned int b1 = smem.st[cur].b_codes[0][bn][sc + 4u + t];
-                    unsigned int sb = (t == 0u) ? smem.st[cur].b_scales[0][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(d0_hi[nt][0], d0_hi[nt][1], d0_hi[nt][2], d0_hi[nt][3], a00, a01, a02, a03,
-                                          b0, b1, sa0, sb);
-                    mg_mma_nvfp4_m16n8k64(d1_hi[nt][0], d1_hi[nt][1], d1_hi[nt][2], d1_hi[nt][3], a10, a11, a12, a13,
-                                          b0, b1, sa1, sb);
+            for (unsigned int pair = 0u; pair < 2u; ++pair) {
+                unsigned int nt0 = pair * 2u;
+                unsigned int nt1 = nt0 + 1u;
+                unsigned int b0a, b1a, b0b, b1b;
 
-                    unsigned int b0_1 = smem.st[cur].b_codes[1][bn][sc + t];
-                    unsigned int b1_1 = smem.st[cur].b_codes[1][bn][sc + 4u + t];
-                    unsigned int sb_1 = (t == 0u) ? smem.st[cur].b_scales[1][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(d0_lo[nt][0], d0_lo[nt][1], d0_lo[nt][2], d0_lo[nt][3], a00, a01, a02, a03,
-                                          b0_1, b1_1, sa0, sb_1);
-                    mg_mma_nvfp4_m16n8k64(d1_lo[nt][0], d1_lo[nt][1], d1_lo[nt][2], d1_lo[nt][3], a10, a11, a12, a13,
-                                          b0_1, b1_1, sa1, sb_1);
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[0][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                unsigned int sba = (t == 0u) ? smem.st[cur].b_scales[0][bn_s[nt0]][sub] : 0u;
+                unsigned int sbb = (t == 0u) ? smem.st[cur].b_scales[0][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(d0_hi[nt0][0], d0_hi[nt0][1], d0_hi[nt0][2], d0_hi[nt0][3], a00, a01, a02, a03,
+                                      b0a, b1a, sa0, sba);
+                mg_mma_nvfp4_m16n8k64(d1_hi[nt0][0], d1_hi[nt0][1], d1_hi[nt0][2], d1_hi[nt0][3], a10, a11, a12, a13,
+                                      b0a, b1a, sa1, sba);
+                mg_mma_nvfp4_m16n8k64(d0_hi[nt1][0], d0_hi[nt1][1], d0_hi[nt1][2], d0_hi[nt1][3], a00, a01, a02, a03,
+                                      b0b, b1b, sa0, sbb);
+                mg_mma_nvfp4_m16n8k64(d1_hi[nt1][0], d1_hi[nt1][1], d1_hi[nt1][2], d1_hi[nt1][3], a10, a11, a12, a13,
+                                      b0b, b1b, sa1, sbb);
 
-                    unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
-                    unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
-                    unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(d0_lo[nt][0], d0_lo[nt][1], d0_lo[nt][2], d0_lo[nt][3], a00, a01, a02, a03,
-                                          b0_2, b1_2, sa0, sb_2);
-                    mg_mma_nvfp4_m16n8k64(d1_lo[nt][0], d1_lo[nt][1], d1_lo[nt][2], d1_lo[nt][3], a10, a11, a12, a13,
-                                          b0_2, b1_2, sa1, sb_2);
-                }
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[1][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                sba = (t == 0u) ? smem.st[cur].b_scales[1][bn_s[nt0]][sub] : 0u;
+                sbb = (t == 0u) ? smem.st[cur].b_scales[1][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(d0_lo[nt0][0], d0_lo[nt0][1], d0_lo[nt0][2], d0_lo[nt0][3], a00, a01, a02, a03,
+                                      b0a, b1a, sa0, sba);
+                mg_mma_nvfp4_m16n8k64(d1_lo[nt0][0], d1_lo[nt0][1], d1_lo[nt0][2], d1_lo[nt0][3], a10, a11, a12, a13,
+                                      b0a, b1a, sa1, sba);
+                mg_mma_nvfp4_m16n8k64(d0_lo[nt1][0], d0_lo[nt1][1], d0_lo[nt1][2], d0_lo[nt1][3], a00, a01, a02, a03,
+                                      b0b, b1b, sa0, sbb);
+                mg_mma_nvfp4_m16n8k64(d1_lo[nt1][0], d1_lo[nt1][1], d1_lo[nt1][2], d1_lo[nt1][3], a10, a11, a12, a13,
+                                      b0b, b1b, sa1, sbb);
+
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[2][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                sba = (t == 0u) ? smem.st[cur].b_scales[2][bn_s[nt0]][sub] : 0u;
+                sbb = (t == 0u) ? smem.st[cur].b_scales[2][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(d0_lo[nt0][0], d0_lo[nt0][1], d0_lo[nt0][2], d0_lo[nt0][3], a00, a01, a02, a03,
+                                      b0a, b1a, sa0, sba);
+                mg_mma_nvfp4_m16n8k64(d1_lo[nt0][0], d1_lo[nt0][1], d1_lo[nt0][2], d1_lo[nt0][3], a10, a11, a12, a13,
+                                      b0a, b1a, sa1, sba);
+                mg_mma_nvfp4_m16n8k64(d0_lo[nt1][0], d0_lo[nt1][1], d0_lo[nt1][2], d0_lo[nt1][3], a00, a01, a02, a03,
+                                      b0b, b1b, sa0, sbb);
+                mg_mma_nvfp4_m16n8k64(d1_lo[nt1][0], d1_lo[nt1][1], d1_lo[nt1][2], d1_lo[nt1][3], a10, a11, a12, a13,
+                                      b0b, b1b, sa1, sbb);
             }
         }
         __syncthreads();
@@ -2375,17 +2506,16 @@ __device__ __forceinline__ void mg_nvfp4_mma_gemm_m128n64_k128_impl(
     }
 }
 
-extern "C" __global__ void mg_nvfp4_mma_gemm_m128n64_k128(const unsigned char* w_codes, const unsigned char* w_scales,
-                                                          float scale2, const unsigned char* act_codes,
-                                                          const unsigned char* act_scales, const float* act_gscales,
-                                                          float* y, unsigned int rows, unsigned int cols,
-                                                          unsigned int batch) {
+extern "C" __global__ __launch_bounds__(256, 2) void mg_nvfp4_mma_gemm_m128n64_k128(
+    const unsigned char* w_codes, const unsigned char* w_scales, float scale2, const unsigned char* act_codes,
+    const unsigned char* act_scales, const float* act_gscales, float* y, unsigned int rows, unsigned int cols,
+    unsigned int batch) {
     unsigned int m_tile = blockIdx.y;
     mg_nvfp4_mma_gemm_m128n64_k128_impl(w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, y, m_tile * 128u,
                                         rows, m_tile, cols, batch);
 }
 
-extern "C" __global__ void mg_nvfp4_mma_gemm_m128n64_k128_qkvg(
+extern "C" __global__ __launch_bounds__(256, 2) void mg_nvfp4_mma_gemm_m128n64_k128_qkvg(
     const unsigned char* w_codes, const unsigned char* w_scales, float q_scale2, float k_scale2, float v_scale2,
     float g_scale2, const unsigned char* act_codes, const unsigned char* act_scales, const float* act_gscales,
     float* y_q, float* y_k, float* y_v, float* y_g, unsigned int q_dim, unsigned int kv_dim, unsigned int cols,
@@ -2890,21 +3020,20 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
                                              act_codes, act_scales, act_gscales, gated, inter, cols, batch);
 }
 
-// 256-thread 3-stage dynamic-smem (84,480 B <= 99 KB opt-in) fused NVFP4 MMA gate + up + SwiGLU
-// for prefill (`batch > 32`, `inter % 64 == 0`, `cols % 128 == 0`).
-// 8 warps (4 M-warps x 2 N-warps) share gate+up weights across 64 tokens (2x reuse) and activations
-// across both gate and up x 4 M-warps.
-// Grid: (ceil(batch / 64), inter / 64, 1), Block: (256, 1, 1), Dynamic smem: 84,480 B.
+// 256-thread 2-stage XOR-swizzled dynamic-smem (46,080 B -> 2 CTAs/SM = 16 warps/SM on GB10)
+// fused NVFP4 MMA gate + up + SwiGLU with `ldmatrix.m8n8.x4` for prefill (`batch > 32`,
+// `inter % 64 == 0`, `cols % 128 == 0`).
+// Grid: (ceil(batch / 64), inter / 64, 1), Block: (256, 1, 1), Dynamic smem: 46,080 B.
 struct MgNvfp4GateUpN64Epi {
     float gate[64][68];
     float up[64][68];
 };
 union MgNvfp4GateUpN64K128Smem {
-    MgNvfp4GemmM128N64K128Stage st[3];
+    MgNvfp4GemmM128N64K128Stage st[2];
     MgNvfp4GateUpN64Epi epi;
 };
 
-extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
+extern "C" __global__ __launch_bounds__(256, 2) void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
     const unsigned char* gate_codes, const unsigned char* gate_scales, float gate_scale2,
     const unsigned char* up_codes, const unsigned char* up_scales, float up_scale2, const unsigned char* act_codes,
     const unsigned char* act_scales, const float* act_gscales, float* gated, unsigned int inter, unsigned int cols,
@@ -2915,7 +3044,6 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
     unsigned int count = batch - n_base;
     if (count > 64u) count = 64u;
     unsigned int n_tiles_total = (count + 7u) >> 3;
-    unsigned int active_n = n_tiles_total << 3;
 
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     MgNvfp4GateUpN64K128Smem& smem = *reinterpret_cast<MgNvfp4GateUpN64K128Smem*>(dyn_smem);
@@ -2950,10 +3078,10 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
 
     unsigned int ar = tid >> 2;
     unsigned int aq = tid & 3u;
+    unsigned int aq_swz = aq ^ ((ar >> 1) & 3u);
     const unsigned char* g_ptr = gc_base + (size_t)ar * code_row_stride + aq * 16u;
     const unsigned char* u_ptr = uc_base + (size_t)ar * code_row_stride + aq * 16u;
 
-    bool b_active = ar < active_n;
     bool b_live = ar < count;
     const unsigned char* b0_ptr = act_codes + (size_t)(n_base + (b_live ? ar : 0u)) * code_row_stride + aq * 16u;
 
@@ -2964,27 +3092,24 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
 
     unsigned int bs_p = tid >> 6;
     unsigned int bs_n = tid & 63u;
-    bool bs_active = (tid < 192u) && (bs_n < active_n);
     bool bs_live = bs_n < count;
     const unsigned char* bs_ptr =
-        bs_active
+        (tid < 192u)
             ? (act_scales + (size_t)bs_p * piece_scale_stride + (size_t)(n_base + (bs_live ? bs_n : 0u)) * scale_row_stride)
             : nullptr;
 
     auto load_stage = [&](unsigned int st_idx, unsigned int kt) {
         size_t coff = (size_t)kt * 64u;
         size_t soff = (size_t)kt * 8u;
-        mg_cp_async_16(&smem.st[st_idx].a_codes[0][ar][aq * 4u], g_ptr + coff, true);
-        mg_cp_async_16(&smem.st[st_idx].a_codes[1][ar][aq * 4u], u_ptr + coff, true);
-        if (b_active) {
-            mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar][aq * 4u], b0_ptr + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar][aq * 4u], b0_ptr + piece_code_stride + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar][aq * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
-        }
+        mg_cp_async_16(&smem.st[st_idx].a_codes[0][ar][aq_swz * 4u], g_ptr + coff, true);
+        mg_cp_async_16(&smem.st[st_idx].a_codes[1][ar][aq_swz * 4u], u_ptr + coff, true);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar][aq_swz * 4u], b0_ptr + coff, b_live);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar][aq_swz * 4u], b0_ptr + piece_code_stride + coff, b_live);
+        mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar][aq_swz * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
         if (tid < 128u) {
             mg_cp_async_8(&smem.st[st_idx].a_scales[as_m][as_r][0], as_ptr + soff, true);
         }
-        if (bs_active) {
+        if (tid < 192u) {
             mg_cp_async_8(&smem.st[st_idx].b_scales[bs_p][bs_n][0], bs_ptr + soff, bs_live);
         }
         mg_cp_async_commit();
@@ -3001,18 +3126,41 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
 
     unsigned int k_tiles = cols >> 7;
     load_stage(0u, 0u);
-    if (k_tiles > 1u) load_stage(1u, 1u);
 
     unsigned int r0_smem = m_warp * 16u + g;
     unsigned int r1_smem = r0_smem + 8u;
     unsigned int n_tile_base = n_warp * 4u;
 
+    unsigned int r_a_ld = m_warp * 16u + (lane & 15u);
+    unsigned int q_a_swz[2] = {
+        ((lane >> 4) ^ ((r_a_ld >> 1) & 3u)) * 4u,
+        ((2u + (lane >> 4)) ^ ((r_a_ld >> 1) & 3u)) * 4u,
+    };
+    unsigned int r_b_ld[2] = {
+        (n_tile_base + (lane >> 4)) * 8u + (lane & 7u),
+        (n_tile_base + 2u + (lane >> 4)) * 8u + (lane & 7u),
+    };
+    unsigned int q_b_swz[2][2] = {
+        {
+            (((lane >> 3) & 1u) ^ ((r_b_ld[0] >> 1) & 3u)) * 4u,
+            (((lane >> 3) & 1u) ^ ((r_b_ld[1] >> 1) & 3u)) * 4u,
+        },
+        {
+            ((2u + ((lane >> 3) & 1u)) ^ ((r_b_ld[0] >> 1) & 3u)) * 4u,
+            ((2u + ((lane >> 3) & 1u)) ^ ((r_b_ld[1] >> 1) & 3u)) * 4u,
+        },
+    };
+    unsigned int bn_s[4] = {
+        (n_tile_base + 0u) * 8u + g,
+        (n_tile_base + 1u) * 8u + g,
+        (n_tile_base + 2u) * 8u + g,
+        (n_tile_base + 3u) * 8u + g,
+    };
+
     for (unsigned int kt = 0u; kt < k_tiles; ++kt) {
-        unsigned int cur = kt % 3u;
-        if (kt + 2u < k_tiles) {
-            load_stage((kt + 2u) % 3u, kt + 2u);
-            mg_cp_async_wait<2>();
-        } else if (kt + 1u < k_tiles) {
+        unsigned int cur = kt & 1u;
+        if (kt + 1u < k_tiles) {
+            load_stage(cur ^ 1u, kt + 1u);
             mg_cp_async_wait<1>();
         } else {
             mg_cp_async_wait<0>();
@@ -3021,50 +3169,57 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_n64_k128(
 
 #pragma unroll
         for (unsigned int sub = 0u; sub < 2u; ++sub) {
-            unsigned int sc = sub * 8u;
-            unsigned int ga0 = smem.st[cur].a_codes[0][r0_smem][sc + t];
-            unsigned int ga1 = smem.st[cur].a_codes[0][r1_smem][sc + t];
-            unsigned int ga2 = smem.st[cur].a_codes[0][r0_smem][sc + 4u + t];
-            unsigned int ga3 = smem.st[cur].a_codes[0][r1_smem][sc + 4u + t];
+            unsigned int ga0, ga1, ga2, ga3;
+            mg_ldmatrix_x4(ga0, ga1, ga2, ga3, &smem.st[cur].a_codes[0][r_a_ld][q_a_swz[sub]]);
             unsigned int gsa = (t == 0u) ? smem.st[cur].a_scales[0][r0_smem][sub]
                              : ((t == 1u) ? smem.st[cur].a_scales[0][r1_smem][sub] : 0u);
 
-            unsigned int ua0 = smem.st[cur].a_codes[1][r0_smem][sc + t];
-            unsigned int ua1 = smem.st[cur].a_codes[1][r1_smem][sc + t];
-            unsigned int ua2 = smem.st[cur].a_codes[1][r0_smem][sc + 4u + t];
-            unsigned int ua3 = smem.st[cur].a_codes[1][r1_smem][sc + 4u + t];
+            unsigned int ua0, ua1, ua2, ua3;
+            mg_ldmatrix_x4(ua0, ua1, ua2, ua3, &smem.st[cur].a_codes[1][r_a_ld][q_a_swz[sub]]);
             unsigned int usa = (t == 0u) ? smem.st[cur].a_scales[1][r0_smem][sub]
                              : ((t == 1u) ? smem.st[cur].a_scales[1][r1_smem][sub] : 0u);
 
 #pragma unroll
-            for (unsigned int nt = 0u; nt < 4u; ++nt) {
-                unsigned int g_nt = n_tile_base + nt;
-                if (g_nt < n_tiles_total) {
-                    unsigned int bn = g_nt * 8u + g;
-                    unsigned int b0 = smem.st[cur].b_codes[0][bn][sc + t];
-                    unsigned int b1 = smem.st[cur].b_codes[0][bn][sc + 4u + t];
-                    unsigned int sb = (t == 0u) ? smem.st[cur].b_scales[0][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(dg_hi[nt][0], dg_hi[nt][1], dg_hi[nt][2], dg_hi[nt][3], ga0, ga1, ga2, ga3,
-                                          b0, b1, gsa, sb);
-                    mg_mma_nvfp4_m16n8k64(du_hi[nt][0], du_hi[nt][1], du_hi[nt][2], du_hi[nt][3], ua0, ua1, ua2, ua3,
-                                          b0, b1, usa, sb);
+            for (unsigned int pair = 0u; pair < 2u; ++pair) {
+                unsigned int nt0 = pair * 2u;
+                unsigned int nt1 = nt0 + 1u;
+                unsigned int b0a, b1a, b0b, b1b;
 
-                    unsigned int b0_1 = smem.st[cur].b_codes[1][bn][sc + t];
-                    unsigned int b1_1 = smem.st[cur].b_codes[1][bn][sc + 4u + t];
-                    unsigned int sb_1 = (t == 0u) ? smem.st[cur].b_scales[1][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(dg_lo[nt][0], dg_lo[nt][1], dg_lo[nt][2], dg_lo[nt][3], ga0, ga1, ga2, ga3,
-                                          b0_1, b1_1, gsa, sb_1);
-                    mg_mma_nvfp4_m16n8k64(du_lo[nt][0], du_lo[nt][1], du_lo[nt][2], du_lo[nt][3], ua0, ua1, ua2, ua3,
-                                          b0_1, b1_1, usa, sb_1);
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[0][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                unsigned int sba = (t == 0u) ? smem.st[cur].b_scales[0][bn_s[nt0]][sub] : 0u;
+                unsigned int sbb = (t == 0u) ? smem.st[cur].b_scales[0][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(dg_hi[nt0][0], dg_hi[nt0][1], dg_hi[nt0][2], dg_hi[nt0][3], ga0, ga1, ga2, ga3,
+                                      b0a, b1a, gsa, sba);
+                mg_mma_nvfp4_m16n8k64(du_hi[nt0][0], du_hi[nt0][1], du_hi[nt0][2], du_hi[nt0][3], ua0, ua1, ua2, ua3,
+                                      b0a, b1a, usa, sba);
+                mg_mma_nvfp4_m16n8k64(dg_hi[nt1][0], dg_hi[nt1][1], dg_hi[nt1][2], dg_hi[nt1][3], ga0, ga1, ga2, ga3,
+                                      b0b, b1b, gsa, sbb);
+                mg_mma_nvfp4_m16n8k64(du_hi[nt1][0], du_hi[nt1][1], du_hi[nt1][2], du_hi[nt1][3], ua0, ua1, ua2, ua3,
+                                      b0b, b1b, usa, sbb);
 
-                    unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
-                    unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
-                    unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(dg_lo[nt][0], dg_lo[nt][1], dg_lo[nt][2], dg_lo[nt][3], ga0, ga1, ga2, ga3,
-                                          b0_2, b1_2, gsa, sb_2);
-                    mg_mma_nvfp4_m16n8k64(du_lo[nt][0], du_lo[nt][1], du_lo[nt][2], du_lo[nt][3], ua0, ua1, ua2, ua3,
-                                          b0_2, b1_2, usa, sb_2);
-                }
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[1][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                sba = (t == 0u) ? smem.st[cur].b_scales[1][bn_s[nt0]][sub] : 0u;
+                sbb = (t == 0u) ? smem.st[cur].b_scales[1][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(dg_lo[nt0][0], dg_lo[nt0][1], dg_lo[nt0][2], dg_lo[nt0][3], ga0, ga1, ga2, ga3,
+                                      b0a, b1a, gsa, sba);
+                mg_mma_nvfp4_m16n8k64(du_lo[nt0][0], du_lo[nt0][1], du_lo[nt0][2], du_lo[nt0][3], ua0, ua1, ua2, ua3,
+                                      b0a, b1a, usa, sba);
+                mg_mma_nvfp4_m16n8k64(dg_lo[nt1][0], dg_lo[nt1][1], dg_lo[nt1][2], dg_lo[nt1][3], ga0, ga1, ga2, ga3,
+                                      b0b, b1b, gsa, sbb);
+                mg_mma_nvfp4_m16n8k64(du_lo[nt1][0], du_lo[nt1][1], du_lo[nt1][2], du_lo[nt1][3], ua0, ua1, ua2, ua3,
+                                      b0b, b1b, usa, sbb);
+
+                mg_ldmatrix_x4(b0a, b1a, b0b, b1b, &smem.st[cur].b_codes[2][r_b_ld[pair]][q_b_swz[sub][pair]]);
+                sba = (t == 0u) ? smem.st[cur].b_scales[2][bn_s[nt0]][sub] : 0u;
+                sbb = (t == 0u) ? smem.st[cur].b_scales[2][bn_s[nt1]][sub] : 0u;
+                mg_mma_nvfp4_m16n8k64(dg_lo[nt0][0], dg_lo[nt0][1], dg_lo[nt0][2], dg_lo[nt0][3], ga0, ga1, ga2, ga3,
+                                      b0a, b1a, gsa, sba);
+                mg_mma_nvfp4_m16n8k64(du_lo[nt0][0], du_lo[nt0][1], du_lo[nt0][2], du_lo[nt0][3], ua0, ua1, ua2, ua3,
+                                      b0a, b1a, usa, sba);
+                mg_mma_nvfp4_m16n8k64(dg_lo[nt1][0], dg_lo[nt1][1], dg_lo[nt1][2], dg_lo[nt1][3], ga0, ga1, ga2, ga3,
+                                      b0b, b1b, gsa, sbb);
+                mg_mma_nvfp4_m16n8k64(du_lo[nt1][0], du_lo[nt1][1], du_lo[nt1][2], du_lo[nt1][3], ua0, ua1, ua2, ua3,
+                                      b0b, b1b, usa, sbb);
             }
         }
         __syncthreads();

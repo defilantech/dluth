@@ -18,10 +18,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 /// Maximum tokens processed in one batched prefill pass through the layers.
-const PREFILL_CHUNK: usize = 512;
+const PREFILL_CHUNK: usize = 1024;
 const TILE_B: u32 = 8;
-/// Dynamic shared memory size (3 stages of `MgNvfp4GemmM128N64K128Stage`) for 256-thread prefill MMA.
-const SMEM_M128N64_K128: u32 = 84_480;
+/// Dynamic shared memory size (2 XOR-swizzled stages of `MgNvfp4GemmM128N64K128Stage`) for 2-CTA/SM prefill MMA.
+const SMEM_M128N64_K128: u32 = 46_080;
+/// Maximum dynamic shared memory size for `mg_nvfp4_quantize_acts_3p_smem` (`24,576 * 4 = 98,304 B <= 99 KB`).
+const SMEM_QUANT_ACTS_MAX: u32 = 98_304;
 /// Minimum batch size where Blackwell native `m16n8k64` NVFP4 MMA runs (vs `B = 1` GEMV).
 const MMA_MIN_BATCH: usize = 2;
 const NVFP4_ACT_PIECES: usize = 3;
@@ -319,6 +321,7 @@ pub struct CudaMuseGlimmerOps<'m> {
     nvfp4_gemv_b1_qkvg: Kernel<'m>,
     nvfp4_gate_up_swiglu_b1: Kernel<'m>,
     nvfp4_quantize_acts: Kernel<'m>,
+    nvfp4_quantize_acts_smem: Kernel<'m>,
     nvfp4_quantize_acts_wide: Kernel<'m>,
     nvfp4_mma_gemm: Kernel<'m>,
     nvfp4_mma_gemm_k128: Kernel<'m>,
@@ -455,7 +458,9 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let nvfp4_gemv_b1_qkvg = k("mg_nvfp4_gemv_b1_qkvg")?;
         let nvfp4_gate_up_swiglu_b1 = k("mg_nvfp4_gate_up_swiglu_b1")?;
         let nvfp4_quantize_acts = k("mg_nvfp4_quantize_acts_3p")?;
+        let nvfp4_quantize_acts_smem = k("mg_nvfp4_quantize_acts_3p_smem")?;
         let nvfp4_quantize_acts_wide = k("mg_nvfp4_quantize_acts_3p_wide")?;
+        nvfp4_quantize_acts_smem.set_max_dynamic_shared_bytes(SMEM_QUANT_ACTS_MAX).map_err(failed)?;
         let nvfp4_mma_gemm = k("mg_nvfp4_mma_gemm")?;
         let nvfp4_mma_gemm_k128 = k("mg_nvfp4_mma_gemm_k128")?;
         let nvfp4_mma_gemm_m128_k128 = k("mg_nvfp4_mma_gemm_m128_k128")?;
@@ -472,8 +477,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let nvfp4_mma_gate_up_b16 = k("mg_nvfp4_mma_gate_up_b16")?;
         let nvfp4_mma_gate_up_b16_k128 = k("mg_nvfp4_mma_gate_up_b16_k128")?;
         nvfp4_mma_gemm_m128n64_k128.set_max_dynamic_shared_bytes(SMEM_M128N64_K128).map_err(failed)?;
+        nvfp4_mma_gemm_m128n64_k128.set_preferred_smem_carveout_max().map_err(failed)?;
         nvfp4_mma_gemm_m128n64_k128_qkvg.set_max_dynamic_shared_bytes(SMEM_M128N64_K128).map_err(failed)?;
+        nvfp4_mma_gemm_m128n64_k128_qkvg.set_preferred_smem_carveout_max().map_err(failed)?;
         nvfp4_mma_gate_up_swiglu_n64_k128.set_max_dynamic_shared_bytes(SMEM_M128N64_K128).map_err(failed)?;
+        nvfp4_mma_gate_up_swiglu_n64_k128.set_preferred_smem_carveout_max().map_err(failed)?;
         let nvfp4_gemm = k("mg_nvfp4_gemm")?;
         let nvfp4_gemm_tc = k("mg_nvfp4_gemm_tc")?;
         let nvfp4_gate_up_swiglu = k("mg_nvfp4_gate_up_swiglu")?;
@@ -693,6 +701,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             nvfp4_gemv_b1_qkvg,
             nvfp4_gate_up_swiglu_b1,
             nvfp4_quantize_acts,
+            nvfp4_quantize_acts_smem,
             nvfp4_quantize_acts_wide,
             nvfp4_mma_gemm,
             nvfp4_mma_gemm_k128,
@@ -1074,6 +1083,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         // SAFETY: `act_codes_buf`, `act_scales_buf`, and `act_gscales_buf` are sized for `PREFILL_CHUNK * act_max_cols`.
         if cols <= 8192 {
             unsafe { self.nvfp4_quantize_acts.launch((nv, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+        } else if cols <= 24_576 {
+            unsafe {
+                self.nvfp4_quantize_acts_smem.launch_with_smem((nv, 1, 1), (512, 1, 1), (cols * 4) as u32, &mut args)
+            }
+            .map_err(failed)
         } else {
             unsafe { self.nvfp4_quantize_acts_wide.launch((nv, 1, 1), (512, 1, 1), &mut args) }.map_err(failed)
         }
