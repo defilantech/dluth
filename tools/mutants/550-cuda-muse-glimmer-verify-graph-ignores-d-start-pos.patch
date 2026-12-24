@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle
+# needs: gpu
+# Bug: verify_batch_argmax CUDA graph capture omits d_start_pos so graph replay uses a stale start_pos.
+diff --git a/crates/dluth-cuda/src/muse_glimmer.rs b/crates/dluth-cuda/src/muse_glimmer.rs
+--- a/crates/dluth-cuda/src/muse_glimmer.rs
++++ b/crates/dluth-cuda/src/muse_glimmer.rs
+@@ -3278,7 +3278,6 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
+                 let cap_res = (|| -> Result<(), ModelError> {
+                     self.launch_embed_from_buf(self.verify_meta_buf.handle + 4, batch, self.x_buf.handle, true)?;
+-                    let final_prequant =
+-                        self.launch_forward_layers(start_pos, batch, self.verify_meta_buf.handle, false, true)?;
++                    let final_prequant = self.launch_forward_layers(start_pos, batch, 0, false, true)?;
+                     self.launch_lm_head_b16_argmax_prequant(batch, final_prequant)
+                 })();
+                 let exec = match cap_res {

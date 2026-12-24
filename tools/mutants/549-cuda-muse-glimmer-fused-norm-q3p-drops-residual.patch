@@ -1,0 +1,14 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle
+# needs: gpu
+# Bug: fused post-norm + residual + pre-norm + 3-piece quantizer drops the residual x term on lane 0.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -1356,6 +1356,6 @@ extern "C" __global__ void mg_post_norm_res_pre_norm_q3p(float* __restrict__ x_a
+         };
+         float4 x0 = xb[0], x1 = xb[1], x2 = xb[2], x3 = xb[3];
+-        vals[0] = x0.x + vals[0] * s_post * pw[0];
++        vals[0] = vals[0] * s_post * pw[0];
+         vals[1] = x0.y + vals[1] * s_post * pw[1];
+         vals[2] = x0.z + vals[2] * s_post * pw[2];
+         vals[3] = x0.w + vals[3] * s_post * pw[3];

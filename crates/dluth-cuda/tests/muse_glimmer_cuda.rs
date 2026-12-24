@@ -610,10 +610,24 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
     let ver_batch = [2u32, 5, 8, 12, 17, 21, 26, 30, 35, 40, 45, 50];
     let cpu_ver = cpu.verify_batch_argmax(&ver_batch).unwrap();
     let gpu_ver = gpu.verify_batch_argmax(&ver_batch).unwrap();
-    assert_eq!(gpu_ver, cpu_ver, "fused lm_head + argmax must match CPU oracle");
+    assert_eq!(gpu_ver, cpu_ver, "fused lm_head + argmax graph capture must match CPU oracle");
+
+    // Second verify batch at the advanced `start_pos` replays the captured CUDA graph with new `d_start_pos` + tokens.
+    let ver_batch2 = [51u32, 46, 39, 34, 29, 24, 19, 14, 9, 6, 3, 1];
+    let cpu_ver2 = cpu.verify_batch_argmax(&ver_batch2).unwrap();
+    let gpu_ver2 = gpu.verify_batch_argmax(&ver_batch2).unwrap();
+    assert_eq!(gpu_ver2, cpu_ver2, "fused lm_head + argmax graph replay must match CPU oracle");
+
+    // Follow-up single-token step reads KV slots written by the replayed graph (`start_pos` must have advanced).
+    let cpu_l5 = cpu.step(17).unwrap();
+    let gpu_l5 = gpu.step(17).unwrap();
+    let lp_c5 = log_softmax(&cpu_l5);
+    let lp_g5 = log_softmax(&gpu_l5);
+    let max_d5 = lp_c5.iter().zip(&lp_g5).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d5 <= 0.01, "GQA-16 post-graph-replay KV continuity max logprob diff {max_d5} > 0.01");
 
     eprintln!(
-        "gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}, b1={max_d4:.6}"
+        "gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}, b1={max_d4:.6}, replay_kv={max_d5:.6}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
