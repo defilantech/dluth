@@ -253,6 +253,19 @@ pub trait MuseGlimmerOps {
         Ok(out)
     }
 
+    /// Runs one verification sweep on `tokens` and returns the top-`k` `(token_id, logit)` pairs
+    /// per position, sorted descending by logit with lowest-id tie-breaking. Used when `top_k`
+    /// sampling is active without presence penalty so GPU backends avoid transferring the full
+    /// `[batch, vocab]` logits tensor. Caller must follow with `commit_verified(start_pos, committed)`.
+    fn verify_batch_topk(&mut self, tokens: &[u32], k: usize) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        if k == 0 {
+            return Err(ModelError::Format("verify_batch_topk k must be >= 1".into()));
+        }
+        let logits_batch = self.verify_batch_logits(tokens)?;
+        let keep = k.min(self.cfg().vocab_size);
+        Ok(logits_batch.iter().map(|row| top_k_row(row, keep)).collect())
+    }
+
     /// Commits the first `committed` tokens (`1..=m`) of the preceding `verify_batch_*` sweep
     /// starting at `start_pos`, rolling back rejected KV slots and ingesting the committed
     /// target-layer taps into the attached drafter.
@@ -801,6 +814,14 @@ fn argmax(logits: &[f32]) -> u32 {
     logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0)
 }
 
+fn top_k_row(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let mut ranked: Vec<(u32, f32)> =
+        logits.iter().enumerate().map(|(i, &v)| (i as u32, if v.is_nan() { f32::NEG_INFINITY } else { v })).collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked.truncate(k);
+    ranked
+}
+
 impl<'w> MuseGlimmerCpu<'w> {
     pub fn new(cfg: MuseGlimmerConfig, w: &'w Weights, max_seq: usize) -> Result<Self, ModelError> {
         Ok(Self { ops: CpuMuseGlimmerOps::new(cfg, w, max_seq)? })
@@ -890,6 +911,10 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
 
     pub fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         self.ops.verify_batch_logits(tokens)
+    }
+
+    pub fn verify_batch_topk(&mut self, tokens: &[u32], k: usize) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        self.ops.verify_batch_topk(tokens, k)
     }
 
     pub fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {

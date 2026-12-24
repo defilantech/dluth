@@ -3375,9 +3375,13 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
                 {
                     let prev_reply = &request.messages[served.messages.len()];
                     if prev_reply.role == Role::Assistant
-                        && prev_reply.content == served.content
+                        && prev_reply.content.trim() == served.content.trim()
                         && prev_reply.tool_calls == served.tool_calls
-                        && prev_reply.reasoning.as_deref().unwrap_or("") == served.reasoning
+                        && prev_reply
+                            .reasoning
+                            .as_deref()
+                            .filter(|r| !r.is_empty())
+                            .is_none_or(|r| r.trim() == served.reasoning.trim())
                     {
                         let new_msgs = &request.messages[served.messages.len() + 1..];
                         let tail_has_media = new_msgs.iter().any(Message::has_media);
@@ -3807,6 +3811,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let gen_started = Instant::now();
         let mut sampler = Sampler::new(self.effective_sampling(request));
         let greedy_fast = sampler.is_greedy_no_penalty();
+        let top_k_fast = sampler.effective_top_k().filter(|&k| k > 1 && k <= 64);
 
         self.next_call_seq += 1;
         let call_prefix = format!("call_{}", self.next_call_seq);
@@ -3928,6 +3933,22 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                         acc += 1;
                     }
                     (acc, verified[acc])
+                } else if let Some(top_k) = top_k_fast {
+                    let topk_batch =
+                        self.model.verify_batch_topk(&batch, top_k).map_err(|e| EngineError::Failed(e.to_string()))?;
+                    let mut acc = 0usize;
+                    let mut correction = None;
+                    for (i, &g) in guesses.iter().enumerate() {
+                        let picked = sampler.pick_from_top(&topk_batch[i]);
+                        if picked == g {
+                            acc += 1;
+                        } else {
+                            correction = Some(picked);
+                            break;
+                        }
+                    }
+                    let next = correction.unwrap_or_else(|| sampler.pick_from_top(&topk_batch[guesses.len()]));
+                    (acc, next)
                 } else {
                     let logits_batch =
                         self.model.verify_batch_logits(&batch).map_err(|e| EngineError::Failed(e.to_string()))?;

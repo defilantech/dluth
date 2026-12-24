@@ -4024,3 +4024,187 @@ fn muse_glimmer_engine_skips_early_drafter_ingest_and_adapts_guesses() {
     let ks = draft_k_log.borrow();
     assert_eq!(&ks[..5], &[7, 7, 15, 15, 7], "adaptive draft width schedule mismatch: {ks:?}");
 }
+
+#[test]
+fn muse_glimmer_engine_reuses_prefix_when_turn_omits_reasoning_and_uses_topk_verify() {
+    use dluth_model::muse_glimmer::{load_config, CpuMuseGlimmerOps, MuseGlimmer, MuseGlimmerConfig, MuseGlimmerOps};
+    use dluth_model::ModelError;
+    use dluth_serve::engine::MuseGlimmerEngine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct ScriptedTopkOps<'w> {
+        inner: CpuMuseGlimmerOps<'w>,
+        script: Vec<u32>,
+        cursor: usize,
+        topk_calls: Rc<RefCell<Vec<usize>>>,
+        logits_calls: Rc<RefCell<usize>>,
+    }
+
+    impl ScriptedTopkOps<'_> {
+        fn one_hot_logits(&self, tok: u32) -> Vec<f32> {
+            let mut v = vec![-20.0f32; self.inner.cfg().vocab_size];
+            v[tok as usize] = 20.0;
+            v
+        }
+        fn next_tok(&mut self) -> u32 {
+            let tok = self.script.get(self.cursor).copied().unwrap_or(self.inner.cfg().eos_token_ids[0]);
+            self.cursor += 1;
+            tok
+        }
+    }
+
+    impl MuseGlimmerOps for ScriptedTopkOps<'_> {
+        fn cfg(&self) -> &MuseGlimmerConfig {
+            self.inner.cfg()
+        }
+        fn max_seq(&self) -> usize {
+            self.inner.max_seq()
+        }
+        fn cached(&self) -> usize {
+            self.inner.cached()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn can_truncate_to(&self, pos: usize) -> bool {
+            self.inner.can_truncate_to(pos)
+        }
+        fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
+            self.inner.truncate(pos)
+        }
+        fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
+            self.inner.raw_embed(token, out)
+        }
+        fn step_embed(&mut self, normed_embed: &[f32], want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+            self.inner.step_embed(normed_embed, want_logits)
+        }
+        fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+            for &t in tokens {
+                self.inner.step_token_no_logits(t)?;
+            }
+            let tok = self.next_tok();
+            Ok(self.one_hot_logits(tok))
+        }
+        fn has_drafter(&self) -> bool {
+            true
+        }
+        fn max_draft(&self) -> usize {
+            4
+        }
+        fn draft_step(&mut self, _anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
+            Ok(vec![0u32; guesses])
+        }
+        fn verify_batch_topk(&mut self, tokens: &[u32], k: usize) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+            self.topk_calls.borrow_mut().push(k);
+            for &t in tokens {
+                self.inner.step_token_no_logits(t)?;
+            }
+            let tok = self.next_tok();
+            let mut out = Vec::with_capacity(tokens.len());
+            out.push(vec![(tok, 20.0), (0, -20.0)]);
+            for _ in 1..tokens.len() {
+                out.push(vec![(0, 20.0), (1, -20.0)]);
+            }
+            Ok(out)
+        }
+        fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+            *self.logits_calls.borrow_mut() += 1;
+            for &t in tokens {
+                self.inner.step_token_no_logits(t)?;
+            }
+            let tok = self.next_tok();
+            let mut out = Vec::with_capacity(tokens.len());
+            out.push(self.one_hot_logits(tok));
+            for _ in 1..tokens.len() {
+                out.push(self.one_hot_logits(0));
+            }
+            Ok(out)
+        }
+        fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+            self.inner.truncate(start_pos + committed)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-muse-glimmer");
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    // Script two complete turns: turn 1 emits reasoning + user reply + <|eot|>, turn 2 emits reply + <|eot|>.
+    let mut script =
+        tokenizer.encode(" to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>done<|eot|>").unwrap();
+    script.extend(tokenizer.encode(" to=user<|message|>ok<|eot|>").unwrap());
+    script.extend(tokenizer.encode(" to=user<|message|>yes<|eot|>").unwrap());
+
+    let topk_calls = Rc::new(RefCell::new(Vec::new()));
+    let logits_calls = Rc::new(RefCell::new(0usize));
+    let ops = ScriptedTopkOps {
+        inner: CpuMuseGlimmerOps::new(cfg, &weights, 1024).unwrap(),
+        script,
+        cursor: 0,
+        topk_calls: Rc::clone(&topk_calls),
+        logits_calls: Rc::clone(&logits_calls),
+    };
+    let mut eng = MuseGlimmerEngine::new(
+        MuseGlimmer::from_ops(ops),
+        &tokenizer,
+        Options { prompt_batch: 64, guesses: 2, adaptive_guesses: false, ..Options::default() },
+    );
+
+    // Turn 1 under default Muse-Glimmer sampling (temp=1.0, top_p=0.95, top_k=64) must route through verify_batch_topk.
+    let req1 = ChatRequest {
+        model: None,
+        messages: vec![user("hi")],
+        tools: Vec::new(),
+        max_tokens: Some(64),
+        temperature: Some(1.0),
+        top_p: Some(0.95),
+        top_k: Some(64),
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(7),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::Low),
+    };
+    let mut r1 = String::new();
+    let mut c1 = String::new();
+    let (fin1, u1) = eng
+        .chat(&req1, &mut |d| {
+            match d {
+                Delta::Reasoning(s) => r1.push_str(&s),
+                Delta::Content(s) => c1.push_str(&s),
+                Delta::ToolCall { .. } => {}
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(fin1, Finish::Stop);
+    assert_eq!(r1, "plan");
+    assert_eq!(c1, "done");
+    assert!(!topk_calls.borrow().is_empty(), "top_k=64 sampling must call verify_batch_topk");
+    assert!(topk_calls.borrow().iter().all(|&k| k == 64), "verify_batch_topk must receive k=64");
+    assert_eq!(*logits_calls.borrow(), 0, "top_k=64 without penalty must not fall back to verify_batch_logits");
+
+    // Turn 2 omits `reasoning` from the prior assistant message (standard OpenAI / OpenCode behavior)
+    // and must still reuse 100% of Turn 1's prompt + completion KV cache.
+    let req2 = ChatRequest {
+        messages: vec![user("hi"), Message::text(Role::Assistant, c1.clone()), user("again")],
+        ..req1.clone()
+    };
+    let (fin2, u2) = eng.chat(&req2, &mut |_| true).unwrap();
+    assert_eq!(fin2, Finish::Stop);
+    assert_eq!(
+        u2.reused_tokens,
+        u1.prompt_tokens + u1.completion_tokens,
+        "multi-turn follow-up omitting reasoning must reuse full prior turn KV prefix"
+    );
+
+    // Turn 3 enables presence_penalty and must fall back to full-vocab verify_batch_logits.
+    let req3 = ChatRequest { messages: vec![user("different")], presence_penalty: Some(0.5), ..req1 };
+    let (fin3, _) = eng.chat(&req3, &mut |_| true).unwrap();
+    assert_eq!(fin3, Finish::Stop);
+    assert!(*logits_calls.borrow() > 0, "presence_penalty != 0 must fall back to verify_batch_logits");
+}

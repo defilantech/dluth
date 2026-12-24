@@ -35,6 +35,9 @@ const ATTN_SPLIT_MIN_KV: usize = 512;
 const ATTN_MAX_SPLITS: usize = 32;
 const DFLASH_TOPK_CHUNK: usize = 2048;
 const DFLASH_TOPK_MAX: usize = 32;
+const MG_TOPK_CHUNK: usize = 2048;
+const MG_VERIFY_TOPK_MAX: usize = 64;
+const MG_TOPK_MAX_BLOCKS: usize = 1024;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -331,8 +334,13 @@ pub struct CudaMuseGlimmerOps<'m> {
     nvfp4_mma_gemm_m128n64_k128_qkvg: Kernel<'m>,
     nvfp4_mma_gemm_b16: Kernel<'m>,
     nvfp4_mma_gemm_b16_k128: Kernel<'m>,
-    nvfp4_mma_gemm_b16_k128_qkvg: Kernel<'m>,
     nvfp4_mma_gemm_b16_k128_argmax: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_m32: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_m32_splitk: Kernel<'m>,
+    splitk_reduce: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_qkvg_m32: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_softcap_m32: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_argmax_m32: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu_k128: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu_n64_k128: Kernel<'m>,
@@ -362,6 +370,8 @@ pub struct CudaMuseGlimmerOps<'m> {
     scale_softcap_batch: Kernel<'m>,
     argmax_stage1: Kernel<'m>,
     argmax_stage2: Kernel<'m>,
+    topk_stage1: Kernel<'m>,
+    topk_stage2: Kernel<'m>,
 
     // Device weights
     embed: DevLinear,
@@ -387,16 +397,26 @@ pub struct CudaMuseGlimmerOps<'m> {
     act_scales_buf: Buffer,
     act_gscales_buf: Buffer,
     act_max_cols: usize,
+    mma_splitk_buf: Buffer,
+    mma_splitk_cap: usize,
     logits_buf: Buffer,
     argmax_vals_buf: Buffer,
     argmax_ids_buf: Buffer,
     lm_argmax_vals_buf: Buffer,
     lm_argmax_ids_buf: Buffer,
     argmax_out_buf: Buffer,
-    /// Packed graph-replay metadata for `verify_batch_argmax`: `[start_pos_u32 (0), tokens[..batch] (4)]`.
+    topk_part_ids_buf: Buffer,
+    topk_part_vals_buf: Buffer,
+    topk_out_ids_buf: Buffer,
+    topk_out_vals_buf: Buffer,
+    /// Packed graph-replay metadata for `verify_batch_*`: `[start_pos_u32 (0), tokens[..batch] (4)]`.
     verify_meta_buf: Buffer,
     /// Captured `verify_batch_argmax` CUDA graphs keyed by `(batch, sliding_splits, global_splits)`.
     verify_graphs: HashMap<(usize, u32, u32), CudaGraphExec>,
+    /// Captured `verify_batch_topk` CUDA graphs keyed by `(batch, sliding_splits, global_splits, keep)`.
+    verify_topk_graphs: HashMap<(usize, u32, u32, usize), CudaGraphExec>,
+    /// Captured `verify_batch_logits` CUDA graphs keyed by `(batch, sliding_splits, global_splits)`.
+    verify_logits_graphs: HashMap<(usize, u32, u32), CudaGraphExec>,
 
     // Optional DFlash-2 drafter state
     drafter: Option<CudaDFlashState<'m>>,
@@ -469,13 +489,25 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let nvfp4_mma_gemm_m128n64_k128_qkvg = k("mg_nvfp4_mma_gemm_m128n64_k128_qkvg")?;
         let nvfp4_mma_gemm_b16 = k("mg_nvfp4_mma_gemm_b16")?;
         let nvfp4_mma_gemm_b16_k128 = k("mg_nvfp4_mma_gemm_b16_k128")?;
-        let nvfp4_mma_gemm_b16_k128_qkvg = k("mg_nvfp4_mma_gemm_b16_k128_qkvg")?;
         let nvfp4_mma_gemm_b16_k128_argmax = k("mg_nvfp4_mma_gemm_b16_k128_argmax")?;
+        let nvfp4_mma_gemm_b16_k128_m32 = k("mg_nvfp4_mma_gemm_b16_k128_m32")?;
+        let nvfp4_mma_gemm_b16_k128_m32_splitk = k("mg_nvfp4_mma_gemm_b16_k128_m32_splitk")?;
+        let splitk_reduce = k("mg_splitk_reduce")?;
+        let nvfp4_mma_gemm_b16_k128_qkvg_m32 = k("mg_nvfp4_mma_gemm_b16_k128_qkvg_m32")?;
+        let nvfp4_mma_gemm_b16_k128_softcap_m32 = k("mg_nvfp4_mma_gemm_b16_k128_softcap_m32")?;
+        let nvfp4_mma_gemm_b16_k128_argmax_m32 = k("mg_nvfp4_mma_gemm_b16_k128_argmax_m32")?;
         let nvfp4_mma_gate_up_swiglu = k("mg_nvfp4_mma_gate_up_swiglu")?;
         let nvfp4_mma_gate_up_swiglu_k128 = k("mg_nvfp4_mma_gate_up_swiglu_k128")?;
         let nvfp4_mma_gate_up_swiglu_n64_k128 = k("mg_nvfp4_mma_gate_up_swiglu_n64_k128")?;
         let nvfp4_mma_gate_up_b16 = k("mg_nvfp4_mma_gate_up_b16")?;
         let nvfp4_mma_gate_up_b16_k128 = k("mg_nvfp4_mma_gate_up_b16_k128")?;
+        // 30.3 KB static smem fits 3 CTAs/SM (91 KB <= 99 KB) once max smem carveout is requested.
+        nvfp4_mma_gemm_b16_k128_m32.set_preferred_smem_carveout_max().map_err(failed)?;
+        nvfp4_mma_gemm_b16_k128_m32_splitk.set_preferred_smem_carveout_max().map_err(failed)?;
+        nvfp4_mma_gemm_b16_k128_qkvg_m32.set_preferred_smem_carveout_max().map_err(failed)?;
+        nvfp4_mma_gemm_b16_k128_softcap_m32.set_preferred_smem_carveout_max().map_err(failed)?;
+        nvfp4_mma_gemm_b16_k128_argmax_m32.set_preferred_smem_carveout_max().map_err(failed)?;
+        nvfp4_mma_gate_up_b16_k128.set_preferred_smem_carveout_max().map_err(failed)?;
         nvfp4_mma_gemm_m128n64_k128.set_max_dynamic_shared_bytes(SMEM_M128N64_K128).map_err(failed)?;
         nvfp4_mma_gemm_m128n64_k128.set_preferred_smem_carveout_max().map_err(failed)?;
         nvfp4_mma_gemm_m128n64_k128_qkvg.set_max_dynamic_shared_bytes(SMEM_M128N64_K128).map_err(failed)?;
@@ -506,6 +538,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let scale_softcap_batch = k("mg_scale_softcap_batch")?;
         let argmax_stage1 = k("mg_argmax_stage1")?;
         let argmax_stage2 = k("mg_argmax_stage2")?;
+        let topk_stage1 = k("mg_topk_stage1")?;
+        let topk_stage2 = k("mg_topk_stage2")?;
 
         let mut owned = Vec::new();
         let build = (|| -> Result<_, ModelError> {
@@ -601,6 +635,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let act_codes_buf = alloc_zeroed(dev, &mut owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (act_max_cols / 2))?;
             let act_scales_buf = alloc_zeroed(dev, &mut owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (act_max_cols / 16))?;
             let act_gscales_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * 2 * 4)?;
+            let mma_splitk_cap = 4 * 16 * h.max(8192);
+            let mma_splitk_buf = alloc_zeroed(dev, &mut owned, mma_splitk_cap * 4)?;
             let logits_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * cfg.vocab_size * 4)?;
             let argmax_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
             let argmax_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
@@ -608,6 +644,12 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let lm_argmax_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * lm_argmax_tiles * 4)?;
             let lm_argmax_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * lm_argmax_tiles * 4)?;
             let argmax_out_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * 4)?;
+            let topk_blocks = cfg.vocab_size.div_ceil(MG_TOPK_CHUNK);
+            let topk_part_elems = MAX_VERIFY_BATCH * topk_blocks * MG_VERIFY_TOPK_MAX;
+            let topk_part_ids_buf = alloc_zeroed(dev, &mut owned, topk_part_elems * 4)?;
+            let topk_part_vals_buf = alloc_zeroed(dev, &mut owned, topk_part_elems * 4)?;
+            let topk_out_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * MG_VERIFY_TOPK_MAX * 4)?;
+            let topk_out_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * MG_VERIFY_TOPK_MAX * 4)?;
             let verify_meta_buf = alloc_zeroed(dev, &mut owned, (1 + MAX_VERIFY_BATCH) * 4)?;
 
             dev.synchronize().map_err(failed)?;
@@ -635,12 +677,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 act_scales_buf,
                 act_gscales_buf,
                 act_max_cols,
+                mma_splitk_buf,
+                mma_splitk_cap,
                 logits_buf,
                 argmax_vals_buf,
                 argmax_ids_buf,
                 lm_argmax_vals_buf,
                 lm_argmax_ids_buf,
                 argmax_out_buf,
+                topk_part_ids_buf,
+                topk_part_vals_buf,
+                topk_out_ids_buf,
+                topk_out_vals_buf,
                 verify_meta_buf,
             ))
         })();
@@ -668,12 +716,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             act_scales_buf,
             act_gscales_buf,
             act_max_cols,
+            mma_splitk_buf,
+            mma_splitk_cap,
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
             lm_argmax_vals_buf,
             lm_argmax_ids_buf,
             argmax_out_buf,
+            topk_part_ids_buf,
+            topk_part_vals_buf,
+            topk_out_ids_buf,
+            topk_out_vals_buf,
             verify_meta_buf,
         ) = match build {
             Ok(v) => v,
@@ -711,8 +765,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             nvfp4_mma_gemm_m128n64_k128_qkvg,
             nvfp4_mma_gemm_b16,
             nvfp4_mma_gemm_b16_k128,
-            nvfp4_mma_gemm_b16_k128_qkvg,
             nvfp4_mma_gemm_b16_k128_argmax,
+            nvfp4_mma_gemm_b16_k128_m32,
+            nvfp4_mma_gemm_b16_k128_m32_splitk,
+            splitk_reduce,
+            nvfp4_mma_gemm_b16_k128_qkvg_m32,
+            nvfp4_mma_gemm_b16_k128_softcap_m32,
+            nvfp4_mma_gemm_b16_k128_argmax_m32,
             nvfp4_mma_gate_up_swiglu,
             nvfp4_mma_gate_up_swiglu_k128,
             nvfp4_mma_gate_up_swiglu_n64_k128,
@@ -742,6 +801,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             scale_softcap_batch,
             argmax_stage1,
             argmax_stage2,
+            topk_stage1,
+            topk_stage2,
             embed,
             lm_head,
             final_norm,
@@ -763,14 +824,22 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             act_scales_buf,
             act_gscales_buf,
             act_max_cols,
+            mma_splitk_buf,
+            mma_splitk_cap,
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
             lm_argmax_vals_buf,
             lm_argmax_ids_buf,
             argmax_out_buf,
+            topk_part_ids_buf,
+            topk_part_vals_buf,
+            topk_out_ids_buf,
+            topk_out_vals_buf,
             verify_meta_buf,
             verify_graphs: HashMap::new(),
+            verify_topk_graphs: HashMap::new(),
+            verify_logits_graphs: HashMap::new(),
             drafter: None,
             tap_slot: vec![None; num_layers],
             verify_batch_len: 0,
@@ -1040,6 +1109,12 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         for (_, exec) in self.verify_graphs.drain() {
             let _ = self.dev.destroy_graph(exec);
         }
+        for (_, exec) in self.verify_topk_graphs.drain() {
+            let _ = self.dev.destroy_graph(exec);
+        }
+        for (_, exec) in self.verify_logits_graphs.drain() {
+            let _ = self.dev.destroy_graph(exec);
+        }
         if let Some(mut prev) = self.drafter.take() {
             for (_, exec) in prev.draft_graphs.drain() {
                 let _ = self.dev.destroy_graph(exec);
@@ -1078,11 +1153,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut gsh = self.act_gscales_buf.handle;
         let mut nv = batch as u32;
         let mut c = cols as u32;
-        let blocks = (cols / 16).next_multiple_of(32).clamp(32, 512) as u32;
         let mut args = [ptr(&mut xh), ptr(&mut ch), ptr(&mut sh), ptr(&mut gsh), num(&mut nv), num(&mut c)];
         // SAFETY: `act_codes_buf`, `act_scales_buf`, and `act_gscales_buf` are sized for `PREFILL_CHUNK * act_max_cols`.
         if cols <= 8192 {
-            unsafe { self.nvfp4_quantize_acts.launch((nv, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+            unsafe { self.nvfp4_quantize_acts.launch_with_smem((nv, 1, 1), (512, 1, 1), (cols * 4) as u32, &mut args) }
+                .map_err(failed)
         } else if cols <= 24_576 {
             unsafe {
                 self.nvfp4_quantize_acts_smem.launch_with_smem((nv, 1, 1), (512, 1, 1), (cols * 4) as u32, &mut args)
@@ -1128,7 +1203,53 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         ];
         // SAFETY: `rows` and `cols` are multiples of 64; weight and pre-quantized activation buffers cover `(rows, cols, batch)`.
         if batch <= 16 && cols.is_multiple_of(512) {
-            unsafe { self.nvfp4_mma_gemm_b16_k128.launch((r / 16, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+            if rows.is_multiple_of(32) {
+                let m_tiles = rows / 32;
+                let k_tiles = cols / 512;
+                let split_k = if (m_tiles <= 64 && k_tiles >= 8) || (m_tiles <= 256 && k_tiles >= 16) {
+                    4usize
+                } else if m_tiles <= 256 && k_tiles >= 4 {
+                    2usize
+                } else {
+                    1usize
+                };
+                if split_k > 1 && split_k * batch * rows <= self.mma_splitk_cap {
+                    let mut ph = self.mma_splitk_buf.handle;
+                    let mut sk = split_k as u32;
+                    let mut args_sk = [
+                        ptr(&mut wch),
+                        ptr(&mut wsh),
+                        real(&mut s2),
+                        ptr(&mut ach),
+                        ptr(&mut ash),
+                        ptr(&mut agsh),
+                        ptr(&mut ph),
+                        num(&mut r),
+                        num(&mut c),
+                        num(&mut b),
+                        num(&mut sk),
+                    ];
+                    // SAFETY: `mma_splitk_buf` holds at least `split_k * batch * rows` floats and `k_tiles >= split_k`.
+                    unsafe {
+                        self.nvfp4_mma_gemm_b16_k128_m32_splitk.launch(
+                            (m_tiles as u32, sk, 1),
+                            (128, 1, 1),
+                            &mut args_sk,
+                        )
+                    }
+                    .map_err(failed)?;
+                    let mut n_elems = (batch * rows) as u32;
+                    let n4_blocks = (n_elems / 4).div_ceil(256);
+                    let mut args_red = [ptr(&mut ph), ptr(&mut yh), num(&mut n_elems), num(&mut sk)];
+                    // SAFETY: `rows % 32 == 0` guarantees `n_elems % 4 == 0`; `mma_splitk_buf` and `y_handle` cover `n_elems`.
+                    unsafe { self.splitk_reduce.launch((n4_blocks, 1, 1), (256, 1, 1), &mut args_red) }.map_err(failed)
+                } else {
+                    unsafe { self.nvfp4_mma_gemm_b16_k128_m32.launch((r / 32, 1, 1), (128, 1, 1), &mut args) }
+                        .map_err(failed)
+                }
+            } else {
+                unsafe { self.nvfp4_mma_gemm_b16_k128.launch((r / 16, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+            }
         } else if batch <= 16 {
             unsafe { self.nvfp4_mma_gemm_b16.launch((r / 64, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
         } else if batch > 32 && rows.is_multiple_of(128) && cols.is_multiple_of(128) {
@@ -1287,12 +1408,12 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // sized for `(rows, cols)` NVFP4 weights and `(batch, cols/rows)` f32 activations.
                 unsafe { self.nvfp4_gemm.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)
             }
-            DevLinear::Bf16 { weight } if (9..=16).contains(&batch) && cols.is_multiple_of(8) => {
+            DevLinear::Bf16 { weight } if (2..=16).contains(&batch) && cols.is_multiple_of(8) => {
                 let mut wh = weight.handle;
                 let mut args = [ptr(&mut wh), ptr(&mut xh), ptr(&mut yh), num(&mut r), num(&mut c), num(&mut b)];
                 // SAFETY: `weight`, `x_handle`, and `y_handle` are valid device allocations sized
                 // for `(rows, cols)` BF16 weights (`cols % 8 == 0`) and `batch <= 16` rows.
-                unsafe { self.bf16_gemm_b16.launch((r.div_ceil(8), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+                unsafe { self.bf16_gemm_b16.launch((r.div_ceil(16), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
             }
             DevLinear::Bf16 { weight } => {
                 let mut wh = weight.handle;
@@ -1490,7 +1611,6 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut pre_eps = self.cfg.rms_norm_eps;
         let mut pc = pre_centered;
         let mut b_u32 = batch as u32;
-        let blocks = (h / 16).next_multiple_of(32).clamp(32, 512) as u32;
         let mut args = [
             ptr(&mut xh),
             ptr(&mut dh),
@@ -1507,7 +1627,10 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         ];
         // SAFETY: `x_buf`, `delta_buf`, norm weights, and 3-piece NVFP4 activation scratch buffers
         // cover `batch * hidden` elements with `hidden <= 8192` and `hidden % 64 == 0`.
-        unsafe { self.post_norm_res_pre_norm_q3p.launch((b_u32, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+        unsafe {
+            self.post_norm_res_pre_norm_q3p.launch_with_smem((b_u32, 1, 1), (512, 1, 1), (h * 4) as u32, &mut args)
+        }
+        .map_err(failed)
     }
 
     fn launch_lm_head_b16_argmax_prequant(&self, batch: usize, acts_prequant: bool) -> Result<(), ModelError> {
@@ -1532,7 +1655,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut bv = batch as u32;
         let mut om = self.cfg.output_multiplier;
         let mut sc = self.cfg.final_logit_softcapping;
-        let mut n_tiles = (vocab / 16) as u32;
+        let use_m32 = vocab.is_multiple_of(32);
+        let mut n_tiles = if use_m32 { vocab / 32 } else { vocab / 16 } as u32;
         let mut args1 = [
             ptr(&mut wch),
             ptr(&mut wsh),
@@ -1550,12 +1674,108 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         ];
         // SAFETY: `vocab % 16 == 0`, `h % 512 == 0`, `batch <= 16`, and `lm_argmax_{vals,ids}_buf`
         // hold `MAX_VERIFY_BATCH * (vocab / 16)` elements.
-        unsafe { self.nvfp4_mma_gemm_b16_k128_argmax.launch((n_tiles, 1, 1), (128, 1, 1), &mut args1) }
-            .map_err(failed)?;
+        if use_m32 {
+            unsafe { self.nvfp4_mma_gemm_b16_k128_argmax_m32.launch((n_tiles, 1, 1), (128, 1, 1), &mut args1) }
+                .map_err(failed)?;
+        } else {
+            unsafe { self.nvfp4_mma_gemm_b16_k128_argmax.launch((n_tiles, 1, 1), (128, 1, 1), &mut args1) }
+                .map_err(failed)?;
+        }
         let mut outh = self.argmax_out_buf.handle;
         let mut args2 = [ptr(&mut bvh), ptr(&mut bih), ptr(&mut outh), num(&mut n_tiles)];
         // SAFETY: `lm_argmax_{vals,ids}_buf` and `argmax_out_buf` cover `batch` rows of `n_tiles`.
         unsafe { self.argmax_stage2.launch((1, bv, 1), (256, 1, 1), &mut args2) }.map_err(failed)
+    }
+
+    fn launch_lm_head_b16_softcap_prequant(
+        &self,
+        x_handle: u64,
+        batch: usize,
+        acts_prequant: bool,
+        out_mult: f32,
+        softcap: f32,
+    ) -> Result<(), ModelError> {
+        let DevLinear::Nvfp4 { codes, scales, scale2 } = self.lm_head else {
+            unreachable!("launch_lm_head_b16_softcap_prequant requires NVFP4 lm_head");
+        };
+        let h = self.cfg.hidden_size;
+        let vocab = self.cfg.vocab_size;
+        if !acts_prequant {
+            self.quantize_acts(x_handle, batch, h)?;
+        }
+        let mut wch = codes.handle;
+        let mut wsh = scales.handle;
+        let mut s2 = scale2;
+        let mut ach = self.act_codes_buf.handle;
+        let mut ash = self.act_scales_buf.handle;
+        let mut agsh = self.act_gscales_buf.handle;
+        let mut lh = self.logits_buf.handle;
+        let mut vv = vocab as u32;
+        let mut cv = h as u32;
+        let mut bv = batch as u32;
+        let mut om = out_mult;
+        let mut sc = softcap;
+        let mut args = [
+            ptr(&mut wch),
+            ptr(&mut wsh),
+            real(&mut s2),
+            ptr(&mut ach),
+            ptr(&mut ash),
+            ptr(&mut agsh),
+            ptr(&mut lh),
+            num(&mut vv),
+            num(&mut cv),
+            num(&mut bv),
+            real(&mut om),
+            real(&mut sc),
+        ];
+        // SAFETY: `vocab % 32 == 0`, `h % 512 == 0`, `batch <= 16`, and `logits_buf` holds `MAX_VERIFY_BATCH * vocab` floats.
+        unsafe { self.nvfp4_mma_gemm_b16_k128_softcap_m32.launch((vv / 32, 1, 1), (128, 1, 1), &mut args) }
+            .map_err(failed)
+    }
+
+    fn launch_topk_batch(&self, batch: usize, keep: usize) -> Result<(), ModelError> {
+        let vocab = self.cfg.vocab_size;
+        let blocks_per_row = vocab.div_ceil(MG_TOPK_CHUNK);
+        debug_assert!(blocks_per_row <= MG_TOPK_MAX_BLOCKS && (1..=MG_VERIFY_TOPK_MAX).contains(&keep));
+        let mut lh = self.logits_buf.handle;
+        let mut pids = self.topk_part_ids_buf.handle;
+        let mut pvals = self.topk_part_vals_buf.handle;
+        let mut vv = vocab as u32;
+        let mut kv = keep as u32;
+        let mut bpr = blocks_per_row as u32;
+        let b_u32 = batch as u32;
+        let mut args1 = [ptr(&mut lh), ptr(&mut pids), ptr(&mut pvals), num(&mut vv), num(&mut kv), num(&mut bpr)];
+        // SAFETY: `logits_buf` and `topk_part_{ids,vals}_buf` cover `batch <= MAX_VERIFY_BATCH` rows.
+        unsafe { self.topk_stage1.launch((bpr, b_u32, 1), (256, 1, 1), &mut args1) }.map_err(failed)?;
+
+        let mut oids = self.topk_out_ids_buf.handle;
+        let mut ovals = self.topk_out_vals_buf.handle;
+        let mut args2 = [ptr(&mut pids), ptr(&mut pvals), ptr(&mut oids), ptr(&mut ovals), num(&mut bpr), num(&mut kv)];
+        // SAFETY: `topk_part_{ids,vals}_buf` and `topk_out_{ids,vals}_buf` cover `batch` rows and `blocks_per_row <= 1024`.
+        unsafe { self.topk_stage2.launch((b_u32, 1, 1), (256, 1, 1), &mut args2) }.map_err(failed)
+    }
+
+    fn download_topk_batch(&self, batch: usize, keep: usize) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        let n = batch * keep;
+        let mut id_bytes = vec![0u8; n * 4];
+        let mut val_bytes = vec![0u8; n * 4];
+        let id_view = Buffer { bytes: id_bytes.len(), handle: self.topk_out_ids_buf.handle };
+        let val_view = Buffer { bytes: val_bytes.len(), handle: self.topk_out_vals_buf.handle };
+        self.dev.download(&id_view, &mut id_bytes).map_err(failed)?;
+        self.dev.download(&val_view, &mut val_bytes).map_err(failed)?;
+        let ids = id_bytes.as_chunks::<4>().0;
+        let vals = val_bytes.as_chunks::<4>().0;
+        let mut out = Vec::with_capacity(batch);
+        for b in 0..batch {
+            let mut row = Vec::with_capacity(keep);
+            for j in 0..keep {
+                let idx = b * keep + j;
+                row.push((u32::from_le_bytes(ids[idx]), f32::from_le_bytes(vals[idx])));
+            }
+            out.push(row);
+        }
+        Ok(out)
     }
 
     /// Launches all decoder layers for `batch` embeddings already resident in `self.x_buf`.
@@ -1687,8 +1907,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                         // pre-quantized activation and Q/K/V/gate output buffers cover `batch` rows.
                         if batch <= 16 {
                             unsafe {
-                                self.nvfp4_mma_gemm_b16_k128_qkvg.launch(
-                                    (total_rows / 16, 1, 1),
+                                self.nvfp4_mma_gemm_b16_k128_qkvg_m32.launch(
+                                    (total_rows / 32, 1, 1),
                                     (128, 1, 1),
                                     &mut args,
                                 )
@@ -2329,10 +2549,22 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut win_u32 = win;
         let mut batch_u32 = count as u32;
         let ring_blocks = ((count * kv_w) as u32).div_ceil(256);
+        let prequant_kv = d.cfg.weight_format == MuseGlimmerDFlashWeightFormat::W4A16Nvfp4
+            && count >= MMA_MIN_BATCH
+            && h.is_multiple_of(64)
+            && kv_w.is_multiple_of(64);
+        if prequant_kv {
+            self.quantize_acts(d.ing_ctx_buf.handle, count, h)?;
+        }
 
         for layer in &d.layers {
-            self.launch_linear(layer.k_proj, d.ing_ctx_buf.handle, d.ing_k_buf.handle, kv_w, h, count)?;
-            self.launch_linear(layer.v_proj, d.ing_ctx_buf.handle, d.ing_v_buf.handle, kv_w, h, count)?;
+            if prequant_kv {
+                self.launch_mma_linear_prequant(layer.k_proj, d.ing_k_buf.handle, kv_w, h, count)?;
+                self.launch_mma_linear_prequant(layer.v_proj, d.ing_v_buf.handle, kv_w, h, count)?;
+            } else {
+                self.launch_linear(layer.k_proj, d.ing_ctx_buf.handle, d.ing_k_buf.handle, kv_w, h, count)?;
+                self.launch_linear(layer.v_proj, d.ing_ctx_buf.handle, d.ing_v_buf.handle, kv_w, h, count)?;
+            }
             {
                 let mut kh = d.ing_k_buf.handle;
                 let mut qnh = layer.q_norm_f32.handle;
@@ -2382,6 +2614,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
     fn launch_lm_head_batch(&self, x_handle: u64, batch: usize, out_mult: f32, softcap: f32) -> Result<(), ModelError> {
         let h = self.cfg.hidden_size;
         let vocab = self.cfg.vocab_size;
+        if matches!(self.lm_head, DevLinear::Nvfp4 { .. })
+            && (MMA_MIN_BATCH..=16).contains(&batch)
+            && vocab.is_multiple_of(32)
+            && h.is_multiple_of(512)
+        {
+            return self.launch_lm_head_b16_softcap_prequant(x_handle, batch, false, out_mult, softcap);
+        }
         self.launch_linear(self.lm_head, x_handle, self.logits_buf.handle, vocab, h, batch)?;
         if softcap > 0.0 || (out_mult - 1.0).abs() > 1e-6 {
             let mut lh = self.logits_buf.handle;
@@ -2885,6 +3124,12 @@ impl Drop for CudaMuseGlimmerOps<'_> {
         for (_, exec) in self.verify_graphs.drain() {
             let _ = self.dev.destroy_graph(exec);
         }
+        for (_, exec) in self.verify_topk_graphs.drain() {
+            let _ = self.dev.destroy_graph(exec);
+        }
+        for (_, exec) in self.verify_logits_graphs.drain() {
+            let _ = self.dev.destroy_graph(exec);
+        }
         if let Some(mut d) = self.drafter.take() {
             for (_, exec) in d.draft_graphs.drain() {
                 let _ = self.dev.destroy_graph(exec);
@@ -3350,35 +3595,249 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
     }
 
     fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
-        if tokens.is_empty() || tokens.len() > MAX_VERIFY_BATCH {
+        let batch = tokens.len();
+        if batch == 0 || batch > MAX_VERIFY_BATCH {
             return Err(ModelError::Capacity(format!(
-                "verify_batch_logits len {} outside 1..={MAX_VERIFY_BATCH}",
-                tokens.len()
+                "verify_batch_logits len {batch} outside 1..={MAX_VERIFY_BATCH}",
             )));
         }
-        if self.cached + tokens.len() > self.max_seq {
+        let start_pos = self.cached;
+        if start_pos + batch > self.max_seq {
             return Err(ModelError::Capacity(format!(
                 "sequence length {} exceeds max_seq {}",
-                self.cached + tokens.len(),
+                start_pos + batch,
                 self.max_seq
             )));
         }
+        let h = self.cfg.hidden_size;
+        let vocab = self.cfg.vocab_size;
+        let fused_lm_softcap = matches!(self.lm_head, DevLinear::Nvfp4 { .. })
+            && (MMA_MIN_BATCH..=16).contains(&batch)
+            && vocab.is_multiple_of(32)
+            && h.is_multiple_of(512);
+        let is_gqa16_hd128 = self.cfg.head_dim == 128 && self.cfg.kv_groups() == 16;
+        let sliding_win = self.layers.iter().find_map(|l| (l.window > 0).then_some(l.window)).unwrap_or(0);
+        let all_sliding_same = self.layers.iter().all(|l| l.window == 0 || l.window == sliding_win);
+        let can_use_graph = !self.dev.timing() && fused_lm_softcap && is_gqa16_hd128 && all_sliding_same;
+
+        if can_use_graph {
+            let mut meta = Vec::with_capacity((1 + batch) * 4);
+            meta.extend_from_slice(&(start_pos as u32).to_le_bytes());
+            for &t in tokens {
+                if (t as usize) >= vocab {
+                    return Err(ModelError::Format(format!("token id {t} out of range for vocab_size {vocab}")));
+                }
+                meta.extend_from_slice(&t.to_le_bytes());
+            }
+            self.dev.upload(&self.verify_meta_buf, &meta).map_err(failed)?;
+
+            let max_seq_in_chunk = start_pos + batch;
+            let sliding_splits =
+                if sliding_win > 0 { Self::tc_decode_splits(max_seq_in_chunk.min(sliding_win), batch) } else { 0 };
+            let global_splits = Self::tc_decode_splits(max_seq_in_chunk, batch);
+            let key = (batch, sliding_splits, global_splits);
+
+            if !self.verify_logits_graphs.contains_key(&key) {
+                self.dev.begin_capture().map_err(failed)?;
+                let cap_res = (|| -> Result<(), ModelError> {
+                    self.launch_embed_from_buf(self.verify_meta_buf.handle + 4, batch, self.x_buf.handle, true)?;
+                    let final_prequant =
+                        self.launch_forward_layers(start_pos, batch, self.verify_meta_buf.handle, false, true)?;
+                    self.launch_lm_head_b16_softcap_prequant(
+                        self.normed_buf.handle,
+                        batch,
+                        final_prequant,
+                        self.cfg.output_multiplier,
+                        self.cfg.final_logit_softcapping,
+                    )
+                })();
+                let exec = match cap_res {
+                    Ok(()) => self.dev.end_capture().map_err(failed)?,
+                    Err(e) => {
+                        self.dev.abort_capture();
+                        return Err(e);
+                    }
+                };
+                self.verify_logits_graphs.insert(key, exec);
+            }
+
+            self.dev.launch_graph(&self.verify_logits_graphs[&key]).map_err(failed)?;
+            self.cached = start_pos + batch;
+            if self.drafter.is_some() {
+                self.verify_batch_len = batch;
+            }
+            let mut raw = vec![0u8; batch * vocab * 4];
+            let view = Buffer { bytes: raw.len(), handle: self.logits_buf.handle };
+            self.dev.download(&view, &mut raw).map_err(failed)?;
+            let flat: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            return Ok(flat.chunks_exact(vocab).map(|s| s.to_vec()).collect());
+        }
+
         self.launch_embed(tokens, self.x_buf.handle, true)?;
-        self.staging_verify = true;
-        let res = (|| {
-            let _ = self.forward_chunk(tokens.len(), false)?;
-            self.launch_lm_head_batch(
+        if fused_lm_softcap {
+            let final_prequant = self.launch_forward_layers(start_pos, batch, 0, false, true)?;
+            self.cached = start_pos + batch;
+            if self.drafter.is_some() {
+                self.verify_batch_len = batch;
+            }
+            self.launch_lm_head_b16_softcap_prequant(
                 self.normed_buf.handle,
-                tokens.len(),
+                batch,
+                final_prequant,
                 self.cfg.output_multiplier,
                 self.cfg.final_logit_softcapping,
             )?;
-            let vocab = self.cfg.vocab_size;
-            let mut raw = vec![0u8; tokens.len() * vocab * 4];
+            let mut raw = vec![0u8; batch * vocab * 4];
+            let view = Buffer { bytes: raw.len(), handle: self.logits_buf.handle };
+            self.dev.download(&view, &mut raw).map_err(failed)?;
+            let flat: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            return Ok(flat.chunks_exact(vocab).map(|s| s.to_vec()).collect());
+        }
+
+        self.staging_verify = true;
+        let res = (|| {
+            let _ = self.forward_chunk(batch, false)?;
+            self.launch_lm_head_batch(
+                self.normed_buf.handle,
+                batch,
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            )?;
+            let mut raw = vec![0u8; batch * vocab * 4];
             let view = Buffer { bytes: raw.len(), handle: self.logits_buf.handle };
             self.dev.download(&view, &mut raw).map_err(failed)?;
             let flat: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
             Ok(flat.chunks_exact(vocab).map(|s| s.to_vec()).collect())
+        })();
+        self.staging_verify = false;
+        res
+    }
+
+    fn verify_batch_topk(&mut self, tokens: &[u32], k: usize) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        let batch = tokens.len();
+        if batch == 0 || batch > MAX_VERIFY_BATCH {
+            return Err(ModelError::Capacity(format!("verify_batch_topk len {batch} outside 1..={MAX_VERIFY_BATCH}",)));
+        }
+        if k == 0 || k > MG_VERIFY_TOPK_MAX {
+            return Err(ModelError::Format(format!("verify_batch_topk k={k} outside 1..={MG_VERIFY_TOPK_MAX}")));
+        }
+        let vocab = self.cfg.vocab_size;
+        let blocks_per_row = vocab.div_ceil(MG_TOPK_CHUNK);
+        if blocks_per_row > MG_TOPK_MAX_BLOCKS {
+            let logits_batch = self.verify_batch_logits(tokens)?;
+            let keep = k.min(vocab);
+            return Ok(logits_batch
+                .iter()
+                .map(|row| {
+                    let mut ranked: Vec<(u32, f32)> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &v)| (i as u32, if v.is_nan() { f32::NEG_INFINITY } else { v }))
+                        .collect();
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                    ranked.truncate(keep);
+                    ranked
+                })
+                .collect());
+        }
+        let start_pos = self.cached;
+        if start_pos + batch > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                start_pos + batch,
+                self.max_seq
+            )));
+        }
+        let keep = k.min(vocab);
+        let h = self.cfg.hidden_size;
+        let fused_lm_softcap = matches!(self.lm_head, DevLinear::Nvfp4 { .. })
+            && (MMA_MIN_BATCH..=16).contains(&batch)
+            && vocab.is_multiple_of(32)
+            && h.is_multiple_of(512);
+        let is_gqa16_hd128 = self.cfg.head_dim == 128 && self.cfg.kv_groups() == 16;
+        let sliding_win = self.layers.iter().find_map(|l| (l.window > 0).then_some(l.window)).unwrap_or(0);
+        let all_sliding_same = self.layers.iter().all(|l| l.window == 0 || l.window == sliding_win);
+        let can_use_graph = !self.dev.timing() && fused_lm_softcap && is_gqa16_hd128 && all_sliding_same;
+
+        if can_use_graph {
+            let mut meta = Vec::with_capacity((1 + batch) * 4);
+            meta.extend_from_slice(&(start_pos as u32).to_le_bytes());
+            for &t in tokens {
+                if (t as usize) >= vocab {
+                    return Err(ModelError::Format(format!("token id {t} out of range for vocab_size {vocab}")));
+                }
+                meta.extend_from_slice(&t.to_le_bytes());
+            }
+            self.dev.upload(&self.verify_meta_buf, &meta).map_err(failed)?;
+
+            let max_seq_in_chunk = start_pos + batch;
+            let sliding_splits =
+                if sliding_win > 0 { Self::tc_decode_splits(max_seq_in_chunk.min(sliding_win), batch) } else { 0 };
+            let global_splits = Self::tc_decode_splits(max_seq_in_chunk, batch);
+            let key = (batch, sliding_splits, global_splits, keep);
+
+            if !self.verify_topk_graphs.contains_key(&key) {
+                self.dev.begin_capture().map_err(failed)?;
+                let cap_res = (|| -> Result<(), ModelError> {
+                    self.launch_embed_from_buf(self.verify_meta_buf.handle + 4, batch, self.x_buf.handle, true)?;
+                    let final_prequant =
+                        self.launch_forward_layers(start_pos, batch, self.verify_meta_buf.handle, false, true)?;
+                    self.launch_lm_head_b16_softcap_prequant(
+                        self.normed_buf.handle,
+                        batch,
+                        final_prequant,
+                        self.cfg.output_multiplier,
+                        self.cfg.final_logit_softcapping,
+                    )?;
+                    self.launch_topk_batch(batch, keep)
+                })();
+                let exec = match cap_res {
+                    Ok(()) => self.dev.end_capture().map_err(failed)?,
+                    Err(e) => {
+                        self.dev.abort_capture();
+                        return Err(e);
+                    }
+                };
+                self.verify_topk_graphs.insert(key, exec);
+            }
+
+            self.dev.launch_graph(&self.verify_topk_graphs[&key]).map_err(failed)?;
+            self.cached = start_pos + batch;
+            if self.drafter.is_some() {
+                self.verify_batch_len = batch;
+            }
+            return self.download_topk_batch(batch, keep);
+        }
+
+        self.launch_embed(tokens, self.x_buf.handle, true)?;
+        if fused_lm_softcap {
+            let final_prequant = self.launch_forward_layers(start_pos, batch, 0, false, true)?;
+            self.cached = start_pos + batch;
+            if self.drafter.is_some() {
+                self.verify_batch_len = batch;
+            }
+            self.launch_lm_head_b16_softcap_prequant(
+                self.normed_buf.handle,
+                batch,
+                final_prequant,
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            )?;
+            self.launch_topk_batch(batch, keep)?;
+            return self.download_topk_batch(batch, keep);
+        }
+
+        self.staging_verify = true;
+        let res = (|| {
+            let _ = self.forward_chunk(batch, false)?;
+            self.launch_lm_head_batch(
+                self.normed_buf.handle,
+                batch,
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            )?;
+            self.launch_topk_batch(batch, keep)?;
+            self.download_topk_batch(batch, keep)
         })();
         self.staging_verify = false;
         res

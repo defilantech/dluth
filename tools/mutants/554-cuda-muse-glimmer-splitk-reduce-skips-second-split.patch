@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle
+# needs: gpu
+# Bug: mg_splitk_reduce omits summing splits >= 1 into the output accumulator.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -4221,7 +4221,7 @@ extern "C" __global__ void mg_splitk_reduce(const float* __restrict__ partial, f
+     const float4* p4 = reinterpret_cast<const float4*>(partial);
+     float4 acc = p4[idx4];
+-    for (unsigned int s = 1u; s < split_k; ++s) {
++    for (unsigned int s = 1u; s < 1u; ++s) {
+         float4 v = p4[(size_t)s * n4 + idx4];
+         acc.x += v.x;
+         acc.y += v.y;
+         acc.z += v.z;
