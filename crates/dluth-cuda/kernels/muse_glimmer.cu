@@ -5121,8 +5121,8 @@ extern "C" __global__ void mg_attn_ring_gated_reduce(const float* part_m, const 
 extern "C" __global__ void mg_dflash2_attend(const float* q, const unsigned short* k_ring,
                                              const unsigned short* v_ring, const float* k_draft, const float* v_draft,
                                              float* out, unsigned int heads, unsigned int kv_heads,
-                                             unsigned int head_dim, unsigned int window, unsigned int pos,
-                                             unsigned int block_size, unsigned int is_causal,
+                                             unsigned int head_dim, unsigned int window, unsigned int ring_cap,
+                                             unsigned int pos, unsigned int block_size, unsigned int is_causal,
                                              const unsigned int* d_pos) {
     __shared__ float q_sh[128];
     __shared__ float s_m[4];
@@ -5158,7 +5158,7 @@ extern "C" __global__ void mg_dflash2_attend(const float* q, const unsigned shor
     for (unsigned int idx = warp; idx < total_len; idx += 4u) {
         float dot = 0.0f;
         if (idx < ctx_len) {
-            unsigned int slot = (ctx_start + idx) % window;
+            unsigned int slot = (ctx_start + idx) % ring_cap;
             const unsigned short* k_row = k_ring + (size_t)slot * kv_stride + head_off;
             const unsigned short* v_row = v_ring + (size_t)slot * kv_stride + head_off;
 #pragma unroll

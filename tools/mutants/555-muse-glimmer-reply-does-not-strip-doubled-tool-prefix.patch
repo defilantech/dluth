@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve muse_glimmer_reply_normalizes_hallucinated_namespace_prefixes
+# Bug: resolve_atem_tool_name keeps hallucinated namespace prefixes instead of stripping them to the registered flat tool.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -850,7 +850,7 @@ fn resolve_atem_tool_name(raw: &str, tools: &[Tool]) -> String {
+             let dot_suffix = format!(".{suffix}");
+             let generic_or_doubled = prefix == suffix || matches!(prefix, "functions" | "tools" | "default_api");
+             if generic_or_doubled || !tools.iter().any(|t| t.name.ends_with(&dot_suffix)) {
+-                return suffix.to_string();
++                return raw.to_string();
+             }
+         }
+     }

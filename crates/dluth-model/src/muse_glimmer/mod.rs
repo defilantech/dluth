@@ -12,7 +12,7 @@ pub use config::{
 };
 pub use dflash2::{
     load_dflash2_config, validate_dflash2_weights, CpuMuseGlimmerDFlash, MuseGlimmerDFlashConfig,
-    MuseGlimmerDFlashWeightFormat, MUSE_GLIMMER_MAX_DRAFT,
+    MuseGlimmerDFlashWeightFormat, MUSE_GLIMMER_DFLASH_RING_SLACK, MUSE_GLIMMER_MAX_DRAFT,
 };
 pub use model::{
     escape_user_text, single_turn_prompt, CpuMuseGlimmerOps, MuseGlimmer, MuseGlimmerCpu, MuseGlimmerEffort,

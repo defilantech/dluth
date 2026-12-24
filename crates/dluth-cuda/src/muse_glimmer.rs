@@ -9,7 +9,8 @@ use crate::module::{Kernel, Module};
 use dluth_core::{bf16_to_f32, Backend, Buffer};
 use dluth_model::muse_glimmer::config::{validate_weights, MuseGlimmerConfig, MuseGlimmerWeightFormat};
 use dluth_model::muse_glimmer::dflash2::{
-    validate_dflash2_weights, MuseGlimmerDFlashConfig, MuseGlimmerDFlashWeightFormat, MUSE_GLIMMER_MAX_DRAFT,
+    validate_dflash2_weights, MuseGlimmerDFlashConfig, MuseGlimmerDFlashWeightFormat, MUSE_GLIMMER_DFLASH_RING_SLACK,
+    MUSE_GLIMMER_MAX_DRAFT,
 };
 use dluth_model::muse_glimmer::{MuseGlimmerKvMode, MuseGlimmerOps};
 use dluth_model::weights::Weights;
@@ -155,6 +156,7 @@ struct CudaDraftLayer {
 
 struct CudaDFlashState<'m> {
     cfg: MuseGlimmerDFlashConfig,
+    ring_cap: usize,
     weight_bytes: usize,
     written: usize,
     valid_from: usize,
@@ -908,7 +910,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let succ_codebook_bf16 =
                 upload_bytes(dev, &mut owned, draft_weights.bytes("candidate_selector.successor_codebook")?)?;
 
-            let ring_bytes = cfg.sliding_window * kv_w * 2;
+            let ring_cap = cfg.sliding_window + MUSE_GLIMMER_DFLASH_RING_SLACK;
+            let ring_bytes = ring_cap * kv_w * 2;
             let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
             for i in 0..cfg.num_hidden_layers {
                 let p = format!("layers.{i}");
@@ -1043,6 +1046,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
 
             Ok(CudaDFlashState {
                 cfg,
+                ring_cap,
                 weight_bytes,
                 written: 0,
                 valid_from: 0,
@@ -2518,7 +2522,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let kv_w = d.cfg.kv_dim();
         let kv_heads = d.cfg.num_key_value_heads as u32;
         let hd = d.cfg.head_dim as u32;
-        let win = d.cfg.sliding_window as u32;
+        let ring_cap = d.ring_cap as u32;
         let eps = d.cfg.rms_norm_eps;
         let theta = d.cfg.rope_theta;
 
@@ -2546,7 +2550,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let mut eps_v = eps;
         let mut pos_u64 = start_pos as u64;
         let mut kv_w_u32 = kv_w as u32;
-        let mut win_u32 = win;
+        let mut ring_cap_u32 = ring_cap;
         let mut batch_u32 = count as u32;
         let ring_blocks = ((count * kv_w) as u32).div_ceil(256);
         let prequant_kv = d.cfg.weight_format == MuseGlimmerDFlashWeightFormat::W4A16Nvfp4
@@ -2596,12 +2600,12 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     ptr(&mut krh),
                     ptr(&mut vrh),
                     num(&mut kv_w_u32),
-                    num(&mut win_u32),
+                    num(&mut ring_cap_u32),
                     u64_arg(&mut pos_u64),
                     ptr(&mut null_ptr),
                     num(&mut batch_u32),
                 ];
-                // SAFETY: `ing_k_buf`, `ing_v_buf`, `k_ring`, and `v_ring` cover `count * kv_w` and `window * kv_w`.
+                // SAFETY: `ing_k_buf`, `ing_v_buf`, `k_ring`, and `v_ring` cover `count * kv_w` and `ring_cap * kv_w`.
                 unsafe { d.ring_write.launch((ring_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
             }
         }
@@ -2863,6 +2867,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 let mut nkv = kv_heads;
                 let mut hdv = hd;
                 let mut wv = win;
+                let mut rcv = d.ring_cap as u32;
                 let mut pv = pos as u32;
                 let mut bsv = bs_u32;
                 let mut ic = is_causal;
@@ -2877,12 +2882,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     num(&mut nkv),
                     num(&mut hdv),
                     num(&mut wv),
+                    num(&mut rcv),
                     num(&mut pv),
                     num(&mut bsv),
                     num(&mut ic),
                     ptr(&mut d_pos_u32),
                 ];
-                // SAFETY: all attention and ring buffers are valid allocations for `bs`, `heads`, `kv_heads`, `window`.
+                // SAFETY: all attention and ring buffers are valid allocations for `bs`, `heads`, `kv_heads`, `ring_cap`.
                 unsafe { d.dflash_attend.launch((heads, bs_u32, 1), (128, 1, 1), &mut args) }.map_err(failed)?;
             }
 
@@ -3179,7 +3185,7 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         let drafter_ok = self.drafter.as_ref().is_none_or(|d| {
             pos <= d.written
                 && d.valid_from <= pos.saturating_sub(d.cfg.sliding_window)
-                && d.written <= pos.saturating_sub(d.cfg.sliding_window) + d.cfg.sliding_window
+                && d.written <= pos.saturating_sub(d.cfg.sliding_window) + d.ring_cap
         });
         target_ok && drafter_ok
     }
