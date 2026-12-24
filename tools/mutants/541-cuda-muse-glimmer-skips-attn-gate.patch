@@ -1,0 +1,16 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda tiny_muse_glimmer_cuda_matches_cpu_oracle_and_golden
+# needs: gpu
+# Bug: skip sigmoid attention output gating in mg_attn_ring_gated.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -723,8 +723,7 @@ extern "C" __global__ void mg_attn_ring_gated(const float* q, const unsigned sho
+                 val += s_acc[w][tid] * scale;
+             }
+         }
+-        float g = attn_gate[q_off + tid];
+-        out[q_off + tid] = (val / l_all) / (1.0f + expf(-g));
++        out[q_off + tid] = val / l_all;
+     }
+ }
+ 
