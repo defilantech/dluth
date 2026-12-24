@@ -545,7 +545,7 @@ prompt tokens) after a warm-up request.
 
 ## Muse-Glimmer-1.5-30B ModelOpt NVFP4 initial serving baseline on a GB10, 2026-12-24 (UTC)
 
-Measured on the GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8088`) with `dluth-cuda serve --context 65536`
+Measured on a GB10 over loopback (`127.0.0.1:8088`) with `dluth-cuda serve --context 65536`
 on `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`16.6 GB` of device weights and BF16 KV cache loaded in `11 s`,
 `sm_121a` BF16 Tensor Core W4A16 NVFP4 prefill GEMM `mg_nvfp4_gemm_tc`, vectorized `uint4` `lm_head`, GPU-side
 2-stage `argmax`, no speculative decoding yet). Requests used temperature `0`, reasoning effort `low`, `--cold`,
@@ -568,7 +568,7 @@ on `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`16.6 GB` of device weights and BF1
 
 ## Muse-Glimmer-1.5-30B ModelOpt NVFP4 with DFlash-2, `sm_121a` FP4 MMA, and NVFP4 global KV on a GB10, 2026-12-24 (UTC)
 
-Measured on the same GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8089`) with `dluth-cuda serve` on
+Measured on the same GB10 over loopback (`127.0.0.1:8089`) with `dluth-cuda serve` on
 `meta-models/Muse-Glimmer-1.5-30B-NVFP4` paired with `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
 (`--draft`, `--kv-cache fp4`, `--context 262144`, `15` guesses per sweep, `18.7 GB` of weights and 256K KV
 cache loaded in `15 s`). Changes for [#197](https://github.com/defilantech/dluth/issues/197): 2-stage
@@ -600,7 +600,7 @@ at the limit), after one warm-up request, with the same `31,500`-character 8K pr
 
 ## Muse-Glimmer-1.5-30B ViT-G/14 perception encoder (MXFP8 + W4A16 NVFP4) on a GB10, 2026-12-24 (UTC)
 
-Measured on the same GB10 (`afi-spark-003`) with `real_muse_glimmer_30b_vision_cuda_parity_and_end_to_end` and
+Measured on the same GB10 with `real_muse_glimmer_30b_vision_cuda_parity_and_end_to_end` and
 live `dluth-cuda serve --draft --kv-cache fp4 --context 262144` on `meta-models/Muse-Glimmer-1.5-30B-NVFP4`
 ([#198](https://github.com/defilantech/dluth/issues/198)). The 50-layer 1.8B ViT-G/14 encoder (`1.74 GB` on device:
 MXFP8 `attn.{q_proj,k_proj,v_proj,proj}` and `mlp.fc2` via `mg_vit_mxfp8_gemm_tc`, W4A16 NVFP4 `mlp.fc1` via
@@ -623,7 +623,7 @@ Tensor Core FlashAttention `mg_vit_attend_seg_tc_d96`) loads in `4.97 s` (`20.4 
 
 ## Muse-Glimmer-1.5-30B GB10 prefill and decode kernel optimization pass, 2026-12-24 (UTC)
 
-Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 32768`
+Measured on the same GB10 with `dluth-cuda serve --draft --kv-cache fp4 --context 32768`
 (`19.5 GB` total device footprint at 32K context, `20.4 GB` at 256K context, default adaptive `7..=15` guesses per
 sweep from DFlash-2, `--prompt-batch 512`, `temperature 0`). Kernel and engine changes over the initial PR #199
 baseline (`997b44d2`):
@@ -686,7 +686,7 @@ baseline (`997b44d2`):
 
 ## Muse-Glimmer-1.5-30B GB10 Pass 5 decode, top-k verify, and prefill polish, 2026-12-24 (UTC)
 
-Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 65536` (`19.7 GB`
+Measured on the same GB10 with `dluth-cuda serve --draft --kv-cache fp4 --context 65536` (`19.7 GB`
 total device footprint, boot `24 s`, adaptive `7..=15` DFlash-2 guesses, `--prompt-batch 1024`). Changes over Pass 4
 (`062c3922`):
 
