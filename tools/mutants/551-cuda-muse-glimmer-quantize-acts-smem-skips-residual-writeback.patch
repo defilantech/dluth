@@ -1,0 +1,12 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda nvfp4_quantize_acts_smem_matches_wide_bit_for_bit
+# needs: gpu
+# Bug: single-pass smem 3-piece quantizer skips writing piece-0 residual back into shared memory.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -1339,5 +1339,4 @@ extern "C" __global__ void mg_nvfp4_quantize_acts_3p_smem(const float* x, unsign
+         float rm = mg_act_quantize_block16_p0(vals, bmax, g0, scale0_base + b, code0_base + b);
+-        sb[0] = make_float4(vals[0], vals[1], vals[2], vals[3]);
+         sb[1] = make_float4(vals[4], vals[5], vals[6], vals[7]);
+         sb[2] = make_float4(vals[8], vals[9], vals[10], vals[11]);
+         sb[3] = make_float4(vals[12], vals[13], vals[14], vals[15]);

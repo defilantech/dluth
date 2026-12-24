@@ -445,7 +445,7 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
         return Err(format!("--context {context} must be between 1 and {}", cfg.max_position_embeddings));
     }
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 128;
+        args.options.prompt_batch = 1024;
     }
     if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
         if !args.temperature_given {
@@ -471,13 +471,16 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
             let dw = Weights::open_dir(dir).map_err(|e| text(&e))?;
             if !args.guesses_given {
                 args.options.guesses = dcfg.max_proposals();
+                args.options.adaptive_guesses = dcfg.max_proposals() >= 15;
             } else {
                 args.options.guesses = args.options.guesses.min(dcfg.max_proposals());
+                args.options.adaptive_guesses = false;
             }
             Some((dcfg, dw))
         }
         None => {
             args.options.guesses = 0;
+            args.options.adaptive_guesses = false;
             None
         }
     };
@@ -526,8 +529,12 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
     let model = MuseGlimmer::from_ops(ops);
     let mut engine = MuseGlimmerEngine::new(model, &tokenizer, args.options.clone());
     let mut summary = if has_draft && args.options.guesses > 0 {
-        let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
-        format!("context {context} tokens, {} {noun} per sweep from DFlash-2", args.options.guesses)
+        if args.options.adaptive_guesses && args.options.guesses >= 15 {
+            format!("context {context} tokens, 7..={} adaptive guesses per sweep from DFlash-2", args.options.guesses)
+        } else {
+            let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+            format!("context {context} tokens, {} {noun} per sweep from DFlash-2", args.options.guesses)
+        }
     } else {
         format!("context {context} tokens")
     };

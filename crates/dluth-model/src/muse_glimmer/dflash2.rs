@@ -577,6 +577,8 @@ pub struct CpuMuseGlimmerDFlash<'w> {
     k_ring: Vec<Vec<f32>>,
     v_ring: Vec<Vec<f32>>,
     written: usize,
+    /// Lowest position whose KV ring entry has been populated without a subsequent skip.
+    valid_from: usize,
 }
 
 impl<'w> CpuMuseGlimmerDFlash<'w> {
@@ -640,6 +642,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
             k_ring,
             v_ring,
             written: 0,
+            valid_from: 0,
         })
     }
 
@@ -652,7 +655,9 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
     }
 
     pub fn can_truncate_to(&self, pos: usize) -> bool {
-        pos <= self.written && self.written <= pos.saturating_sub(self.cfg.sliding_window) + self.cfg.sliding_window
+        pos <= self.written
+            && self.valid_from <= pos.saturating_sub(self.cfg.sliding_window)
+            && self.written <= pos.saturating_sub(self.cfg.sliding_window) + self.cfg.sliding_window
     }
 
     pub fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
@@ -674,6 +679,17 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
             r.fill(0.0);
         }
         self.written = 0;
+        self.valid_from = 0;
+    }
+
+    /// Advances the drafter cursor over `count` early prefill tokens known to fall outside the
+    /// sliding window by the time generation begins, without running `fc` or draft KV projections.
+    pub fn skip_ingest(&mut self, pos: usize, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.written = pos + count;
+        self.valid_from = self.written;
     }
 
     pub fn ingest_context(&mut self, tapped: &[f32], pos: usize, count: usize) -> Result<(), ModelError> {
@@ -716,6 +732,9 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
                 self.k_ring[li][slot * kv_w..(slot + 1) * kv_w].copy_from_slice(&kt);
                 self.v_ring[li][slot * kv_w..(slot + 1) * kv_w].copy_from_slice(&vt);
             }
+        }
+        if skip > 0 {
+            self.valid_from = self.valid_from.max(pos + skip);
         }
         self.written = pos + count;
         Ok(())
@@ -765,6 +784,13 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
             return Err(ModelError::Capacity(format!(
                 "dflash2 draft at pos {pos}, expected context written {}",
                 self.written
+            )));
+        }
+        if self.valid_from > pos.saturating_sub(self.cfg.sliding_window) {
+            return Err(ModelError::Capacity(format!(
+                "dflash2 context ring missing positions before {} (need from {})",
+                self.valid_from,
+                pos.saturating_sub(self.cfg.sliding_window)
             )));
         }
         let bs = self.cfg.block_size;
@@ -1195,5 +1221,48 @@ mod tests {
             }
         }
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn skip_drafter_ingest_matches_full_ingest_and_guards_truncation() {
+        use crate::muse_glimmer::{CpuMuseGlimmerOps, MuseGlimmer};
+
+        let target_dir = tiny_target_dir();
+        let target_cfg = load_config(&target_dir).unwrap();
+        let target_w = Weights::open_dir(&target_dir).unwrap();
+        let draft_dir = build_tiny_draft_dir(true, false);
+        let draft_cfg = load_dflash2_config(draft_dir.path(), &target_cfg).unwrap();
+        let draft_w = Weights::open_dir(draft_dir.path()).unwrap();
+        let win = draft_cfg.sliding_window; // 4
+
+        let prompt = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert!(prompt.len() > win + 2);
+
+        let make_model = || {
+            let drafter = CpuMuseGlimmerDFlash::new(draft_cfg.clone(), &draft_w, &target_cfg, &target_w).unwrap();
+            let mut ops = CpuMuseGlimmerOps::new(target_cfg.clone(), &target_w, 32).unwrap();
+            ops.attach_drafter(drafter).unwrap();
+            MuseGlimmer::from_ops(ops)
+        };
+
+        let mut full = make_model();
+        let full_logits = full.step_batch(&prompt).unwrap();
+        let anchor = full_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        let full_guesses = full.draft_step(anchor, 3).unwrap();
+
+        let mut skipped = make_model();
+        let skip_n = prompt.len() - win;
+        skipped.set_skip_drafter_ingest(true);
+        skipped.prefill_no_logits(&prompt[..skip_n]).unwrap();
+        skipped.set_skip_drafter_ingest(false);
+        // Mid-skip position has unpopulated ring slots, so neither truncation nor drafting may proceed.
+        assert!(!skipped.can_truncate_to(skip_n));
+        assert!(skipped.draft_step(anchor, 3).is_err());
+
+        let skip_logits = skipped.step_batch(&prompt[skip_n..]).unwrap();
+        assert_eq!(skip_logits, full_logits);
+        assert!(skipped.can_truncate_to(prompt.len()));
+        let skip_guesses = skipped.draft_step(anchor, 3).unwrap();
+        assert_eq!(skip_guesses, full_guesses);
     }
 }

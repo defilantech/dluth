@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model muse_glimmer::dflash2::tests::skip_drafter_ingest_matches_full_ingest_and_guards_truncation
+# Bug: skip_ingest advances written without updating valid_from, allowing truncation or drafting over unpopulated ring slots.
+diff --git a/crates/dluth-model/src/muse_glimmer/dflash2.rs b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+--- a/crates/dluth-model/src/muse_glimmer/dflash2.rs
++++ b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+@@ -688,7 +688,6 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
+         if count == 0 {
+             return;
+         }
+         self.written = pos + count;
+-        self.valid_from = self.written;
+     }
+ 
+     pub fn ingest_context(&mut self, tapped: &[f32], pos: usize, count: usize) -> Result<(), ModelError> {

@@ -161,6 +161,10 @@ pub struct Options {
     pub prompt_batch: usize,
     /// Guessed tokens per sweep; 0 for none.
     pub guesses: usize,
+    /// When true (and `guesses >= 15`), dynamically switches between 7 and `guesses` proposals
+    /// based on recent acceptance so low-acceptance prose avoids the `batch > 8` MMA N-tile while
+    /// high-acceptance text keeps full speculation width.
+    pub adaptive_guesses: bool,
     /// How many last tokens must have appeared before for a guess to be made.
     pub match_run: usize,
     /// Used when a request does not say.
@@ -185,6 +189,7 @@ impl Default for Options {
             name: "dluth".into(),
             prompt_batch: 16,
             guesses: 4,
+            adaptive_guesses: false,
             match_run: 2,
             temperature: 1.0,
             top_p: 1.0,
@@ -3581,10 +3586,12 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
     fn feed_tokens_chunked(
         &mut self,
         tokens: &[u32],
+        prompt_total: usize,
         want_last_logits: bool,
         on_progress: &mut dyn FnMut() -> bool,
     ) -> Result<(Option<Vec<f32>>, bool), ModelError> {
         let chunk_size = self.options.prompt_batch.max(1);
+        let drafter_win = self.model.drafter_window();
         let mut fed = 0usize;
         while fed < tokens.len() {
             if !on_progress() {
@@ -3592,10 +3599,19 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
             }
             let end = (fed + chunk_size).min(tokens.len());
             let slice = &tokens[fed..end];
-            if want_last_logits && end == tokens.len() {
-                return Ok((Some(self.model.step_batch(slice)?), false));
+            let next_pos = self.model.cached() + slice.len();
+            let skip_drafter = drafter_win > 0 && prompt_total.saturating_sub(next_pos) >= drafter_win;
+            self.model.set_skip_drafter_ingest(skip_drafter);
+            let res = if want_last_logits && end == tokens.len() {
+                self.model.step_batch(slice).map(Some)
+            } else {
+                self.model.prefill_no_logits(slice).map(|()| None)
+            };
+            self.model.set_skip_drafter_ingest(false);
+            let logits = res?;
+            if logits.is_some() {
+                return Ok((logits, false));
             }
-            self.model.prefill_no_logits(slice)?;
             fed = end;
         }
         Ok((None, false))
@@ -3604,12 +3620,14 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
     fn feed_embeds_chunked(
         &mut self,
         embeds: &[f32],
+        prompt_total: usize,
         want_last_logits: bool,
         on_progress: &mut dyn FnMut() -> bool,
     ) -> Result<(Option<Vec<f32>>, bool), ModelError> {
         let d = self.model.cfg().hidden_size;
         let total = embeds.len() / d;
         let chunk_size = self.options.prompt_batch.max(1);
+        let drafter_win = self.model.drafter_window();
         let mut fed = 0usize;
         while fed < total {
             if !on_progress() {
@@ -3617,10 +3635,19 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
             }
             let end = (fed + chunk_size).min(total);
             let slice = &embeds[fed * d..end * d];
-            if want_last_logits && end == total {
-                return Ok((Some(self.model.step_embeds_batch(slice)?), false));
+            let next_pos = self.model.cached() + (end - fed);
+            let skip_drafter = drafter_win > 0 && prompt_total.saturating_sub(next_pos) >= drafter_win;
+            self.model.set_skip_drafter_ingest(skip_drafter);
+            let res = if want_last_logits && end == total {
+                self.model.step_embeds_batch(slice).map(Some)
+            } else {
+                self.model.prefill_embeds_no_logits(slice).map(|()| None)
+            };
+            self.model.set_skip_drafter_ingest(false);
+            let logits = res?;
+            if logits.is_some() {
+                return Ok((logits, false));
             }
-            self.model.prefill_embeds_no_logits(slice)?;
             fed = end;
         }
         Ok((None, false))
@@ -3673,13 +3700,14 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let mut pos = reused;
         let hidden = self.model.cfg().hidden_size;
 
+        let prompt_total = prompt_tokens.len();
         for span in &prepared.spans {
             if span.end <= pos {
                 continue;
             }
             if pos < span.start {
                 let (l, c) = self
-                    .feed_tokens_chunked(&prompt_tokens[pos..span.start], false, on_progress)
+                    .feed_tokens_chunked(&prompt_tokens[pos..span.start], prompt_total, false, on_progress)
                     .map_err(|e| EngineError::Failed(e.to_string()))?;
                 if c {
                     cancelled = true;
@@ -3710,7 +3738,12 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                     }
                     let is_final = pos == prompt_tokens.len();
                     let (l, c) = self
-                        .feed_embeds_chunked(&embeds[emb_cursor * hidden..emb_end * hidden], is_final, on_progress)
+                        .feed_embeds_chunked(
+                            &embeds[emb_cursor * hidden..emb_end * hidden],
+                            prompt_total,
+                            is_final,
+                            on_progress,
+                        )
                         .map_err(|e| EngineError::Failed(e.to_string()))?;
                     emb_cursor = emb_end;
                     if c {
@@ -3727,7 +3760,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                     }
                     let is_final = pos == prompt_tokens.len();
                     let (l, c) = self
-                        .feed_tokens_chunked(&prompt_tokens[run_start..pos], is_final, on_progress)
+                        .feed_tokens_chunked(&prompt_tokens[run_start..pos], prompt_total, is_final, on_progress)
                         .map_err(|e| EngineError::Failed(e.to_string()))?;
                     if c {
                         cancelled = true;
@@ -3744,7 +3777,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         }
         if !cancelled && pos < prompt_tokens.len() {
             let (l, c) = self
-                .feed_tokens_chunked(&prompt_tokens[pos..], true, on_progress)
+                .feed_tokens_chunked(&prompt_tokens[pos..], prompt_total, true, on_progress)
                 .map_err(|e| EngineError::Failed(e.to_string()))?;
             cancelled = c;
             if l.is_some() {
@@ -3840,7 +3873,10 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
             None
         };
 
-        let use_spec = self.model.has_drafter() && self.options.guesses > 0;
+        let max_spec = self.options.guesses.min(self.model.max_draft());
+        let use_spec = self.model.has_drafter() && max_spec > 0;
+        let use_adaptive = use_spec && self.options.adaptive_guesses && max_spec >= 15;
+        let mut cur_spec = if use_adaptive { 7 } else { max_spec };
 
         while let Some(tok) = cur_tok.take() {
             generated += 1;
@@ -3871,11 +3907,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
 
             let start_pos = self.model.cached();
             let spec_k = if use_spec {
-                self.options
-                    .guesses
-                    .min(self.model.max_draft())
-                    .min(max_new.saturating_sub(generated))
-                    .min(capacity.saturating_sub(start_pos + 1))
+                cur_spec.min(max_new.saturating_sub(generated)).min(capacity.saturating_sub(start_pos + 1))
             } else {
                 0
             };
@@ -3913,6 +3945,14 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                     let next = correction.unwrap_or_else(|| sampler.pick(&logits_batch[guesses.len()]));
                     (acc, next)
                 };
+
+                if use_adaptive {
+                    if accepted >= 5 {
+                        cur_spec = max_spec;
+                    } else if cur_spec > 7 && accepted <= 3 {
+                        cur_spec = 7;
+                    }
+                }
 
                 let mut emitted_acc = 0usize;
                 let mut stopped_early = false;

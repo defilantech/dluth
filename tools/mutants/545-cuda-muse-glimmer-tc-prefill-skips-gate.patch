@@ -1,0 +1,23 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle
+# needs: gpu
+# Bug: skip sigmoid attention output gating in mg_attn_prefill_tc_impl.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -4150,14 +4150,10 @@ __device__ __forceinline__ void mg_attn_prefill_tc_impl(const float* q, const un
+ #pragma unroll
+         for (unsigned int dt = 0u; dt < 16u; ++dt) {
+             unsigned int d0 = dt * 8u + t2;
+-            float2 g0v = *reinterpret_cast<const float2*>(attn_gate + q_off0 + d0);
+-            float2 o0v = make_float2((o_acc[dt][0] * inv_l0) / (1.0f + expf(-g0v.x)),
+-                                     (o_acc[dt][1] * inv_l0) / (1.0f + expf(-g0v.y)));
++            float2 o0v = make_float2(o_acc[dt][0] * inv_l0, o_acc[dt][1] * inv_l0);
+             *reinterpret_cast<float2*>(out + q_off0 + d0) = o0v;
+ 
+-            float2 g1v = *reinterpret_cast<const float2*>(attn_gate + q_off1 + d0);
+-            float2 o1v = make_float2((o_acc[dt][2] * inv_l1) / (1.0f + expf(-g1v.x)),
+-                                     (o_acc[dt][3] * inv_l1) / (1.0f + expf(-g1v.y)));
++            float2 o1v = make_float2(o_acc[dt][2] * inv_l1, o_acc[dt][3] * inv_l1);
+             *reinterpret_cast<float2*>(out + q_off1 + d0) = o1v;
+         }
+     }

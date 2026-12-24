@@ -621,6 +621,69 @@ Tensor Core FlashAttention `mg_vit_attend_seg_tc_d96`) loads in `4.97 s` (`20.4 
   images, reused `311/328` live KV tokens on a follow-up turn (`0.16 s` TTFT, `43.0` tok/s with DFlash-2), and
   keyed media spans by SHA-256 so a different image of identical 224x224 dimensions had `0` false prefix reuse.
 
+## Muse-Glimmer-1.5-30B GB10 prefill and decode kernel optimization pass, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 32768`
+(`19.5 GB` total device footprint at 32K context, `20.4 GB` at 256K context, default adaptive `7..=15` guesses per
+sweep from DFlash-2, `--prompt-batch 512`, `temperature 0`). Kernel and engine changes over the initial PR #199
+baseline (`997b44d2`):
+
+- **Decode (`B <= 16`) 256-byte-burst 3-stage `cp.async` 4-way in-CTA split-K NVFP4 MMA** (`mg_nvfp4_mma_gemm_b16_k128`,
+  `mg_nvfp4_mma_gate_up_b16_k128`, `K_TILE = 512`, 16B `cp.async.cg` scale loads, L1/L2 `__ldg` activation reads) plus
+  single activation quantization shared across DFlash-2 Q/K/V.
+- **Fused Q + K + V + attention-gate projection** (`mg_nvfp4_gemv_b1_qkvg`, `mg_nvfp4_mma_gemm_b16_k128_qkvg`,
+  `mg_nvfp4_mma_gemm_m128_k128_qkvg`) concatenating the four matrices into one launch per layer while preserving each
+  segment's distinct `weight_scale_2` and destination buffer, eliminating under-occupied `k_proj` / `v_proj` launches.
+- **Fused greedy `lm_head` + softcap + per-CTA argmax** (`mg_nvfp4_mma_gemm_b16_k128_argmax` + strided
+  `mg_argmax_stage2`) eliminating the `[batch, vocab]` dense logits write/read during greedy verification (`39 MB` ->
+  `1.6 MB` DRAM traffic).
+- **Single-pass `TILE_B = 16` vectorized BF16 GEMM** (`mg_bf16_gemm_b16`) halving DRAM weight reads on DFlash-2
+  grouped-conv `kernel_projection` and candidate selector projections (`9 <= batch <= 16`).
+- **Prefill (`B > 32`) 256-thread 2-stage XOR-swizzled dynamic-smem `M = 128, N = 64, K = 128` NVFP4 MMA with
+  `ldmatrix.m8n8.x4`** (`mg_nvfp4_mma_gemm_m128n64_k128`, `mg_nvfp4_mma_gemm_m128n64_k128_qkvg`,
+  `mg_nvfp4_mma_gate_up_swiglu_n64_k128`, `46,080 B` dynamic smem + max smem carveout + `__launch_bounds__(256, 2)` ->
+  2 CTAs/SM = 16 warps/SM on GB10, `126-128` regs, `STACK:0 LOCAL:0`), falling back to `N = 32` for `17 <= B <= 32`,
+  with `PREFILL_CHUNK = 1024` (default GPU `--prompt-batch 1024`, GQA-16 `head_dim = 128` split-K scratch bounded to
+  32 batch rows) and single-DRAM-read `96 KB` dynamic-smem 3-piece activation quantization
+  (`mg_nvfp4_quantize_acts_3p_smem`, `cols <= 24576`) eliminating 2 of 3 `mlp_gated_buf` DRAM reads per layer.
+- **Fused post-norm + residual + pre-norm + 3-piece NVFP4 activation quantization** (`mg_post_norm_res_pre_norm_q3p`),
+  keeping pre-normed activations in FP32 registers directly into 3-piece NVFP4 quantization and eliminating 104+
+  `[batch, 6656]` F32 round-trips and kernel launches per forward pass (including final norm into fused greedy
+  `lm_head`).
+- **CUDA Graph capture and replay for decode** (`verify_batch_argmax` keyed by `(batch, sliding_splits, global_splits)`
+  and `draft_step` keyed by proposal count `want`), feeding updated positions, anchor, and token IDs through packed
+  device metadata buffers (`verify_meta_buf`, `draft_meta_buf`) so each decode sweep collapses ~430 kernel launches
+  into 2 graph launches.
+- **Early-prefill DFlash-2 ingestion skip and adaptive `7..=15` draft width.** Chunks ending at least
+  `sliding_window` (`512`) tokens before the end of the prompt skip drafter tap scattering and KV ingestion while
+  tracking `valid_from` so cancelled partial prefills cannot reuse incomplete drafter rings. When `--guesses` is not
+  set explicitly, `MuseGlimmerEngine` starts at `7` guesses (1 MMA N-tile, `~107-111 ms/sweep`), promotes to `15` when
+  `accepted >= 5`, and steps back to `7` when `accepted <= 3`.
+- **GQA-16 BF16 Tensor-Core FlashAttention and FlashDecoding split-K** (`mg_attn_prefill_tc_bf16`,
+  `mg_attn_prefill_tc_nvfp4`, `mg_attn_decode_tc_split_bf16`, `mg_attn_decode_tc_split_nvfp4`) for `head_dim = 128`,
+  `32Q / 2KV` with fused sigmoid output gating and optional device-memory `d_start_pos` for graph replay across all
+  context lengths (`1..=262144`).
+
+| Case | Baseline (`997b44d2`) | Pass 3 (`55bfaaa3`) | Pass 4 (2-CTA `ldmatrix` + 1024 chunk + smem quant) | Speedup vs baseline |
+|---|---|---|---|---|
+| Empty decode, dense prose (`temp=0`, `ms/sweep`) | `15.4 tok/s` (`160.2 ms/sweep`) | `24.7-26.9 tok/s` (`110.4 ms/sweep`) | `24.8-36.4 tok/s` (`106.7-110.0 ms/sweep`) | 1.61-2.36x (`-50+ ms/sweep`) |
+| Structured JSON decode (`temp=0`, adaptive `7..=15`) | `n/a` | `55.1-78.4 tok/s` (`102.5-113.2 ms/sweep`) | `55.3 tok/s` (`112.9 ms/sweep`) | adaptive full width |
+| 4K-4.8K prefill (`--prompt-batch 1024`) | `14.64 s` (`272.3 tok/s`) | `5.00 s` / `4,666` (`905.6` new / `933.2` E2E) | `4.18 s` / `4,881` (`1,134.7` new / `1,167.7` E2E) | 4.17x |
+| 8K-9.3K prefill | `31.40 s` (`239.3 tok/s`) | `9.95 s` / `8,866` (`891.1 tok/s`) | `8.40 s` / `9,281` (`1,104.9 tok/s`) | 4.62x |
+| 16K-18.3K prefill | `76.39 s` (`196.9 tok/s`) | `20.17 s` / `17,476` (`866.4 tok/s`) | `16.97 s` / `18,301` (`1,078.4 tok/s`) | 5.48x |
+| 16K-18.3K decode (`B <= 16` DFlash-2 verify) | `~290-310 ms/sweep` | `51.7 tok/s` (`112.7 ms/sweep` at 17.5K) | `40.2 tok/s` (`113.6 ms/sweep` at 18.3K) | ~2.6x (flat to 18.3K) |
+| 512 x 512 image prompt + ViT-G/14 | `1.56 s` prompt | `1.16 s` prompt (`108.1 ms/sweep`, `36.9 tok/s`) | `1.16 s` prompt (`108.1 ms/sweep`) | 1.34x prompt |
+
+- **Zero accuracy drift.** `real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10` matches all 6
+  golden tokens with `0.00293` max top-5 log-probability diff (improved from `0.00431`) and `128/128` exact DFlash-2
+  token parity (`28.89 tok/s` at `guesses=15`, `29.75 tok/s` at `guesses=7`, `13.44 tok/s` plain B=1 decode).
+  `gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle` verifies BF16 sliding and NVFP4 global TC prefill,
+  2-CTA XOR-swizzled `ldmatrix` `M = 128, N = 64` MMA, fused `post_norm_res_pre_norm_q3p`, TC split-K decode,
+  sliding-window wrap-around, fused QKVG with distinct per-segment `weight_scale_2`, fused greedy `lm_head` + argmax,
+  and CUDA graph capture plus replay across advancing `start_pos` against `CpuMuseGlimmerOps` within `0.005` max
+  log-probability diff; `nvfp4_quantize_acts_smem_matches_wide_bit_for_bit` verifies `mg_nvfp4_quantize_acts_3p_smem`
+  matches `mg_nvfp4_quantize_acts_3p_wide` bit-for-bit at `cols = 24,576`.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

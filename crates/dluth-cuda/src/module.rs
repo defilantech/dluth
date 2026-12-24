@@ -80,6 +80,35 @@ pub struct Kernel<'m> {
 }
 
 impl Kernel<'_> {
+    /// Opts this kernel into up to `bytes` of dynamic shared memory per block (needed above 48 KB).
+    pub fn set_max_dynamic_shared_bytes(&self, bytes: u32) -> Result<(), CudaError> {
+        self.dev.make_current()?;
+        // SAFETY: `self.function` belongs to a live loaded module and `bytes` fits in `c_int`.
+        let code = unsafe {
+            sys::cuFuncSetAttribute(
+                self.function,
+                sys::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes as std::ffi::c_int,
+            )
+        };
+        check("cuFuncSetAttribute", code, &format!("kernel {} ({bytes} B dynamic smem)", self.name))
+    }
+
+    /// Requests the maximum L1/shared carveout for shared memory so multiple ~46 KB blocks can
+    /// co-reside on a single SM without falling back to the 64 KB default carveout.
+    pub fn set_preferred_smem_carveout_max(&self) -> Result<(), CudaError> {
+        self.dev.make_current()?;
+        // SAFETY: `self.function` belongs to a live loaded module and 100 is `CU_SHAREDMEM_CARVEOUT_MAX_SHARED`.
+        let code = unsafe {
+            sys::cuFuncSetAttribute(
+                self.function,
+                sys::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100 as std::ffi::c_int,
+            )
+        };
+        check("cuFuncSetAttribute", code, &format!("kernel {} (max smem carveout)", self.name))
+    }
+
     /// Starts the kernel on a grid of `grid` blocks of `block` threads each and returns
     /// without waiting for it; `Backend::synchronize` waits.
     ///
@@ -93,6 +122,22 @@ impl Kernel<'_> {
         &self,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
+        args: &mut [*mut c_void],
+    ) -> Result<(), CudaError> {
+        // SAFETY: the caller's promise is passed on unchanged with 0 dynamic shared bytes.
+        unsafe { self.launch_with_smem(grid, block, 0, args) }
+    }
+
+    /// Like `launch`, requesting `smem_bytes` of dynamic shared memory per block.
+    ///
+    /// # Safety
+    ///
+    /// As for `launch`, plus `smem_bytes` must cover any `extern __shared__` arrays accessed by the kernel.
+    pub unsafe fn launch_with_smem(
+        &self,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        smem_bytes: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), CudaError> {
         self.dev.make_current()?;
@@ -112,7 +157,7 @@ impl Kernel<'_> {
                 block.0,
                 block.1,
                 block.2,
-                0,
+                smem_bytes,
                 self.dev.stream(),
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),

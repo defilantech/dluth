@@ -217,6 +217,15 @@ pub trait MuseGlimmerOps {
         0
     }
 
+    /// Sliding-window length of the attached drafter's context KV ring (`0` when no drafter is attached).
+    fn drafter_window(&self) -> usize {
+        0
+    }
+
+    /// Tells the backend that upcoming prefill chunks fall entirely outside the attached drafter's
+    /// sliding window by the time generation starts, so drafter tap ingestion may be skipped.
+    fn set_skip_drafter_ingest(&mut self, _skip: bool) {}
+
     /// Proposes up to `guesses` tokens following `anchor` at `self.cached()`.
     fn draft_step(&mut self, _anchor: u32, _guesses: usize) -> Result<Vec<u32>, ModelError> {
         Ok(Vec::new())
@@ -385,6 +394,8 @@ pub struct CpuMuseGlimmerOps<'w> {
     /// When true, `step_embed` appends tapped features to `verify_taps` instead of immediately
     /// ingesting them into `drafter`.
     staging_verify: bool,
+    /// When true, non-verify prefill steps skip drafter ingestion for tokens outside the window.
+    skip_drafter_ingest: bool,
 }
 
 impl<'w> CpuMuseGlimmerOps<'w> {
@@ -479,6 +490,7 @@ impl<'w> CpuMuseGlimmerOps<'w> {
             verify_taps: Vec::new(),
             verify_batch_len: 0,
             staging_verify: false,
+            skip_drafter_ingest: false,
         })
     }
 
@@ -524,6 +536,7 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
         self.verify_taps.clear();
         self.verify_batch_len = 0;
         self.staging_verify = false;
+        self.skip_drafter_ingest = false;
     }
 
     fn can_truncate_to(&self, pos: usize) -> bool {
@@ -601,7 +614,8 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
         self.s.x.copy_from_slice(normed_embed);
 
         let num_taps = self.drafter.as_ref().map_or(0, |d| d.config().target_layer_ids.len());
-        let mut row_taps = if num_taps > 0 { vec![0.0f32; num_taps * h] } else { Vec::new() };
+        let capture_taps = num_taps > 0 && (self.staging_verify || !self.skip_drafter_ingest);
+        let mut row_taps = if capture_taps { vec![0.0f32; num_taps * h] } else { Vec::new() };
 
         for (li, layer) in self.layers.iter_mut().enumerate() {
             // 1. Pre-attention centered RMSNorm
@@ -671,8 +685,10 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
             cpu::rmsnorm_centered(&self.s.delta, &layer.post_ffn_norm, post_eps, &mut self.s.normed);
             add_into(&mut self.s.x, &self.s.normed);
 
-            if let Some(tslot) = self.tap_slot[li] {
-                row_taps[tslot * h..(tslot + 1) * h].copy_from_slice(&self.s.x);
+            if capture_taps {
+                if let Some(tslot) = self.tap_slot[li] {
+                    row_taps[tslot * h..(tslot + 1) * h].copy_from_slice(&self.s.x);
+                }
             }
         }
 
@@ -683,7 +699,11 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
                 self.verify_taps.extend_from_slice(&row_taps);
                 self.verify_batch_len += 1;
             } else if let Some(d) = self.drafter.as_mut() {
-                d.ingest_context(&row_taps, pos, 1)?;
+                if self.skip_drafter_ingest {
+                    d.skip_ingest(pos, 1);
+                } else {
+                    d.ingest_context(&row_taps, pos, 1)?;
+                }
             }
         }
 
@@ -705,6 +725,14 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
 
     fn max_draft(&self) -> usize {
         self.drafter.as_ref().map_or(0, |d| d.config().max_proposals())
+    }
+
+    fn drafter_window(&self) -> usize {
+        self.drafter.as_ref().map_or(0, |d| d.config().sliding_window)
+    }
+
+    fn set_skip_drafter_ingest(&mut self, skip: bool) {
+        self.skip_drafter_ingest = skip;
     }
 
     fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
@@ -842,6 +870,14 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
 
     pub fn max_draft(&self) -> usize {
         self.ops.max_draft()
+    }
+
+    pub fn drafter_window(&self) -> usize {
+        self.ops.drafter_window()
+    }
+
+    pub fn set_skip_drafter_ingest(&mut self, skip: bool) {
+        self.ops.set_skip_drafter_ingest(skip);
     }
 
     pub fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
