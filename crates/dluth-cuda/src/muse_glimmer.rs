@@ -6,9 +6,12 @@
 
 use crate::device::CudaDevice;
 use crate::module::{Kernel, Module};
-use dluth_core::{Backend, Buffer};
+use dluth_core::{bf16_to_f32, Backend, Buffer};
 use dluth_model::muse_glimmer::config::{validate_weights, MuseGlimmerConfig, MuseGlimmerWeightFormat};
-use dluth_model::muse_glimmer::MuseGlimmerOps;
+use dluth_model::muse_glimmer::dflash2::{
+    validate_dflash2_weights, MuseGlimmerDFlashConfig, MuseGlimmerDFlashWeightFormat, MUSE_GLIMMER_MAX_DRAFT,
+};
+use dluth_model::muse_glimmer::{MuseGlimmerKvMode, MuseGlimmerOps};
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::ffi::c_void;
@@ -16,9 +19,17 @@ use std::ffi::c_void;
 /// Maximum tokens processed in one batched prefill pass through the layers.
 const PREFILL_CHUNK: usize = 128;
 const TILE_B: u32 = 8;
-/// Minimum batch size where Tensor Core `mg_nvfp4_gemm_tc` beats warp-per-row `mg_nvfp4_gemm`.
-const TC_MIN_BATCH: usize = 8;
+/// Minimum batch size where Blackwell native `m16n8k64` NVFP4 MMA runs (vs `B = 1` GEMV).
+const MMA_MIN_BATCH: usize = 2;
+const NVFP4_ACT_PIECES: usize = 3;
 const ARGMAX_BLOCKS: usize = 256;
+/// Maximum batch size for speculative verification (`1 anchor + MUSE_GLIMMER_MAX_DRAFT`).
+const MAX_VERIFY_BATCH: usize = MUSE_GLIMMER_MAX_DRAFT + 1;
+/// FlashDecoding split-K threshold and max splits for long-context attention.
+const ATTN_SPLIT_MIN_KV: usize = 512;
+const ATTN_MAX_SPLITS: usize = 32;
+const DFLASH_TOPK_CHUNK: usize = 2048;
+const DFLASH_TOPK_MAX: usize = 32;
 
 fn failed(e: impl std::fmt::Display) -> ModelError {
     ModelError::Device(e.to_string())
@@ -53,9 +64,19 @@ fn upload_bytes(dev: &CudaDevice, owned: &mut Vec<Buffer>, bytes: &[u8]) -> Resu
 }
 
 fn alloc_zeroed(dev: &CudaDevice, owned: &mut Vec<Buffer>, bytes: usize) -> Result<Buffer, ModelError> {
-    let buf = dev.alloc(bytes).map_err(failed)?;
+    let buf = dev.alloc(bytes.max(4)).map_err(failed)?;
     owned.push(buf);
     Ok(buf)
+}
+
+fn upload_f32_from_bf16(dev: &CudaDevice, owned: &mut Vec<Buffer>, bytes: &[u8]) -> Result<Buffer, ModelError> {
+    let raw: Vec<u8> =
+        bytes.as_chunks::<2>().0.iter().flat_map(|c| bf16_to_f32(u16::from_le_bytes(*c)).to_le_bytes()).collect();
+    upload_bytes(dev, owned, &raw)
+}
+
+fn u64_arg(p: &mut u64) -> *mut c_void {
+    p as *mut u64 as *mut c_void
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +106,102 @@ impl DevLinear {
             }
         }
     }
+
+    fn upload_dflash(
+        dev: &CudaDevice,
+        owned: &mut Vec<Buffer>,
+        w: &Weights,
+        prefix: &str,
+        fmt: MuseGlimmerDFlashWeightFormat,
+    ) -> Result<Self, ModelError> {
+        let mfmt = match fmt {
+            MuseGlimmerDFlashWeightFormat::Bf16 => MuseGlimmerWeightFormat::Bf16,
+            MuseGlimmerDFlashWeightFormat::W4A16Nvfp4 => MuseGlimmerWeightFormat::ModelOptNvfp4,
+        };
+        Self::upload(dev, owned, w, prefix, mfmt)
+    }
+}
+
+struct CudaDraftConv {
+    base_f32: Buffer,
+    kernel_proj_bf16: Buffer,
+}
+
+struct CudaDraftLayer {
+    input_norm_f32: Buffer,
+    post_norm_f32: Buffer,
+    q_proj: DevLinear,
+    k_proj: DevLinear,
+    v_proj: DevLinear,
+    o_proj: DevLinear,
+    q_norm_f32: Buffer,
+    k_norm_f32: Buffer,
+    attn_conv: CudaDraftConv,
+    gate_proj: DevLinear,
+    up_proj: DevLinear,
+    down_proj: DevLinear,
+    mlp_conv: CudaDraftConv,
+    k_ring: Buffer,
+    v_ring: Buffer,
+}
+
+struct CudaDFlashState<'m> {
+    cfg: MuseGlimmerDFlashConfig,
+    weight_bytes: usize,
+    written: usize,
+
+    // Kernels from dflash2.cu and muse_glimmer.cu
+    scatter_tap: Kernel<'m>,
+    dflash_rmsnorm: Kernel<'m>,
+    grouped_conv: Kernel<'m>,
+    qk_norm_rope: Kernel<'m>,
+    ring_write: Kernel<'m>,
+    dflash_attend: Kernel<'m>,
+    topk_stage1: Kernel<'m>,
+    topk_stage2: Kernel<'m>,
+    candidate_select: Kernel<'m>,
+
+    // Weights
+    fc: DevLinear,
+    hidden_norm_f32: Buffer,
+    norm_f32: Buffer,
+    layers: Vec<CudaDraftLayer>,
+    hidden_proj_bf16: Buffer,
+    pred_codebook_bf16: Buffer,
+    succ_codebook_bf16: Buffer,
+
+    // Scratch buffers
+    tapped_buf: Buffer,
+    ing_proj_buf: Buffer,
+    ing_ctx_buf: Buffer,
+    ing_k_buf: Buffer,
+    ing_v_buf: Buffer,
+    hidden_buf: Buffer,
+    normed_buf: Buffer,
+    conv_proj_buf: Buffer,
+    pre_sub_buf: Buffer,
+    q_buf: Buffer,
+    k_draft_buf: Buffer,
+    v_draft_buf: Buffer,
+    attn_raw_buf: Buffer,
+    attn_proj_buf: Buffer,
+    gate_buf: Buffer,
+    up_buf: Buffer,
+    mlp_out_buf: Buffer,
+    final_hidden_buf: Buffer,
+    part_ids_buf: Buffer,
+    part_vals_buf: Buffer,
+    cand_ids_buf: Buffer,
+    unary_logits_buf: Buffer,
+    h_proj_buf: Buffer,
+    out_tokens_buf: Buffer,
+
+    owned: Vec<Buffer>,
+}
+
+enum CudaKvStore {
+    Bf16 { k_ring: Buffer, v_ring: Buffer },
+    Nvfp4 { k_codes: Buffer, k_scales: Buffer, v_codes: Buffer, v_scales: Buffer },
 }
 
 struct CudaLayer {
@@ -103,8 +220,7 @@ struct CudaLayer {
     kv_cap: usize,
     window: usize,
     rope_theta: f32,
-    k_ring: Buffer,
-    v_ring: Buffer,
+    kv: CudaKvStore,
 }
 
 /// GPU-resident Muse-Glimmer-1.5 backend implementing `MuseGlimmerOps`.
@@ -122,6 +238,13 @@ pub struct CudaMuseGlimmerOps<'m> {
     post_norm_res_pre_norm: Kernel<'m>,
     nvfp4_gemv_b1: Kernel<'m>,
     nvfp4_gate_up_swiglu_b1: Kernel<'m>,
+    nvfp4_quantize_acts: Kernel<'m>,
+    nvfp4_mma_gemm: Kernel<'m>,
+    nvfp4_mma_gemm_b16: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128: Kernel<'m>,
+    nvfp4_mma_gate_up_swiglu: Kernel<'m>,
+    nvfp4_mma_gate_up_b16: Kernel<'m>,
+    nvfp4_mma_gate_up_b16_k128: Kernel<'m>,
     nvfp4_gemm: Kernel<'m>,
     nvfp4_gemm_tc: Kernel<'m>,
     nvfp4_gate_up_swiglu: Kernel<'m>,
@@ -129,10 +252,16 @@ pub struct CudaMuseGlimmerOps<'m> {
     bf16_gemm: Kernel<'m>,
     bf16_gate_up_swiglu: Kernel<'m>,
     qk_norm_rope_kv_write: Kernel<'m>,
+    qk_norm_rope_kv_write_nvfp4: Kernel<'m>,
     attn_ring_gated: Kernel<'m>,
+    attn_ring_gated_split: Kernel<'m>,
+    attn_ring_gated_nvfp4: Kernel<'m>,
+    attn_ring_gated_nvfp4_split: Kernel<'m>,
+    attn_ring_gated_reduce: Kernel<'m>,
     lm_head_nvfp4_softcap: Kernel<'m>,
     lm_head_nvfp4_softcap_vec4: Kernel<'m>,
     lm_head_bf16_softcap: Kernel<'m>,
+    scale_softcap_batch: Kernel<'m>,
     argmax_stage1: Kernel<'m>,
     argmax_stage2: Kernel<'m>,
 
@@ -151,13 +280,25 @@ pub struct CudaMuseGlimmerOps<'m> {
     v_buf: Buffer,
     attn_gate_buf: Buffer,
     attended_buf: Buffer,
+    attn_part_m: Buffer,
+    attn_part_l: Buffer,
+    attn_part_o: Buffer,
     delta_buf: Buffer,
     mlp_gated_buf: Buffer,
-    mlp_up_buf: Buffer,
+    act_codes_buf: Buffer,
+    act_scales_buf: Buffer,
+    act_gscales_buf: Buffer,
+    act_max_cols: usize,
     logits_buf: Buffer,
     argmax_vals_buf: Buffer,
     argmax_ids_buf: Buffer,
     argmax_out_buf: Buffer,
+
+    // Optional DFlash-2 drafter state
+    drafter: Option<CudaDFlashState<'m>>,
+    tap_slot: Vec<Option<usize>>,
+    verify_batch_len: usize,
+    staging_verify: bool,
 
     /// Every device allocation owned by this struct, freed on `Drop`.
     owned: Vec<Buffer>,
@@ -171,6 +312,17 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         w: &Weights,
         max_seq: usize,
     ) -> Result<Self, ModelError> {
+        Self::with_kv_mode(dev, module, cfg, w, max_seq, MuseGlimmerKvMode::Bf16)
+    }
+
+    pub fn with_kv_mode(
+        dev: &'m CudaDevice,
+        module: &'m Module<'m>,
+        cfg: MuseGlimmerConfig,
+        w: &Weights,
+        max_seq: usize,
+        kv_mode: MuseGlimmerKvMode,
+    ) -> Result<Self, ModelError> {
         if max_seq == 0 || max_seq > cfg.max_position_embeddings {
             return Err(ModelError::Capacity(format!(
                 "max_seq {max_seq} must be between 1 and the model's limit of {}",
@@ -183,6 +335,12 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 cfg.head_dim
             )));
         }
+        if kv_mode == MuseGlimmerKvMode::Nvfp4Global && !cfg.head_dim.is_multiple_of(16) {
+            return Err(ModelError::Unsupported(format!(
+                "Nvfp4Global KV cache requires head_dim multiple of 16, got {}",
+                cfg.head_dim
+            )));
+        }
         validate_weights(w, &cfg)?;
 
         let k = |name: &str| module.kernel(name).map_err(failed);
@@ -192,6 +350,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let post_norm_res_pre_norm = k("mg_post_norm_res_pre_norm")?;
         let nvfp4_gemv_b1 = k("mg_nvfp4_gemv_b1")?;
         let nvfp4_gate_up_swiglu_b1 = k("mg_nvfp4_gate_up_swiglu_b1")?;
+        let nvfp4_quantize_acts = k("moe_nvfp4_quantize_acts")?;
+        let nvfp4_mma_gemm = k("mg_nvfp4_mma_gemm")?;
+        let nvfp4_mma_gemm_b16 = k("mg_nvfp4_mma_gemm_b16")?;
+        let nvfp4_mma_gemm_b16_k128 = k("mg_nvfp4_mma_gemm_b16_k128")?;
+        let nvfp4_mma_gate_up_swiglu = k("mg_nvfp4_mma_gate_up_swiglu")?;
+        let nvfp4_mma_gate_up_b16 = k("mg_nvfp4_mma_gate_up_b16")?;
+        let nvfp4_mma_gate_up_b16_k128 = k("mg_nvfp4_mma_gate_up_b16_k128")?;
         let nvfp4_gemm = k("mg_nvfp4_gemm")?;
         let nvfp4_gemm_tc = k("mg_nvfp4_gemm_tc")?;
         let nvfp4_gate_up_swiglu = k("mg_nvfp4_gate_up_swiglu")?;
@@ -199,10 +364,16 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let bf16_gemm = k("mg_bf16_gemm")?;
         let bf16_gate_up_swiglu = k("mg_bf16_gate_up_swiglu")?;
         let qk_norm_rope_kv_write = k("mg_qk_norm_rope_kv_write")?;
+        let qk_norm_rope_kv_write_nvfp4 = k("mg_qk_norm_rope_kv_write_nvfp4")?;
         let attn_ring_gated = k("mg_attn_ring_gated")?;
+        let attn_ring_gated_split = k("mg_attn_ring_gated_split")?;
+        let attn_ring_gated_nvfp4 = k("mg_attn_ring_gated_nvfp4")?;
+        let attn_ring_gated_nvfp4_split = k("mg_attn_ring_gated_nvfp4_split")?;
+        let attn_ring_gated_reduce = k("mg_attn_ring_gated_reduce")?;
         let lm_head_nvfp4_softcap = k("mg_lm_head_nvfp4_softcap")?;
         let lm_head_nvfp4_softcap_vec4 = k("mg_lm_head_nvfp4_softcap_vec4")?;
         let lm_head_bf16_softcap = k("mg_lm_head_bf16_softcap")?;
+        let scale_softcap_batch = k("mg_scale_softcap_batch")?;
         let argmax_stage1 = k("mg_argmax_stage1")?;
         let argmax_stage2 = k("mg_argmax_stage2")?;
 
@@ -222,10 +393,29 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // Add PREFILL_CHUNK slack to sliding ring capacity so a batched prefill chunk
                 // never overwrites KV slots still needed by earlier tokens in the same chunk.
                 let kv_cap = if is_sliding { max_seq.min(cfg.sliding_window + PREFILL_CHUNK) } else { max_seq };
-                let kv_bytes = kv_cap
-                    .checked_mul(kv_dim)
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or_else(|| ModelError::Capacity("KV cache byte size overflow".into()))?;
+                let kv = if !is_sliding && kv_mode == MuseGlimmerKvMode::Nvfp4Global {
+                    let code_bytes = kv_cap
+                        .checked_mul(kv_dim / 2)
+                        .ok_or_else(|| ModelError::Capacity("NVFP4 KV code byte size overflow".into()))?;
+                    let scale_bytes = kv_cap
+                        .checked_mul(kv_dim / 16)
+                        .ok_or_else(|| ModelError::Capacity("NVFP4 KV scale byte size overflow".into()))?;
+                    CudaKvStore::Nvfp4 {
+                        k_codes: alloc_zeroed(dev, &mut owned, code_bytes)?,
+                        k_scales: alloc_zeroed(dev, &mut owned, scale_bytes)?,
+                        v_codes: alloc_zeroed(dev, &mut owned, code_bytes)?,
+                        v_scales: alloc_zeroed(dev, &mut owned, scale_bytes)?,
+                    }
+                } else {
+                    let kv_bytes = kv_cap
+                        .checked_mul(kv_dim)
+                        .and_then(|n| n.checked_mul(2))
+                        .ok_or_else(|| ModelError::Capacity("KV cache byte size overflow".into()))?;
+                    CudaKvStore::Bf16 {
+                        k_ring: alloc_zeroed(dev, &mut owned, kv_bytes)?,
+                        v_ring: alloc_zeroed(dev, &mut owned, kv_bytes)?,
+                    }
+                };
                 layers.push(CudaLayer {
                     input_norm: upload_bytes(dev, &mut owned, w.bytes(&format!("{p}.input_layernorm.weight"))?)?,
                     post_attn_norm: upload_bytes(
@@ -254,8 +444,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     kv_cap,
                     window,
                     rope_theta: cfg.layer_rope_theta[i],
-                    k_ring: alloc_zeroed(dev, &mut owned, kv_bytes)?,
-                    v_ring: alloc_zeroed(dev, &mut owned, kv_bytes)?,
+                    kv,
                 });
             }
 
@@ -272,13 +461,20 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let v_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * kv_dim * 4)?;
             let attn_gate_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * q_dim * 4)?;
             let attended_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * q_dim * 4)?;
+            let split_rows = PREFILL_CHUNK * cfg.num_attention_heads * ATTN_MAX_SPLITS;
+            let attn_part_m = alloc_zeroed(dev, &mut owned, split_rows * 4)?;
+            let attn_part_l = alloc_zeroed(dev, &mut owned, split_rows * 4)?;
+            let attn_part_o = alloc_zeroed(dev, &mut owned, split_rows * cfg.head_dim * 4)?;
             let delta_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * h * 4)?;
             let mlp_gated_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * inter * 4)?;
-            let mlp_up_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * inter * 4)?;
-            let logits_buf = alloc_zeroed(dev, &mut owned, cfg.vocab_size * 4)?;
-            let argmax_vals_buf = alloc_zeroed(dev, &mut owned, ARGMAX_BLOCKS * 4)?;
-            let argmax_ids_buf = alloc_zeroed(dev, &mut owned, ARGMAX_BLOCKS * 4)?;
-            let argmax_out_buf = alloc_zeroed(dev, &mut owned, 4)?;
+            let act_max_cols = h.max(inter).max(q_dim).next_multiple_of(64);
+            let act_codes_buf = alloc_zeroed(dev, &mut owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (act_max_cols / 2))?;
+            let act_scales_buf = alloc_zeroed(dev, &mut owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (act_max_cols / 16))?;
+            let act_gscales_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * 2 * 4)?;
+            let logits_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * cfg.vocab_size * 4)?;
+            let argmax_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
+            let argmax_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
+            let argmax_out_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * 4)?;
 
             dev.synchronize().map_err(failed)?;
 
@@ -296,9 +492,15 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 v_buf,
                 attn_gate_buf,
                 attended_buf,
+                attn_part_m,
+                attn_part_l,
+                attn_part_o,
                 delta_buf,
                 mlp_gated_buf,
-                mlp_up_buf,
+                act_codes_buf,
+                act_scales_buf,
+                act_gscales_buf,
+                act_max_cols,
                 logits_buf,
                 argmax_vals_buf,
                 argmax_ids_buf,
@@ -320,9 +522,15 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             v_buf,
             attn_gate_buf,
             attended_buf,
+            attn_part_m,
+            attn_part_l,
+            attn_part_o,
             delta_buf,
             mlp_gated_buf,
-            mlp_up_buf,
+            act_codes_buf,
+            act_scales_buf,
+            act_gscales_buf,
+            act_max_cols,
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
@@ -337,6 +545,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             }
         };
 
+        let num_layers = cfg.num_hidden_layers;
         Ok(Self {
             dev,
             cfg,
@@ -349,6 +558,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             post_norm_res_pre_norm,
             nvfp4_gemv_b1,
             nvfp4_gate_up_swiglu_b1,
+            nvfp4_quantize_acts,
+            nvfp4_mma_gemm,
+            nvfp4_mma_gemm_b16,
+            nvfp4_mma_gemm_b16_k128,
+            nvfp4_mma_gate_up_swiglu,
+            nvfp4_mma_gate_up_b16,
+            nvfp4_mma_gate_up_b16_k128,
             nvfp4_gemm,
             nvfp4_gemm_tc,
             nvfp4_gate_up_swiglu,
@@ -356,10 +572,16 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             bf16_gemm,
             bf16_gate_up_swiglu,
             qk_norm_rope_kv_write,
+            qk_norm_rope_kv_write_nvfp4,
             attn_ring_gated,
+            attn_ring_gated_split,
+            attn_ring_gated_nvfp4,
+            attn_ring_gated_nvfp4_split,
+            attn_ring_gated_reduce,
             lm_head_nvfp4_softcap,
             lm_head_nvfp4_softcap_vec4,
             lm_head_bf16_softcap,
+            scale_softcap_batch,
             argmax_stage1,
             argmax_stage2,
             embed,
@@ -374,20 +596,419 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             v_buf,
             attn_gate_buf,
             attended_buf,
+            attn_part_m,
+            attn_part_l,
+            attn_part_o,
             delta_buf,
             mlp_gated_buf,
-            mlp_up_buf,
+            act_codes_buf,
+            act_scales_buf,
+            act_gscales_buf,
+            act_max_cols,
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
             argmax_out_buf,
+            drafter: None,
+            tap_slot: vec![None; num_layers],
+            verify_batch_len: 0,
+            staging_verify: false,
             owned,
         })
     }
 
-    /// Bytes of weights + KV caches uploaded on the GPU.
+    /// Bytes of weights + KV caches uploaded on the GPU (including attached drafter if any).
     pub fn weight_bytes(&self) -> usize {
-        self.weight_bytes
+        self.weight_bytes + self.drafter.as_ref().map_or(0, |d| d.weight_bytes)
+    }
+
+    /// Attaches a GPU-resident W4A16 NVFP4 or BF16 DFlash-2 drafter sharing this backend's
+    /// raw `embed_tokens` and `lm_head`.
+    pub fn attach_dflash2(
+        &mut self,
+        module: &'m Module<'m>,
+        cfg: MuseGlimmerDFlashConfig,
+        draft_weights: &Weights,
+    ) -> Result<(), ModelError> {
+        validate_dflash2_weights(draft_weights, &cfg)?;
+        if cfg.head_dim > 128 {
+            return Err(ModelError::Unsupported(format!(
+                "CUDA Muse-Glimmer DFlash-2 head_dim {} exceeds 128",
+                cfg.head_dim
+            )));
+        }
+        if cfg.selector_top_k > DFLASH_TOPK_MAX {
+            return Err(ModelError::Unsupported(format!(
+                "CUDA Muse-Glimmer DFlash-2 selector_top_k {} exceeds {DFLASH_TOPK_MAX}",
+                cfg.selector_top_k
+            )));
+        }
+
+        let k = |name: &str| module.kernel(name).map_err(failed);
+        let scatter_tap = k("dflash2_scatter_tap")?;
+        let dflash_rmsnorm = k("dflash2_rmsnorm")?;
+        let grouped_conv = k("dflash2_grouped_conv")?;
+        let qk_norm_rope = k("dflash2_qk_norm_rope")?;
+        let ring_write = k("dflash2_ring_write")?;
+        let dflash_attend = k("mg_dflash2_attend")?;
+        let topk_stage1 = k("dflash2_topk_stage1")?;
+        let topk_stage2 = k("dflash2_topk_stage2")?;
+        let candidate_select = k("dflash2_candidate_select")?;
+
+        let mut owned = Vec::new();
+        let build = (|| -> Result<_, ModelError> {
+            let dev = self.dev;
+            let fmt = cfg.weight_format;
+            let h = cfg.hidden_size;
+            let q_w = cfg.q_dim();
+            let kv_w = cfg.kv_dim();
+            let inter = cfg.intermediate_size;
+            let bs = cfg.block_size;
+            let conv_out = 2 * cfg.conv_kernel_size * cfg.num_conv_groups();
+
+            let fc = DevLinear::upload_dflash(dev, &mut owned, draft_weights, "fc", fmt)?;
+            let hidden_norm_f32 = upload_f32_from_bf16(dev, &mut owned, draft_weights.bytes("hidden_norm.weight")?)?;
+            let norm_f32 = upload_f32_from_bf16(dev, &mut owned, draft_weights.bytes("norm.weight")?)?;
+            let hidden_proj_bf16 =
+                upload_bytes(dev, &mut owned, draft_weights.bytes("candidate_selector.hidden_projection.weight")?)?;
+            let pred_codebook_bf16 =
+                upload_bytes(dev, &mut owned, draft_weights.bytes("candidate_selector.predecessor_codebook")?)?;
+            let succ_codebook_bf16 =
+                upload_bytes(dev, &mut owned, draft_weights.bytes("candidate_selector.successor_codebook")?)?;
+
+            let ring_bytes = cfg.sliding_window * kv_w * 2;
+            let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+            for i in 0..cfg.num_hidden_layers {
+                let p = format!("layers.{i}");
+                let load_conv = |owned: &mut Vec<Buffer>, prefix: &str| -> Result<CudaDraftConv, ModelError> {
+                    Ok(CudaDraftConv {
+                        base_f32: upload_f32_from_bf16(
+                            dev,
+                            owned,
+                            draft_weights.bytes(&format!("{prefix}.base_kernel"))?,
+                        )?,
+                        kernel_proj_bf16: upload_bytes(
+                            dev,
+                            owned,
+                            draft_weights.bytes(&format!("{prefix}.kernel_projection.weight"))?,
+                        )?,
+                    })
+                };
+                let attn_conv = load_conv(&mut owned, &format!("{p}.attention_conv"))?;
+                let mlp_conv = load_conv(&mut owned, &format!("{p}.mlp_conv"))?;
+                layers.push(CudaDraftLayer {
+                    input_norm_f32: upload_f32_from_bf16(
+                        dev,
+                        &mut owned,
+                        draft_weights.bytes(&format!("{p}.input_layernorm.weight"))?,
+                    )?,
+                    post_norm_f32: upload_f32_from_bf16(
+                        dev,
+                        &mut owned,
+                        draft_weights.bytes(&format!("{p}.post_attention_layernorm.weight"))?,
+                    )?,
+                    q_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.self_attn.q_proj"),
+                        fmt,
+                    )?,
+                    k_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.self_attn.k_proj"),
+                        fmt,
+                    )?,
+                    v_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.self_attn.v_proj"),
+                        fmt,
+                    )?,
+                    o_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.self_attn.o_proj"),
+                        fmt,
+                    )?,
+                    q_norm_f32: upload_f32_from_bf16(
+                        dev,
+                        &mut owned,
+                        draft_weights.bytes(&format!("{p}.self_attn.q_norm.weight"))?,
+                    )?,
+                    k_norm_f32: upload_f32_from_bf16(
+                        dev,
+                        &mut owned,
+                        draft_weights.bytes(&format!("{p}.self_attn.k_norm.weight"))?,
+                    )?,
+                    attn_conv,
+                    gate_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.mlp.gate_proj"),
+                        fmt,
+                    )?,
+                    up_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.mlp.up_proj"),
+                        fmt,
+                    )?,
+                    down_proj: DevLinear::upload_dflash(
+                        dev,
+                        &mut owned,
+                        draft_weights,
+                        &format!("{p}.mlp.down_proj"),
+                        fmt,
+                    )?,
+                    mlp_conv,
+                    k_ring: alloc_zeroed(dev, &mut owned, ring_bytes)?,
+                    v_ring: alloc_zeroed(dev, &mut owned, ring_bytes)?,
+                });
+            }
+
+            let weight_bytes: usize = owned.iter().map(|b| b.bytes).sum();
+
+            let num_taps = cfg.target_layer_ids.len();
+            let tapped_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * num_taps * h * 4)?;
+            let ing_proj_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * h * 4)?;
+            let ing_ctx_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * h * 4)?;
+            let ing_k_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * kv_w * 4)?;
+            let ing_v_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * kv_w * 4)?;
+
+            let hidden_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+            let normed_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+            let conv_proj_buf = alloc_zeroed(dev, &mut owned, bs * conv_out * 4)?;
+            let pre_sub_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+            let q_buf = alloc_zeroed(dev, &mut owned, bs * q_w * 4)?;
+            let k_draft_buf = alloc_zeroed(dev, &mut owned, bs * kv_w * 4)?;
+            let v_draft_buf = alloc_zeroed(dev, &mut owned, bs * kv_w * 4)?;
+            let attn_raw_buf = alloc_zeroed(dev, &mut owned, bs * q_w * 4)?;
+            let attn_proj_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+            let gate_buf = alloc_zeroed(dev, &mut owned, bs * inter * 4)?;
+            let up_buf = alloc_zeroed(dev, &mut owned, bs * inter * 4)?;
+            let mlp_out_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+            let final_hidden_buf = alloc_zeroed(dev, &mut owned, bs * h * 4)?;
+
+            let max_slots = cfg.max_proposals();
+            let blocks_per_row = cfg.vocab_size.div_ceil(DFLASH_TOPK_CHUNK);
+            let part_elems = max_slots * blocks_per_row * cfg.selector_top_k;
+            let part_ids_buf = alloc_zeroed(dev, &mut owned, part_elems * 4)?;
+            let part_vals_buf = alloc_zeroed(dev, &mut owned, part_elems * 4)?;
+            let cand_ids_buf = alloc_zeroed(dev, &mut owned, max_slots * cfg.selector_top_k * 4)?;
+            let unary_logits_buf = alloc_zeroed(dev, &mut owned, max_slots * cfg.selector_top_k * 4)?;
+            let h_proj_buf = alloc_zeroed(dev, &mut owned, max_slots * cfg.selector_rank * 4)?;
+            let out_tokens_buf = alloc_zeroed(dev, &mut owned, max_slots * 4)?;
+
+            dev.synchronize().map_err(failed)?;
+
+            Ok(CudaDFlashState {
+                cfg,
+                weight_bytes,
+                written: 0,
+                scatter_tap,
+                dflash_rmsnorm,
+                grouped_conv,
+                qk_norm_rope,
+                ring_write,
+                dflash_attend,
+                topk_stage1,
+                topk_stage2,
+                candidate_select,
+                fc,
+                hidden_norm_f32,
+                norm_f32,
+                layers,
+                hidden_proj_bf16,
+                pred_codebook_bf16,
+                succ_codebook_bf16,
+                tapped_buf,
+                ing_proj_buf,
+                ing_ctx_buf,
+                ing_k_buf,
+                ing_v_buf,
+                hidden_buf,
+                normed_buf,
+                conv_proj_buf,
+                pre_sub_buf,
+                q_buf,
+                k_draft_buf,
+                v_draft_buf,
+                attn_raw_buf,
+                attn_proj_buf,
+                gate_buf,
+                up_buf,
+                mlp_out_buf,
+                final_hidden_buf,
+                part_ids_buf,
+                part_vals_buf,
+                cand_ids_buf,
+                unary_logits_buf,
+                h_proj_buf,
+                out_tokens_buf,
+                owned: Vec::new(),
+            })
+        })();
+
+        let state = match build {
+            Ok(mut s) => {
+                s.owned = owned;
+                s
+            }
+            Err(e) => {
+                for buf in owned {
+                    let _ = self.dev.free(buf);
+                }
+                return Err(e);
+            }
+        };
+
+        // Free any previously attached drafter cleanly.
+        if let Some(mut prev) = self.drafter.take() {
+            for buf in prev.owned.drain(..) {
+                let _ = self.dev.free(buf);
+            }
+        }
+
+        // Grow 3-piece NVFP4 activation scratch if `fc` input (`num_taps * hidden`) exceeds current capacity.
+        let fc_in = state.cfg.target_layer_ids.len() * state.cfg.hidden_size;
+        if fc_in > self.act_max_cols {
+            let need_cols = fc_in.next_multiple_of(64);
+            let codes = alloc_zeroed(self.dev, &mut self.owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (need_cols / 2))?;
+            let scales = alloc_zeroed(self.dev, &mut self.owned, NVFP4_ACT_PIECES * PREFILL_CHUNK * (need_cols / 16))?;
+            self.act_codes_buf = codes;
+            self.act_scales_buf = scales;
+            self.act_max_cols = need_cols;
+        }
+
+        let mut tap_slot = vec![None; self.cfg.num_hidden_layers];
+        for (slot, &lid) in state.cfg.target_layer_ids.iter().enumerate() {
+            tap_slot[lid] = Some(slot);
+        }
+        self.tap_slot = tap_slot;
+        self.drafter = Some(state);
+        self.reset();
+        Ok(())
+    }
+
+    fn quantize_acts(&self, x_handle: u64, batch: usize, cols: usize) -> Result<(), ModelError> {
+        debug_assert!(cols.is_multiple_of(64) && cols <= self.act_max_cols && batch <= PREFILL_CHUNK);
+        let mut xh = x_handle;
+        let mut null_ptr = 0u64;
+        let mut ch = self.act_codes_buf.handle;
+        let mut sh = self.act_scales_buf.handle;
+        let mut gsh = self.act_gscales_buf.handle;
+        let mut nv = batch as u32;
+        let mut c = cols as u32;
+        let blocks = (cols / 16).next_multiple_of(32).clamp(32, 256) as u32;
+        let mut args =
+            [ptr(&mut xh), ptr(&mut null_ptr), ptr(&mut ch), ptr(&mut sh), ptr(&mut gsh), num(&mut nv), num(&mut c)];
+        // SAFETY: `act_codes_buf`, `act_scales_buf`, and `act_gscales_buf` are sized for `PREFILL_CHUNK * act_max_cols`.
+        unsafe { self.nvfp4_quantize_acts.launch((nv, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+    }
+
+    fn launch_mma_linear_prequant(
+        &self,
+        lin: DevLinear,
+        y_handle: u64,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let DevLinear::Nvfp4 { codes, scales, scale2 } = lin else {
+            unreachable!("launch_mma_linear_prequant requires DevLinear::Nvfp4")
+        };
+        let mut wch = codes.handle;
+        let mut wsh = scales.handle;
+        let mut s2 = scale2;
+        let mut ach = self.act_codes_buf.handle;
+        let mut ash = self.act_scales_buf.handle;
+        let mut agsh = self.act_gscales_buf.handle;
+        let mut yh = y_handle;
+        let mut r = rows as u32;
+        let mut c = cols as u32;
+        let mut b = batch as u32;
+        let mut args = [
+            ptr(&mut wch),
+            ptr(&mut wsh),
+            real(&mut s2),
+            ptr(&mut ach),
+            ptr(&mut ash),
+            ptr(&mut agsh),
+            ptr(&mut yh),
+            num(&mut r),
+            num(&mut c),
+            num(&mut b),
+        ];
+        // SAFETY: `rows` and `cols` are multiples of 64; weight and pre-quantized activation buffers cover `(rows, cols, batch)`.
+        if batch <= 16 && cols.is_multiple_of(128) {
+            unsafe { self.nvfp4_mma_gemm_b16_k128.launch((r / 64, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+        } else if batch <= 16 {
+            unsafe { self.nvfp4_mma_gemm_b16.launch((r / 64, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+        } else {
+            unsafe { self.nvfp4_mma_gemm.launch((r / 64, b.div_ceil(64), 1), (128, 1, 1), &mut args) }.map_err(failed)
+        }
+    }
+
+    fn launch_mma_gate_up_swiglu_prequant(
+        &self,
+        gate: DevLinear,
+        up: DevLinear,
+        y_handle: u64,
+        inter: usize,
+        cols: usize,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let (
+            DevLinear::Nvfp4 { codes: gc, scales: gs, scale2: gs2 },
+            DevLinear::Nvfp4 { codes: uc, scales: us, scale2: us2 },
+        ) = (gate, up)
+        else {
+            unreachable!("launch_mma_gate_up_swiglu_prequant requires DevLinear::Nvfp4")
+        };
+        let mut gch = gc.handle;
+        let mut gsh = gs.handle;
+        let mut gs2v = gs2;
+        let mut uch = uc.handle;
+        let mut ush = us.handle;
+        let mut us2v = us2;
+        let mut ach = self.act_codes_buf.handle;
+        let mut ash = self.act_scales_buf.handle;
+        let mut agsh = self.act_gscales_buf.handle;
+        let mut yh = y_handle;
+        let mut iv = inter as u32;
+        let mut cv = cols as u32;
+        let mut bv = batch as u32;
+        let mut args = [
+            ptr(&mut gch),
+            ptr(&mut gsh),
+            real(&mut gs2v),
+            ptr(&mut uch),
+            ptr(&mut ush),
+            real(&mut us2v),
+            ptr(&mut ach),
+            ptr(&mut ash),
+            ptr(&mut agsh),
+            ptr(&mut yh),
+            num(&mut iv),
+            num(&mut cv),
+            num(&mut bv),
+        ];
+        // SAFETY: `inter` and `cols` are multiples of 64; weight, activation, and output buffers cover `(inter, cols, batch)`.
+        if batch <= 16 && cols.is_multiple_of(128) {
+            unsafe { self.nvfp4_mma_gate_up_b16_k128.launch((iv / 64, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+        } else if batch <= 16 {
+            unsafe { self.nvfp4_mma_gate_up_b16.launch((iv / 64, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+        } else {
+            unsafe { self.nvfp4_mma_gate_up_swiglu.launch((iv / 64, bv.div_ceil(64), 1), (256, 1, 1), &mut args) }
+                .map_err(failed)
+        }
     }
 
     fn launch_linear(
@@ -416,7 +1037,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // sized for `(rows, cols)` NVFP4 weights with `cols % 32 == 0` and 1 activation row.
                 unsafe { self.nvfp4_gemv_b1.launch((r.div_ceil(8), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
             }
-            DevLinear::Nvfp4 { codes, scales, scale2 } if batch >= TC_MIN_BATCH => {
+            DevLinear::Nvfp4 { .. } if batch >= MMA_MIN_BATCH && rows.is_multiple_of(64) && cols.is_multiple_of(64) => {
+                self.quantize_acts(x_handle, batch, cols)?;
+                self.launch_mma_linear_prequant(lin, y_handle, rows, cols, batch)
+            }
+            DevLinear::Nvfp4 { codes, scales, scale2 } if batch >= 8 => {
                 let mut ch = codes.handle;
                 let mut sh = scales.handle;
                 let mut s2 = scale2;
@@ -432,7 +1057,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 ];
                 // SAFETY: `codes`, `scales`, `x_handle`, and `y_handle` are valid device allocations
                 // sized for `(rows, cols)` NVFP4 weights (`cols % 16 == 0`) and `(batch, cols/rows)` activations.
-                unsafe { self.nvfp4_gemm_tc.launch((r.div_ceil(128), b.div_ceil(16), 1), (256, 1, 1), &mut args) }
+                unsafe { self.nvfp4_gemm_tc.launch((r.div_ceil(64), b.div_ceil(64), 1), (256, 1, 1), &mut args) }
                     .map_err(failed)
             }
             DevLinear::Nvfp4 { codes, scales, scale2 } => {
@@ -629,75 +1254,254 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             unsafe { self.rmsnorm.launch((b_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
         }
 
+        let use_mma_qkv = batch >= MMA_MIN_BATCH
+            && self.cfg.weight_format == MuseGlimmerWeightFormat::ModelOptNvfp4
+            && h.is_multiple_of(64);
+        let use_mma_mlp = batch >= MMA_MIN_BATCH
+            && self.cfg.weight_format == MuseGlimmerWeightFormat::ModelOptNvfp4
+            && h.is_multiple_of(64)
+            && inter.is_multiple_of(64);
+
         for li in 0..n_layers {
             let layer = &self.layers[li];
 
-            // 1. Q, K, V, and attention output gate projections.
-            self.launch_linear(layer.q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
-            self.launch_linear(layer.k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
-            self.launch_linear(layer.v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
-            self.launch_linear(
-                layer.attn_gate_proj,
-                self.normed_buf.handle,
-                self.attn_gate_buf.handle,
-                q_dim,
-                h,
-                batch,
-            )?;
-
-            // 2. Weightless QK RMSNorm + qk_scale + optional RoPE + BF16 ring KV write.
-            {
-                let mut qh = self.q_buf.handle;
-                let mut kh = self.k_buf.handle;
-                let mut vh = self.v_buf.handle;
-                let mut krh = layer.k_ring.handle;
-                let mut vrh = layer.v_ring.handle;
-                let mut theta = layer.rope_theta;
-                let mut kv_cap = layer.kv_cap as u32;
-                let mut args = [
-                    ptr(&mut qh),
-                    ptr(&mut kh),
-                    ptr(&mut vh),
-                    ptr(&mut krh),
-                    ptr(&mut vrh),
-                    num(&mut n_heads),
-                    num(&mut n_kv),
-                    num(&mut hd),
-                    real(&mut eps),
-                    real(&mut qk_scale),
-                    real(&mut theta),
-                    num(&mut sp),
-                    num(&mut kv_cap),
-                ];
-                // SAFETY: all Q/K/V and ring buffers are sized for `batch` and `kv_cap`; `head_dim <= 128`.
-                unsafe { self.qk_norm_rope_kv_write.launch((n_heads + n_kv, b_u32, 1), (128, 1, 1), &mut args) }
-                    .map_err(failed)?;
+            // 1. Q, K, V, and attention output gate projections (quantize normed_buf ONCE when using NVFP4 MMA).
+            if use_mma_qkv {
+                self.quantize_acts(self.normed_buf.handle, batch, h)?;
+                if q_dim.is_multiple_of(64) {
+                    self.launch_mma_linear_prequant(layer.q_proj, self.q_buf.handle, q_dim, h, batch)?;
+                    self.launch_mma_linear_prequant(layer.attn_gate_proj, self.attn_gate_buf.handle, q_dim, h, batch)?;
+                } else {
+                    self.launch_linear(layer.q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
+                    self.launch_linear(
+                        layer.attn_gate_proj,
+                        self.normed_buf.handle,
+                        self.attn_gate_buf.handle,
+                        q_dim,
+                        h,
+                        batch,
+                    )?;
+                }
+                if kv_dim.is_multiple_of(64) {
+                    self.launch_mma_linear_prequant(layer.k_proj, self.k_buf.handle, kv_dim, h, batch)?;
+                    self.launch_mma_linear_prequant(layer.v_proj, self.v_buf.handle, kv_dim, h, batch)?;
+                } else {
+                    self.launch_linear(layer.k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
+                    self.launch_linear(layer.v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
+                }
+            } else {
+                self.launch_linear(layer.q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
+                self.launch_linear(layer.k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
+                self.launch_linear(layer.v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
+                self.launch_linear(
+                    layer.attn_gate_proj,
+                    self.normed_buf.handle,
+                    self.attn_gate_buf.handle,
+                    q_dim,
+                    h,
+                    batch,
+                )?;
             }
 
-            // 3. Causal GQA over ring KV + fused sigmoid attention output gating.
-            {
-                let mut qh = self.q_buf.handle;
-                let mut krh = layer.k_ring.handle;
-                let mut vrh = layer.v_ring.handle;
-                let mut gh = self.attn_gate_buf.handle;
-                let mut oh = self.attended_buf.handle;
-                let mut kv_cap = layer.kv_cap as u32;
-                let mut window = layer.window as u32;
-                let mut args = [
-                    ptr(&mut qh),
-                    ptr(&mut krh),
-                    ptr(&mut vrh),
-                    ptr(&mut gh),
-                    ptr(&mut oh),
-                    num(&mut n_heads),
-                    num(&mut n_kv),
-                    num(&mut hd),
-                    num(&mut kv_cap),
-                    num(&mut sp),
-                    num(&mut window),
-                ];
-                // SAFETY: all attention buffers are valid device allocations sized for `batch` and `kv_cap`.
-                unsafe { self.attn_ring_gated.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args) }.map_err(failed)?;
+            // 2. Weightless QK RMSNorm + qk_scale + optional RoPE + BF16 or unit-scale NVFP4 KV write.
+            // 3. Causal GQA over ring/global KV + fused sigmoid attention output gating (split-K when eff_kv >= 512).
+            let max_seq_in_chunk = start_pos + batch;
+            let eff_kv = if layer.window == 0 { max_seq_in_chunk } else { max_seq_in_chunk.min(layer.window) };
+            match layer.kv {
+                CudaKvStore::Bf16 { k_ring, v_ring } => {
+                    let mut qh = self.q_buf.handle;
+                    let mut kh = self.k_buf.handle;
+                    let mut vh = self.v_buf.handle;
+                    let mut krh = k_ring.handle;
+                    let mut vrh = v_ring.handle;
+                    let mut theta = layer.rope_theta;
+                    let mut kv_cap = layer.kv_cap as u32;
+                    let mut args = [
+                        ptr(&mut qh),
+                        ptr(&mut kh),
+                        ptr(&mut vh),
+                        ptr(&mut krh),
+                        ptr(&mut vrh),
+                        num(&mut n_heads),
+                        num(&mut n_kv),
+                        num(&mut hd),
+                        real(&mut eps),
+                        real(&mut qk_scale),
+                        real(&mut theta),
+                        num(&mut sp),
+                        num(&mut kv_cap),
+                    ];
+                    // SAFETY: all Q/K/V and BF16 ring buffers are sized for `batch` and `kv_cap`; `head_dim <= 128`.
+                    unsafe { self.qk_norm_rope_kv_write.launch((n_heads + n_kv, b_u32, 1), (128, 1, 1), &mut args) }
+                        .map_err(failed)?;
+
+                    let mut window = layer.window as u32;
+                    if eff_kv >= ATTN_SPLIT_MIN_KV {
+                        let mut num_splits = if eff_kv >= 4096 { 32u32 } else { 16u32 };
+                        let mut pmh = self.attn_part_m.handle;
+                        let mut plh = self.attn_part_l.handle;
+                        let mut poh = self.attn_part_o.handle;
+                        let mut args_s = [
+                            ptr(&mut qh),
+                            ptr(&mut krh),
+                            ptr(&mut vrh),
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut hd),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: attention and split-K scratch buffers cover `PREFILL_CHUNK * n_heads * ATTN_MAX_SPLITS`.
+                        unsafe {
+                            self.attn_ring_gated_split.launch((n_heads, b_u32, num_splits), (32, 1, 1), &mut args_s)
+                        }
+                        .map_err(failed)?;
+
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_r = [
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut hd),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: split-K partials, `attn_gate_buf`, and `attended_buf` cover `(batch, n_heads, head_dim)`.
+                        unsafe { self.attn_ring_gated_reduce.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_r) }
+                            .map_err(failed)?;
+                    } else {
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_a = [
+                            ptr(&mut qh),
+                            ptr(&mut krh),
+                            ptr(&mut vrh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut hd),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                        ];
+                        // SAFETY: attention buffers are valid allocations sized for `batch` and `kv_cap`.
+                        unsafe { self.attn_ring_gated.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_a) }
+                            .map_err(failed)?;
+                    }
+                }
+                CudaKvStore::Nvfp4 { k_codes, k_scales, v_codes, v_scales } => {
+                    let mut qh = self.q_buf.handle;
+                    let mut kh = self.k_buf.handle;
+                    let mut vh = self.v_buf.handle;
+                    let mut kch = k_codes.handle;
+                    let mut ksh = k_scales.handle;
+                    let mut vch = v_codes.handle;
+                    let mut vsh = v_scales.handle;
+                    let mut theta = layer.rope_theta;
+                    let mut kv_cap = layer.kv_cap as u32;
+                    let mut args = [
+                        ptr(&mut qh),
+                        ptr(&mut kh),
+                        ptr(&mut vh),
+                        ptr(&mut kch),
+                        ptr(&mut ksh),
+                        ptr(&mut vch),
+                        ptr(&mut vsh),
+                        num(&mut n_heads),
+                        num(&mut n_kv),
+                        num(&mut hd),
+                        real(&mut eps),
+                        real(&mut qk_scale),
+                        real(&mut theta),
+                        num(&mut sp),
+                        num(&mut kv_cap),
+                    ];
+                    // SAFETY: Q/K/V and unit-scale NVFP4 KV buffers are sized for `batch` and `kv_cap`; `head_dim % 16 == 0`.
+                    unsafe {
+                        self.qk_norm_rope_kv_write_nvfp4.launch((n_heads + n_kv, b_u32, 1), (128, 1, 1), &mut args)
+                    }
+                    .map_err(failed)?;
+
+                    let mut window = layer.window as u32;
+                    if eff_kv >= ATTN_SPLIT_MIN_KV {
+                        let mut num_splits = if eff_kv >= 4096 { 32u32 } else { 16u32 };
+                        let mut pmh = self.attn_part_m.handle;
+                        let mut plh = self.attn_part_l.handle;
+                        let mut poh = self.attn_part_o.handle;
+                        let mut args_s = [
+                            ptr(&mut qh),
+                            ptr(&mut kch),
+                            ptr(&mut ksh),
+                            ptr(&mut vch),
+                            ptr(&mut vsh),
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut hd),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: NVFP4 KV and split-K scratch buffers cover `PREFILL_CHUNK * n_heads * ATTN_MAX_SPLITS`.
+                        unsafe {
+                            self.attn_ring_gated_nvfp4_split.launch(
+                                (n_heads, b_u32, num_splits),
+                                (32, 1, 1),
+                                &mut args_s,
+                            )
+                        }
+                        .map_err(failed)?;
+
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_r = [
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut hd),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: split-K partials, `attn_gate_buf`, and `attended_buf` cover `(batch, n_heads, head_dim)`.
+                        unsafe { self.attn_ring_gated_reduce.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_r) }
+                            .map_err(failed)?;
+                    } else {
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_a = [
+                            ptr(&mut qh),
+                            ptr(&mut kch),
+                            ptr(&mut ksh),
+                            ptr(&mut vch),
+                            ptr(&mut vsh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut hd),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                        ];
+                        // SAFETY: NVFP4 KV and attention buffers cover `batch` and `kv_cap`.
+                        unsafe { self.attn_ring_gated_nvfp4.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_a) }
+                            .map_err(failed)?;
+                    }
+                }
             }
 
             // 4. O projection.
@@ -726,24 +1530,17 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 unsafe { self.post_norm_res_pre_norm.launch((b_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
             }
 
-            // 6. SwiGLU MLP (Tensor Core gate + up + silu_mul for prefill, fused B<=7 GEMV otherwise) and down projection.
-            if batch >= TC_MIN_BATCH && self.cfg.weight_format == MuseGlimmerWeightFormat::ModelOptNvfp4 {
-                self.launch_linear(
+            // 6. SwiGLU MLP: fused native `m16n8k64` NVFP4 MMA for `B >= 2`, fused `uint4` GEMV for `B == 1`.
+            if use_mma_mlp {
+                self.quantize_acts(self.normed_buf.handle, batch, h)?;
+                self.launch_mma_gate_up_swiglu_prequant(
                     layer.mlp_gate_proj,
-                    self.normed_buf.handle,
+                    layer.mlp_up_proj,
                     self.mlp_gated_buf.handle,
                     inter,
                     h,
                     batch,
                 )?;
-                self.launch_linear(layer.mlp_up_proj, self.normed_buf.handle, self.mlp_up_buf.handle, inter, h, batch)?;
-                let mut gh = self.mlp_gated_buf.handle;
-                let mut uh = self.mlp_up_buf.handle;
-                let mut n = (batch * inter) as u32;
-                let mut args = [ptr(&mut gh), ptr(&mut uh), num(&mut n)];
-                // SAFETY: `mlp_gated_buf` and `mlp_up_buf` both hold `batch * inter` floats.
-                unsafe { self.silu_mul_inplace.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
-                    .map_err(failed)?;
             } else {
                 self.launch_gate_up_swiglu(layer, self.normed_buf.handle, self.mlp_gated_buf.handle, batch)?;
             }
@@ -776,9 +1573,38 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // SAFETY: all hidden and norm buffers cover `batch * hidden` elements.
                 unsafe { self.post_norm_res_pre_norm.launch((b_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
             }
+
+            // Capture tapped layer output (`x_buf` after residual add = `hidden_states[li + 1]`) for DFlash-2.
+            if let (Some(tslot), Some(d)) = (self.tap_slot[li], self.drafter.as_ref()) {
+                let mut src = self.x_buf.handle;
+                let mut dst = d.tapped_buf.handle;
+                let mut b_arg = b_u32;
+                let mut h_arg = h_u32;
+                let mut nt_arg = d.cfg.target_layer_ids.len() as u32;
+                let mut slot_arg = tslot as u32;
+                let total = (batch * h) as u32;
+                let mut args = [
+                    ptr(&mut src),
+                    ptr(&mut dst),
+                    num(&mut b_arg),
+                    num(&mut h_arg),
+                    num(&mut nt_arg),
+                    num(&mut slot_arg),
+                ];
+                // SAFETY: `x_buf` holds `batch * hidden` floats and `tapped_buf` holds `batch * num_taps * hidden` floats.
+                unsafe { d.scatter_tap.launch((total.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
         }
 
         self.cached = start_pos + batch;
+
+        if self.drafter.is_some() {
+            if self.staging_verify {
+                self.verify_batch_len = batch;
+            } else {
+                self.ingest_drafter_from_tapped(start_pos, batch)?;
+            }
+        }
 
         if !want_logits {
             return Ok(None);
@@ -787,9 +1613,143 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         // LM head on the LAST token row (`normed_buf + (batch - 1) * hidden * 4`) + softcap.
         self.launch_lm_head(batch)?;
         let mut raw = vec![0u8; self.cfg.vocab_size * 4];
-        self.dev.download(&self.logits_buf, &mut raw).map_err(failed)?;
+        let view = Buffer { bytes: raw.len(), handle: self.logits_buf.handle };
+        self.dev.download(&view, &mut raw).map_err(failed)?;
         let logits: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
         Ok(Some(logits))
+    }
+
+    /// Ingests `count` (`1..=PREFILL_CHUNK`) tapped target context rows already resident in
+    /// `drafter.tapped_buf[0..count]` at positions `start_pos .. start_pos + count` into the
+    /// attached DFlash-2 drafter's sliding-window KV ring.
+    fn ingest_drafter_from_tapped(&mut self, start_pos: usize, count: usize) -> Result<(), ModelError> {
+        if count == 0 {
+            return Ok(());
+        }
+        let Some(d) = self.drafter.as_ref() else {
+            return Ok(());
+        };
+        let h = d.cfg.hidden_size;
+        let in_width = d.cfg.target_layer_ids.len() * h;
+        let kv_w = d.cfg.kv_dim();
+        let kv_heads = d.cfg.num_key_value_heads as u32;
+        let hd = d.cfg.head_dim as u32;
+        let win = d.cfg.sliding_window as u32;
+        let eps = d.cfg.rms_norm_eps;
+        let theta = d.cfg.rope_theta;
+
+        // 1. fc: [count, num_taps * h] -> [count, h]
+        self.launch_linear(d.fc, d.tapped_buf.handle, d.ing_proj_buf.handle, h, in_width, count)?;
+
+        // 2. hidden_norm: [count, h] -> [count, h]
+        {
+            let mut xh = d.ing_proj_buf.handle;
+            let mut wh = d.hidden_norm_f32.handle;
+            let mut oh = d.ing_ctx_buf.handle;
+            let mut h_u32 = h as u32;
+            let mut eps_v = eps;
+            let mut args = [ptr(&mut xh), ptr(&mut wh), ptr(&mut oh), num(&mut h_u32), real(&mut eps_v)];
+            // SAFETY: `ing_proj_buf`, `hidden_norm_f32`, and `ing_ctx_buf` cover `count * h` floats.
+            unsafe { d.dflash_rmsnorm.launch((count as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+        }
+
+        // 3. Per draft layer: k_proj, v_proj -> k_norm + RoPE -> ring_write
+        let mut null_ptr = 0u64;
+        let mut heads_zero = 0u32;
+        let mut kv_h = kv_heads;
+        let mut hd_v = hd;
+        let mut theta_v = theta;
+        let mut eps_v = eps;
+        let mut pos_u64 = start_pos as u64;
+        let mut kv_w_u32 = kv_w as u32;
+        let mut win_u32 = win;
+        let mut batch_u32 = count as u32;
+        let ring_blocks = ((count * kv_w) as u32).div_ceil(256);
+
+        for layer in &d.layers {
+            self.launch_linear(layer.k_proj, d.ing_ctx_buf.handle, d.ing_k_buf.handle, kv_w, h, count)?;
+            self.launch_linear(layer.v_proj, d.ing_ctx_buf.handle, d.ing_v_buf.handle, kv_w, h, count)?;
+            {
+                let mut kh = d.ing_k_buf.handle;
+                let mut qnh = layer.q_norm_f32.handle;
+                let mut knh = layer.k_norm_f32.handle;
+                let mut args = [
+                    ptr(&mut null_ptr),
+                    ptr(&mut kh),
+                    ptr(&mut qnh),
+                    ptr(&mut knh),
+                    num(&mut heads_zero),
+                    num(&mut kv_h),
+                    num(&mut hd_v),
+                    real(&mut theta_v),
+                    real(&mut eps_v),
+                    u64_arg(&mut pos_u64),
+                    ptr(&mut null_ptr),
+                ];
+                // SAFETY: `q == nullptr`, so `dflash2_qk_norm_rope` processes `kv_heads` K heads over `count` rows.
+                unsafe { d.qk_norm_rope.launch((kv_heads, batch_u32, 1), (128, 1, 1), &mut args) }.map_err(failed)?;
+            }
+            {
+                let mut kh = d.ing_k_buf.handle;
+                let mut vh = d.ing_v_buf.handle;
+                let mut krh = layer.k_ring.handle;
+                let mut vrh = layer.v_ring.handle;
+                let mut args = [
+                    ptr(&mut kh),
+                    ptr(&mut vh),
+                    ptr(&mut krh),
+                    ptr(&mut vrh),
+                    num(&mut kv_w_u32),
+                    num(&mut win_u32),
+                    u64_arg(&mut pos_u64),
+                    ptr(&mut null_ptr),
+                    num(&mut batch_u32),
+                ];
+                // SAFETY: `ing_k_buf`, `ing_v_buf`, `k_ring`, and `v_ring` cover `count * kv_w` and `window * kv_w`.
+                unsafe { d.ring_write.launch((ring_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+        }
+        if let Some(d_mut) = self.drafter.as_mut() {
+            d_mut.written = start_pos + count;
+        }
+        Ok(())
+    }
+
+    fn launch_lm_head_batch(&self, x_handle: u64, batch: usize, out_mult: f32, softcap: f32) -> Result<(), ModelError> {
+        let h = self.cfg.hidden_size;
+        let vocab = self.cfg.vocab_size;
+        self.launch_linear(self.lm_head, x_handle, self.logits_buf.handle, vocab, h, batch)?;
+        if softcap > 0.0 || (out_mult - 1.0).abs() > 1e-6 {
+            let mut lh = self.logits_buf.handle;
+            let mut n = (batch * vocab) as u32;
+            let mut om = out_mult;
+            let mut sc = softcap;
+            let mut args = [ptr(&mut lh), num(&mut n), real(&mut om), real(&mut sc)];
+            // SAFETY: `logits_buf` holds at least `batch * vocab` floats (`batch <= MAX_VERIFY_BATCH`).
+            unsafe { self.scale_softcap_batch.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+                .map_err(failed)?;
+        }
+        Ok(())
+    }
+
+    fn launch_argmax_batch(&self, batch: usize) -> Result<Vec<u32>, ModelError> {
+        let mut lh = self.logits_buf.handle;
+        let mut bvh = self.argmax_vals_buf.handle;
+        let mut bih = self.argmax_ids_buf.handle;
+        let mut outh = self.argmax_out_buf.handle;
+        let mut vocab = self.cfg.vocab_size as u32;
+        let mut n_blocks = ARGMAX_BLOCKS as u32;
+        let b_u32 = batch as u32;
+        let mut args1 = [ptr(&mut lh), ptr(&mut bvh), ptr(&mut bih), num(&mut vocab)];
+        // SAFETY: `logits_buf`, `argmax_vals_buf`, and `argmax_ids_buf` cover `batch <= MAX_VERIFY_BATCH` rows.
+        unsafe { self.argmax_stage1.launch((n_blocks, b_u32, 1), (256, 1, 1), &mut args1) }.map_err(failed)?;
+        let mut args2 = [ptr(&mut bvh), ptr(&mut bih), ptr(&mut outh), num(&mut n_blocks)];
+        // SAFETY: `argmax_vals_buf`, `argmax_ids_buf`, and `argmax_out_buf` cover `batch` rows.
+        unsafe { self.argmax_stage2.launch((1, b_u32, 1), (256, 1, 1), &mut args2) }.map_err(failed)?;
+        let mut bytes = vec![0u8; batch * 4];
+        let view = Buffer { bytes: bytes.len(), handle: self.argmax_out_buf.handle };
+        self.dev.download(&view, &mut bytes).map_err(failed)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
     }
 
     fn launch_lm_head(&self, batch: usize) -> Result<(), ModelError> {
@@ -856,26 +1816,17 @@ impl<'m> CudaMuseGlimmerOps<'m> {
     }
 
     fn launch_argmax(&self) -> Result<u32, ModelError> {
-        let mut lh = self.logits_buf.handle;
-        let mut bvh = self.argmax_vals_buf.handle;
-        let mut bih = self.argmax_ids_buf.handle;
-        let mut outh = self.argmax_out_buf.handle;
-        let mut vocab = self.cfg.vocab_size as u32;
-        let mut n_blocks = ARGMAX_BLOCKS as u32;
-        let mut args1 = [ptr(&mut lh), ptr(&mut bvh), ptr(&mut bih), num(&mut vocab)];
-        // SAFETY: `logits_buf`, `argmax_vals_buf`, and `argmax_ids_buf` are valid device allocations.
-        unsafe { self.argmax_stage1.launch((n_blocks, 1, 1), (256, 1, 1), &mut args1) }.map_err(failed)?;
-        let mut args2 = [ptr(&mut bvh), ptr(&mut bih), ptr(&mut outh), num(&mut n_blocks)];
-        // SAFETY: `argmax_vals_buf`, `argmax_ids_buf`, and `argmax_out_buf` are valid device allocations.
-        unsafe { self.argmax_stage2.launch((1, 1, 1), (256, 1, 1), &mut args2) }.map_err(failed)?;
-        let mut bytes = [0u8; 4];
-        self.dev.download(&self.argmax_out_buf, &mut bytes).map_err(failed)?;
-        Ok(u32::from_le_bytes(bytes))
+        Ok(self.launch_argmax_batch(1)?[0])
     }
 }
 
 impl Drop for CudaMuseGlimmerOps<'_> {
     fn drop(&mut self) {
+        if let Some(mut d) = self.drafter.take() {
+            for buf in d.owned.drain(..) {
+                let _ = self.dev.free(buf);
+            }
+        }
         for buf in self.owned.drain(..) {
             let _ = self.dev.free(buf);
         }
@@ -897,15 +1848,25 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
 
     fn reset(&mut self) {
         self.cached = 0;
+        if let Some(d) = self.drafter.as_mut() {
+            d.written = 0;
+        }
+        self.verify_batch_len = 0;
+        self.staging_verify = false;
     }
 
     fn can_truncate_to(&self, pos: usize) -> bool {
         if pos > self.cached {
             return false;
         }
-        self.layers
+        let target_ok = self
+            .layers
             .iter()
-            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap))
+            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap));
+        let drafter_ok = self.drafter.as_ref().is_none_or(|d| {
+            pos <= d.written && d.written <= pos.saturating_sub(d.cfg.sliding_window) + d.cfg.sliding_window
+        });
+        target_ok && drafter_ok
     }
 
     fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
@@ -916,6 +1877,11 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
             )));
         }
         self.cached = pos;
+        if let Some(d) = self.drafter.as_mut() {
+            if d.written > pos {
+                d.written = pos;
+            }
+        }
         Ok(())
     }
 
@@ -1027,5 +1993,486 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
             offset += chunk_len;
         }
         unreachable!("tokens is non-empty")
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    fn max_draft(&self) -> usize {
+        self.drafter.as_ref().map_or(0, |d| d.cfg.max_proposals())
+    }
+
+    fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
+        let Some(d) = self.drafter.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let want = guesses.min(d.cfg.max_proposals());
+        if want == 0 {
+            return Ok(Vec::new());
+        }
+        let pos = self.cached;
+        if pos != d.written {
+            return Err(ModelError::Capacity(format!(
+                "CUDA dflash2 draft at pos {pos}, expected written {}",
+                d.written
+            )));
+        }
+        let bs = d.cfg.block_size;
+        let h = d.cfg.hidden_size;
+        let q_w = d.cfg.q_dim();
+        let kv_w = d.cfg.kv_dim();
+        let inter = d.cfg.intermediate_size;
+        let heads = d.cfg.num_attention_heads as u32;
+        let kv_heads = d.cfg.num_key_value_heads as u32;
+        let hd = d.cfg.head_dim as u32;
+        let conv_out = 2 * d.cfg.conv_kernel_size * d.cfg.num_conv_groups();
+        let ksz = d.cfg.conv_kernel_size as u32;
+        let gsz = d.cfg.conv_group_size as u32;
+        let bs_u32 = bs as u32;
+        let h_u32 = h as u32;
+        let eps = d.cfg.rms_norm_eps;
+        let theta = d.cfg.rope_theta;
+        let win = d.cfg.sliding_window as u32;
+        let is_causal = u32::from(d.cfg.is_causal);
+        let conv_blocks = ((bs * h) as u32).div_ceil(256);
+
+        // 1. Raw (un-normed) target embeddings for `[anchor, mask, ..., mask]`.
+        let mut block_ids = vec![d.cfg.mask_token_id; bs];
+        block_ids[0] = anchor;
+        self.launch_embed(&block_ids, d.hidden_buf.handle, false)?;
+
+        let mut null_ptr = 0u64;
+        let mut pos_u64 = pos as u64;
+
+        // 2. Draft transformer layers.
+        for layer in &d.layers {
+            // input_layernorm
+            {
+                let mut xh = d.hidden_buf.handle;
+                let mut wh = layer.input_norm_f32.handle;
+                let mut oh = d.normed_buf.handle;
+                let mut hv = h_u32;
+                let mut ev = eps;
+                let mut args = [ptr(&mut xh), ptr(&mut wh), ptr(&mut oh), num(&mut hv), real(&mut ev)];
+                // SAFETY: `hidden_buf`, `input_norm_f32`, and `normed_buf` cover `bs * h` floats.
+                unsafe { d.dflash_rmsnorm.launch((bs_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+            // attention_conv prepare
+            self.launch_linear(
+                DevLinear::Bf16 { weight: layer.attn_conv.kernel_proj_bf16 },
+                d.normed_buf.handle,
+                d.conv_proj_buf.handle,
+                conv_out,
+                h,
+                bs,
+            )?;
+            {
+                let mut xh = d.normed_buf.handle;
+                let mut ph = d.conv_proj_buf.handle;
+                let mut bh = layer.attn_conv.base_f32.handle;
+                let mut oh = d.pre_sub_buf.handle;
+                let mut bsv = bs_u32;
+                let mut hv = h_u32;
+                let mut kv = ksz;
+                let mut gv = gsz;
+                let mut side = 0u32;
+                let mut args = [
+                    ptr(&mut xh),
+                    ptr(&mut ph),
+                    ptr(&mut bh),
+                    ptr(&mut null_ptr),
+                    ptr(&mut oh),
+                    num(&mut bsv),
+                    num(&mut hv),
+                    num(&mut kv),
+                    num(&mut gv),
+                    num(&mut side),
+                ];
+                // SAFETY: all conv buffers cover `bs * h` and `bs * conv_out`.
+                unsafe { d.grouped_conv.launch((conv_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+
+            // Q, K, V projections
+            self.launch_linear(layer.q_proj, d.pre_sub_buf.handle, d.q_buf.handle, q_w, h, bs)?;
+            self.launch_linear(layer.k_proj, d.pre_sub_buf.handle, d.k_draft_buf.handle, kv_w, h, bs)?;
+            self.launch_linear(layer.v_proj, d.pre_sub_buf.handle, d.v_draft_buf.handle, kv_w, h, bs)?;
+
+            // Q/K RMSNorm + NeoX RoPE
+            {
+                let mut qh = d.q_buf.handle;
+                let mut kh = d.k_draft_buf.handle;
+                let mut qnh = layer.q_norm_f32.handle;
+                let mut knh = layer.k_norm_f32.handle;
+                let mut nh = heads;
+                let mut nkv = kv_heads;
+                let mut hdv = hd;
+                let mut tv = theta;
+                let mut ev = eps;
+                let mut args = [
+                    ptr(&mut qh),
+                    ptr(&mut kh),
+                    ptr(&mut qnh),
+                    ptr(&mut knh),
+                    num(&mut nh),
+                    num(&mut nkv),
+                    num(&mut hdv),
+                    real(&mut tv),
+                    real(&mut ev),
+                    u64_arg(&mut pos_u64),
+                    ptr(&mut null_ptr),
+                ];
+                // SAFETY: `q_buf`, `k_draft_buf`, `q_norm_f32`, and `k_norm_f32` cover `bs` rows.
+                unsafe { d.qk_norm_rope.launch((heads + kv_heads, bs_u32, 1), (128, 1, 1), &mut args) }
+                    .map_err(failed)?;
+            }
+
+            // Sliding-window GQA attention over context ring + draft block (non-causal or causal)
+            {
+                let mut qh = d.q_buf.handle;
+                let mut krh = layer.k_ring.handle;
+                let mut vrh = layer.v_ring.handle;
+                let mut kdh = d.k_draft_buf.handle;
+                let mut vdh = d.v_draft_buf.handle;
+                let mut oh = d.attn_raw_buf.handle;
+                let mut nh = heads;
+                let mut nkv = kv_heads;
+                let mut hdv = hd;
+                let mut wv = win;
+                let mut pv = pos as u32;
+                let mut bsv = bs_u32;
+                let mut ic = is_causal;
+                let mut args = [
+                    ptr(&mut qh),
+                    ptr(&mut krh),
+                    ptr(&mut vrh),
+                    ptr(&mut kdh),
+                    ptr(&mut vdh),
+                    ptr(&mut oh),
+                    num(&mut nh),
+                    num(&mut nkv),
+                    num(&mut hdv),
+                    num(&mut wv),
+                    num(&mut pv),
+                    num(&mut bsv),
+                    num(&mut ic),
+                ];
+                // SAFETY: all attention and ring buffers are valid allocations for `bs`, `heads`, `kv_heads`, `window`.
+                unsafe { d.dflash_attend.launch((heads, bs_u32, 1), (128, 1, 1), &mut args) }.map_err(failed)?;
+            }
+
+            // o_proj + attention_conv finish + residual add into hidden_buf
+            self.launch_linear(layer.o_proj, d.attn_raw_buf.handle, d.attn_proj_buf.handle, h, q_w, bs)?;
+            {
+                let mut xh = d.attn_proj_buf.handle;
+                let mut ph = d.conv_proj_buf.handle;
+                let mut bh = layer.attn_conv.base_f32.handle;
+                let mut rh = d.hidden_buf.handle;
+                let mut oh = d.hidden_buf.handle;
+                let mut bsv = bs_u32;
+                let mut hv = h_u32;
+                let mut kv = ksz;
+                let mut gv = gsz;
+                let mut side = 1u32;
+                let mut args = [
+                    ptr(&mut xh),
+                    ptr(&mut ph),
+                    ptr(&mut bh),
+                    ptr(&mut rh),
+                    ptr(&mut oh),
+                    num(&mut bsv),
+                    num(&mut hv),
+                    num(&mut kv),
+                    num(&mut gv),
+                    num(&mut side),
+                ];
+                // SAFETY: `attn_proj_buf` is distinct from `hidden_buf`; `residual == out` reads/writes element `idx` only.
+                unsafe { d.grouped_conv.launch((conv_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+
+            // post_attention_layernorm
+            {
+                let mut xh = d.hidden_buf.handle;
+                let mut wh = layer.post_norm_f32.handle;
+                let mut oh = d.normed_buf.handle;
+                let mut hv = h_u32;
+                let mut ev = eps;
+                let mut args = [ptr(&mut xh), ptr(&mut wh), ptr(&mut oh), num(&mut hv), real(&mut ev)];
+                // SAFETY: `hidden_buf`, `post_norm_f32`, and `normed_buf` cover `bs * h` floats.
+                unsafe { d.dflash_rmsnorm.launch((bs_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+
+            // mlp_conv prepare
+            self.launch_linear(
+                DevLinear::Bf16 { weight: layer.mlp_conv.kernel_proj_bf16 },
+                d.normed_buf.handle,
+                d.conv_proj_buf.handle,
+                conv_out,
+                h,
+                bs,
+            )?;
+            {
+                let mut xh = d.normed_buf.handle;
+                let mut ph = d.conv_proj_buf.handle;
+                let mut bh = layer.mlp_conv.base_f32.handle;
+                let mut oh = d.pre_sub_buf.handle;
+                let mut bsv = bs_u32;
+                let mut hv = h_u32;
+                let mut kv = ksz;
+                let mut gv = gsz;
+                let mut side = 0u32;
+                let mut args = [
+                    ptr(&mut xh),
+                    ptr(&mut ph),
+                    ptr(&mut bh),
+                    ptr(&mut null_ptr),
+                    ptr(&mut oh),
+                    num(&mut bsv),
+                    num(&mut hv),
+                    num(&mut kv),
+                    num(&mut gv),
+                    num(&mut side),
+                ];
+                // SAFETY: all conv buffers cover `bs * h` and `bs * conv_out`.
+                unsafe { d.grouped_conv.launch((conv_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+
+            // SwiGLU MLP (fused native NVFP4 MMA when dimensions are multiples of 64)
+            if d.cfg.weight_format == MuseGlimmerDFlashWeightFormat::W4A16Nvfp4
+                && bs >= MMA_MIN_BATCH
+                && inter.is_multiple_of(64)
+                && h.is_multiple_of(64)
+            {
+                self.quantize_acts(d.pre_sub_buf.handle, bs, h)?;
+                self.launch_mma_gate_up_swiglu_prequant(
+                    layer.gate_proj,
+                    layer.up_proj,
+                    d.gate_buf.handle,
+                    inter,
+                    h,
+                    bs,
+                )?;
+            } else {
+                self.launch_linear(layer.gate_proj, d.pre_sub_buf.handle, d.gate_buf.handle, inter, h, bs)?;
+                self.launch_linear(layer.up_proj, d.pre_sub_buf.handle, d.up_buf.handle, inter, h, bs)?;
+                let mut gh = d.gate_buf.handle;
+                let mut uh = d.up_buf.handle;
+                let mut n = (bs * inter) as u32;
+                let mut args = [ptr(&mut gh), ptr(&mut uh), num(&mut n)];
+                // SAFETY: `gate_buf` and `up_buf` hold `bs * inter` floats.
+                unsafe { self.silu_mul_inplace.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+                    .map_err(failed)?;
+            }
+            self.launch_linear(layer.down_proj, d.gate_buf.handle, d.mlp_out_buf.handle, h, inter, bs)?;
+
+            // mlp_conv finish + residual add into hidden_buf
+            {
+                let mut xh = d.mlp_out_buf.handle;
+                let mut ph = d.conv_proj_buf.handle;
+                let mut bh = layer.mlp_conv.base_f32.handle;
+                let mut rh = d.hidden_buf.handle;
+                let mut oh = d.hidden_buf.handle;
+                let mut bsv = bs_u32;
+                let mut hv = h_u32;
+                let mut kv = ksz;
+                let mut gv = gsz;
+                let mut side = 1u32;
+                let mut args = [
+                    ptr(&mut xh),
+                    ptr(&mut ph),
+                    ptr(&mut bh),
+                    ptr(&mut rh),
+                    ptr(&mut oh),
+                    num(&mut bsv),
+                    num(&mut hv),
+                    num(&mut kv),
+                    num(&mut gv),
+                    num(&mut side),
+                ];
+                // SAFETY: `mlp_out_buf` is distinct from `hidden_buf`; `residual == out` reads/writes element `idx` only.
+                unsafe { d.grouped_conv.launch((conv_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            }
+        }
+
+        // 3. Final norm
+        {
+            let mut xh = d.hidden_buf.handle;
+            let mut wh = d.norm_f32.handle;
+            let mut oh = d.final_hidden_buf.handle;
+            let mut hv = h_u32;
+            let mut ev = eps;
+            let mut args = [ptr(&mut xh), ptr(&mut wh), ptr(&mut oh), num(&mut hv), real(&mut ev)];
+            // SAFETY: `hidden_buf`, `norm_f32`, and `final_hidden_buf` cover `bs * h` floats.
+            unsafe { d.dflash_rmsnorm.launch((bs_u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+        }
+
+        // 4. Shared target `lm_head` on slots `1..=want` -> top-k -> bilinear candidate selector.
+        let pred_hidden = d.final_hidden_buf.handle + (h * 4) as u64;
+        self.launch_lm_head_batch(
+            pred_hidden,
+            want,
+            d.cfg.output_multiplier,
+            d.cfg.final_logit_softcapping.unwrap_or(0.0),
+        )?;
+
+        let vocab = d.cfg.vocab_size;
+        let top_k = d.cfg.selector_top_k;
+        let rank = d.cfg.selector_rank;
+        let blocks_per_row = vocab.div_ceil(DFLASH_TOPK_CHUNK);
+        {
+            let mut lh = self.logits_buf.handle;
+            let mut pids = d.part_ids_buf.handle;
+            let mut pvals = d.part_vals_buf.handle;
+            let mut vv = vocab as u32;
+            let mut kv = top_k as u32;
+            let mut bpr = blocks_per_row as u32;
+            let mut args = [
+                ptr(&mut lh),
+                ptr(&mut pids),
+                ptr(&mut pvals),
+                num(&mut vv),
+                num(&mut kv),
+                num(&mut bpr),
+                ptr(&mut null_ptr),
+                ptr(&mut null_ptr),
+            ];
+            // SAFETY: `logits_buf`, `part_ids_buf`, and `part_vals_buf` cover `want` rows.
+            unsafe { d.topk_stage1.launch((bpr, want as u32, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+        }
+        {
+            let mut pids = d.part_ids_buf.handle;
+            let mut pvals = d.part_vals_buf.handle;
+            let mut cids = d.cand_ids_buf.handle;
+            let mut uvals = d.unary_logits_buf.handle;
+            let mut total_parts = (blocks_per_row * top_k) as u32;
+            let mut kv = top_k as u32;
+            let mut args =
+                [ptr(&mut pids), ptr(&mut pvals), ptr(&mut cids), ptr(&mut uvals), num(&mut total_parts), num(&mut kv)];
+            // SAFETY: partial and output top-k buffers cover `want` rows.
+            unsafe { d.topk_stage2.launch((want as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+        }
+
+        // hidden_projection: [want, h] -> [want, rank]
+        self.launch_linear(
+            DevLinear::Bf16 { weight: d.hidden_proj_bf16 },
+            pred_hidden,
+            d.h_proj_buf.handle,
+            rank,
+            h,
+            want,
+        )?;
+
+        {
+            let mut cids = d.cand_ids_buf.handle;
+            let mut uvals = d.unary_logits_buf.handle;
+            let mut hph = d.h_proj_buf.handle;
+            let mut pcb = d.pred_codebook_bf16.handle;
+            let mut scb = d.succ_codebook_bf16.handle;
+            let mut outh = d.out_tokens_buf.handle;
+            let mut anch = anchor;
+            let mut slots = want as u32;
+            let mut kv = top_k as u32;
+            let mut rv = rank as u32;
+            let mut args = [
+                ptr(&mut cids),
+                ptr(&mut uvals),
+                ptr(&mut hph),
+                ptr(&mut pcb),
+                ptr(&mut scb),
+                ptr(&mut outh),
+                num(&mut anch),
+                ptr(&mut null_ptr),
+                num(&mut slots),
+                num(&mut kv),
+                num(&mut rv),
+            ];
+            // SAFETY: candidate selector buffers and codebooks cover `want`, `top_k`, `rank`, and `vocab`.
+            unsafe { d.candidate_select.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+        }
+
+        let mut raw = vec![0u8; want * 4];
+        let view = Buffer { bytes: raw.len(), handle: d.out_tokens_buf.handle };
+        self.dev.download(&view, &mut raw).map_err(failed)?;
+        Ok(raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
+    }
+
+    fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_BATCH {
+            return Err(ModelError::Capacity(format!(
+                "verify_batch_argmax len {} outside 1..={MAX_VERIFY_BATCH}",
+                tokens.len()
+            )));
+        }
+        if self.cached + tokens.len() > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached + tokens.len(),
+                self.max_seq
+            )));
+        }
+        self.launch_embed(tokens, self.x_buf.handle, true)?;
+        self.staging_verify = true;
+        let res = (|| {
+            let _ = self.forward_chunk(tokens.len(), false)?;
+            self.launch_lm_head_batch(
+                self.normed_buf.handle,
+                tokens.len(),
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            )?;
+            self.launch_argmax_batch(tokens.len())
+        })();
+        self.staging_verify = false;
+        res
+    }
+
+    fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if tokens.is_empty() || tokens.len() > MAX_VERIFY_BATCH {
+            return Err(ModelError::Capacity(format!(
+                "verify_batch_logits len {} outside 1..={MAX_VERIFY_BATCH}",
+                tokens.len()
+            )));
+        }
+        if self.cached + tokens.len() > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached + tokens.len(),
+                self.max_seq
+            )));
+        }
+        self.launch_embed(tokens, self.x_buf.handle, true)?;
+        self.staging_verify = true;
+        let res = (|| {
+            let _ = self.forward_chunk(tokens.len(), false)?;
+            self.launch_lm_head_batch(
+                self.normed_buf.handle,
+                tokens.len(),
+                self.cfg.output_multiplier,
+                self.cfg.final_logit_softcapping,
+            )?;
+            let vocab = self.cfg.vocab_size;
+            let mut raw = vec![0u8; tokens.len() * vocab * 4];
+            let view = Buffer { bytes: raw.len(), handle: self.logits_buf.handle };
+            self.dev.download(&view, &mut raw).map_err(failed)?;
+            let flat: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+            Ok(flat.chunks_exact(vocab).map(|s| s.to_vec()).collect())
+        })();
+        self.staging_verify = false;
+        res
+    }
+
+    fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+        if committed == 0 || committed > self.verify_batch_len {
+            return Err(ModelError::Format(format!(
+                "commit_verified committed={committed} out of range 1..={}",
+                self.verify_batch_len
+            )));
+        }
+        self.cached = start_pos + committed;
+        if self.drafter.is_some() {
+            self.ingest_drafter_from_tapped(start_pos, committed)?;
+        }
+        self.verify_batch_len = 0;
+        Ok(())
     }
 }

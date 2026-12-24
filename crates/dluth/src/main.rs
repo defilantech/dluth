@@ -514,7 +514,10 @@ fn serve(args: &[String]) -> Result<(), Failure> {
     match kind {
         ModelKind::Inkling2Loop => {
             if args.draft.is_some() {
-                return Err(Failure::Refused("--draft is only supported with Qwen4 models".into()));
+                return Err(Failure::Refused("--draft is only supported with Qwen4 and Muse-Glimmer models".into()));
+            }
+            if args.kv_cache_given {
+                return Err(Failure::Refused("--kv-cache is only supported with Muse-Glimmer models".into()));
             }
             if args.max_image_pixels_given {
                 return Err(Failure::Refused("--max-image-pixels is only supported with Qwen4 vision models".into()));
@@ -532,6 +535,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::run(model, &tokenizer, &args, None).map_err(Failure::Failed)
         }
         ModelKind::Qwen4Moe => {
+            if args.kv_cache_given {
+                return Err(Failure::Refused("--kv-cache is only supported with Muse-Glimmer models".into()));
+            }
             let mut args = args;
             let cfg = qwen4::load_config(&args.model).map_err(refused)?;
             if let Some(defaults) = qwen4::load_generation_defaults(&args.model).map_err(refused)? {
@@ -630,6 +636,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.draft.is_some() {
                 return Err(Failure::Refused("--draft is not supported for DeepSeek-V4.1 models".into()));
             }
+            if args.kv_cache_given {
+                return Err(Failure::Refused("--kv-cache is only supported with Muse-Glimmer models".into()));
+            }
             if args.max_video_frames_given {
                 return Err(Failure::Refused("--max-video-frames is only supported with Qwen4 vision models".into()));
             }
@@ -684,11 +693,6 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::MuseGlimmer => {
-            if args.draft.is_some() {
-                return Err(Failure::Refused(
-                    "--draft is not yet supported for Muse-Glimmer models (tracked in #197)".into(),
-                ));
-            }
             if args.max_image_pixels_given || args.max_video_frames_given {
                 return Err(Failure::Refused("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into()));
             }
@@ -703,7 +707,6 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             };
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
-            let model = MuseGlimmerCpu::new(cfg, &weights, context).map_err(refused)?;
             let mut options = args.options.clone();
             if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
                 if !args.temperature_given {
@@ -722,8 +725,35 @@ fn serve(args: &[String]) -> Result<(), Failure> {
                     }
                 }
             }
-            options.guesses = 0;
-            let summary = format!("context {context} tokens");
+            let kv_mode = match args.kv_cache {
+                dluth_serve::cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
+                dluth_serve::cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+            };
+            let mut ops = muse_glimmer::CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, context, kv_mode)
+                .map_err(refused)?;
+            let draft_weights = match args.draft.as_ref() {
+                Some(dir) => Some((dir.clone(), Weights::open_dir(dir).map_err(refused)?)),
+                None => None,
+            };
+            let has_draft = draft_weights.is_some();
+            if let Some((dir, dw)) = draft_weights.as_ref() {
+                let dcfg = muse_glimmer::load_dflash2_config(dir, &cfg).map_err(refused)?;
+                if !args.guesses_given {
+                    options.guesses = dcfg.max_proposals();
+                } else {
+                    options.guesses = options.guesses.min(dcfg.max_proposals());
+                }
+                let drafter = muse_glimmer::CpuMuseGlimmerDFlash::new(dcfg, dw, &cfg, &weights).map_err(refused)?;
+                ops.attach_drafter(drafter).map_err(refused)?;
+            } else {
+                options.guesses = 0;
+            }
+            let model = muse_glimmer::MuseGlimmer::from_ops(ops);
+            let summary = if has_draft && options.guesses > 0 {
+                format!("context {context} tokens, {} DFlash-2 guesses per sweep", options.guesses)
+            } else {
+                format!("context {context} tokens")
+            };
             let mut engine = dluth_serve::engine::MuseGlimmerEngine::new(model, &tokenizer, options);
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }

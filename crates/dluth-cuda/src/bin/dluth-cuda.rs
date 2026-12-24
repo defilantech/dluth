@@ -35,7 +35,10 @@ use std::time::{Duration, Instant};
 
 fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
-        return Err("--draft is only supported with Qwen4 models".into());
+        return Err("--draft is only supported with Qwen4 and Muse-Glimmer models".into());
+    }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
     }
     if args.max_image_pixels_given {
         return Err("--max-image-pixels is only supported with Qwen4 vision models".into());
@@ -125,6 +128,9 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
 fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.world_size > 1 {
         return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
+    }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     if !args.prompt_batch_given {
@@ -298,6 +304,9 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
         return Err("--draft is not supported for DeepSeek-V4.1 models".into());
     }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
+    }
     if args.max_video_frames_given {
         return Err("--max-video-frames is only supported with Qwen4 vision models".into());
     }
@@ -418,9 +427,6 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
 }
 
 fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
-    if args.draft.is_some() {
-        return Err("--draft is not yet supported for Muse-Glimmer models (tracked in #197)".into());
-    }
     if args.max_image_pixels_given || args.max_video_frames_given {
         return Err("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into());
     }
@@ -460,15 +466,40 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
             }
         }
     }
-    args.options.guesses = 0;
+
+    let draft_loaded = match args.draft.as_ref() {
+        Some(dir) => {
+            let dcfg = muse_glimmer::load_dflash2_config(dir, &cfg).map_err(|e| text(&e))?;
+            let dw = Weights::open_dir(dir).map_err(|e| text(&e))?;
+            if !args.guesses_given {
+                args.options.guesses = dcfg.max_proposals();
+            } else {
+                args.options.guesses = args.options.guesses.min(dcfg.max_proposals());
+            }
+            Some((dcfg, dw))
+        }
+        None => {
+            args.options.guesses = 0;
+            None
+        }
+    };
 
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
     let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
 
+    let kv_mode = match args.kv_cache {
+        cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
+        cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+    };
     let started = Instant::now();
-    let ops = CudaMuseGlimmerOps::new(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
+    let mut ops =
+        CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg, &weights, context, kv_mode).map_err(|e| text(&e))?;
+    let has_draft = draft_loaded.is_some();
+    if let Some((dcfg, dw)) = draft_loaded {
+        ops.attach_dflash2(&module, dcfg, &dw).map_err(|e| text(&e))?;
+    }
     eprintln!(
         "{:.1} GB of weights and KV cache on the device after {:.0} s",
         ops.weight_bytes() as f64 / 1e9,
@@ -476,7 +507,15 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
     );
     let model = MuseGlimmer::from_ops(ops);
     let mut engine = MuseGlimmerEngine::new(model, &tokenizer, args.options.clone());
-    let summary = format!("context {context} tokens");
+    let mut summary = if has_draft && args.options.guesses > 0 {
+        let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+        format!("context {context} tokens, {} {noun} per sweep from DFlash-2", args.options.guesses)
+    } else {
+        format!("context {context} tokens")
+    };
+    if kv_mode == muse_glimmer::MuseGlimmerKvMode::Nvfp4Global {
+        summary.push_str(", NVFP4 global KV");
+    }
     cli::serve_engine(&mut engine, &args, &summary)
 }
 

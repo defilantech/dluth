@@ -563,8 +563,40 @@ on `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`16.6 GB` of device weights and BF1
   system-prompt tokens while the live sequence stayed within the 2,048-token sliding window.
 - **This is the pre-DFlash-2, pre-FlashDecoding baseline.** Solo decode runs without CUDA Graphs or DFlash-2
   speculation, and the 13 global NoPE layers scan their BF16 KV cache with one warp per head. NVFP4 DFlash-2
-  drafting, CUDA Graphs, and optional NVFP4 global KV compression are tracked in
+  drafting, FlashDecoding split-K, and optional NVFP4 global KV compression are tracked in
   [#197](https://github.com/defilantech/dluth/issues/197).
+
+## Muse-Glimmer-1.5-30B ModelOpt NVFP4 with DFlash-2, `sm_121a` FP4 MMA, and NVFP4 global KV on a GB10, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8089`) with `dluth-cuda serve` on
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` paired with `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
+(`--draft`, `--kv-cache fp4`, `--context 262144`, `15` guesses per sweep, `18.7 GB` of weights and 256K KV
+cache loaded in `15 s`). Changes for [#197](https://github.com/defilantech/dluth/issues/197): 2-stage
+`cp.async` Blackwell `sm_121a` `m16n8k64.kind::mxf4nvf4` NVFP4 block-scaled MMA dense GEMM and fused SwiGLU
+with `K_TILE = 128` 64-byte LPDDR5X bursts for `B <= 16` draft and verify sweeps, vectorized `uint4` BF16
+GEMM for DFlash-2 dynamic convolutions, FlashDecoding split-K attention for `eff_kv >= 512`, W4A16 NVFP4
+non-causal DFlash-2 block-diffusion drafter sharing raw target `embed_tokens` and `lm_head`, and
+unit-global-scale NVFP4 (`1x16` E2M1 + E4M3 scales, scale `1.0`) global NoPE KV cache (3.56x smaller global
+KV). Requests used temperature `0`, reasoning effort `low`, `--cold`, `--max-tokens 256` (every answer cut
+at the limit), after one warm-up request, with the same `31,500`-character 8K prefix (`7,520` prompt tokens).
+
+| case | runs | prompt tokens | reused tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--draft --kv-cache fp4`, 256K) | 3 | 170 | 149 | 0.33 | 514.0 | 33.4 |
+| 8K context (`--draft --kv-cache fp4`, 256K) | 1 | 7,520 | 141 | 31.17 | 241.2 | 18.4 |
+
+- **Empty-context decode rose 2.55 times over the non-speculative baseline.** Median generation rose from
+  `13.1` to `33.4` tokens/s (`32.1` to `34.9` across 3 runs, accepting `206` to `210` guesses per 256-token
+  reply across `47` to `51` sweeps, up to `5.45` committed tokens per sweep).
+- **8K prompt reading rose 1.76 times and 8K decode rose 2.14 times.** First-token time at `7,520` prompt
+  tokens fell from `54.82 s` (`137.2` prompt tokens/s) to `31.17 s` (`241.2` prompt tokens/s), and 8K
+  generation rose from `8.6` to `18.4` tokens/s (`197` guesses accepted in `60` sweeps, `4.27` tokens per
+  sweep).
+- **256K context with DFlash-2 fits in `18.7 GB`.** Unit-global-scale NVFP4 global KV cuts the 13 global
+  layers' 256K KV allocation from `3.49 GB` (BF16) to `0.98 GB`, and `tiny_muse_glimmer_cuda_nvfp4_global_kv_matches_cpu_oracle`
+  matches the CPU oracle within `0.000225` top-1 log-probability.
+- **Speculative decoding is exact.** On the real 30B checkpoint (`real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10`),
+  DFlash-2 matches `--guesses 0` token for token across all 128 generated tokens.
 
 ## The target for the first release
 

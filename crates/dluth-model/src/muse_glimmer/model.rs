@@ -10,9 +10,21 @@
 
 use crate::error::ModelError;
 use crate::muse_glimmer::config::{validate_weights, MuseGlimmerConfig, MuseGlimmerWeightFormat};
+use crate::muse_glimmer::dflash2::{CpuMuseGlimmerDFlash, MUSE_GLIMMER_MAX_DRAFT};
 use crate::weights::Weights;
 use dluth_core::bf16_to_f32;
 use dluth_kernels::{blockfloat, cpu};
+
+/// Global NoPE KV cache precision for Muse-Glimmer-1.5 (local sliding-window layers stay BF16).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MuseGlimmerKvMode {
+    /// Lossless BF16 global KV cache.
+    #[default]
+    Bf16,
+    /// Unit-global-scale NVFP4 (`1x16` E2M1 blocks + E4M3 block scales, global scale `1.0`) on
+    /// the 13 global NoPE layers (3.56x smaller global KV cache for 256K-1M contexts).
+    Nvfp4Global,
+}
 
 /// Reasoning effort levels defined by the Muse-Glimmer-1.5 chat template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +154,50 @@ pub trait MuseGlimmerOps {
         }
         self.step_token(*tokens.last().unwrap())
     }
+
+    /// Whether a DFlash-2 drafter is attached to this backend.
+    fn has_drafter(&self) -> bool {
+        false
+    }
+
+    /// Maximum draft proposals per sweep (`block_size - 1`, or 0 when no drafter is attached).
+    fn max_draft(&self) -> usize {
+        0
+    }
+
+    /// Proposes up to `guesses` tokens following `anchor` at `self.cached()`.
+    fn draft_step(&mut self, _anchor: u32, _guesses: usize) -> Result<Vec<u32>, ModelError> {
+        Ok(Vec::new())
+    }
+
+    /// Runs one verification sweep on `tokens` (`[anchor, g_0, ..., g_{k-1}]`) and returns the
+    /// greedy argmax token for each position `0..tokens.len()`. Caller must follow with
+    /// `commit_verified(start_pos, committed)` where `1 <= committed <= tokens.len()`.
+    fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            out.push(self.step_token_argmax(tok)?);
+        }
+        Ok(out)
+    }
+
+    /// Runs one verification sweep on `tokens` and returns `[tokens.len()]` softcapped logit
+    /// vectors (used for exact rejection sampling when `temperature > 0` or penalties are active).
+    /// Caller must follow with `commit_verified(start_pos, committed)`.
+    fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        let mut out = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            out.push(self.step_token(tok)?);
+        }
+        Ok(out)
+    }
+
+    /// Commits the first `committed` tokens (`1..=m`) of the preceding `verify_batch_*` sweep
+    /// starting at `start_pos`, rolling back rejected KV slots and ingesting the committed
+    /// target-layer taps into the attached drafter.
+    fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+        self.truncate(start_pos + committed)
+    }
 }
 
 /// One linear weight matrix stored as either BF16 or ModelOpt NVFP4.
@@ -266,15 +322,41 @@ pub struct CpuMuseGlimmerOps<'w> {
     lm_head: LinearWeight<'w>,
     max_seq: usize,
     cached: usize,
+    kv_mode: MuseGlimmerKvMode,
     s: CpuScratch,
+    drafter: Option<CpuMuseGlimmerDFlash<'w>>,
+    /// Per-layer tap slot index (`None` if not tapped, `Some(slot)` otherwise).
+    tap_slot: Vec<Option<usize>>,
+    /// Scratch holding tapped target hidden states for the most recent uncommitted verify batch.
+    verify_taps: Vec<f32>,
+    verify_batch_len: usize,
+    /// When true, `step_embed` appends tapped features to `verify_taps` instead of immediately
+    /// ingesting them into `drafter`.
+    staging_verify: bool,
 }
 
 impl<'w> CpuMuseGlimmerOps<'w> {
     pub fn new(cfg: MuseGlimmerConfig, w: &'w Weights, max_seq: usize) -> Result<Self, ModelError> {
+        Self::with_kv_mode(cfg, w, max_seq, MuseGlimmerKvMode::Bf16)
+    }
+
+    pub fn with_kv_mode(
+        cfg: MuseGlimmerConfig,
+        w: &'w Weights,
+        max_seq: usize,
+        kv_mode: MuseGlimmerKvMode,
+    ) -> Result<Self, ModelError> {
         if max_seq == 0 || max_seq > cfg.max_position_embeddings {
             return Err(ModelError::Capacity(format!(
                 "max_seq {max_seq} must be between 1 and the model's limit of {}",
                 cfg.max_position_embeddings
+            )));
+        }
+        if kv_mode == MuseGlimmerKvMode::Nvfp4Global && !cfg.head_dim.is_multiple_of(blockfloat::NVFP4_BLOCK) {
+            return Err(ModelError::Unsupported(format!(
+                "Nvfp4Global KV cache requires head_dim multiple of {}, got {}",
+                blockfloat::NVFP4_BLOCK,
+                cfg.head_dim
             )));
         }
         validate_weights(w, &cfg)?;
@@ -291,7 +373,8 @@ impl<'w> CpuMuseGlimmerOps<'w> {
             let p = format!("model.language_model.layers.{i}");
             let is_sliding = cfg.is_sliding(i);
             let window = if is_sliding { cfg.sliding_window } else { 0 };
-            let kv_cap = if is_sliding { max_seq.min(cfg.sliding_window) } else { max_seq };
+            let kv_cap =
+                if is_sliding { max_seq.min(cfg.sliding_window + MUSE_GLIMMER_MAX_DRAFT + 1) } else { max_seq };
             layers.push(CpuLayer {
                 input_norm: load_bf16_vec(w, &format!("{p}.input_layernorm.weight"))?,
                 post_attn_norm: load_bf16_vec(w, &format!("{p}.post_attention_layernorm.weight"))?,
@@ -328,7 +411,43 @@ impl<'w> CpuMuseGlimmerOps<'w> {
             mlp_gated: vec![0.0; cfg.intermediate_size],
         };
 
-        Ok(Self { cfg, embed, layers, final_norm, lm_head, max_seq, cached: 0, s })
+        let num_layers = cfg.num_hidden_layers;
+        Ok(Self {
+            cfg,
+            embed,
+            layers,
+            final_norm,
+            lm_head,
+            max_seq,
+            cached: 0,
+            kv_mode,
+            s,
+            drafter: None,
+            tap_slot: vec![None; num_layers],
+            verify_taps: Vec::new(),
+            verify_batch_len: 0,
+            staging_verify: false,
+        })
+    }
+
+    /// Attaches a CPU DFlash-2 drafter to this backend, enabling speculative decoding.
+    pub fn attach_drafter(&mut self, drafter: CpuMuseGlimmerDFlash<'w>) -> Result<(), ModelError> {
+        let mut tap_slot = vec![None; self.cfg.num_hidden_layers];
+        for (slot, &lid) in drafter.config().target_layer_ids.iter().enumerate() {
+            if lid >= self.cfg.num_hidden_layers {
+                return Err(ModelError::Unsupported(format!(
+                    "dflash2 target_layer_id {lid} exceeds target layers {}",
+                    self.cfg.num_hidden_layers
+                )));
+            }
+            tap_slot[lid] = Some(slot);
+        }
+        self.tap_slot = tap_slot;
+        self.drafter = Some(drafter);
+        self.verify_taps.clear();
+        self.verify_batch_len = 0;
+        self.reset();
+        Ok(())
     }
 }
 
@@ -347,15 +466,24 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
 
     fn reset(&mut self) {
         self.cached = 0;
+        if let Some(d) = self.drafter.as_mut() {
+            d.reset();
+        }
+        self.verify_taps.clear();
+        self.verify_batch_len = 0;
+        self.staging_verify = false;
     }
 
     fn can_truncate_to(&self, pos: usize) -> bool {
         if pos > self.cached {
             return false;
         }
-        self.layers
+        let target_ok = self
+            .layers
             .iter()
-            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap))
+            .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap));
+        let drafter_ok = self.drafter.as_ref().is_none_or(|d| d.can_truncate_to(pos));
+        target_ok && drafter_ok
     }
 
     fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
@@ -366,6 +494,11 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
             )));
         }
         self.cached = pos;
+        if let Some(d) = self.drafter.as_mut() {
+            if d.written() > pos {
+                d.truncate(pos)?;
+            }
+        }
         Ok(())
     }
 
@@ -415,7 +548,10 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
 
         self.s.x.copy_from_slice(normed_embed);
 
-        for layer in &mut self.layers {
+        let num_taps = self.drafter.as_ref().map_or(0, |d| d.config().target_layer_ids.len());
+        let mut row_taps = if num_taps > 0 { vec![0.0f32; num_taps * h] } else { Vec::new() };
+
+        for (li, layer) in self.layers.iter_mut().enumerate() {
             // 1. Pre-attention centered RMSNorm
             cpu::rmsnorm_centered(&self.s.x, &layer.input_norm, eps, &mut self.s.normed);
 
@@ -443,7 +579,11 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
                 cpu::rope_inplace(&mut self.s.k, n_kv, hd, pos, layer.rope_theta);
             }
 
-            // 5. Write K, V to ring/linear cache and attend
+            // 5. Optional unit-scale NVFP4 quantization on global NoPE layers, then write K, V and attend.
+            if self.kv_mode == MuseGlimmerKvMode::Nvfp4Global && layer.window == 0 {
+                blockfloat::act_quant_fp4_e4m3_inplace(&mut self.s.k);
+                blockfloat::act_quant_fp4_e4m3_inplace(&mut self.s.v);
+            }
             let slot = pos % layer.kv_cap;
             layer.k_cache[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&self.s.k);
             layer.v_cache[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&self.s.v);
@@ -478,9 +618,22 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
             // 9. Post-FFN centered RMSNorm (post_norm_eps) + residual
             cpu::rmsnorm_centered(&self.s.delta, &layer.post_ffn_norm, post_eps, &mut self.s.normed);
             add_into(&mut self.s.x, &self.s.normed);
+
+            if let Some(tslot) = self.tap_slot[li] {
+                row_taps[tslot * h..(tslot + 1) * h].copy_from_slice(&self.s.x);
+            }
         }
 
         self.cached = seq_len;
+
+        if num_taps > 0 {
+            if self.staging_verify {
+                self.verify_taps.extend_from_slice(&row_taps);
+                self.verify_batch_len += 1;
+            } else if let Some(d) = self.drafter.as_mut() {
+                d.ingest_context(&row_taps, pos, 1)?;
+            }
+        }
 
         if !want_logits {
             return Ok(None);
@@ -492,6 +645,67 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
         self.lm_head.matvec(self.cfg.vocab_size, h, &self.s.normed, &mut logits);
         cpu::scale_softcap_inplace(&mut logits, self.cfg.output_multiplier, self.cfg.final_logit_softcapping);
         Ok(Some(logits))
+    }
+
+    fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
+    }
+
+    fn max_draft(&self) -> usize {
+        self.drafter.as_ref().map_or(0, |d| d.config().max_proposals())
+    }
+
+    fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
+        let Some(d) = self.drafter.as_ref() else {
+            return Ok(Vec::new());
+        };
+        d.draft(anchor, self.cached, guesses)
+    }
+
+    fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        self.verify_taps.clear();
+        self.verify_batch_len = 0;
+        self.staging_verify = true;
+        let res = (|| {
+            let mut out = Vec::with_capacity(tokens.len());
+            for &tok in tokens {
+                out.push(self.step_token_argmax(tok)?);
+            }
+            Ok(out)
+        })();
+        self.staging_verify = false;
+        res
+    }
+
+    fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.verify_taps.clear();
+        self.verify_batch_len = 0;
+        self.staging_verify = true;
+        let res = (|| {
+            let mut out = Vec::with_capacity(tokens.len());
+            for &tok in tokens {
+                out.push(self.step_token(tok)?);
+            }
+            Ok(out)
+        })();
+        self.staging_verify = false;
+        res
+    }
+
+    fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+        if committed == 0 || committed > self.verify_batch_len {
+            return Err(ModelError::Format(format!(
+                "commit_verified committed={committed} out of range 1..={}",
+                self.verify_batch_len
+            )));
+        }
+        self.cached = start_pos + committed;
+        if let Some(d) = self.drafter.as_mut() {
+            d.ingest_context(&self.verify_taps, start_pos, committed)?;
+        }
+        self.verify_taps.clear();
+        self.verify_batch_len = 0;
+        Ok(())
     }
 }
 
@@ -560,6 +774,30 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
 
     pub fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.ops.step_batch(tokens)
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.ops.has_drafter()
+    }
+
+    pub fn max_draft(&self) -> usize {
+        self.ops.max_draft()
+    }
+
+    pub fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
+        self.ops.draft_step(anchor, guesses)
+    }
+
+    pub fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        self.ops.verify_batch_argmax(tokens)
+    }
+
+    pub fn verify_batch_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.ops.verify_batch_logits(tokens)
+    }
+
+    pub fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+        self.ops.commit_verified(start_pos, committed)
     }
 
     /// Feeds `tokens` without computing logits (used for chunked prefill before the final chunk).

@@ -52,9 +52,13 @@ faster path is checked against.
   weightless Q/K RMSNorm with `qk_scale_factor`, sigmoid attention gating, logit softcapping, Harmony
   reasoning (`to=self` / `to=user` / `to=commentary`) and ATEM `<atem:function_calls>` tool calling. Runs on
   the CPU reference oracle (`dluth generate` and `dluth serve`, verified against a pure-Python tiny fixture
-  and a recorded 30B greedy golden) and on an NVIDIA GB10 via `dluth-cuda serve` (`16.6 GB` device footprint
-  at `--context 65536`, booting in `11 s`, `sm_121a` BF16 Tensor Core W4A16 NVFP4 prefill at `137` to `155`
-  cold prompt tokens/s and `13.1` generated tokens/s at empty context without speculative decoding).
+  and a recorded 30B greedy golden) and on an NVIDIA GB10 via `dluth-cuda serve` with native `sm_121a`
+  `m16n8k64` NVFP4 block-scaled MMA prefill and verify, FlashDecoding split-K attention, optional W4A16
+  NVFP4 DFlash-2 block-diffusion speculative decoding (`--draft`, `block_size = 16`, non-causal draft block),
+  and optional unit-global-scale NVFP4 global KV compression (`--kv-cache fp4`, 3.56x smaller global KV).
+  With `--draft` and `--kv-cache fp4` at `--context 262144`, it holds `18.7 GB` on the GB10 after `15 s`,
+  reads 8K prompts at `241.2` tokens/s, and decodes at `33.4` median generated tokens/s (`34.9` peak,
+  `5.45` tokens/sweep, matching `--guesses 0` token for token) and `18.4` tokens/s at 8K context.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -121,9 +125,10 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 15 with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
-| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
+| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
+| `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 4096 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |

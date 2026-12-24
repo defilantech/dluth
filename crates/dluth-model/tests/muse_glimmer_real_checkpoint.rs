@@ -61,4 +61,16 @@ fn the_released_muse_glimmer_checkpoint_passes_validation() {
     validate_weights(&weights, &cfg).unwrap();
     validate_vision_weights(&weights, &cfg).unwrap();
     assert_eq!(weights.names().count(), 2778);
+
+    if let Ok(draft_dir) = std::env::var("DLUTH_MUSE_GLIMMER_30B_DRAFT") {
+        let draft_dir = PathBuf::from(draft_dir);
+        let dcfg = dluth_model::muse_glimmer::load_dflash2_config(&draft_dir, &cfg).unwrap();
+        assert_eq!(dcfg.weight_format, dluth_model::muse_glimmer::MuseGlimmerDFlashWeightFormat::W4A16Nvfp4);
+        assert_eq!((dcfg.num_hidden_layers, dcfg.block_size, dcfg.sliding_window), (5, 16, 2048));
+        assert!(!dcfg.is_causal);
+        assert_eq!(dcfg.target_layer_ids, vec![1, 13, 25, 37, 49]);
+        let dweights = Weights::open_dir(&draft_dir).unwrap();
+        dluth_model::muse_glimmer::validate_dflash2_weights(&dweights, &dcfg).unwrap();
+        assert_eq!(dweights.names().count(), 153);
+    }
 }

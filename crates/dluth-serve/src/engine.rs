@@ -3280,6 +3280,8 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let mut deltas_buf = Vec::new();
         let mut generated = 0usize;
         let mut sweeps = 1usize;
+        let mut guessed = 0usize;
+        let mut guessed_right = 0usize;
         let mut hit_turn_end = false;
         let mut hit_stop_string = false;
         let mut listener_gone = false;
@@ -3331,6 +3333,8 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
             None
         };
 
+        let use_spec = self.model.has_drafter() && self.options.guesses > 0;
+
         while let Some(tok) = cur_tok.take() {
             generated += 1;
             all_tokens.push(tok);
@@ -3357,14 +3361,95 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                 }
                 break;
             }
-            sweeps += 1;
-            let next_tok = if greedy_fast {
-                self.model.step_argmax(tok).map_err(|e| EngineError::Failed(e.to_string()))?
+
+            let start_pos = self.model.cached();
+            let spec_k = if use_spec {
+                self.options
+                    .guesses
+                    .min(self.model.max_draft())
+                    .min(max_new.saturating_sub(generated))
+                    .min(capacity.saturating_sub(start_pos + 1))
             } else {
-                let logits = self.model.step(tok).map_err(|e| EngineError::Failed(e.to_string()))?;
-                sampler.pick(&logits)
+                0
             };
-            cur_tok = Some(next_tok);
+
+            sweeps += 1;
+            if spec_k > 0 {
+                let guesses = self.model.draft_step(tok, spec_k).map_err(|e| EngineError::Failed(e.to_string()))?;
+                guessed += guesses.len();
+                let mut batch = Vec::with_capacity(1 + guesses.len());
+                batch.push(tok);
+                batch.extend_from_slice(&guesses);
+
+                let (accepted, bonus) = if greedy_fast {
+                    let verified =
+                        self.model.verify_batch_argmax(&batch).map_err(|e| EngineError::Failed(e.to_string()))?;
+                    let mut acc = 0usize;
+                    while acc < guesses.len() && verified[acc] == guesses[acc] {
+                        acc += 1;
+                    }
+                    (acc, verified[acc])
+                } else {
+                    let logits_batch =
+                        self.model.verify_batch_logits(&batch).map_err(|e| EngineError::Failed(e.to_string()))?;
+                    let mut acc = 0usize;
+                    let mut correction = None;
+                    for (i, &g) in guesses.iter().enumerate() {
+                        let picked = sampler.pick(&logits_batch[i]);
+                        if picked == g {
+                            acc += 1;
+                        } else {
+                            correction = Some(picked);
+                            break;
+                        }
+                    }
+                    let next = correction.unwrap_or_else(|| sampler.pick(&logits_batch[guesses.len()]));
+                    (acc, next)
+                };
+
+                let mut emitted_acc = 0usize;
+                let mut stopped_early = false;
+                for &g in &guesses[..accepted] {
+                    emitted_acc += 1;
+                    generated += 1;
+                    all_tokens.push(g);
+                    reader.push(g, &mut deltas_buf);
+                    emit_deltas(
+                        &mut deltas_buf,
+                        &mut content,
+                        &mut reasoning,
+                        &mut tool_calls,
+                        &mut hit_stop_string,
+                        &mut listener_gone,
+                    );
+                    if self.markers.is_turn_end(g) || self.model.cfg().eos_token_ids.contains(&g) {
+                        hit_turn_end = true;
+                        stopped_early = true;
+                        break;
+                    }
+                    if hit_stop_string || listener_gone || generated >= max_new {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                guessed_right += emitted_acc;
+                // Commit `tok` (at `start_pos`) plus all emitted accepted guesses into KV + drafter.
+                self.model
+                    .commit_verified(start_pos, 1 + emitted_acc)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                if stopped_early {
+                    break;
+                }
+                cur_tok = Some(bonus);
+            } else {
+                let next_tok = if greedy_fast {
+                    self.model.step_argmax(tok).map_err(|e| EngineError::Failed(e.to_string()))?
+                } else {
+                    let logits = self.model.step(tok).map_err(|e| EngineError::Failed(e.to_string()))?;
+                    sampler.pick(&logits)
+                };
+                cur_tok = Some(next_tok);
+            }
         }
 
         if !hit_stop_string && !listener_gone {
@@ -3417,8 +3502,8 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
             reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
             sweeps,
-            guessed: 0,
-            guessed_right: 0,
+            guessed,
+            guessed_right,
             prompt_seconds,
             generation_seconds,
         };
