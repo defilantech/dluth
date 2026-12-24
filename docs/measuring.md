@@ -623,33 +623,51 @@ Tensor Core FlashAttention `mg_vit_attend_seg_tc_d96`) loads in `4.97 s` (`20.4 
 
 ## Muse-Glimmer-1.5-30B GB10 prefill and decode kernel optimization pass, 2026-12-24 (UTC)
 
-Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 262144`
-(`20.4 GB` total device footprint, `15` guesses per sweep from DFlash-2, `--prompt-batch 256`, `temperature 0`).
-Kernel changes over the initial PR #199 baseline (`997b44d2`):
+Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 32768`
+(`19.5 GB` total device footprint at 32K context, `20.4 GB` at 256K context, default adaptive `7..=15` guesses per
+sweep from DFlash-2, `--prompt-batch 512`, `temperature 0`). Kernel and engine changes over the initial PR #199
+baseline (`997b44d2`):
 
 - **Decode (`B <= 16`) 256-byte-burst 3-stage `cp.async` 4-way in-CTA split-K NVFP4 MMA** (`mg_nvfp4_mma_gemm_b16_k128`,
   `mg_nvfp4_mma_gate_up_b16_k128`, `K_TILE = 512`, 16B `cp.async.cg` scale loads, L1/L2 `__ldg` activation reads) plus
   single activation quantization shared across DFlash-2 Q/K/V.
+- **Fused Q + K + V + attention-gate projection** (`mg_nvfp4_gemv_b1_qkvg`, `mg_nvfp4_mma_gemm_b16_k128_qkvg`,
+  `mg_nvfp4_mma_gemm_m128_k128_qkvg`) concatenating the four matrices into one launch per layer while preserving each
+  segment's distinct `weight_scale_2` and destination buffer, eliminating under-occupied `k_proj` / `v_proj` launches.
+- **Fused greedy `lm_head` + softcap + per-CTA argmax** (`mg_nvfp4_mma_gemm_b16_k128_argmax` + strided
+  `mg_argmax_stage2`) eliminating the `[batch, vocab]` dense logits write/read during greedy verification (`39 MB` ->
+  `1.6 MB` DRAM traffic).
+- **Single-pass `TILE_B = 16` vectorized BF16 GEMM** (`mg_bf16_gemm_b16`) halving DRAM weight reads on DFlash-2
+  grouped-conv `kernel_projection` and candidate selector projections (`9 <= batch <= 16`).
 - **Prefill (`B > 16`) `M = 128, N = 32, K = 128` L2-swizzled 2-M-tile-per-warp NVFP4 MMA** (`mg_nvfp4_mma_gemm_m128_k128`,
-  `mg_nvfp4_mma_gate_up_swiglu_k128`), `PREFILL_CHUNK = 256`, and split single-pass (`blockDim.x = 512`, `cols <= 8192`) /
-  vectorized `float4` 3-piece activation quantizers (`mg_nvfp4_quantize_acts_3p`, `mg_nvfp4_quantize_acts_3p_wide`).
+  `mg_nvfp4_mma_gate_up_swiglu_k128`), `PREFILL_CHUNK = 512` (with GQA-16 `head_dim = 128` split-K scratch bounded to
+  32 batch rows), and split single-pass (`blockDim.x = 512`, `cols <= 8192`) / vectorized `float4` 3-piece activation
+  quantizers (`mg_nvfp4_quantize_acts_3p`, `mg_nvfp4_quantize_acts_3p_wide`).
+- **Early-prefill DFlash-2 ingestion skip and adaptive `7..=15` draft width.** Chunks ending at least
+  `sliding_window` (`512`) tokens before the end of the prompt skip drafter tap scattering and KV ingestion while
+  tracking `valid_from` so cancelled partial prefills cannot reuse incomplete drafter rings. When `--guesses` is not
+  set explicitly, `MuseGlimmerEngine` starts at `7` guesses (1 MMA N-tile, `~113 ms/sweep`), promotes to `15` when
+  `accepted >= 5`, and steps back to `7` when `accepted <= 3`.
 - **GQA-16 BF16 Tensor-Core FlashAttention and FlashDecoding split-K** (`mg_attn_prefill_tc_bf16`,
   `mg_attn_prefill_tc_nvfp4`, `mg_attn_decode_tc_split_bf16`, `mg_attn_decode_tc_split_nvfp4`) for `head_dim = 128`,
   `32Q / 2KV` with fused sigmoid output gating.
 
-| Case | Baseline (`997b44d2`) | Optimized | Speedup |
+| Case | Baseline (`997b44d2`) | Optimized (Pass 2) | Speedup |
 |---|---|---|---|
-| Empty decode, dense prose (`temp=0`, `ms/sweep`) | `15.4 tok/s` (`160.2 ms/sweep`) | `23.4 tok/s` (`125.5 ms/sweep`) | 1.52x tok/s (`-34.7 ms/sweep`) |
-| 4K prefill (`4,185` tok, `--prompt-batch 256`) | `14.64 s` (`272.3 tok/s`) | `5.38 s` E2E / `5.18 s` server (`778.2 tok/s`) | 2.86x |
-| 8K prefill (`7,785` tok) | `31.40 s` (`239.3 tok/s`) | `10.04 s` E2E / `9.79 s` server (`775.7 tok/s`) | 3.24x |
-| 16K prefill (`15,453` tok) | `76.39 s` (`196.9 tok/s`) | `20.28 s` E2E / `19.92 s` server (`761.8 tok/s`) | 3.87x |
-| 16K decode sweep time (`B = 16` DFlash-2 verify) | `~290-310 ms/sweep` | `125.0 ms/sweep` (`123.8` at 4K, `124.6` at 8K) | ~2.4x (flat to 16K) |
+| Empty decode, dense prose (`temp=0`, `ms/sweep`) | `15.4 tok/s` (`160.2 ms/sweep`) | `24.3 tok/s` (`117.7 ms/sweep`) | 1.58x tok/s (`-42.5 ms/sweep`) |
+| Structured JSON decode (`temp=0`, adaptive `-> 15`) | `n/a` | `82.8 tok/s` (`120.8 ms/sweep`, `9.0 tok/sweep`) | adaptive full width |
+| 4K prefill (`4,184` tok, `--prompt-batch 512`) | `14.64 s` (`272.3 tok/s`) | `4.72 s` server (`857 tok/s` new / `886 tok/s` E2E) | 3.10x |
+| 8K prefill (`7,832` tok) | `31.40 s` (`239.3 tok/s`) | `9.25 s` server (`846.6 tok/s`) | 3.39x |
+| 16K prefill (`15,448` tok) | `76.39 s` (`196.9 tok/s`) | `18.73 s` server (`824.6 tok/s`) | 4.08x |
+| 16K decode (`B <= 16` DFlash-2 verify) | `~290-310 ms/sweep` | `49.5 tok/s` (`129.2 ms/sweep` mixed 7/15) | ~2.4x (flat to 16K) |
+| 512 x 512 image prompt + ViT-G/14 | `1.56 s` prompt | `1.17 s` prompt (`119.4 ms/sweep` decode) | 1.33x |
 
 - **Zero accuracy drift.** `real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10` matches all 6
   golden tokens with the exact same `0.00431` max top-5 log-probability diff and `128/128` exact DFlash-2 token parity
-  (`27.2 tok/s` at `guesses=15`, `28.2 tok/s` at `guesses=7`). `gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle`
-  verifies BF16 sliding and NVFP4 global TC prefill, TC split-K decode, sliding-window wrap-around, and `K_TILE = 512`
-  decode against `CpuMuseGlimmerOps` within `0.009` max log-probability diff.
+  (`27.91 tok/s` at `guesses=15`, `28.79 tok/s` at `guesses=7`, `13.44 tok/s` plain B=1 decode).
+  `gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle` verifies BF16 sliding and NVFP4 global TC prefill,
+  TC split-K decode, sliding-window wrap-around, fused QKVG with distinct per-segment `weight_scale_2`, fused greedy
+  `lm_head` + argmax, and `K_TILE = 512` decode against `CpuMuseGlimmerOps` within `0.005` max log-probability diff.
 
 ## The target for the first release
 

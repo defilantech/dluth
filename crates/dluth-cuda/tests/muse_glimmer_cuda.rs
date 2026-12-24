@@ -354,7 +354,8 @@ fn tiny_muse_glimmer_cuda_nvfp4_global_kv_matches_cpu_oracle() {
 
     let cfg = load_config(&tmp).unwrap();
     let weights = Weights::open_dir(&tmp).unwrap();
-    let prompt = [1u32, 3, 5, 7, 9, 11];
+    // 12-token prompt exercises single-pass TILE_B=16 `mg_bf16_gemm_b16` against the CPU oracle.
+    let prompt = [1u32, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23];
 
     let mut cpu = MuseGlimmer::from_ops(
         CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, 64, MuseGlimmerKvMode::Nvfp4Global).unwrap(),
@@ -485,12 +486,13 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
                 .collect();
             add_raw(header, data, name, "BF16", shape, &raw);
         };
-    let add_nvfp4 = |header: &mut serde_json::Map<String, Value>,
-                     data: &mut Vec<u8>,
-                     prefix: &str,
-                     rows: usize,
-                     cols: usize,
-                     seed: usize| {
+    let add_nvfp4_s2 = |header: &mut serde_json::Map<String, Value>,
+                        data: &mut Vec<u8>,
+                        prefix: &str,
+                        rows: usize,
+                        cols: usize,
+                        seed: usize,
+                        s2: f32| {
         let codes: Vec<u8> = (0..rows * (cols / 2))
             .map(|i| {
                 let lo = ((i * 7 + seed * 3) % 15) as u8;
@@ -499,25 +501,49 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
             })
             .collect();
         let scales = vec![0x38u8; rows * (cols / 16)];
-        let scale2 = 0.2f32.to_le_bytes();
+        let scale2 = s2.to_le_bytes();
         add_raw(header, data, &format!("{prefix}.weight"), "U8", &[rows, cols / 2], &codes);
         add_raw(header, data, &format!("{prefix}.weight_scale"), "F8_E4M3", &[rows, cols / 16], &scales);
         add_raw(header, data, &format!("{prefix}.weight_scale_2"), "F32", &[], &scale2);
     };
+    let add_nvfp4 = |header: &mut serde_json::Map<String, Value>,
+                     data: &mut Vec<u8>,
+                     prefix: &str,
+                     rows: usize,
+                     cols: usize,
+                     seed: usize| {
+        add_nvfp4_s2(header, data, prefix, rows, cols, seed, 0.2);
+    };
 
     add_nvfp4(&mut header, &mut data, "model.language_model.embed_tokens", vocab, h, 1);
     add_bf16(&mut header, &mut data, "model.language_model.norm.weight", &[h], 2);
-    add_nvfp4(&mut header, &mut data, "lm_head", vocab, h, 3);
+    // Vary `lm_head` block scales by row so no two vocab rows are exact duplicates (no tie-break ambiguity).
+    {
+        let codes: Vec<u8> = (0..vocab * (h / 2))
+            .map(|i| {
+                let row = i / (h / 2);
+                let lo = ((i * 7 + (row ^ (row >> 3)) * 5 + 9) % 15) as u8;
+                let hi = ((i * 11 + (row ^ (row >> 2)) * 3 + 15) % 15) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let scales: Vec<u8> = (0..vocab * (h / 16)).map(|i| 0x34u8 + ((i / (h / 16) + i) % 9) as u8).collect();
+        let scale2 = 0.2f32.to_le_bytes();
+        add_raw(&mut header, &mut data, "lm_head.weight", "U8", &[vocab, h / 2], &codes);
+        add_raw(&mut header, &mut data, "lm_head.weight_scale", "F8_E4M3", &[vocab, h / 16], &scales);
+        add_raw(&mut header, &mut data, "lm_head.weight_scale_2", "F32", &[], &scale2);
+    }
     for i in 0..2 {
         let p = format!("model.language_model.layers.{i}");
         add_bf16(&mut header, &mut data, &format!("{p}.input_layernorm.weight"), &[h], 10 + i);
         add_bf16(&mut header, &mut data, &format!("{p}.post_attention_layernorm.weight"), &[h], 12 + i);
         add_bf16(&mut header, &mut data, &format!("{p}.pre_feedforward_layernorm.weight"), &[h], 14 + i);
         add_bf16(&mut header, &mut data, &format!("{p}.post_feedforward_layernorm.weight"), &[h], 16 + i);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 20 + i);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 22 + i);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 24 + i);
-        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.gate_proj"), q_w, h, 26 + i);
+        // Distinct `weight_scale_2` per segment verifies `CudaQkvg::Fused` preserves per-projection scales.
+        add_nvfp4_s2(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 20 + i, 0.20);
+        add_nvfp4_s2(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 22 + i, 0.17);
+        add_nvfp4_s2(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 24 + i, 0.23);
+        add_nvfp4_s2(&mut header, &mut data, &format!("{p}.self_attn.gate_proj"), q_w, h, 26 + i, 0.19);
         add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.o_proj"), h, q_w, 28 + i);
         add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.gate_proj"), inter, h, 30 + i);
         add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.up_proj"), inter, h, 32 + i);
@@ -572,7 +598,23 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
     let max_d3 = lp_c3.iter().zip(&lp_g3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_d3 <= 0.01, "GQA-16 TC split-K sliding wrap max logprob diff {max_d3} > 0.01");
 
-    eprintln!("gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}");
+    // 4. Single-token step exercises `mg_nvfp4_gemv_b1_qkvg` and 12-token verify exercises fused
+    // `mg_nvfp4_mma_gemm_b16_k128_argmax` + strided `mg_argmax_stage2`.
+    let cpu_l4 = cpu.step(11).unwrap();
+    let gpu_l4 = gpu.step(11).unwrap();
+    let lp_c4 = log_softmax(&cpu_l4);
+    let lp_g4 = log_softmax(&gpu_l4);
+    let max_d4 = lp_c4.iter().zip(&lp_g4).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d4 <= 0.01, "GQA-16 B=1 fused QKVG max logprob diff {max_d4} > 0.01");
+
+    let ver_batch = [2u32, 5, 8, 12, 17, 21, 26, 30, 35, 40, 45, 50];
+    let cpu_ver = cpu.verify_batch_argmax(&ver_batch).unwrap();
+    let gpu_ver = gpu.verify_batch_argmax(&ver_batch).unwrap();
+    assert_eq!(gpu_ver, cpu_ver, "fused lm_head + argmax must match CPU oracle");
+
+    eprintln!(
+        "gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}, b1={max_d4:.6}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -3881,3 +3881,146 @@ fn muse_glimmer_engine_multimodal_prevents_same_size_image_prefix_collision() {
     let (_, u_v) = eng.chat(&req_v, &mut |_| true).unwrap();
     assert_eq!(u_v.completion_tokens, 4);
 }
+
+#[test]
+fn muse_glimmer_engine_skips_early_drafter_ingest_and_adapts_guesses() {
+    use dluth_model::muse_glimmer::{load_config, CpuMuseGlimmerOps, MuseGlimmer, MuseGlimmerConfig, MuseGlimmerOps};
+    use dluth_model::ModelError;
+    use dluth_serve::engine::MuseGlimmerEngine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Scripted speculative ops wrapper that records chunk skip flags and draft widths while
+    // delegating target logits to `CpuMuseGlimmerOps`.
+    struct ScriptedSpecOps<'w> {
+        inner: CpuMuseGlimmerOps<'w>,
+        win: usize,
+        skip: bool,
+        skip_log: Rc<RefCell<Vec<(usize, bool)>>>,
+        draft_k_log: Rc<RefCell<Vec<usize>>>,
+        /// Per-sweep target acceptance count: oracle guesses match for the first `acc` slots.
+        scripted_acc: Vec<usize>,
+        sweep_idx: usize,
+    }
+
+    impl<'w> MuseGlimmerOps for ScriptedSpecOps<'w> {
+        fn cfg(&self) -> &MuseGlimmerConfig {
+            self.inner.cfg()
+        }
+        fn max_seq(&self) -> usize {
+            self.inner.max_seq()
+        }
+        fn cached(&self) -> usize {
+            self.inner.cached()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+            self.skip = false;
+        }
+        fn can_truncate_to(&self, pos: usize) -> bool {
+            self.inner.can_truncate_to(pos)
+        }
+        fn truncate(&mut self, pos: usize) -> Result<(), ModelError> {
+            self.inner.truncate(pos)
+        }
+        fn raw_embed(&self, token: u32, out: &mut [f32]) -> Result<(), ModelError> {
+            self.inner.raw_embed(token, out)
+        }
+        fn step_embed(&mut self, normed_embed: &[f32], want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+            self.inner.step_embed(normed_embed, want_logits)
+        }
+        fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+            self.skip_log.borrow_mut().push((tokens.len(), self.skip));
+            self.inner.prefill_no_logits(tokens)
+        }
+        fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
+            self.skip_log.borrow_mut().push((tokens.len(), self.skip));
+            self.inner.step_batch(tokens)
+        }
+        fn has_drafter(&self) -> bool {
+            true
+        }
+        fn max_draft(&self) -> usize {
+            15
+        }
+        fn drafter_window(&self) -> usize {
+            self.win
+        }
+        fn set_skip_drafter_ingest(&mut self, skip: bool) {
+            self.skip = skip;
+        }
+        fn draft_step(&mut self, _anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
+            self.draft_k_log.borrow_mut().push(guesses);
+            // Predict constant token 3; `verify_batch_argmax` will accept `scripted_acc[sweep_idx]` of them.
+            Ok(vec![3u32; guesses])
+        }
+        fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+            let acc = self.scripted_acc.get(self.sweep_idx).copied().unwrap_or(0).min(tokens.len() - 1);
+            self.sweep_idx += 1;
+            let mut out = vec![3u32; tokens.len()];
+            // Force a mismatch at index `acc` (token 4 != guess 3) while keeping model KV advancing cleanly.
+            out[acc] = 4;
+            for &t in tokens {
+                self.inner.step_token_no_logits(t)?;
+            }
+            Ok(out)
+        }
+        fn commit_verified(&mut self, start_pos: usize, committed: usize) -> Result<(), ModelError> {
+            self.inner.truncate(start_pos + committed)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-muse-glimmer");
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let skip_log = Rc::new(RefCell::new(Vec::new()));
+    let draft_k_log = Rc::new(RefCell::new(Vec::new()));
+    let ops = ScriptedSpecOps {
+        inner: CpuMuseGlimmerOps::new(cfg, &weights, 1024).unwrap(),
+        win: 16,
+        skip: false,
+        skip_log: Rc::clone(&skip_log),
+        draft_k_log: Rc::clone(&draft_k_log),
+        // Sweep 0: start at k=7, accept 2 (stay 7).
+        // Sweep 1: k=7, accept 6 (>=5 -> bump to 15).
+        // Sweep 2: k=15, accept 4 (hysteresis -> stay 15).
+        // Sweep 3: k=15, accept 2 (<=3 -> step back to 7).
+        // Sweep 4: k=7, accept 0.
+        scripted_acc: vec![2, 6, 4, 2, 0],
+        sweep_idx: 0,
+    };
+    let opts = Options { prompt_batch: 8, guesses: 15, adaptive_guesses: true, ..Options::default() };
+    let mut eng = MuseGlimmerEngine::new(MuseGlimmer::from_ops(ops), &tokenizer, opts);
+
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user("hello world")],
+        tools: Vec::new(),
+        max_tokens: Some(40),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::Low),
+    };
+    let (fin, usage) = eng.chat(&req, &mut |_| true).unwrap();
+    assert_eq!(fin, Finish::Length);
+    assert!(usage.prompt_tokens > 32, "prompt should span multiple chunks beyond drafter window");
+
+    // Early prefill chunks (with >= 16 tokens remaining) skipped drafter ingest; final chunks did not.
+    let skips = skip_log.borrow();
+    assert!(skips.len() >= 4);
+    assert!(skips.first().unwrap().1, "first prompt chunk far outside drafter_window must skip drafter ingest");
+    assert!(!skips.last().unwrap().1, "final prompt chunk inside drafter_window must run drafter ingest");
+
+    // Adaptive draft width transitions: 7 -> 7 -> 15 -> 15 -> 7.
+    let ks = draft_k_log.borrow();
+    assert_eq!(&ks[..5], &[7, 7, 15, 15, 7], "adaptive draft width schedule mismatch: {ks:?}");
+}

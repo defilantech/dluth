@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-serve --test engine muse_glimmer_engine_skips_early_drafter_ingest_and_adapts_guesses
+# Bug: adaptive_guesses never promotes draft width from 7 to max_spec when acceptance reaches 5.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -3948,9 +3948,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
+ 
+                 if use_adaptive {
+-                    if accepted >= 5 {
+-                        cur_spec = max_spec;
+-                    } else if cur_spec > 7 && accepted <= 3 {
++                    if cur_spec > 7 && accepted <= 3 {
+                         cur_spec = 7;
+                     }
+                 }
+ 

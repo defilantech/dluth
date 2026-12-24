@@ -1,0 +1,17 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle
+# needs: gpu
+# Bug: fused prefill QKVG kernel applies q_scale2 instead of v_scale2 to the V segment.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -1952,9 +1952,9 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128_qkvg(
+     } else if (global_row0 < q_dim + 2u * kv_dim) {
+         dst = y_v;
+         dst_row0 = global_row0 - (q_dim + kv_dim);
+         dst_stride = kv_dim;
+-        scale2 = v_scale2;
++        scale2 = q_scale2;
+     } else {
+         dst = y_g;
+         dst_row0 = global_row0 - (q_dim + 2u * kv_dim);
+         dst_stride = q_dim;

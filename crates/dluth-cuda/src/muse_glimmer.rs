@@ -17,7 +17,7 @@ use dluth_model::ModelError;
 use std::ffi::c_void;
 
 /// Maximum tokens processed in one batched prefill pass through the layers.
-const PREFILL_CHUNK: usize = 256;
+const PREFILL_CHUNK: usize = 512;
 const TILE_B: u32 = 8;
 /// Minimum batch size where Blackwell native `m16n8k64` NVFP4 MMA runs (vs `B = 1` GEMV).
 const MMA_MIN_BATCH: usize = 2;
@@ -149,6 +149,7 @@ struct CudaDFlashState<'m> {
     cfg: MuseGlimmerDFlashConfig,
     weight_bytes: usize,
     written: usize,
+    valid_from: usize,
 
     // Kernels from dflash2.cu and muse_glimmer.cu
     scatter_tap: Kernel<'m>,
@@ -204,15 +205,85 @@ enum CudaKvStore {
     Nvfp4 { k_codes: Buffer, k_scales: Buffer, v_codes: Buffer, v_scales: Buffer },
 }
 
+enum CudaQkvg {
+    Fused { codes: Buffer, scales: Buffer, q_scale2: f32, k_scale2: f32, v_scale2: f32, g_scale2: f32 },
+    Separate { q_proj: DevLinear, k_proj: DevLinear, v_proj: DevLinear, attn_gate_proj: DevLinear },
+}
+
+impl CudaQkvg {
+    fn upload(
+        dev: &CudaDevice,
+        owned: &mut Vec<Buffer>,
+        w: &Weights,
+        layer_prefix: &str,
+        cfg: &MuseGlimmerConfig,
+    ) -> Result<Self, ModelError> {
+        let fmt = cfg.weight_format;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let h = cfg.hidden_size;
+        if fmt == MuseGlimmerWeightFormat::ModelOptNvfp4
+            && q_dim.is_multiple_of(128)
+            && kv_dim.is_multiple_of(128)
+            && h.is_multiple_of(512)
+        {
+            let qp = format!("{layer_prefix}.self_attn.q_proj");
+            let kp = format!("{layer_prefix}.self_attn.k_proj");
+            let vp = format!("{layer_prefix}.self_attn.v_proj");
+            let gp = format!("{layer_prefix}.self_attn.gate_proj");
+            let (qw, kw, vw, gw) = (
+                w.bytes(&format!("{qp}.weight"))?,
+                w.bytes(&format!("{kp}.weight"))?,
+                w.bytes(&format!("{vp}.weight"))?,
+                w.bytes(&format!("{gp}.weight"))?,
+            );
+            let mut cat_codes = Vec::with_capacity(qw.len() + kw.len() + vw.len() + gw.len());
+            cat_codes.extend_from_slice(qw);
+            cat_codes.extend_from_slice(kw);
+            cat_codes.extend_from_slice(vw);
+            cat_codes.extend_from_slice(gw);
+            let codes = upload_bytes(dev, owned, &cat_codes)?;
+            drop(cat_codes);
+
+            let (qs, ks, vs, gs) = (
+                w.bytes(&format!("{qp}.weight_scale"))?,
+                w.bytes(&format!("{kp}.weight_scale"))?,
+                w.bytes(&format!("{vp}.weight_scale"))?,
+                w.bytes(&format!("{gp}.weight_scale"))?,
+            );
+            let mut cat_scales = Vec::with_capacity(qs.len() + ks.len() + vs.len() + gs.len());
+            cat_scales.extend_from_slice(qs);
+            cat_scales.extend_from_slice(ks);
+            cat_scales.extend_from_slice(vs);
+            cat_scales.extend_from_slice(gs);
+            let scales = upload_bytes(dev, owned, &cat_scales)?;
+            drop(cat_scales);
+
+            Ok(Self::Fused {
+                codes,
+                scales,
+                q_scale2: read_f32_scalar(w, &format!("{qp}.weight_scale_2"))?,
+                k_scale2: read_f32_scalar(w, &format!("{kp}.weight_scale_2"))?,
+                v_scale2: read_f32_scalar(w, &format!("{vp}.weight_scale_2"))?,
+                g_scale2: read_f32_scalar(w, &format!("{gp}.weight_scale_2"))?,
+            })
+        } else {
+            Ok(Self::Separate {
+                q_proj: DevLinear::upload(dev, owned, w, &format!("{layer_prefix}.self_attn.q_proj"), fmt)?,
+                k_proj: DevLinear::upload(dev, owned, w, &format!("{layer_prefix}.self_attn.k_proj"), fmt)?,
+                v_proj: DevLinear::upload(dev, owned, w, &format!("{layer_prefix}.self_attn.v_proj"), fmt)?,
+                attn_gate_proj: DevLinear::upload(dev, owned, w, &format!("{layer_prefix}.self_attn.gate_proj"), fmt)?,
+            })
+        }
+    }
+}
+
 struct CudaLayer {
     input_norm: Buffer,
     post_attn_norm: Buffer,
     pre_ffn_norm: Buffer,
     post_ffn_norm: Buffer,
-    q_proj: DevLinear,
-    k_proj: DevLinear,
-    v_proj: DevLinear,
-    attn_gate_proj: DevLinear,
+    qkvg: CudaQkvg,
     o_proj: DevLinear,
     mlp_gate_proj: DevLinear,
     mlp_up_proj: DevLinear,
@@ -237,14 +308,18 @@ pub struct CudaMuseGlimmerOps<'m> {
     rmsnorm: Kernel<'m>,
     post_norm_res_pre_norm: Kernel<'m>,
     nvfp4_gemv_b1: Kernel<'m>,
+    nvfp4_gemv_b1_qkvg: Kernel<'m>,
     nvfp4_gate_up_swiglu_b1: Kernel<'m>,
     nvfp4_quantize_acts: Kernel<'m>,
     nvfp4_quantize_acts_wide: Kernel<'m>,
     nvfp4_mma_gemm: Kernel<'m>,
     nvfp4_mma_gemm_k128: Kernel<'m>,
     nvfp4_mma_gemm_m128_k128: Kernel<'m>,
+    nvfp4_mma_gemm_m128_k128_qkvg: Kernel<'m>,
     nvfp4_mma_gemm_b16: Kernel<'m>,
     nvfp4_mma_gemm_b16_k128: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_qkvg: Kernel<'m>,
+    nvfp4_mma_gemm_b16_k128_argmax: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu_k128: Kernel<'m>,
     nvfp4_mma_gate_up_b16: Kernel<'m>,
@@ -254,6 +329,7 @@ pub struct CudaMuseGlimmerOps<'m> {
     nvfp4_gate_up_swiglu: Kernel<'m>,
     silu_mul_inplace: Kernel<'m>,
     bf16_gemm: Kernel<'m>,
+    bf16_gemm_b16: Kernel<'m>,
     bf16_gate_up_swiglu: Kernel<'m>,
     qk_norm_rope_kv_write: Kernel<'m>,
     qk_norm_rope_kv_write_nvfp4: Kernel<'m>,
@@ -300,6 +376,8 @@ pub struct CudaMuseGlimmerOps<'m> {
     logits_buf: Buffer,
     argmax_vals_buf: Buffer,
     argmax_ids_buf: Buffer,
+    lm_argmax_vals_buf: Buffer,
+    lm_argmax_ids_buf: Buffer,
     argmax_out_buf: Buffer,
 
     // Optional DFlash-2 drafter state
@@ -307,6 +385,7 @@ pub struct CudaMuseGlimmerOps<'m> {
     tap_slot: Vec<Option<usize>>,
     verify_batch_len: usize,
     staging_verify: bool,
+    skip_drafter_ingest: bool,
 
     /// Every device allocation owned by this struct, freed on `Drop`.
     owned: Vec<Buffer>,
@@ -357,14 +436,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let rmsnorm = k("mg_rmsnorm")?;
         let post_norm_res_pre_norm = k("mg_post_norm_res_pre_norm")?;
         let nvfp4_gemv_b1 = k("mg_nvfp4_gemv_b1")?;
+        let nvfp4_gemv_b1_qkvg = k("mg_nvfp4_gemv_b1_qkvg")?;
         let nvfp4_gate_up_swiglu_b1 = k("mg_nvfp4_gate_up_swiglu_b1")?;
         let nvfp4_quantize_acts = k("mg_nvfp4_quantize_acts_3p")?;
         let nvfp4_quantize_acts_wide = k("mg_nvfp4_quantize_acts_3p_wide")?;
         let nvfp4_mma_gemm = k("mg_nvfp4_mma_gemm")?;
         let nvfp4_mma_gemm_k128 = k("mg_nvfp4_mma_gemm_k128")?;
         let nvfp4_mma_gemm_m128_k128 = k("mg_nvfp4_mma_gemm_m128_k128")?;
+        let nvfp4_mma_gemm_m128_k128_qkvg = k("mg_nvfp4_mma_gemm_m128_k128_qkvg")?;
         let nvfp4_mma_gemm_b16 = k("mg_nvfp4_mma_gemm_b16")?;
         let nvfp4_mma_gemm_b16_k128 = k("mg_nvfp4_mma_gemm_b16_k128")?;
+        let nvfp4_mma_gemm_b16_k128_qkvg = k("mg_nvfp4_mma_gemm_b16_k128_qkvg")?;
+        let nvfp4_mma_gemm_b16_k128_argmax = k("mg_nvfp4_mma_gemm_b16_k128_argmax")?;
         let nvfp4_mma_gate_up_swiglu = k("mg_nvfp4_mma_gate_up_swiglu")?;
         let nvfp4_mma_gate_up_swiglu_k128 = k("mg_nvfp4_mma_gate_up_swiglu_k128")?;
         let nvfp4_mma_gate_up_b16 = k("mg_nvfp4_mma_gate_up_b16")?;
@@ -374,6 +457,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let nvfp4_gate_up_swiglu = k("mg_nvfp4_gate_up_swiglu")?;
         let silu_mul_inplace = k("mg_silu_mul_inplace")?;
         let bf16_gemm = k("mg_bf16_gemm")?;
+        let bf16_gemm_b16 = k("mg_bf16_gemm_b16")?;
         let bf16_gate_up_swiglu = k("mg_bf16_gate_up_swiglu")?;
         let qk_norm_rope_kv_write = k("mg_qk_norm_rope_kv_write")?;
         let qk_norm_rope_kv_write_nvfp4 = k("mg_qk_norm_rope_kv_write_nvfp4")?;
@@ -449,10 +533,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                         &mut owned,
                         w.bytes(&format!("{p}.post_feedforward_layernorm.weight"))?,
                     )?,
-                    q_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.self_attn.q_proj"), fmt)?,
-                    k_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.self_attn.k_proj"), fmt)?,
-                    v_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.self_attn.v_proj"), fmt)?,
-                    attn_gate_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.self_attn.gate_proj"), fmt)?,
+                    qkvg: CudaQkvg::upload(dev, &mut owned, w, &p, &cfg)?,
                     o_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.self_attn.o_proj"), fmt)?,
                     mlp_gate_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.mlp.gate_proj"), fmt)?,
                     mlp_up_proj: DevLinear::upload(dev, &mut owned, w, &format!("{p}.mlp.up_proj"), fmt)?,
@@ -477,7 +558,10 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let v_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * kv_dim * 4)?;
             let attn_gate_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * q_dim * 4)?;
             let attended_buf = alloc_zeroed(dev, &mut owned, PREFILL_CHUNK * q_dim * 4)?;
-            let split_rows = PREFILL_CHUNK * cfg.num_attention_heads * ATTN_MAX_SPLITS;
+            // GQA-16 `head_dim == 128` switches to FlashAttention TC prefill at `batch >= 32`,
+            // so split-K scratch only needs `32` batch rows on that path.
+            let split_batch = if cfg.head_dim == 128 && cfg.kv_groups() == 16 { 32 } else { PREFILL_CHUNK };
+            let split_rows = split_batch * cfg.num_attention_heads * ATTN_MAX_SPLITS;
             let attn_part_m = alloc_zeroed(dev, &mut owned, split_rows * 4)?;
             let attn_part_l = alloc_zeroed(dev, &mut owned, split_rows * 4)?;
             let attn_part_o = alloc_zeroed(dev, &mut owned, split_rows * cfg.head_dim * 4)?;
@@ -490,6 +574,9 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             let logits_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * cfg.vocab_size * 4)?;
             let argmax_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
             let argmax_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * ARGMAX_BLOCKS * 4)?;
+            let lm_argmax_tiles = cfg.vocab_size.div_ceil(16);
+            let lm_argmax_vals_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * lm_argmax_tiles * 4)?;
+            let lm_argmax_ids_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * lm_argmax_tiles * 4)?;
             let argmax_out_buf = alloc_zeroed(dev, &mut owned, MAX_VERIFY_BATCH * 4)?;
 
             dev.synchronize().map_err(failed)?;
@@ -520,6 +607,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 logits_buf,
                 argmax_vals_buf,
                 argmax_ids_buf,
+                lm_argmax_vals_buf,
+                lm_argmax_ids_buf,
                 argmax_out_buf,
             ))
         })();
@@ -550,6 +639,8 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
+            lm_argmax_vals_buf,
+            lm_argmax_ids_buf,
             argmax_out_buf,
         ) = match build {
             Ok(v) => v,
@@ -573,14 +664,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             rmsnorm,
             post_norm_res_pre_norm,
             nvfp4_gemv_b1,
+            nvfp4_gemv_b1_qkvg,
             nvfp4_gate_up_swiglu_b1,
             nvfp4_quantize_acts,
             nvfp4_quantize_acts_wide,
             nvfp4_mma_gemm,
             nvfp4_mma_gemm_k128,
             nvfp4_mma_gemm_m128_k128,
+            nvfp4_mma_gemm_m128_k128_qkvg,
             nvfp4_mma_gemm_b16,
             nvfp4_mma_gemm_b16_k128,
+            nvfp4_mma_gemm_b16_k128_qkvg,
+            nvfp4_mma_gemm_b16_k128_argmax,
             nvfp4_mma_gate_up_swiglu,
             nvfp4_mma_gate_up_swiglu_k128,
             nvfp4_mma_gate_up_b16,
@@ -590,6 +685,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             nvfp4_gate_up_swiglu,
             silu_mul_inplace,
             bf16_gemm,
+            bf16_gemm_b16,
             bf16_gate_up_swiglu,
             qk_norm_rope_kv_write,
             qk_norm_rope_kv_write_nvfp4,
@@ -632,11 +728,14 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             logits_buf,
             argmax_vals_buf,
             argmax_ids_buf,
+            lm_argmax_vals_buf,
+            lm_argmax_ids_buf,
             argmax_out_buf,
             drafter: None,
             tap_slot: vec![None; num_layers],
             verify_batch_len: 0,
             staging_verify: false,
+            skip_drafter_ingest: false,
             owned,
         })
     }
@@ -836,6 +935,7 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 cfg,
                 weight_bytes,
                 written: 0,
+                valid_from: 0,
                 scatter_tap,
                 dflash_rmsnorm,
                 grouped_conv,
@@ -1113,6 +1213,13 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                 // sized for `(rows, cols)` NVFP4 weights and `(batch, cols/rows)` f32 activations.
                 unsafe { self.nvfp4_gemm.launch(grid, (256, 1, 1), &mut args) }.map_err(failed)
             }
+            DevLinear::Bf16 { weight } if (9..=16).contains(&batch) && cols.is_multiple_of(8) => {
+                let mut wh = weight.handle;
+                let mut args = [ptr(&mut wh), ptr(&mut xh), ptr(&mut yh), num(&mut r), num(&mut c), num(&mut b)];
+                // SAFETY: `weight`, `x_handle`, and `y_handle` are valid device allocations sized
+                // for `(rows, cols)` BF16 weights (`cols % 8 == 0`) and `batch <= 16` rows.
+                unsafe { self.bf16_gemm_b16.launch((r.div_ceil(8), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+            }
             DevLinear::Bf16 { weight } => {
                 let mut wh = weight.handle;
                 let mut args = [ptr(&mut wh), ptr(&mut xh), ptr(&mut yh), num(&mut r), num(&mut c), num(&mut b)];
@@ -1297,45 +1404,141 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             && h.is_multiple_of(64)
             && inter.is_multiple_of(64);
 
+        let skip_drafter = self.skip_drafter_ingest && !self.staging_verify;
         for li in 0..n_layers {
             let layer = &self.layers[li];
 
-            // 1. Q, K, V, and attention output gate projections (quantize normed_buf ONCE when using NVFP4 MMA).
-            if use_mma_qkv {
-                self.quantize_acts(self.normed_buf.handle, batch, h)?;
-                if q_dim.is_multiple_of(64) {
-                    self.launch_mma_linear_prequant(layer.q_proj, self.q_buf.handle, q_dim, h, batch)?;
-                    self.launch_mma_linear_prequant(layer.attn_gate_proj, self.attn_gate_buf.handle, q_dim, h, batch)?;
-                } else {
-                    self.launch_linear(layer.q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
-                    self.launch_linear(
-                        layer.attn_gate_proj,
-                        self.normed_buf.handle,
-                        self.attn_gate_buf.handle,
-                        q_dim,
-                        h,
-                        batch,
-                    )?;
+            // 1. Q, K, V, and attention output gate projections (fused single launch when aligned,
+            // otherwise quantize normed_buf once and dispatch separate MMA/GEMV projections).
+            match layer.qkvg {
+                CudaQkvg::Fused { codes, scales, q_scale2, k_scale2, v_scale2, g_scale2 } => {
+                    let total_rows = (2 * q_dim + 2 * kv_dim) as u32;
+                    let mut wch = codes.handle;
+                    let mut wsh = scales.handle;
+                    let mut qs2 = q_scale2;
+                    let mut ks2 = k_scale2;
+                    let mut vs2 = v_scale2;
+                    let mut gs2 = g_scale2;
+                    let mut yq = self.q_buf.handle;
+                    let mut yk = self.k_buf.handle;
+                    let mut yv = self.v_buf.handle;
+                    let mut yg = self.attn_gate_buf.handle;
+                    let mut qd = q_dim as u32;
+                    let mut kvd = kv_dim as u32;
+                    let mut cv = h as u32;
+                    if batch == 1 {
+                        let mut xh = self.normed_buf.handle;
+                        let mut args = [
+                            ptr(&mut wch),
+                            ptr(&mut wsh),
+                            real(&mut qs2),
+                            real(&mut ks2),
+                            real(&mut vs2),
+                            real(&mut gs2),
+                            ptr(&mut xh),
+                            ptr(&mut yq),
+                            ptr(&mut yk),
+                            ptr(&mut yv),
+                            ptr(&mut yg),
+                            num(&mut qd),
+                            num(&mut kvd),
+                            num(&mut cv),
+                        ];
+                        // SAFETY: fused `[q, k, v, gate]` weights and output buffers cover `q_dim`, `kv_dim`, `h` (`h % 512 == 0`).
+                        unsafe { self.nvfp4_gemv_b1_qkvg.launch((total_rows / 8, 1, 1), (256, 1, 1), &mut args) }
+                            .map_err(failed)?;
+                    } else {
+                        self.quantize_acts(self.normed_buf.handle, batch, h)?;
+                        let mut ach = self.act_codes_buf.handle;
+                        let mut ash = self.act_scales_buf.handle;
+                        let mut agsh = self.act_gscales_buf.handle;
+                        let mut bv = b_u32;
+                        let mut args = [
+                            ptr(&mut wch),
+                            ptr(&mut wsh),
+                            real(&mut qs2),
+                            real(&mut ks2),
+                            real(&mut vs2),
+                            real(&mut gs2),
+                            ptr(&mut ach),
+                            ptr(&mut ash),
+                            ptr(&mut agsh),
+                            ptr(&mut yq),
+                            ptr(&mut yk),
+                            ptr(&mut yv),
+                            ptr(&mut yg),
+                            num(&mut qd),
+                            num(&mut kvd),
+                            num(&mut cv),
+                            num(&mut bv),
+                        ];
+                        // SAFETY: `q_dim` and `kv_dim` are multiples of 128, `h` is a multiple of 512, and all
+                        // pre-quantized activation and Q/K/V/gate output buffers cover `batch` rows.
+                        if batch <= 16 {
+                            unsafe {
+                                self.nvfp4_mma_gemm_b16_k128_qkvg.launch(
+                                    (total_rows / 16, 1, 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                )
+                            }
+                            .map_err(failed)?;
+                        } else {
+                            unsafe {
+                                self.nvfp4_mma_gemm_m128_k128_qkvg.launch(
+                                    (b_u32.div_ceil(32), total_rows / 128, 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                )
+                            }
+                            .map_err(failed)?;
+                        }
+                    }
                 }
-                if kv_dim.is_multiple_of(64) {
-                    self.launch_mma_linear_prequant(layer.k_proj, self.k_buf.handle, kv_dim, h, batch)?;
-                    self.launch_mma_linear_prequant(layer.v_proj, self.v_buf.handle, kv_dim, h, batch)?;
-                } else {
-                    self.launch_linear(layer.k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
-                    self.launch_linear(layer.v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
+                CudaQkvg::Separate { q_proj, k_proj, v_proj, attn_gate_proj } => {
+                    if use_mma_qkv {
+                        self.quantize_acts(self.normed_buf.handle, batch, h)?;
+                        if q_dim.is_multiple_of(64) {
+                            self.launch_mma_linear_prequant(q_proj, self.q_buf.handle, q_dim, h, batch)?;
+                            self.launch_mma_linear_prequant(
+                                attn_gate_proj,
+                                self.attn_gate_buf.handle,
+                                q_dim,
+                                h,
+                                batch,
+                            )?;
+                        } else {
+                            self.launch_linear(q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
+                            self.launch_linear(
+                                attn_gate_proj,
+                                self.normed_buf.handle,
+                                self.attn_gate_buf.handle,
+                                q_dim,
+                                h,
+                                batch,
+                            )?;
+                        }
+                        if kv_dim.is_multiple_of(64) {
+                            self.launch_mma_linear_prequant(k_proj, self.k_buf.handle, kv_dim, h, batch)?;
+                            self.launch_mma_linear_prequant(v_proj, self.v_buf.handle, kv_dim, h, batch)?;
+                        } else {
+                            self.launch_linear(k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
+                            self.launch_linear(v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
+                        }
+                    } else {
+                        self.launch_linear(q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
+                        self.launch_linear(k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
+                        self.launch_linear(v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
+                        self.launch_linear(
+                            attn_gate_proj,
+                            self.normed_buf.handle,
+                            self.attn_gate_buf.handle,
+                            q_dim,
+                            h,
+                            batch,
+                        )?;
+                    }
                 }
-            } else {
-                self.launch_linear(layer.q_proj, self.normed_buf.handle, self.q_buf.handle, q_dim, h, batch)?;
-                self.launch_linear(layer.k_proj, self.normed_buf.handle, self.k_buf.handle, kv_dim, h, batch)?;
-                self.launch_linear(layer.v_proj, self.normed_buf.handle, self.v_buf.handle, kv_dim, h, batch)?;
-                self.launch_linear(
-                    layer.attn_gate_proj,
-                    self.normed_buf.handle,
-                    self.attn_gate_buf.handle,
-                    q_dim,
-                    h,
-                    batch,
-                )?;
             }
 
             // 2. Weightless QK RMSNorm + qk_scale + optional RoPE + BF16 or unit-scale NVFP4 KV write.
@@ -1770,24 +1973,27 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             }
 
             // Capture tapped layer output (`x_buf` after residual add = `hidden_states[li + 1]`) for DFlash-2.
-            if let (Some(tslot), Some(d)) = (self.tap_slot[li], self.drafter.as_ref()) {
-                let mut src = self.x_buf.handle;
-                let mut dst = d.tapped_buf.handle;
-                let mut b_arg = b_u32;
-                let mut h_arg = h_u32;
-                let mut nt_arg = d.cfg.target_layer_ids.len() as u32;
-                let mut slot_arg = tslot as u32;
-                let total = (batch * h) as u32;
-                let mut args = [
-                    ptr(&mut src),
-                    ptr(&mut dst),
-                    num(&mut b_arg),
-                    num(&mut h_arg),
-                    num(&mut nt_arg),
-                    num(&mut slot_arg),
-                ];
-                // SAFETY: `x_buf` holds `batch * hidden` floats and `tapped_buf` holds `batch * num_taps * hidden` floats.
-                unsafe { d.scatter_tap.launch((total.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
+            if !skip_drafter {
+                if let (Some(tslot), Some(d)) = (self.tap_slot[li], self.drafter.as_ref()) {
+                    let mut src = self.x_buf.handle;
+                    let mut dst = d.tapped_buf.handle;
+                    let mut b_arg = b_u32;
+                    let mut h_arg = h_u32;
+                    let mut nt_arg = d.cfg.target_layer_ids.len() as u32;
+                    let mut slot_arg = tslot as u32;
+                    let total = (batch * h) as u32;
+                    let mut args = [
+                        ptr(&mut src),
+                        ptr(&mut dst),
+                        num(&mut b_arg),
+                        num(&mut h_arg),
+                        num(&mut nt_arg),
+                        num(&mut slot_arg),
+                    ];
+                    // SAFETY: `x_buf` holds `batch * hidden` floats and `tapped_buf` holds `batch * num_taps * hidden` floats.
+                    unsafe { d.scatter_tap.launch((total.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
+                        .map_err(failed)?;
+                }
             }
         }
 
@@ -1796,6 +2002,11 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         if self.drafter.is_some() {
             if self.staging_verify {
                 self.verify_batch_len = batch;
+            } else if skip_drafter {
+                if let Some(d_mut) = self.drafter.as_mut() {
+                    d_mut.written = start_pos + batch;
+                    d_mut.valid_from = d_mut.written;
+                }
             } else {
                 self.ingest_drafter_from_tapped(start_pos, batch)?;
             }
@@ -2045,9 +2256,11 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         self.cached = 0;
         if let Some(d) = self.drafter.as_mut() {
             d.written = 0;
+            d.valid_from = 0;
         }
         self.verify_batch_len = 0;
         self.staging_verify = false;
+        self.skip_drafter_ingest = false;
     }
 
     fn can_truncate_to(&self, pos: usize) -> bool {
@@ -2059,7 +2272,9 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
             .iter()
             .all(|l| l.window == 0 || self.cached <= pos.saturating_sub(l.window).saturating_add(l.kv_cap));
         let drafter_ok = self.drafter.as_ref().is_none_or(|d| {
-            pos <= d.written && d.written <= pos.saturating_sub(d.cfg.sliding_window) + d.cfg.sliding_window
+            pos <= d.written
+                && d.valid_from <= pos.saturating_sub(d.cfg.sliding_window)
+                && d.written <= pos.saturating_sub(d.cfg.sliding_window) + d.cfg.sliding_window
         });
         target_ok && drafter_ok
     }
@@ -2163,6 +2378,8 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 self.max_seq
             )));
         }
+        let drafter_win = self.drafter_window();
+        let prev_skip = self.skip_drafter_ingest;
         let mut offset = 0usize;
         while offset < total {
             let chunk_len = (total - offset).min(PREFILL_CHUNK);
@@ -2172,7 +2389,10 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             self.dev.upload(&self.x_buf, &bytes).map_err(failed)?;
-            let _ = self.forward_chunk(chunk_len, false)?;
+            self.skip_drafter_ingest = prev_skip || (drafter_win > 0 && total - (offset + chunk_len) >= drafter_win);
+            let res = self.forward_chunk(chunk_len, false);
+            self.skip_drafter_ingest = prev_skip;
+            let _ = res?;
             offset += chunk_len;
         }
         Ok(())
@@ -2194,6 +2414,8 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 self.max_seq
             )));
         }
+        let drafter_win = self.drafter_window();
+        let prev_skip = self.skip_drafter_ingest;
         let mut offset = 0usize;
         while offset < total {
             let chunk_len = (total - offset).min(PREFILL_CHUNK);
@@ -2204,7 +2426,10 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             self.dev.upload(&self.x_buf, &bytes).map_err(failed)?;
-            let maybe_logits = self.forward_chunk(chunk_len, is_last)?;
+            self.skip_drafter_ingest = prev_skip || (drafter_win > 0 && total - (offset + chunk_len) >= drafter_win);
+            let res = self.forward_chunk(chunk_len, is_last);
+            self.skip_drafter_ingest = prev_skip;
+            let maybe_logits = res?;
             if is_last {
                 return Ok(maybe_logits.expect("last chunk returns logits"));
             }
@@ -2224,11 +2449,17 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 self.max_seq
             )));
         }
+        let drafter_win = self.drafter_window();
+        let prev_skip = self.skip_drafter_ingest;
+        let total = tokens.len();
         let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
+        while offset < total {
+            let chunk_len = (total - offset).min(PREFILL_CHUNK);
             self.launch_embed(&tokens[offset..offset + chunk_len], self.x_buf.handle, true)?;
-            let _ = self.forward_chunk(chunk_len, false)?;
+            self.skip_drafter_ingest = prev_skip || (drafter_win > 0 && total - (offset + chunk_len) >= drafter_win);
+            let res = self.forward_chunk(chunk_len, false);
+            self.skip_drafter_ingest = prev_skip;
+            let _ = res?;
             offset += chunk_len;
         }
         Ok(())
@@ -2245,12 +2476,18 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 self.max_seq
             )));
         }
+        let drafter_win = self.drafter_window();
+        let prev_skip = self.skip_drafter_ingest;
+        let total = tokens.len();
         let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
-            let is_last = offset + chunk_len == tokens.len();
+        while offset < total {
+            let chunk_len = (total - offset).min(PREFILL_CHUNK);
+            let is_last = offset + chunk_len == total;
             self.launch_embed(&tokens[offset..offset + chunk_len], self.x_buf.handle, true)?;
-            let maybe_logits = self.forward_chunk(chunk_len, is_last)?;
+            self.skip_drafter_ingest = prev_skip || (drafter_win > 0 && total - (offset + chunk_len) >= drafter_win);
+            let res = self.forward_chunk(chunk_len, is_last);
+            self.skip_drafter_ingest = prev_skip;
+            let maybe_logits = res?;
             if is_last {
                 return Ok(maybe_logits.expect("last chunk returns logits"));
             }
@@ -2267,6 +2504,14 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         self.drafter.as_ref().map_or(0, |d| d.cfg.max_proposals())
     }
 
+    fn drafter_window(&self) -> usize {
+        self.drafter.as_ref().map_or(0, |d| d.cfg.sliding_window)
+    }
+
+    fn set_skip_drafter_ingest(&mut self, skip: bool) {
+        self.skip_drafter_ingest = skip;
+    }
+
     fn draft_step(&mut self, anchor: u32, guesses: usize) -> Result<Vec<u32>, ModelError> {
         let Some(d) = self.drafter.as_ref() else {
             return Ok(Vec::new());
@@ -2280,6 +2525,13 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
             return Err(ModelError::Capacity(format!(
                 "CUDA dflash2 draft at pos {pos}, expected written {}",
                 d.written
+            )));
+        }
+        if d.valid_from > pos.saturating_sub(d.cfg.sliding_window) {
+            return Err(ModelError::Capacity(format!(
+                "CUDA dflash2 context ring missing positions before {} (need from {})",
+                d.valid_from,
+                pos.saturating_sub(d.cfg.sliding_window)
             )));
         }
         let bs = d.cfg.block_size;
@@ -2689,14 +2941,63 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         self.launch_embed(tokens, self.x_buf.handle, true)?;
         self.staging_verify = true;
         let res = (|| {
-            let _ = self.forward_chunk(tokens.len(), false)?;
+            let batch = tokens.len();
+            let _ = self.forward_chunk(batch, false)?;
+            let h = self.cfg.hidden_size;
+            let vocab = self.cfg.vocab_size;
+            if let DevLinear::Nvfp4 { codes, scales, scale2 } = self.lm_head {
+                if (MMA_MIN_BATCH..=16).contains(&batch) && vocab.is_multiple_of(16) && h.is_multiple_of(512) {
+                    self.quantize_acts(self.normed_buf.handle, batch, h)?;
+                    let mut wch = codes.handle;
+                    let mut wsh = scales.handle;
+                    let mut s2 = scale2;
+                    let mut ach = self.act_codes_buf.handle;
+                    let mut ash = self.act_scales_buf.handle;
+                    let mut agsh = self.act_gscales_buf.handle;
+                    let mut bvh = self.lm_argmax_vals_buf.handle;
+                    let mut bih = self.lm_argmax_ids_buf.handle;
+                    let mut vv = vocab as u32;
+                    let mut cv = h as u32;
+                    let mut bv = batch as u32;
+                    let mut om = self.cfg.output_multiplier;
+                    let mut sc = self.cfg.final_logit_softcapping;
+                    let mut n_tiles = (vocab / 16) as u32;
+                    let mut args1 = [
+                        ptr(&mut wch),
+                        ptr(&mut wsh),
+                        real(&mut s2),
+                        ptr(&mut ach),
+                        ptr(&mut ash),
+                        ptr(&mut agsh),
+                        ptr(&mut bvh),
+                        ptr(&mut bih),
+                        num(&mut vv),
+                        num(&mut cv),
+                        num(&mut bv),
+                        real(&mut om),
+                        real(&mut sc),
+                    ];
+                    // SAFETY: `vocab % 16 == 0`, `h % 512 == 0`, `batch <= 16`, and `lm_argmax_{vals,ids}_buf`
+                    // hold `MAX_VERIFY_BATCH * (vocab / 16)` elements.
+                    unsafe { self.nvfp4_mma_gemm_b16_k128_argmax.launch((n_tiles, 1, 1), (128, 1, 1), &mut args1) }
+                        .map_err(failed)?;
+                    let mut outh = self.argmax_out_buf.handle;
+                    let mut args2 = [ptr(&mut bvh), ptr(&mut bih), ptr(&mut outh), num(&mut n_tiles)];
+                    // SAFETY: `lm_argmax_{vals,ids}_buf` and `argmax_out_buf` cover `batch` rows of `n_tiles`.
+                    unsafe { self.argmax_stage2.launch((1, bv, 1), (256, 1, 1), &mut args2) }.map_err(failed)?;
+                    let mut bytes = vec![0u8; batch * 4];
+                    let view = Buffer { bytes: bytes.len(), handle: self.argmax_out_buf.handle };
+                    self.dev.download(&view, &mut bytes).map_err(failed)?;
+                    return Ok(bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect());
+                }
+            }
             self.launch_lm_head_batch(
                 self.normed_buf.handle,
-                tokens.len(),
+                batch,
                 self.cfg.output_multiplier,
                 self.cfg.final_logit_softcapping,
             )?;
-            self.launch_argmax_batch(tokens.len())
+            self.launch_argmax_batch(batch)
         })();
         self.staging_verify = false;
         res

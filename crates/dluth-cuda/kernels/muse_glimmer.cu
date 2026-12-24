@@ -272,16 +272,11 @@ extern "C" __global__ void mg_post_norm_res_pre_norm(float* x_inout, const float
     }
 }
 
-// High-bandwidth B=1 W4A16 NVFP4 GEMV using 128-bit (uint4 = 32 weights = 2 blocks) coalesced loads
-// and paired sm_121a E4M3x2 scale decodes. Requires `cols % 32 == 0`.
-// Grid: (ceil(rows / 8), 1, 1), Block: (256, 1, 1).
-extern "C" __global__ void mg_nvfp4_gemv_b1(const unsigned char* codes, const unsigned char* scales, float scale2,
-                                            const float* x, float* y, unsigned int rows, unsigned int cols) {
-    unsigned int warp = threadIdx.x >> 5;
-    unsigned int lane = threadIdx.x & 31u;
-    unsigned int row = blockIdx.x * 8u + warp;
-    if (row >= rows) return;
-
+// Core warp-per-row B=1 W4A16 NVFP4 GEMV using 128-bit (uint4 = 32 weights = 2 blocks) coalesced loads
+// and paired sm_121a E4M3x2 scale decodes.
+__device__ __forceinline__ float mg_nvfp4_gemv_b1_row(const unsigned char* codes, const unsigned char* scales,
+                                                      const float* x, unsigned int row, unsigned int cols,
+                                                      unsigned int lane) {
     unsigned int pairs = cols / 32u;
     const uint4* row_codes = reinterpret_cast<const uint4*>(codes + (size_t)row * (cols / 2u));
     const unsigned short* row_scales = reinterpret_cast<const unsigned short*>(scales + (size_t)row * (cols / 16u));
@@ -313,10 +308,49 @@ extern "C" __global__ void mg_nvfp4_gemv_b1(const unsigned char* codes, const un
 
         acc += p0 * sc.x + p1 * sc.y;
     }
+    return mg_warp_sum(acc);
+}
 
-    float sum = mg_warp_sum(acc);
+// High-bandwidth B=1 W4A16 NVFP4 GEMV using 128-bit (uint4 = 32 weights = 2 blocks) coalesced loads
+// and paired sm_121a E4M3x2 scale decodes. Requires `cols % 32 == 0`.
+// Grid: (ceil(rows / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_nvfp4_gemv_b1(const unsigned char* codes, const unsigned char* scales, float scale2,
+                                            const float* x, float* y, unsigned int rows, unsigned int cols) {
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.x * 8u + warp;
+    if (row >= rows) return;
+
+    float sum = mg_nvfp4_gemv_b1_row(codes, scales, x, row, cols, lane);
     if (lane == 0u) {
         y[row] = sum * scale2;
+    }
+}
+
+// Fused B=1 W4A16 NVFP4 Q + K + V + attn_gate GEMV over concatenated `[q, k, v, gate]` weights.
+// Each segment keeps its own `weight_scale_2` and writes directly into `y_q, y_k, y_v, y_g`.
+// Grid: (ceil((2 * q_dim + 2 * kv_dim) / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_nvfp4_gemv_b1_qkvg(const unsigned char* codes, const unsigned char* scales,
+                                                 float q_scale2, float k_scale2, float v_scale2, float g_scale2,
+                                                 const float* x, float* y_q, float* y_k, float* y_v, float* y_g,
+                                                 unsigned int q_dim, unsigned int kv_dim, unsigned int cols) {
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.x * 8u + warp;
+    unsigned int total_rows = 2u * q_dim + 2u * kv_dim;
+    if (row >= total_rows) return;
+
+    float sum = mg_nvfp4_gemv_b1_row(codes, scales, x, row, cols, lane);
+    if (lane == 0u) {
+        if (row < q_dim) {
+            y_q[row] = sum * q_scale2;
+        } else if (row < q_dim + kv_dim) {
+            y_k[row - q_dim] = sum * k_scale2;
+        } else if (row < q_dim + 2u * kv_dim) {
+            y_v[row - (q_dim + kv_dim)] = sum * v_scale2;
+        } else {
+            y_g[row - (q_dim + 2u * kv_dim)] = sum * g_scale2;
+        }
     }
 }
 
@@ -570,6 +604,50 @@ extern "C" __global__ void mg_bf16_gemm(const unsigned short* w, const float* x,
         float sum = mg_warp_sum(acc[b]);
         if (lane == 0u) {
             y[(size_t)(b0 + b) * rows + row] = sum;
+        }
+    }
+}
+
+// Single-pass TILE_B = 16 BF16 GEMM using 16-byte `uint4` (8 BF16s/lane) coalesced loads so
+// `9 <= batch <= 16` (e.g. DFlash-2 conv projections) reads the BF16 weight matrix only once.
+// Requires `cols % 8 == 0` and `1 <= batch <= 16`. Grid: (ceil(rows / 8), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void mg_bf16_gemm_b16(const unsigned short* __restrict__ w, const float* __restrict__ x,
+                                            float* __restrict__ y, unsigned int rows, unsigned int cols,
+                                            unsigned int batch) {
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int row = blockIdx.x * 8u + warp;
+    if (row >= rows) return;
+
+    float acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+
+    unsigned int chunks = cols >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w + (size_t)row * cols);
+    for (unsigned int k = lane; k < chunks; k += 32u) {
+        uint4 wv = w4[k];
+        float w0 = mg_bf16_to_f32((unsigned short)(wv.x & 0xffffu));
+        float w1 = mg_bf16_to_f32((unsigned short)(wv.x >> 16));
+        float w2 = mg_bf16_to_f32((unsigned short)(wv.y & 0xffffu));
+        float w3 = mg_bf16_to_f32((unsigned short)(wv.y >> 16));
+        float w4f = mg_bf16_to_f32((unsigned short)(wv.z & 0xffffu));
+        float w5 = mg_bf16_to_f32((unsigned short)(wv.z >> 16));
+        float w6 = mg_bf16_to_f32((unsigned short)(wv.w & 0xffffu));
+        float w7 = mg_bf16_to_f32((unsigned short)(wv.w >> 16));
+        const float* xk = x + k * 8u;
+        for (unsigned int b = 0; b < batch; ++b) {
+            const float4* xb = reinterpret_cast<const float4*>(xk + (size_t)b * cols);
+            float4 f0 = __ldg(&xb[0]);
+            float4 f1 = __ldg(&xb[1]);
+            acc[b] += (w0 * f0.x + w1 * f0.y + w2 * f0.z + w3 * f0.w) +
+                      (w4f * f1.x + w5 * f1.y + w6 * f1.z + w7 * f1.w);
+        }
+    }
+    for (unsigned int b = 0; b < batch; ++b) {
+        float sum = mg_warp_sum(acc[b]);
+        if (lane == 0u) {
+            y[(size_t)b * rows + row] = sum;
         }
     }
 }
@@ -1628,23 +1706,24 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_k128(const unsigned char* w_codes, 
 // B fragment from smem across 2 M-tiles (2x fewer LDS instructions -> ~155+ TFLOPS on GB10).
 // Static smem is 39.4 KB (< 48 KB).
 // Grid: (ceil(batch / 32), rows / 128, 1), Block: (128, 1, 1).
+template <int PIECES>
 struct MgNvfp4GemmM128K128Stage {
     unsigned int a_codes[2][64][20];
     unsigned int a_scales[2][64][2];
-    unsigned int b_codes[MG_NVFP4_ACT_PIECES][32][20];
-    unsigned int b_scales[MG_NVFP4_ACT_PIECES][32][2];
+    unsigned int b_codes[PIECES][32][20];
+    unsigned int b_scales[PIECES][32][2];
 };
+template <int PIECES>
 union MgNvfp4GemmM128K128Smem {
-    MgNvfp4GemmM128K128Stage st[2];
+    MgNvfp4GemmM128K128Stage<PIECES> st[2];
     float epi[32][132];
 };
 
-extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_codes, const unsigned char* w_scales,
-                                                       float scale2, const unsigned char* act_codes,
-                                                       const unsigned char* act_scales, const float* act_gscales,
-                                                       float* y, unsigned int rows, unsigned int cols,
-                                                       unsigned int batch) {
-    unsigned int m_tile = blockIdx.y;
+template <int PIECES>
+__device__ __forceinline__ void mg_nvfp4_mma_gemm_m128_k128_impl(
+    const unsigned char* w_codes, const unsigned char* w_scales, float scale2, const unsigned char* act_codes,
+    const unsigned char* act_scales, const float* act_gscales, float* dst, unsigned int dst_row0,
+    unsigned int dst_stride, unsigned int m_tile, unsigned int cols, unsigned int batch) {
     unsigned int n_base = blockIdx.x * 32u;
     if (n_base >= batch) return;
     unsigned int count = batch - n_base;
@@ -1652,7 +1731,7 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_co
     unsigned int n_tiles = (count + 7u) >> 3;
     unsigned int active_n = n_tiles << 3;
 
-    __shared__ alignas(16) MgNvfp4GemmM128K128Smem smem;
+    __shared__ alignas(16) MgNvfp4GemmM128K128Smem<PIECES> smem;
     __shared__ float s_g0[32];
     __shared__ float s_g1[32];
 
@@ -1697,7 +1776,7 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_co
 
     unsigned int bs_p = tid >> 5;
     unsigned int bs_n = tid & 31u;
-    bool bs_active = (tid < 96u) && (bs_n < active_n);
+    bool bs_active = (tid < (unsigned int)(PIECES * 32)) && (bs_n < active_n);
     bool bs_live = bs_n < count;
     const unsigned char* bs_ptr =
         bs_active
@@ -1714,7 +1793,10 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_co
         if (b_active) {
             mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar0][aq * 4u], b0_ptr + coff, b_live);
             mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar0][aq * 4u], b0_ptr + piece_code_stride + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar0][aq * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
+            if constexpr (PIECES == 3) {
+                mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar0][aq * 4u], b0_ptr + 2u * piece_code_stride + coff,
+                               b_live);
+            }
         }
         mg_cp_async_8(&smem.st[st_idx].a_scales[as_h][as_r][0], as_ptr + soff, true);
         if (bs_active) {
@@ -1785,13 +1867,15 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_co
                     mg_mma_nvfp4_m16n8k64(d1_lo[nt][0], d1_lo[nt][1], d1_lo[nt][2], d1_lo[nt][3], a10, a11, a12, a13,
                                           b0_1, b1_1, sa1, sb_1);
 
-                    unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
-                    unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
-                    unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(d0_lo[nt][0], d0_lo[nt][1], d0_lo[nt][2], d0_lo[nt][3], a00, a01, a02, a03,
-                                          b0_2, b1_2, sa0, sb_2);
-                    mg_mma_nvfp4_m16n8k64(d1_lo[nt][0], d1_lo[nt][1], d1_lo[nt][2], d1_lo[nt][3], a10, a11, a12, a13,
-                                          b0_2, b1_2, sa1, sb_2);
+                    if constexpr (PIECES == 3) {
+                        unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
+                        unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
+                        unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
+                        mg_mma_nvfp4_m16n8k64(d0_lo[nt][0], d0_lo[nt][1], d0_lo[nt][2], d0_lo[nt][3], a00, a01, a02,
+                                              a03, b0_2, b1_2, sa0, sb_2);
+                        mg_mma_nvfp4_m16n8k64(d1_lo[nt][0], d1_lo[nt][1], d1_lo[nt][2], d1_lo[nt][3], a10, a11, a12,
+                                              a13, b0_2, b1_2, sa1, sb_2);
+                    }
                 }
             }
         }
@@ -1825,11 +1909,61 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_co
 
     // Coalesced float4 output store: 128 threads = 4 rows x 32 float4s (128 floats per row).
     unsigned int r_vec = (tid & 31u) * 4u;
-    unsigned int row_base = m_tile * 128u + r_vec;
+    unsigned int row_base = dst_row0 + r_vec;
     for (unsigned int ln = tid >> 5; ln < count; ln += 4u) {
         float4 out_v = *reinterpret_cast<const float4*>(&smem.epi[ln][r_vec]);
-        *reinterpret_cast<float4*>(y + (size_t)(n_base + ln) * rows + row_base) = out_v;
+        *reinterpret_cast<float4*>(dst + (size_t)(n_base + ln) * dst_stride + row_base) = out_v;
     }
+}
+
+extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128(const unsigned char* w_codes, const unsigned char* w_scales,
+                                                       float scale2, const unsigned char* act_codes,
+                                                       const unsigned char* act_scales, const float* act_gscales,
+                                                       float* y, unsigned int rows, unsigned int cols,
+                                                       unsigned int batch) {
+    unsigned int m_tile = blockIdx.y;
+    mg_nvfp4_mma_gemm_m128_k128_impl<3>(w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, y, m_tile * 128u,
+                                        rows, m_tile, cols, batch);
+}
+
+// Fused prefill Q + K + V + attn_gate MMA GEMM over concatenated `[q, k, v, gate]` weights.
+// Requires `q_dim % 128 == 0`, `kv_dim % 128 == 0`, `cols % 128 == 0` so every 128-row CTA
+// sits inside a single segment and uses that segment's `weight_scale_2` and destination buffer.
+// Grid: (ceil(batch / 32), (2 * q_dim + 2 * kv_dim) / 128, 1), Block: (128, 1, 1).
+extern "C" __global__ void mg_nvfp4_mma_gemm_m128_k128_qkvg(
+    const unsigned char* w_codes, const unsigned char* w_scales, float q_scale2, float k_scale2, float v_scale2,
+    float g_scale2, const unsigned char* act_codes, const unsigned char* act_scales, const float* act_gscales,
+    float* y_q, float* y_k, float* y_v, float* y_g, unsigned int q_dim, unsigned int kv_dim, unsigned int cols,
+    unsigned int batch) {
+    unsigned int m_tile = blockIdx.y;
+    unsigned int global_row0 = m_tile * 128u;
+    float* dst;
+    unsigned int dst_row0;
+    unsigned int dst_stride;
+    float scale2;
+    if (global_row0 < q_dim) {
+        dst = y_q;
+        dst_row0 = global_row0;
+        dst_stride = q_dim;
+        scale2 = q_scale2;
+    } else if (global_row0 < q_dim + kv_dim) {
+        dst = y_k;
+        dst_row0 = global_row0 - q_dim;
+        dst_stride = kv_dim;
+        scale2 = k_scale2;
+    } else if (global_row0 < q_dim + 2u * kv_dim) {
+        dst = y_v;
+        dst_row0 = global_row0 - (q_dim + kv_dim);
+        dst_stride = kv_dim;
+        scale2 = v_scale2;
+    } else {
+        dst = y_g;
+        dst_row0 = global_row0 - (q_dim + 2u * kv_dim);
+        dst_stride = q_dim;
+        scale2 = g_scale2;
+    }
+    mg_nvfp4_mma_gemm_m128_k128_impl<3>(w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, dst, dst_row0,
+                                        dst_stride, m_tile, cols, batch);
 }
 
 struct MgNvfp4GateUpStage {
@@ -2074,25 +2208,24 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu(const unsigned char* gate
 // fragment from smem across both MMAs (2x fewer LDS instructions) while L2-sharing weights across N.
 // Requires `inter % 64 == 0`, `cols % 128 == 0`.
 // Grid: (ceil(batch / 32), inter / 64, 1), Block: (128, 1, 1).
+template <int PIECES>
 struct MgNvfp4GateUpK128Stage {
     unsigned int a_codes[2][64][20];
     unsigned int a_scales[2][64][2];
-    unsigned int b_codes[MG_NVFP4_ACT_PIECES][32][20];
-    unsigned int b_scales[MG_NVFP4_ACT_PIECES][32][2];
+    unsigned int b_codes[PIECES][32][20];
+    unsigned int b_scales[PIECES][32][2];
 };
+template <int PIECES>
 union MgNvfp4GateUpK128Smem {
-    MgNvfp4GateUpK128Stage st[2];
+    MgNvfp4GateUpK128Stage<PIECES> st[2];
     MgNvfp4GateUpEpi epi;
 };
 
-extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char* gate_codes,
-                                                            const unsigned char* gate_scales, float gate_scale2,
-                                                            const unsigned char* up_codes,
-                                                            const unsigned char* up_scales, float up_scale2,
-                                                            const unsigned char* act_codes,
-                                                            const unsigned char* act_scales, const float* act_gscales,
-                                                            float* gated, unsigned int inter, unsigned int cols,
-                                                            unsigned int batch) {
+template <int PIECES>
+__device__ __forceinline__ void mg_nvfp4_mma_gate_up_swiglu_k128_impl(
+    const unsigned char* gate_codes, const unsigned char* gate_scales, float gate_scale2, const unsigned char* up_codes,
+    const unsigned char* up_scales, float up_scale2, const unsigned char* act_codes, const unsigned char* act_scales,
+    const float* act_gscales, float* gated, unsigned int inter, unsigned int cols, unsigned int batch) {
     unsigned int m_tile = blockIdx.y;
     unsigned int n_base = blockIdx.x * 32u;
     if (n_base >= batch) return;
@@ -2101,7 +2234,7 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
     unsigned int n_tiles = (count + 7u) >> 3; // 1..4
     unsigned int active_n = n_tiles << 3;
 
-    __shared__ alignas(16) MgNvfp4GateUpK128Smem smem;
+    __shared__ alignas(16) MgNvfp4GateUpK128Smem<PIECES> smem;
     __shared__ float s_g0[32];
     __shared__ float s_g1[32];
 
@@ -2141,14 +2274,14 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
     bool b_live = ar0 < count;
     const unsigned char* b0_ptr = act_codes + (size_t)(n_base + (b_live ? ar0 : 0u)) * code_row_stride + aq * 16u;
 
-    // 128 threads = {gate, up} x 64 rows x 8B scales; tid < 96 also loads 3 pieces x 32 act rows x 8B scales.
+    // 128 threads = {gate, up} x 64 rows x 8B scales; tid < PIECES * 32 also loads PIECES x 32 act rows x 8B scales.
     unsigned int as_m = tid >> 6;
     unsigned int as_r = tid & 63u;
     const unsigned char* as_ptr = ((as_m == 0u) ? gs_base : us_base) + (size_t)as_r * scale_row_stride;
 
-    unsigned int bs_p = tid >> 5; // 0, 1, 2 for tid < 96
+    unsigned int bs_p = tid >> 5;
     unsigned int bs_n = tid & 31u;
-    bool bs_active = (tid < 96u) && (bs_n < active_n);
+    bool bs_active = (tid < (unsigned int)(PIECES * 32)) && (bs_n < active_n);
     bool bs_live = bs_n < count;
     const unsigned char* bs_ptr =
         bs_active
@@ -2165,7 +2298,10 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
         if (b_active) {
             mg_cp_async_16(&smem.st[st_idx].b_codes[0][ar0][aq * 4u], b0_ptr + coff, b_live);
             mg_cp_async_16(&smem.st[st_idx].b_codes[1][ar0][aq * 4u], b0_ptr + piece_code_stride + coff, b_live);
-            mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar0][aq * 4u], b0_ptr + 2u * piece_code_stride + coff, b_live);
+            if constexpr (PIECES == 3) {
+                mg_cp_async_16(&smem.st[st_idx].b_codes[2][ar0][aq * 4u], b0_ptr + 2u * piece_code_stride + coff,
+                               b_live);
+            }
         }
         mg_cp_async_8(&smem.st[st_idx].a_scales[as_m][as_r][0], as_ptr + soff, true);
         if (bs_active) {
@@ -2236,13 +2372,15 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
                     mg_mma_nvfp4_m16n8k64(du_lo[nt][0], du_lo[nt][1], du_lo[nt][2], du_lo[nt][3], ua0, ua1, ua2, ua3,
                                           b0_1, b1_1, usa, sb_1);
 
-                    unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
-                    unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
-                    unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
-                    mg_mma_nvfp4_m16n8k64(dg_lo[nt][0], dg_lo[nt][1], dg_lo[nt][2], dg_lo[nt][3], ga0, ga1, ga2, ga3,
-                                          b0_2, b1_2, gsa, sb_2);
-                    mg_mma_nvfp4_m16n8k64(du_lo[nt][0], du_lo[nt][1], du_lo[nt][2], du_lo[nt][3], ua0, ua1, ua2, ua3,
-                                          b0_2, b1_2, usa, sb_2);
+                    if constexpr (PIECES == 3) {
+                        unsigned int b0_2 = smem.st[cur].b_codes[2][bn][sc + t];
+                        unsigned int b1_2 = smem.st[cur].b_codes[2][bn][sc + 4u + t];
+                        unsigned int sb_2 = (t == 0u) ? smem.st[cur].b_scales[2][bn][sub] : 0u;
+                        mg_mma_nvfp4_m16n8k64(dg_lo[nt][0], dg_lo[nt][1], dg_lo[nt][2], dg_lo[nt][3], ga0, ga1, ga2,
+                                              ga3, b0_2, b1_2, gsa, sb_2);
+                        mg_mma_nvfp4_m16n8k64(du_lo[nt][0], du_lo[nt][1], du_lo[nt][2], du_lo[nt][3], ua0, ua1, ua2,
+                                              ua3, b0_2, b1_2, usa, sb_2);
+                    }
                 }
             }
         }
@@ -2283,6 +2421,18 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char*
                                    (gv.z / (1.0f + expf(-gv.z))) * uv.z, (gv.w / (1.0f + expf(-gv.w))) * uv.w);
         *reinterpret_cast<float4*>(gated + (size_t)(n_base + ln) * inter + row_base) = out_v;
     }
+}
+
+extern "C" __global__ void mg_nvfp4_mma_gate_up_swiglu_k128(const unsigned char* gate_codes,
+                                                            const unsigned char* gate_scales, float gate_scale2,
+                                                            const unsigned char* up_codes,
+                                                            const unsigned char* up_scales, float up_scale2,
+                                                            const unsigned char* act_codes,
+                                                            const unsigned char* act_scales, const float* act_gscales,
+                                                            float* gated, unsigned int inter, unsigned int cols,
+                                                            unsigned int batch) {
+    mg_nvfp4_mma_gate_up_swiglu_k128_impl<3>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2,
+                                             act_codes, act_scales, act_gscales, gated, inter, cols, batch);
 }
 
 // Compact low-register/low-smem `batch <= 16` specialization of `mg_nvfp4_mma_gemm`.
@@ -2660,15 +2810,14 @@ union MgNvfp4GemmB16K512Smem {
     float red[4][16][20]; // 4 warps x 16 batch cols x 16 rows (+4 pad) = 5.1 KB
 };
 
-extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_codes, const unsigned char* w_scales,
-                                                      float scale2, const unsigned char* act_codes,
-                                                      const unsigned char* act_scales, const float* act_gscales,
-                                                      float* y, unsigned int rows, unsigned int cols,
-                                                      unsigned int batch) {
-    unsigned int m_tile = blockIdx.x; // 16 rows per CTA
+// Core K_TILE=512 3-stage cp.async NVFP4 MMA compute for `batch <= 16`, leaving 4-way split-K
+// partial sums in `smem.red[0..3][ln][0..15]` ready for either dense writeout or fused argmax.
+template <int PIECES>
+__device__ __forceinline__ void mg_nvfp4_mma_gemm_b16_k128_core(
+    MgNvfp4GemmB16K512Smem& smem, const unsigned char* w_codes, const unsigned char* w_scales, float scale2,
+    const unsigned char* act_codes, const unsigned char* act_scales, const float* act_gscales, unsigned int m_tile,
+    unsigned int cols, unsigned int batch) {
     unsigned int n_tiles = (batch + 7u) >> 3;
-
-    __shared__ alignas(16) MgNvfp4GemmB16K512Smem smem;
     __shared__ float s_g0[16];
     __shared__ float s_g1[16];
 
@@ -2772,11 +2921,13 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_cod
                 mg_mma_nvfp4_m16n8k64(d_lo[0][0], d_lo[0][1], d_lo[0][2], d_lo[0][3], a0, a1, a2, a3, b0_1, b1_1, sa,
                                       sb_1);
 
-                unsigned int b0_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku) : 0u;
-                unsigned int b1_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
-                unsigned int sb_2 = (t == 0u && live0) ? __ldg(as0_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
-                mg_mma_nvfp4_m16n8k64(d_lo[0][0], d_lo[0][1], d_lo[0][2], d_lo[0][3], a0, a1, a2, a3, b0_2, b1_2, sa,
-                                      sb_2);
+                if constexpr (PIECES == 3) {
+                    unsigned int b0_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku) : 0u;
+                    unsigned int b1_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
+                    unsigned int sb_2 = (t == 0u && live0) ? __ldg(as0_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
+                    mg_mma_nvfp4_m16n8k64(d_lo[0][0], d_lo[0][1], d_lo[0][2], d_lo[0][3], a0, a1, a2, a3, b0_2, b1_2,
+                                          sa, sb_2);
+                }
             }
             if (n_tiles > 1u) {
                 unsigned int c0 = live1 ? __ldg(ac1_p0 + ku) : 0u;
@@ -2790,17 +2941,18 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_cod
                 mg_mma_nvfp4_m16n8k64(d_lo[1][0], d_lo[1][1], d_lo[1][2], d_lo[1][3], a0, a1, a2, a3, c0_1, c1_1, sa,
                                       cs_1);
 
-                unsigned int c0_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku) : 0u;
-                unsigned int c1_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
-                unsigned int cs_2 = (t == 0u && live1) ? __ldg(as1_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
-                mg_mma_nvfp4_m16n8k64(d_lo[1][0], d_lo[1][1], d_lo[1][2], d_lo[1][3], a0, a1, a2, a3, c0_2, c1_2, sa,
-                                      cs_2);
+                if constexpr (PIECES == 3) {
+                    unsigned int c0_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku) : 0u;
+                    unsigned int c1_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
+                    unsigned int cs_2 = (t == 0u && live1) ? __ldg(as1_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
+                    mg_mma_nvfp4_m16n8k64(d_lo[1][0], d_lo[1][1], d_lo[1][2], d_lo[1][3], a0, a1, a2, a3, c0_2, c1_2,
+                                          sa, cs_2);
+                }
             }
         }
         __syncthreads();
     }
 
-    // Reduce partial sums from the 4 split-K warps in shared memory and write coalesced float4s.
     unsigned int c0_base = t * 2u;
     unsigned int c1_base = c0_base + 1u;
 #pragma unroll
@@ -2821,10 +2973,14 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_cod
         }
     }
     __syncthreads();
+}
 
-    // 128 threads = 8 batch rows x 16 rows/thread? 16 batch rows x 4 float4s = 64 threads!
+__device__ __forceinline__ void mg_nvfp4_mma_gemm_b16_k128_store(const MgNvfp4GemmB16K512Smem& smem, float* dst,
+                                                                 unsigned int dst_row0, unsigned int dst_stride,
+                                                                 unsigned int batch) {
+    unsigned int tid = threadIdx.x;
     if (tid < 64u) {
-        unsigned int ln = tid >> 2;      // 0..15
+        unsigned int ln = tid >> 2;           // 0..15
         unsigned int r_vec = (tid & 3u) * 4u; // 0, 4, 8, 12
         if (ln < batch) {
             float4 v0 = *reinterpret_cast<const float4*>(&smem.red[0][ln][r_vec]);
@@ -2833,7 +2989,113 @@ extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_cod
             float4 v3 = *reinterpret_cast<const float4*>(&smem.red[3][ln][r_vec]);
             float4 out_v = make_float4(v0.x + v1.x + v2.x + v3.x, v0.y + v1.y + v2.y + v3.y,
                                        v0.z + v1.z + v2.z + v3.z, v0.w + v1.w + v2.w + v3.w);
-            *reinterpret_cast<float4*>(y + (size_t)ln * rows + m_tile * 16u + r_vec) = out_v;
+            *reinterpret_cast<float4*>(dst + (size_t)ln * dst_stride + dst_row0 + r_vec) = out_v;
+        }
+    }
+}
+
+extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128(const unsigned char* w_codes, const unsigned char* w_scales,
+                                                      float scale2, const unsigned char* act_codes,
+                                                      const unsigned char* act_scales, const float* act_gscales,
+                                                      float* y, unsigned int rows, unsigned int cols,
+                                                      unsigned int batch) {
+    unsigned int m_tile = blockIdx.x;
+    __shared__ alignas(16) MgNvfp4GemmB16K512Smem smem;
+    mg_nvfp4_mma_gemm_b16_k128_core<3>(smem, w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, m_tile,
+                                       cols, batch);
+    mg_nvfp4_mma_gemm_b16_k128_store(smem, y, m_tile * 16u, rows, batch);
+}
+
+// Fused decode Q + K + V + attn_gate MMA GEMM for `batch <= 16` over concatenated `[q, k, v, gate]` weights.
+// Requires `q_dim % 16 == 0`, `kv_dim % 16 == 0`, `cols % 512 == 0`.
+// Grid: ((2 * q_dim + 2 * kv_dim) / 16, 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128_qkvg(
+    const unsigned char* w_codes, const unsigned char* w_scales, float q_scale2, float k_scale2, float v_scale2,
+    float g_scale2, const unsigned char* act_codes, const unsigned char* act_scales, const float* act_gscales,
+    float* y_q, float* y_k, float* y_v, float* y_g, unsigned int q_dim, unsigned int kv_dim, unsigned int cols,
+    unsigned int batch) {
+    unsigned int m_tile = blockIdx.x;
+    unsigned int global_row0 = m_tile * 16u;
+    float* dst;
+    unsigned int dst_row0;
+    unsigned int dst_stride;
+    float scale2;
+    if (global_row0 < q_dim) {
+        dst = y_q;
+        dst_row0 = global_row0;
+        dst_stride = q_dim;
+        scale2 = q_scale2;
+    } else if (global_row0 < q_dim + kv_dim) {
+        dst = y_k;
+        dst_row0 = global_row0 - q_dim;
+        dst_stride = kv_dim;
+        scale2 = k_scale2;
+    } else if (global_row0 < q_dim + 2u * kv_dim) {
+        dst = y_v;
+        dst_row0 = global_row0 - (q_dim + kv_dim);
+        dst_stride = kv_dim;
+        scale2 = v_scale2;
+    } else {
+        dst = y_g;
+        dst_row0 = global_row0 - (q_dim + 2u * kv_dim);
+        dst_stride = q_dim;
+        scale2 = g_scale2;
+    }
+    __shared__ alignas(16) MgNvfp4GemmB16K512Smem smem;
+    mg_nvfp4_mma_gemm_b16_k128_core<3>(smem, w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, m_tile,
+                                       cols, batch);
+    mg_nvfp4_mma_gemm_b16_k128_store(smem, dst, dst_row0, dst_stride, batch);
+}
+
+// Fused greedy `lm_head` + softcap + per-CTA argmax for `1 <= batch <= 16`.
+// Eliminates writing/reading the full `[batch, vocab]` logits tensor (39 MB -> 1.6 MB DRAM traffic)
+// while applying `output_multiplier` and `softcap` identically to the dense path.
+// Requires `vocab % 16 == 0`, `cols % 512 == 0`.
+// Grid: (vocab / 16, 1, 1), Block: (128, 1, 1). Followed by `mg_argmax_stage2(..., vocab / 16)`.
+extern "C" __global__ void mg_nvfp4_mma_gemm_b16_k128_argmax(
+    const unsigned char* w_codes, const unsigned char* w_scales, float scale2, const unsigned char* act_codes,
+    const unsigned char* act_scales, const float* act_gscales, float* block_vals, unsigned int* block_ids,
+    unsigned int vocab, unsigned int cols, unsigned int batch, float out_mult, float softcap) {
+    unsigned int m_tile = blockIdx.x;
+    __shared__ alignas(16) MgNvfp4GemmB16K512Smem smem;
+    mg_nvfp4_mma_gemm_b16_k128_core<3>(smem, w_codes, w_scales, scale2, act_codes, act_scales, act_gscales, m_tile,
+                                       cols, batch);
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;   // 0..3
+    unsigned int lane = tid & 31u;  // 0..31
+    unsigned int half = lane >> 4;  // 0..1
+    unsigned int r = lane & 15u;    // 0..15
+    unsigned int n_tiles = vocab >> 4;
+    unsigned int base_id = m_tile * 16u + r;
+
+#pragma unroll
+    for (unsigned int pass = 0u; pass < 2u; ++pass) {
+        unsigned int ln = pass * 8u + warp * 2u + half;
+        float best_v = -3.402823466e+38f;
+        unsigned int best_i = 0xffffffffu;
+        if (ln < batch) {
+            float v = smem.red[0][ln][r] + smem.red[1][ln][r] + smem.red[2][ln][r] + smem.red[3][ln][r];
+            v *= out_mult;
+            if (softcap > 0.0f) {
+                v = softcap * tanhf(v / softcap);
+            }
+            best_v = v;
+            best_i = base_id;
+        }
+#pragma unroll
+        for (int offset = 8; offset > 0; offset >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
+            unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
+            if (ov > best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (ln < batch && r == 0u) {
+            size_t out_off = (size_t)ln * n_tiles + m_tile;
+            block_vals[out_off] = best_v;
+            block_ids[out_off] = best_i;
         }
     }
 }
@@ -2853,13 +3115,11 @@ union MgNvfp4GateUpB16K512Smem {
     float red[2][4][16][20]; // [gate/up][warp][batch][row] = 10.2 KB
 };
 
-extern "C" __global__ void mg_nvfp4_mma_gate_up_b16_k128(const unsigned char* gate_codes,
-                                                         const unsigned char* gate_scales, float gate_scale2,
-                                                         const unsigned char* up_codes, const unsigned char* up_scales,
-                                                         float up_scale2, const unsigned char* act_codes,
-                                                         const unsigned char* act_scales, const float* act_gscales,
-                                                         float* gated, unsigned int inter, unsigned int cols,
-                                                         unsigned int batch) {
+template <int PIECES>
+__device__ __forceinline__ void mg_nvfp4_mma_gate_up_b16_k128_impl(
+    const unsigned char* gate_codes, const unsigned char* gate_scales, float gate_scale2, const unsigned char* up_codes,
+    const unsigned char* up_scales, float up_scale2, const unsigned char* act_codes, const unsigned char* act_scales,
+    const float* act_gscales, float* gated, unsigned int inter, unsigned int cols, unsigned int batch) {
     unsigned int m_tile = blockIdx.x; // 16 rows per CTA
     unsigned int n_tiles = (batch + 7u) >> 3;
 
@@ -2988,13 +3248,15 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_b16_k128(const unsigned char* ga
                 mg_mma_nvfp4_m16n8k64(du_lo[0][0], du_lo[0][1], du_lo[0][2], du_lo[0][3], ua0, ua1, ua2, ua3, b0_1,
                                       b1_1, usa, sb_1);
 
-                unsigned int b0_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku) : 0u;
-                unsigned int b1_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
-                unsigned int sb_2 = (t == 0u && live0) ? __ldg(as0_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
-                mg_mma_nvfp4_m16n8k64(dg_lo[0][0], dg_lo[0][1], dg_lo[0][2], dg_lo[0][3], ga0, ga1, ga2, ga3, b0_2,
-                                      b1_2, gsa, sb_2);
-                mg_mma_nvfp4_m16n8k64(du_lo[0][0], du_lo[0][1], du_lo[0][2], du_lo[0][3], ua0, ua1, ua2, ua3, b0_2,
-                                      b1_2, usa, sb_2);
+                if constexpr (PIECES == 3) {
+                    unsigned int b0_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku) : 0u;
+                    unsigned int b1_2 = live0 ? __ldg(ac0_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
+                    unsigned int sb_2 = (t == 0u && live0) ? __ldg(as0_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
+                    mg_mma_nvfp4_m16n8k64(dg_lo[0][0], dg_lo[0][1], dg_lo[0][2], dg_lo[0][3], ga0, ga1, ga2, ga3, b0_2,
+                                          b1_2, gsa, sb_2);
+                    mg_mma_nvfp4_m16n8k64(du_lo[0][0], du_lo[0][1], du_lo[0][2], du_lo[0][3], ua0, ua1, ua2, ua3, b0_2,
+                                          b1_2, usa, sb_2);
+                }
             }
             if (n_tiles > 1u) {
                 unsigned int c0 = live1 ? __ldg(ac1_p0 + ku) : 0u;
@@ -3013,13 +3275,15 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_b16_k128(const unsigned char* ga
                 mg_mma_nvfp4_m16n8k64(du_lo[1][0], du_lo[1][1], du_lo[1][2], du_lo[1][3], ua0, ua1, ua2, ua3, c0_1,
                                       c1_1, usa, cs_1);
 
-                unsigned int c0_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku) : 0u;
-                unsigned int c1_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
-                unsigned int cs_2 = (t == 0u && live1) ? __ldg(as1_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
-                mg_mma_nvfp4_m16n8k64(dg_lo[1][0], dg_lo[1][1], dg_lo[1][2], dg_lo[1][3], ga0, ga1, ga2, ga3, c0_2,
-                                      c1_2, gsa, cs_2);
-                mg_mma_nvfp4_m16n8k64(du_lo[1][0], du_lo[1][1], du_lo[1][2], du_lo[1][3], ua0, ua1, ua2, ua3, c0_2,
-                                      c1_2, usa, cs_2);
+                if constexpr (PIECES == 3) {
+                    unsigned int c0_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku) : 0u;
+                    unsigned int c1_2 = live1 ? __ldg(ac1_p0 + 2u * piece_code_u32 + ku + 4u) : 0u;
+                    unsigned int cs_2 = (t == 0u && live1) ? __ldg(as1_p0 + 2u * piece_scale_u32 + ks_off) : 0u;
+                    mg_mma_nvfp4_m16n8k64(dg_lo[1][0], dg_lo[1][1], dg_lo[1][2], dg_lo[1][3], ga0, ga1, ga2, ga3, c0_2,
+                                          c1_2, gsa, cs_2);
+                    mg_mma_nvfp4_m16n8k64(du_lo[1][0], du_lo[1][1], du_lo[1][2], du_lo[1][3], ua0, ua1, ua2, ua3, c0_2,
+                                          c1_2, usa, cs_2);
+                }
             }
         }
         __syncthreads();
@@ -3070,6 +3334,17 @@ extern "C" __global__ void mg_nvfp4_mma_gate_up_b16_k128(const unsigned char* ga
             *reinterpret_cast<float4*>(gated + (size_t)ln * inter + m_tile * 16u + r_vec) = out_v;
         }
     }
+}
+
+extern "C" __global__ void mg_nvfp4_mma_gate_up_b16_k128(const unsigned char* gate_codes,
+                                                         const unsigned char* gate_scales, float gate_scale2,
+                                                         const unsigned char* up_codes, const unsigned char* up_scales,
+                                                         float up_scale2, const unsigned char* act_codes,
+                                                         const unsigned char* act_scales, const float* act_gscales,
+                                                         float* gated, unsigned int inter, unsigned int cols,
+                                                         unsigned int batch) {
+    mg_nvfp4_mma_gate_up_b16_k128_impl<3>(gate_codes, gate_scales, gate_scale2, up_codes, up_scales, up_scale2,
+                                          act_codes, act_scales, act_gscales, gated, inter, cols, batch);
 }
 
 // Elementwise SwiGLU activation: `gate_inout[i] = silu(gate_inout[i]) * up[i]`.
@@ -3234,7 +3509,7 @@ extern "C" __global__ void mg_argmax_stage1(const float* x, float* block_vals, u
     }
 }
 
-// Stage 2: Grid (1, batch, 1), Block (256, 1, 1). Reduces `n_blocks <= 256` per row into `out_id[row]`.
+// Stage 2: Grid (1, batch, 1), Block (256, 1, 1). Reduces `n_blocks` partial winners per row into `out_id[row]`.
 extern "C" __global__ void mg_argmax_stage2(const float* block_vals, const unsigned int* block_ids,
                                             unsigned int* out_id, unsigned int n_blocks) {
     __shared__ float s_val[8];
@@ -3244,8 +3519,16 @@ extern "C" __global__ void mg_argmax_stage2(const float* block_vals, const unsig
     unsigned int warp = tid >> 5;
     unsigned int row = blockIdx.y;
     size_t base = (size_t)row * n_blocks;
-    float best_v = (tid < n_blocks) ? block_vals[base + tid] : -3.402823466e+38f;
-    unsigned int best_i = (tid < n_blocks) ? block_ids[base + tid] : 0xffffffffu;
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0xffffffffu;
+    for (unsigned int i = tid; i < n_blocks; i += 256u) {
+        float v = block_vals[base + i];
+        unsigned int id = block_ids[base + i];
+        if (v > best_v || (v == best_v && id < best_i)) {
+            best_v = v;
+            best_i = id;
+        }
+    }
     for (int offset = 16; offset > 0; offset >>= 1) {
         float ov = __shfl_xor_sync(0xffffffffu, best_v, offset);
         unsigned int oi = __shfl_xor_sync(0xffffffffu, best_i, offset);
