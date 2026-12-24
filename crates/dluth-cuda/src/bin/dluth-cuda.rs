@@ -445,7 +445,7 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
         return Err(format!("--context {context} must be between 1 and {}", cfg.max_position_embeddings));
     }
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 128;
+        args.options.prompt_batch = 256;
     }
     if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
         if !args.temperature_given {

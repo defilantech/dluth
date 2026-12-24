@@ -134,7 +134,7 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 4096 (DeepSeek-V4.1) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling, Muse-Glimmer-1.5), 512 (Qwen4), or 4096 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |

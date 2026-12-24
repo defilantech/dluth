@@ -17,7 +17,7 @@ use dluth_model::ModelError;
 use std::ffi::c_void;
 
 /// Maximum tokens processed in one batched prefill pass through the layers.
-const PREFILL_CHUNK: usize = 128;
+const PREFILL_CHUNK: usize = 256;
 const TILE_B: u32 = 8;
 /// Minimum batch size where Blackwell native `m16n8k64` NVFP4 MMA runs (vs `B = 1` GEMV).
 const MMA_MIN_BATCH: usize = 2;
@@ -239,10 +239,14 @@ pub struct CudaMuseGlimmerOps<'m> {
     nvfp4_gemv_b1: Kernel<'m>,
     nvfp4_gate_up_swiglu_b1: Kernel<'m>,
     nvfp4_quantize_acts: Kernel<'m>,
+    nvfp4_quantize_acts_wide: Kernel<'m>,
     nvfp4_mma_gemm: Kernel<'m>,
+    nvfp4_mma_gemm_k128: Kernel<'m>,
+    nvfp4_mma_gemm_m128_k128: Kernel<'m>,
     nvfp4_mma_gemm_b16: Kernel<'m>,
     nvfp4_mma_gemm_b16_k128: Kernel<'m>,
     nvfp4_mma_gate_up_swiglu: Kernel<'m>,
+    nvfp4_mma_gate_up_swiglu_k128: Kernel<'m>,
     nvfp4_mma_gate_up_b16: Kernel<'m>,
     nvfp4_mma_gate_up_b16_k128: Kernel<'m>,
     nvfp4_gemm: Kernel<'m>,
@@ -258,6 +262,10 @@ pub struct CudaMuseGlimmerOps<'m> {
     attn_ring_gated_nvfp4: Kernel<'m>,
     attn_ring_gated_nvfp4_split: Kernel<'m>,
     attn_ring_gated_reduce: Kernel<'m>,
+    attn_prefill_tc_bf16: Kernel<'m>,
+    attn_prefill_tc_nvfp4: Kernel<'m>,
+    attn_decode_tc_split_bf16: Kernel<'m>,
+    attn_decode_tc_split_nvfp4: Kernel<'m>,
     lm_head_nvfp4_softcap: Kernel<'m>,
     lm_head_nvfp4_softcap_vec4: Kernel<'m>,
     lm_head_bf16_softcap: Kernel<'m>,
@@ -350,11 +358,15 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let post_norm_res_pre_norm = k("mg_post_norm_res_pre_norm")?;
         let nvfp4_gemv_b1 = k("mg_nvfp4_gemv_b1")?;
         let nvfp4_gate_up_swiglu_b1 = k("mg_nvfp4_gate_up_swiglu_b1")?;
-        let nvfp4_quantize_acts = k("moe_nvfp4_quantize_acts")?;
+        let nvfp4_quantize_acts = k("mg_nvfp4_quantize_acts_3p")?;
+        let nvfp4_quantize_acts_wide = k("mg_nvfp4_quantize_acts_3p_wide")?;
         let nvfp4_mma_gemm = k("mg_nvfp4_mma_gemm")?;
+        let nvfp4_mma_gemm_k128 = k("mg_nvfp4_mma_gemm_k128")?;
+        let nvfp4_mma_gemm_m128_k128 = k("mg_nvfp4_mma_gemm_m128_k128")?;
         let nvfp4_mma_gemm_b16 = k("mg_nvfp4_mma_gemm_b16")?;
         let nvfp4_mma_gemm_b16_k128 = k("mg_nvfp4_mma_gemm_b16_k128")?;
         let nvfp4_mma_gate_up_swiglu = k("mg_nvfp4_mma_gate_up_swiglu")?;
+        let nvfp4_mma_gate_up_swiglu_k128 = k("mg_nvfp4_mma_gate_up_swiglu_k128")?;
         let nvfp4_mma_gate_up_b16 = k("mg_nvfp4_mma_gate_up_b16")?;
         let nvfp4_mma_gate_up_b16_k128 = k("mg_nvfp4_mma_gate_up_b16_k128")?;
         let nvfp4_gemm = k("mg_nvfp4_gemm")?;
@@ -370,6 +382,10 @@ impl<'m> CudaMuseGlimmerOps<'m> {
         let attn_ring_gated_nvfp4 = k("mg_attn_ring_gated_nvfp4")?;
         let attn_ring_gated_nvfp4_split = k("mg_attn_ring_gated_nvfp4_split")?;
         let attn_ring_gated_reduce = k("mg_attn_ring_gated_reduce")?;
+        let attn_prefill_tc_bf16 = k("mg_attn_prefill_tc_bf16")?;
+        let attn_prefill_tc_nvfp4 = k("mg_attn_prefill_tc_nvfp4")?;
+        let attn_decode_tc_split_bf16 = k("mg_attn_decode_tc_split_bf16")?;
+        let attn_decode_tc_split_nvfp4 = k("mg_attn_decode_tc_split_nvfp4")?;
         let lm_head_nvfp4_softcap = k("mg_lm_head_nvfp4_softcap")?;
         let lm_head_nvfp4_softcap_vec4 = k("mg_lm_head_nvfp4_softcap_vec4")?;
         let lm_head_bf16_softcap = k("mg_lm_head_bf16_softcap")?;
@@ -559,10 +575,14 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             nvfp4_gemv_b1,
             nvfp4_gate_up_swiglu_b1,
             nvfp4_quantize_acts,
+            nvfp4_quantize_acts_wide,
             nvfp4_mma_gemm,
+            nvfp4_mma_gemm_k128,
+            nvfp4_mma_gemm_m128_k128,
             nvfp4_mma_gemm_b16,
             nvfp4_mma_gemm_b16_k128,
             nvfp4_mma_gate_up_swiglu,
+            nvfp4_mma_gate_up_swiglu_k128,
             nvfp4_mma_gate_up_b16,
             nvfp4_mma_gate_up_b16_k128,
             nvfp4_gemm,
@@ -578,6 +598,10 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             attn_ring_gated_nvfp4,
             attn_ring_gated_nvfp4_split,
             attn_ring_gated_reduce,
+            attn_prefill_tc_bf16,
+            attn_prefill_tc_nvfp4,
+            attn_decode_tc_split_bf16,
+            attn_decode_tc_split_nvfp4,
             lm_head_nvfp4_softcap,
             lm_head_nvfp4_softcap_vec4,
             lm_head_bf16_softcap,
@@ -900,17 +924,19 @@ impl<'m> CudaMuseGlimmerOps<'m> {
     fn quantize_acts(&self, x_handle: u64, batch: usize, cols: usize) -> Result<(), ModelError> {
         debug_assert!(cols.is_multiple_of(64) && cols <= self.act_max_cols && batch <= PREFILL_CHUNK);
         let mut xh = x_handle;
-        let mut null_ptr = 0u64;
         let mut ch = self.act_codes_buf.handle;
         let mut sh = self.act_scales_buf.handle;
         let mut gsh = self.act_gscales_buf.handle;
         let mut nv = batch as u32;
         let mut c = cols as u32;
-        let blocks = (cols / 16).next_multiple_of(32).clamp(32, 256) as u32;
-        let mut args =
-            [ptr(&mut xh), ptr(&mut null_ptr), ptr(&mut ch), ptr(&mut sh), ptr(&mut gsh), num(&mut nv), num(&mut c)];
+        let blocks = (cols / 16).next_multiple_of(32).clamp(32, 512) as u32;
+        let mut args = [ptr(&mut xh), ptr(&mut ch), ptr(&mut sh), ptr(&mut gsh), num(&mut nv), num(&mut c)];
         // SAFETY: `act_codes_buf`, `act_scales_buf`, and `act_gscales_buf` are sized for `PREFILL_CHUNK * act_max_cols`.
-        unsafe { self.nvfp4_quantize_acts.launch((nv, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+        if cols <= 8192 {
+            unsafe { self.nvfp4_quantize_acts.launch((nv, 1, 1), (blocks, 1, 1), &mut args) }.map_err(failed)
+        } else {
+            unsafe { self.nvfp4_quantize_acts_wide.launch((nv, 1, 1), (512, 1, 1), &mut args) }.map_err(failed)
+        }
     }
 
     fn launch_mma_linear_prequant(
@@ -947,12 +973,18 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             num(&mut b),
         ];
         // SAFETY: `rows` and `cols` are multiples of 64; weight and pre-quantized activation buffers cover `(rows, cols, batch)`.
-        if batch <= 16 && cols.is_multiple_of(128) {
-            unsafe { self.nvfp4_mma_gemm_b16_k128.launch((r / 64, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+        if batch <= 16 && cols.is_multiple_of(512) {
+            unsafe { self.nvfp4_mma_gemm_b16_k128.launch((r / 16, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
         } else if batch <= 16 {
             unsafe { self.nvfp4_mma_gemm_b16.launch((r / 64, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
+        } else if rows.is_multiple_of(128) && cols.is_multiple_of(128) {
+            unsafe { self.nvfp4_mma_gemm_m128_k128.launch((b.div_ceil(32), r / 128, 1), (128, 1, 1), &mut args) }
+                .map_err(failed)
+        } else if cols.is_multiple_of(128) {
+            unsafe { self.nvfp4_mma_gemm_k128.launch((b.div_ceil(64), r / 64, 1), (128, 1, 1), &mut args) }
+                .map_err(failed)
         } else {
-            unsafe { self.nvfp4_mma_gemm.launch((r / 64, b.div_ceil(64), 1), (128, 1, 1), &mut args) }.map_err(failed)
+            unsafe { self.nvfp4_mma_gemm.launch((b.div_ceil(64), r / 64, 1), (128, 1, 1), &mut args) }.map_err(failed)
         }
     }
 
@@ -1001,12 +1033,15 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             num(&mut bv),
         ];
         // SAFETY: `inter` and `cols` are multiples of 64; weight, activation, and output buffers cover `(inter, cols, batch)`.
-        if batch <= 16 && cols.is_multiple_of(128) {
-            unsafe { self.nvfp4_mma_gate_up_b16_k128.launch((iv / 64, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+        if batch <= 16 && cols.is_multiple_of(512) {
+            unsafe { self.nvfp4_mma_gate_up_b16_k128.launch((iv / 16, 1, 1), (128, 1, 1), &mut args) }.map_err(failed)
         } else if batch <= 16 {
             unsafe { self.nvfp4_mma_gate_up_b16.launch((iv / 64, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)
+        } else if cols.is_multiple_of(128) {
+            unsafe { self.nvfp4_mma_gate_up_swiglu_k128.launch((bv.div_ceil(32), iv / 64, 1), (128, 1, 1), &mut args) }
+                .map_err(failed)
         } else {
-            unsafe { self.nvfp4_mma_gate_up_swiglu.launch((iv / 64, bv.div_ceil(64), 1), (256, 1, 1), &mut args) }
+            unsafe { self.nvfp4_mma_gate_up_swiglu.launch((bv.div_ceil(64), iv / 64, 1), (256, 1, 1), &mut args) }
                 .map_err(failed)
         }
     }
@@ -1307,6 +1342,26 @@ impl<'m> CudaMuseGlimmerOps<'m> {
             // 3. Causal GQA over ring/global KV + fused sigmoid attention output gating (split-K when eff_kv >= 512).
             let max_seq_in_chunk = start_pos + batch;
             let eff_kv = if layer.window == 0 { max_seq_in_chunk } else { max_seq_in_chunk.min(layer.window) };
+            let is_gqa16_hd128 = self.cfg.head_dim == 128 && self.cfg.kv_groups() == 16;
+            let use_tc_prefill_attn = batch >= 32 && is_gqa16_hd128;
+            let use_tc_decode_split = !use_tc_prefill_attn && is_gqa16_hd128 && eff_kv >= 128;
+            let tc_decode_splits = if eff_kv < 512 {
+                4u32
+            } else if batch <= 4 {
+                if eff_kv >= 2048 {
+                    32u32
+                } else {
+                    16u32
+                }
+            } else if batch <= 16 {
+                if eff_kv >= 4096 {
+                    16u32
+                } else {
+                    8u32
+                }
+            } else {
+                8u32
+            };
             match layer.kv {
                 CudaKvStore::Bf16 { k_ring, v_ring } => {
                     let mut qh = self.q_buf.handle;
@@ -1336,7 +1391,75 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                         .map_err(failed)?;
 
                     let mut window = layer.window as u32;
-                    if eff_kv >= ATTN_SPLIT_MIN_KV {
+                    if use_tc_prefill_attn {
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut b_arg = b_u32;
+                        let mut args_tc = [
+                            ptr(&mut qh),
+                            ptr(&mut krh),
+                            ptr(&mut vrh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut b_arg),
+                        ];
+                        // SAFETY: `head_dim == 128`, `n_heads == 16 * n_kv`, and all buffers cover `batch` and `kv_cap`.
+                        unsafe {
+                            self.attn_prefill_tc_bf16.launch((n_kv, b_u32.div_ceil(4), 1), (128, 1, 1), &mut args_tc)
+                        }
+                        .map_err(failed)?;
+                    } else if use_tc_decode_split {
+                        let mut num_splits = tc_decode_splits;
+                        let mut b_arg = b_u32;
+                        let mut pmh = self.attn_part_m.handle;
+                        let mut plh = self.attn_part_l.handle;
+                        let mut poh = self.attn_part_o.handle;
+                        let mut args_s = [
+                            ptr(&mut qh),
+                            ptr(&mut krh),
+                            ptr(&mut vrh),
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut b_arg),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: `head_dim == 128`, `n_heads == 16 * n_kv`, `num_splits <= ATTN_MAX_SPLITS`, and all buffers cover `batch` and `kv_cap`.
+                        unsafe {
+                            self.attn_decode_tc_split_bf16.launch(
+                                (n_kv, b_u32.div_ceil(4), num_splits),
+                                (128, 1, 1),
+                                &mut args_s,
+                            )
+                        }
+                        .map_err(failed)?;
+
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_r = [
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut hd),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: split-K partials, `attn_gate_buf`, and `attended_buf` cover `(batch, n_heads, head_dim)`.
+                        unsafe { self.attn_ring_gated_reduce.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_r) }
+                            .map_err(failed)?;
+                    } else if eff_kv >= ATTN_SPLIT_MIN_KV {
                         let mut num_splits = if eff_kv >= 4096 { 32u32 } else { 16u32 };
                         let mut pmh = self.attn_part_m.handle;
                         let mut plh = self.attn_part_l.handle;
@@ -1432,7 +1555,79 @@ impl<'m> CudaMuseGlimmerOps<'m> {
                     .map_err(failed)?;
 
                     let mut window = layer.window as u32;
-                    if eff_kv >= ATTN_SPLIT_MIN_KV {
+                    if use_tc_prefill_attn {
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut b_arg = b_u32;
+                        let mut args_tc = [
+                            ptr(&mut qh),
+                            ptr(&mut kch),
+                            ptr(&mut ksh),
+                            ptr(&mut vch),
+                            ptr(&mut vsh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut b_arg),
+                        ];
+                        // SAFETY: `head_dim == 128`, `n_heads == 16 * n_kv`, and all NVFP4 KV and attention buffers cover `batch` and `kv_cap`.
+                        unsafe {
+                            self.attn_prefill_tc_nvfp4.launch((n_kv, b_u32.div_ceil(4), 1), (128, 1, 1), &mut args_tc)
+                        }
+                        .map_err(failed)?;
+                    } else if use_tc_decode_split {
+                        let mut num_splits = tc_decode_splits;
+                        let mut b_arg = b_u32;
+                        let mut pmh = self.attn_part_m.handle;
+                        let mut plh = self.attn_part_l.handle;
+                        let mut poh = self.attn_part_o.handle;
+                        let mut args_s = [
+                            ptr(&mut qh),
+                            ptr(&mut kch),
+                            ptr(&mut ksh),
+                            ptr(&mut vch),
+                            ptr(&mut vsh),
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            num(&mut n_heads),
+                            num(&mut n_kv),
+                            num(&mut kv_cap),
+                            num(&mut sp),
+                            num(&mut window),
+                            num(&mut b_arg),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: `head_dim == 128`, `n_heads == 16 * n_kv`, `num_splits <= ATTN_MAX_SPLITS`, and all NVFP4 KV and split-K buffers cover `batch` and `kv_cap`.
+                        unsafe {
+                            self.attn_decode_tc_split_nvfp4.launch(
+                                (n_kv, b_u32.div_ceil(4), num_splits),
+                                (128, 1, 1),
+                                &mut args_s,
+                            )
+                        }
+                        .map_err(failed)?;
+
+                        let mut gh = self.attn_gate_buf.handle;
+                        let mut oh = self.attended_buf.handle;
+                        let mut args_r = [
+                            ptr(&mut pmh),
+                            ptr(&mut plh),
+                            ptr(&mut poh),
+                            ptr(&mut gh),
+                            ptr(&mut oh),
+                            num(&mut n_heads),
+                            num(&mut hd),
+                            num(&mut num_splits),
+                        ];
+                        // SAFETY: split-K partials, `attn_gate_buf`, and `attended_buf` cover `(batch, n_heads, head_dim)`.
+                        unsafe { self.attn_ring_gated_reduce.launch((n_heads, b_u32, 1), (128, 1, 1), &mut args_r) }
+                            .map_err(failed)?;
+                    } else if eff_kv >= ATTN_SPLIT_MIN_KV {
                         let mut num_splits = if eff_kv >= 4096 { 32u32 } else { 16u32 };
                         let mut pmh = self.attn_part_m.handle;
                         let mut plh = self.attn_part_l.handle;
@@ -2162,10 +2357,22 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
                 unsafe { d.grouped_conv.launch((conv_blocks, 1, 1), (256, 1, 1), &mut args) }.map_err(failed)?;
             }
 
-            // Q, K, V projections
-            self.launch_linear(layer.q_proj, d.pre_sub_buf.handle, d.q_buf.handle, q_w, h, bs)?;
-            self.launch_linear(layer.k_proj, d.pre_sub_buf.handle, d.k_draft_buf.handle, kv_w, h, bs)?;
-            self.launch_linear(layer.v_proj, d.pre_sub_buf.handle, d.v_draft_buf.handle, kv_w, h, bs)?;
+            // Q, K, V projections (quantize `pre_sub_buf` once when using NVFP4 MMA).
+            if d.cfg.weight_format == MuseGlimmerDFlashWeightFormat::W4A16Nvfp4
+                && bs >= MMA_MIN_BATCH
+                && h.is_multiple_of(64)
+                && q_w.is_multiple_of(64)
+                && kv_w.is_multiple_of(64)
+            {
+                self.quantize_acts(d.pre_sub_buf.handle, bs, h)?;
+                self.launch_mma_linear_prequant(layer.q_proj, d.q_buf.handle, q_w, h, bs)?;
+                self.launch_mma_linear_prequant(layer.k_proj, d.k_draft_buf.handle, kv_w, h, bs)?;
+                self.launch_mma_linear_prequant(layer.v_proj, d.v_draft_buf.handle, kv_w, h, bs)?;
+            } else {
+                self.launch_linear(layer.q_proj, d.pre_sub_buf.handle, d.q_buf.handle, q_w, h, bs)?;
+                self.launch_linear(layer.k_proj, d.pre_sub_buf.handle, d.k_draft_buf.handle, kv_w, h, bs)?;
+                self.launch_linear(layer.v_proj, d.pre_sub_buf.handle, d.v_draft_buf.handle, kv_w, h, bs)?;
+            }
 
             // Q/K RMSNorm + NeoX RoPE
             {

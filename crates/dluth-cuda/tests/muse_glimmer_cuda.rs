@@ -385,6 +385,198 @@ fn tiny_muse_glimmer_cuda_nvfp4_global_kv_matches_cpu_oracle() {
 }
 
 #[test]
+fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
+    use dluth_core::f32_to_bf16;
+    use dluth_model::muse_glimmer::{CpuMuseGlimmerOps, MuseGlimmerKvMode};
+
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+
+    // 2-layer NVFP4 model with 30B-matching head_dim=128, GQA=16 (16Q/1KV), hidden=512, inter=512:
+    // layer 0 is sliding BF16 (window=24), layer 1 is global NVFP4 NoPE.
+    // A 41-token prefill exercises `mg_nvfp4_mma_gemm_k128`, L2-swizzled `mg_nvfp4_mma_gate_up_swiglu`,
+    // `mg_attn_prefill_tc_bf16` (including sliding-window boundary + non-multiple-of-4 tail), and
+    // `mg_attn_prefill_tc_nvfp4`; a 5-token batch exercises `K_TILE=512` `b16_k128` kernels.
+    let tmp = std::env::temp_dir().join(format!("dluth-cuda-mg-gqa16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let (vocab, h, inter, heads, kv_heads, hd) = (64usize, 512usize, 512usize, 16usize, 1usize, 128usize);
+    let (q_w, kv_w) = (heads * hd, kv_heads * hd);
+    let cfg_json = serde_json::json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": vocab,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": hd,
+            "hidden_activation": "silu",
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.2,
+            "final_logit_softcapping": 20.0,
+            "max_position_embeddings": 256,
+            "sliding_window": 144,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 0.0],
+            "rope_parameters": { "rope_type": "default", "rope_theta": 500000.0 },
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+            "pad_token_id": 0,
+            "tie_word_embeddings": false
+        },
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_quant_algo": null,
+            "quantized_layers": {
+                "model.language_model.embed_tokens": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "lm_head": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.self_attn.q_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.self_attn.k_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.self_attn.v_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.self_attn.gate_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.self_attn.o_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.mlp.gate_proj": { "quant_algo": "NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.mlp.up_proj": { "quant_algo": "NVFP4", "group_size": 16 },
+                "model.language_model.layers.0.mlp.down_proj": { "quant_algo": "NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.self_attn.q_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.self_attn.k_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.self_attn.v_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.self_attn.gate_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.self_attn.o_proj": { "quant_algo": "W4A16_NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.mlp.gate_proj": { "quant_algo": "NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.mlp.up_proj": { "quant_algo": "NVFP4", "group_size": 16 },
+                "model.language_model.layers.1.mlp.down_proj": { "quant_algo": "NVFP4", "group_size": 16 }
+            }
+        }
+    });
+    std::fs::write(tmp.join("config.json"), cfg_json.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let add_raw = |header: &mut serde_json::Map<String, Value>,
+                   data: &mut Vec<u8>,
+                   name: &str,
+                   dtype: &str,
+                   shape: &[usize],
+                   bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let end = data.len();
+        header.insert(
+            name.to_string(),
+            serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }),
+        );
+    };
+    let add_bf16 =
+        |header: &mut serde_json::Map<String, Value>, data: &mut Vec<u8>, name: &str, shape: &[usize], seed: usize| {
+            let n: usize = shape.iter().product();
+            let raw: Vec<u8> = (0..n)
+                .flat_map(|i| {
+                    let v = 0.5 + ((((i * 31 + seed * 13) % 17) as f32) - 8.0) * 0.05;
+                    f32_to_bf16(v).to_le_bytes()
+                })
+                .collect();
+            add_raw(header, data, name, "BF16", shape, &raw);
+        };
+    let add_nvfp4 = |header: &mut serde_json::Map<String, Value>,
+                     data: &mut Vec<u8>,
+                     prefix: &str,
+                     rows: usize,
+                     cols: usize,
+                     seed: usize| {
+        let codes: Vec<u8> = (0..rows * (cols / 2))
+            .map(|i| {
+                let lo = ((i * 7 + seed * 3) % 15) as u8;
+                let hi = ((i * 11 + seed * 5) % 15) as u8;
+                (hi << 4) | lo
+            })
+            .collect();
+        let scales = vec![0x38u8; rows * (cols / 16)];
+        let scale2 = 0.2f32.to_le_bytes();
+        add_raw(header, data, &format!("{prefix}.weight"), "U8", &[rows, cols / 2], &codes);
+        add_raw(header, data, &format!("{prefix}.weight_scale"), "F8_E4M3", &[rows, cols / 16], &scales);
+        add_raw(header, data, &format!("{prefix}.weight_scale_2"), "F32", &[], &scale2);
+    };
+
+    add_nvfp4(&mut header, &mut data, "model.language_model.embed_tokens", vocab, h, 1);
+    add_bf16(&mut header, &mut data, "model.language_model.norm.weight", &[h], 2);
+    add_nvfp4(&mut header, &mut data, "lm_head", vocab, h, 3);
+    for i in 0..2 {
+        let p = format!("model.language_model.layers.{i}");
+        add_bf16(&mut header, &mut data, &format!("{p}.input_layernorm.weight"), &[h], 10 + i);
+        add_bf16(&mut header, &mut data, &format!("{p}.post_attention_layernorm.weight"), &[h], 12 + i);
+        add_bf16(&mut header, &mut data, &format!("{p}.pre_feedforward_layernorm.weight"), &[h], 14 + i);
+        add_bf16(&mut header, &mut data, &format!("{p}.post_feedforward_layernorm.weight"), &[h], 16 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 20 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 22 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 24 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.gate_proj"), q_w, h, 26 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.o_proj"), h, q_w, 28 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.gate_proj"), inter, h, 30 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.up_proj"), inter, h, 32 + i);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.down_proj"), h, inter, 34 + i);
+        let one = 1.0f32.to_le_bytes();
+        add_raw(&mut header, &mut data, &format!("{p}.mlp.gate_proj.input_scale"), "F32", &[], &one);
+        add_raw(&mut header, &mut data, &format!("{p}.mlp.up_proj.input_scale"), "F32", &[], &one);
+        add_raw(&mut header, &mut data, &format!("{p}.mlp.down_proj.input_scale"), "F32", &[], &one);
+    }
+    let header_bytes = Value::Object(header).to_string().into_bytes();
+    let mut st = Vec::with_capacity(8 + header_bytes.len() + data.len());
+    st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&header_bytes);
+    st.extend_from_slice(&data);
+    std::fs::write(tmp.join("model.safetensors"), st).unwrap();
+
+    let cfg = load_config(&tmp).unwrap();
+    let weights = Weights::open_dir(&tmp).unwrap();
+    let prompt: Vec<u32> = (0..137).map(|i| ((i * 5 + 3) % vocab) as u32).collect();
+
+    let mut cpu = MuseGlimmer::from_ops(
+        CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, 256, MuseGlimmerKvMode::Nvfp4Global).unwrap(),
+    );
+    let mut gpu = MuseGlimmer::from_ops(
+        CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg.clone(), &weights, 256, MuseGlimmerKvMode::Nvfp4Global)
+            .unwrap(),
+    );
+
+    // 1. Prefill 137 tokens (batch >= 32 -> TC FlashAttention BF16 + NVFP4, K_TILE=128 GEMM + SwiGLU).
+    let cpu_l1 = cpu.step_batch(&prompt).unwrap();
+    let gpu_l1 = gpu.step_batch(&prompt).unwrap();
+    let lp_c1 = log_softmax(&cpu_l1);
+    let lp_g1 = log_softmax(&gpu_l1);
+    let max_d1 = lp_c1.iter().zip(&lp_g1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d1 <= 0.01, "GQA-16 TC prefill max logprob diff {max_d1} > 0.01");
+
+    // 2. Follow-up 5-token batch (batch <= 16, eff_kv >= 128 -> TC split-K decode BF16 + NVFP4 + K_TILE=512).
+    let tail = [4u32, 9, 15, 22, 31];
+    let cpu_l2 = cpu.step_batch(&tail).unwrap();
+    let gpu_l2 = gpu.step_batch(&tail).unwrap();
+    let lp_c2 = log_softmax(&cpu_l2);
+    let lp_g2 = log_softmax(&gpu_l2);
+    let max_d2 = lp_c2.iter().zip(&lp_g2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d2 <= 0.01, "GQA-16 TC split-K decode batch max logprob diff {max_d2} > 0.01");
+
+    // 3. Follow-up 5-token batch past sliding_window=144 (exercises window wrap-around in TC split-K).
+    let tail2 = [7u32, 13, 19, 25, 33];
+    let cpu_l3 = cpu.step_batch(&tail2).unwrap();
+    let gpu_l3 = gpu.step_batch(&tail2).unwrap();
+    let lp_c3 = log_softmax(&cpu_l3);
+    let lp_g3 = log_softmax(&gpu_l3);
+    let max_d3 = lp_c3.iter().zip(&lp_g3).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d3 <= 0.01, "GQA-16 TC split-K sliding wrap max logprob diff {max_d3} > 0.01");
+
+    eprintln!("gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 #[ignore]
 fn real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10() {
     let Ok(dir) = std::env::var("DLUTH_MUSE_GLIMMER_30B") else {
