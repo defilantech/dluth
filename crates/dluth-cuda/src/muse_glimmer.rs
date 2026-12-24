@@ -1949,6 +1949,75 @@ impl MuseGlimmerOps for CudaMuseGlimmerOps<'_> {
         self.launch_argmax()
     }
 
+    fn prefill_embeds_no_logits(&mut self, normed_embeds: &[f32]) -> Result<(), ModelError> {
+        let d = self.cfg.hidden_size;
+        if !normed_embeds.len().is_multiple_of(d) {
+            return Err(ModelError::Format(format!(
+                "prefill_embeds_no_logits length {} is not a multiple of hidden_size {d}",
+                normed_embeds.len()
+            )));
+        }
+        let total = normed_embeds.len() / d;
+        if total == 0 {
+            return Ok(());
+        }
+        if self.cached + total > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached + total,
+                self.max_seq
+            )));
+        }
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk_len = (total - offset).min(PREFILL_CHUNK);
+            let slice = &normed_embeds[offset * d..(offset + chunk_len) * d];
+            let mut bytes = Vec::with_capacity(slice.len() * 4);
+            for &v in slice {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.dev.upload(&self.x_buf, &bytes).map_err(failed)?;
+            let _ = self.forward_chunk(chunk_len, false)?;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    fn step_embeds_batch(&mut self, normed_embeds: &[f32]) -> Result<Vec<f32>, ModelError> {
+        let d = self.cfg.hidden_size;
+        if !normed_embeds.len().is_multiple_of(d) || normed_embeds.is_empty() {
+            return Err(ModelError::Format(format!(
+                "step_embeds_batch length {} must be a positive multiple of hidden_size {d}",
+                normed_embeds.len()
+            )));
+        }
+        let total = normed_embeds.len() / d;
+        if self.cached + total > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached + total,
+                self.max_seq
+            )));
+        }
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk_len = (total - offset).min(PREFILL_CHUNK);
+            let is_last = offset + chunk_len == total;
+            let slice = &normed_embeds[offset * d..(offset + chunk_len) * d];
+            let mut bytes = Vec::with_capacity(slice.len() * 4);
+            for &v in slice {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.dev.upload(&self.x_buf, &bytes).map_err(failed)?;
+            let maybe_logits = self.forward_chunk(chunk_len, is_last)?;
+            if is_last {
+                return Ok(maybe_logits.expect("last chunk returns logits"));
+            }
+            offset += chunk_len;
+        }
+        unreachable!("normed_embeds is non-empty")
+    }
+
     fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         if tokens.is_empty() {
             return Ok(());

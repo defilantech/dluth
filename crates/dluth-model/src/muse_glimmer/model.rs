@@ -129,6 +129,58 @@ pub trait MuseGlimmerOps {
         Ok(argmax(&logits))
     }
 
+    /// Feeds a slice of pre-normed input embeddings (`[n, cfg.hidden_size]`) without running `lm_head`.
+    fn prefill_embeds_no_logits(&mut self, normed_embeds: &[f32]) -> Result<(), ModelError> {
+        let d = self.cfg().hidden_size;
+        if !normed_embeds.len().is_multiple_of(d) {
+            return Err(ModelError::Format(format!(
+                "prefill_embeds_no_logits length {} is not a multiple of hidden_size {d}",
+                normed_embeds.len()
+            )));
+        }
+        let n = normed_embeds.len() / d;
+        if n == 0 {
+            return Ok(());
+        }
+        if self.cached() + n > self.max_seq() {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached() + n,
+                self.max_seq()
+            )));
+        }
+        for i in 0..n {
+            let _ = self.step_embed(&normed_embeds[i * d..(i + 1) * d], false)?;
+        }
+        Ok(())
+    }
+
+    /// Feeds a non-empty slice of pre-normed input embeddings (`[n, cfg.hidden_size]`) and
+    /// returns softcapped logits for the final position.
+    fn step_embeds_batch(&mut self, normed_embeds: &[f32]) -> Result<Vec<f32>, ModelError> {
+        let d = self.cfg().hidden_size;
+        if !normed_embeds.len().is_multiple_of(d) || normed_embeds.is_empty() {
+            return Err(ModelError::Format(format!(
+                "step_embeds_batch length {} must be a positive multiple of hidden_size {d}",
+                normed_embeds.len()
+            )));
+        }
+        let n = normed_embeds.len() / d;
+        if self.cached() + n > self.max_seq() {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds max_seq {}",
+                self.cached() + n,
+                self.max_seq()
+            )));
+        }
+        for i in 0..n - 1 {
+            let _ = self.step_embed(&normed_embeds[i * d..(i + 1) * d], false)?;
+        }
+        Ok(self
+            .step_embed(&normed_embeds[(n - 1) * d..n * d], true)?
+            .expect("step_embed(..., true) must return logits"))
+    }
+
     /// Feeds a slice of tokens without running `lm_head`.
     fn prefill_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         for &tok in tokens {
@@ -774,6 +826,14 @@ impl<O: MuseGlimmerOps> MuseGlimmer<O> {
 
     pub fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
         self.ops.step_batch(tokens)
+    }
+
+    pub fn prefill_embeds_no_logits(&mut self, normed_embeds: &[f32]) -> Result<(), ModelError> {
+        self.ops.prefill_embeds_no_logits(normed_embeds)
+    }
+
+    pub fn step_embeds_batch(&mut self, normed_embeds: &[f32]) -> Result<Vec<f32>, ModelError> {
+        self.ops.step_embeds_batch(normed_embeds)
     }
 
     pub fn has_drafter(&self) -> bool {

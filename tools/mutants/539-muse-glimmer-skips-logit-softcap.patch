@@ -3,11 +3,11 @@
 diff --git a/crates/dluth-model/src/muse_glimmer/model.rs b/crates/dluth-model/src/muse_glimmer/model.rs
 --- a/crates/dluth-model/src/muse_glimmer/model.rs
 +++ b/crates/dluth-model/src/muse_glimmer/model.rs
-@@ -449,7 +449,6 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
+@@ -695,7 +695,6 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
          cpu::rmsnorm(&self.s.x, &self.final_norm, eps, &mut self.s.normed);
          let mut logits = vec![0.0f32; self.cfg.vocab_size];
          self.lm_head.matvec(self.cfg.vocab_size, h, &self.s.normed, &mut logits);
 -        cpu::scale_softcap_inplace(&mut logits, self.cfg.output_multiplier, self.cfg.final_logit_softcapping);
          Ok(Some(logits))
      }
- }
+ 

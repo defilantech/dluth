@@ -24,8 +24,14 @@ use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
 use dluth_model::muse_glimmer::{
-    encode_chat as encode_muse_glimmer_chat, encode_more_turns_after as encode_muse_glimmer_more_turns_after,
-    MuseGlimmer, MuseGlimmerEffort, MuseGlimmerOps,
+    encode_chat as encode_muse_glimmer_chat, encode_chat_multimodal as encode_muse_glimmer_chat_multimodal,
+    encode_more_turns_after as encode_muse_glimmer_more_turns_after,
+    encode_more_turns_after_multimodal as encode_muse_glimmer_more_turns_after_multimodal,
+    preprocess_image_bytes as preprocess_muse_glimmer_image_bytes,
+    preprocess_video_source as preprocess_muse_glimmer_video_source, MuseGlimmer, MuseGlimmerEffort,
+    MuseGlimmerImagePreprocessorConfig, MuseGlimmerOps, MuseGlimmerVideoPreprocessorConfig,
+    MuseGlimmerVideoPromptLayout, MuseGlimmerVisionEncoder, MuseGlimmerVisionTokens, PreprocessedMuseGlimmerImage,
+    PreprocessedMuseGlimmerVideo,
 };
 use dluth_model::qwen4::prompt::{
     encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
@@ -3100,11 +3106,142 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MuseGlimmerMediaCacheKey {
+    sha256: [u8; 32],
+    is_video: bool,
+    max_tokens: usize,
+    max_frames: usize,
+    patch_size: usize,
+    merge_size: usize,
+}
+
+impl MuseGlimmerMediaCacheKey {
+    fn image(sha256: [u8; 32], cfg: &MuseGlimmerImagePreprocessorConfig) -> Self {
+        Self {
+            sha256,
+            is_video: false,
+            max_tokens: cfg.max_image_tokens,
+            max_frames: 0,
+            patch_size: cfg.patch_size,
+            merge_size: cfg.merge_size,
+        }
+    }
+
+    fn video(sha256: [u8; 32], cfg: &MuseGlimmerVideoPreprocessorConfig) -> Self {
+        Self {
+            sha256,
+            is_video: true,
+            max_tokens: cfg.max_video_frame_tokens,
+            max_frames: cfg.max_frames,
+            patch_size: cfg.patch_size,
+            merge_size: cfg.merge_size,
+        }
+    }
+}
+
+struct MuseGlimmerMediaCacheEntry {
+    key: MuseGlimmerMediaCacheKey,
+    tokens_per_group: usize,
+    timestamps: Vec<f64>,
+    embeds_bf16: Vec<u16>,
+    bytes: usize,
+}
+
+struct MuseGlimmerMediaCache {
+    budget: usize,
+    used: usize,
+    entries: Vec<MuseGlimmerMediaCacheEntry>,
+}
+
+impl MuseGlimmerMediaCache {
+    fn new(budget: usize) -> Self {
+        Self { budget, used: 0, entries: Vec::new() }
+    }
+
+    fn get_image_tokens(&self, key: &MuseGlimmerMediaCacheKey) -> Option<usize> {
+        self.entries.iter().find(|e| &e.key == key).map(|e| e.tokens_per_group)
+    }
+
+    fn get_video_layout(&self, key: &MuseGlimmerMediaCacheKey) -> Option<MuseGlimmerVideoPromptLayout> {
+        self.entries.iter().find(|e| &e.key == key).map(|e| MuseGlimmerVideoPromptLayout {
+            timestamps: e.timestamps.clone(),
+            tokens_per_group: e.tokens_per_group,
+        })
+    }
+
+    fn get_f32(&mut self, key: &MuseGlimmerMediaCacheKey) -> Option<Vec<f32>> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        let bf16 = &self.entries.last().expect("non-empty").embeds_bf16;
+        Some(bf16.iter().map(|&b| bf16_to_f32(b)).collect())
+    }
+
+    fn insert(
+        &mut self,
+        key: MuseGlimmerMediaCacheKey,
+        tokens_per_group: usize,
+        timestamps: Vec<f64>,
+        embeds_f32: &[f32],
+    ) {
+        if self.budget == 0 || embeds_f32.is_empty() {
+            return;
+        }
+        let bytes = embeds_f32.len() * std::mem::size_of::<u16>();
+        if bytes > self.budget {
+            return;
+        }
+        let mut evicted_any = false;
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            let old = self.entries.remove(pos);
+            self.used = self.used.saturating_sub(old.bytes);
+            evicted_any = true;
+        }
+        while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
+            let old = self.entries.remove(0);
+            self.used = self.used.saturating_sub(old.bytes);
+            evicted_any = true;
+        }
+        if evicted_any {
+            trim_host_heap();
+        }
+        let embeds_bf16: Vec<u16> = embeds_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        self.used += bytes;
+        self.entries.push(MuseGlimmerMediaCacheEntry { key, tokens_per_group, timestamps, embeds_bf16, bytes });
+    }
+}
+
+enum MuseGlimmerMediaSource {
+    ImagePatches { key: MuseGlimmerMediaCacheKey, prep: PreprocessedMuseGlimmerImage },
+    ImageCached { key: MuseGlimmerMediaCacheKey, raw_bytes: Vec<u8> },
+    VideoPatches { key: MuseGlimmerMediaCacheKey, prep: PreprocessedMuseGlimmerVideo },
+    VideoCached { key: MuseGlimmerMediaCacheKey, source: VideoSource },
+}
+
+struct MuseGlimmerPreparedSpan {
+    start: usize,
+    end: usize,
+    placeholder_id: u32,
+    source: MuseGlimmerMediaSource,
+}
+
+struct MuseGlimmerPreparedPrompt {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    spans: Vec<MuseGlimmerPreparedSpan>,
+    reuse_plan: usize,
+}
+
 struct MuseGlimmerServed {
     messages: Vec<Message>,
     tools: Vec<Tool>,
     effort: MuseGlimmerEffort,
     text: Vec<u32>,
+    media: Vec<MediaKey>,
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
@@ -3112,6 +3249,7 @@ struct MuseGlimmerServed {
 
 struct MuseGlimmerLive {
     tokens: Vec<u32>,
+    media: Vec<MediaKey>,
     served: Option<MuseGlimmerServed>,
 }
 
@@ -3119,6 +3257,11 @@ struct MuseGlimmerLive {
 pub struct MuseGlimmerEngine<'t, O: MuseGlimmerOps> {
     model: MuseGlimmer<O>,
     tokenizer: &'t Tokenizer,
+    vision: Option<Box<dyn MuseGlimmerVisionEncoder + 't>>,
+    vision_tokens: Option<MuseGlimmerVisionTokens>,
+    image_cfg: Option<MuseGlimmerImagePreprocessorConfig>,
+    video_cfg: Option<MuseGlimmerVideoPreprocessorConfig>,
+    media_cache: MuseGlimmerMediaCache,
     markers: MuseGlimmerMarkers,
     options: Options,
     live: Option<MuseGlimmerLive>,
@@ -3128,7 +3271,35 @@ pub struct MuseGlimmerEngine<'t, O: MuseGlimmerOps> {
 impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
     pub fn new(model: MuseGlimmer<O>, tokenizer: &'t Tokenizer, options: Options) -> Self {
         let markers = MuseGlimmerMarkers::of(tokenizer);
-        Self { model, tokenizer, markers, options, live: None, next_call_seq: 0 }
+        let media_budget = (options.cache_bytes / 4).min(MAX_IMAGE_EMBED_CACHE_BYTES);
+        Self {
+            model,
+            tokenizer,
+            vision: None,
+            vision_tokens: None,
+            image_cfg: None,
+            video_cfg: None,
+            media_cache: MuseGlimmerMediaCache::new(media_budget),
+            markers,
+            options,
+            live: None,
+            next_call_seq: 0,
+        }
+    }
+
+    /// Attaches a ViT-G/14 perception encoder so the engine accepts inline image and video content parts.
+    pub fn with_vision(
+        mut self,
+        vision: Box<dyn MuseGlimmerVisionEncoder + 't>,
+        vision_tokens: MuseGlimmerVisionTokens,
+        image_cfg: MuseGlimmerImagePreprocessorConfig,
+        video_cfg: MuseGlimmerVideoPreprocessorConfig,
+    ) -> Self {
+        self.vision = Some(vision);
+        self.vision_tokens = Some(vision_tokens);
+        self.image_cfg = Some(image_cfg);
+        self.video_cfg = Some(video_cfg);
+        self
     }
 
     fn effective_sampling(&self, request: &ChatRequest) -> Sampling {
@@ -3146,7 +3317,49 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
         }
     }
 
-    fn build_prompt(&self, request: &ChatRequest, effort: MuseGlimmerEffort) -> Result<(Vec<u32>, usize), EngineError> {
+    fn clamp_reuse(&self, full: &[u32], media: &[MediaKey]) -> usize {
+        let Some(live) = &self.live else { return 0 };
+        let mut common = live.tokens.iter().zip(full).take_while(|(a, b)| a == b).count();
+        common = common.min(full.len().saturating_sub(1));
+        // Never split inside a media span, and stop before the first media span whose SHA-256 differs.
+        for m in media {
+            if m.start < common && common < m.end {
+                common = m.start;
+            }
+        }
+        for m in &live.media {
+            if m.start < common && common < m.end {
+                common = m.start;
+            }
+        }
+        while common > 0 && !media_prefix_matches(common, &live.media, media) {
+            // Rewind to the start of the last media span overlapping `0..common`.
+            let next =
+                media.iter().chain(live.media.iter()).filter(|m| m.start < common).map(|m| m.start).max().unwrap_or(0);
+            common = next;
+        }
+        if common > 0 && self.model.can_truncate_to(common) {
+            common
+        } else {
+            0
+        }
+    }
+
+    fn build_prompt(
+        &self,
+        request: &ChatRequest,
+        effort: MuseGlimmerEffort,
+    ) -> Result<MuseGlimmerPreparedPrompt, EngineError> {
+        let has_media = request.messages.iter().any(Message::has_media);
+        if has_media
+            && (self.vision.is_none()
+                || self.vision_tokens.is_none()
+                || self.image_cfg.is_none()
+                || self.video_cfg.is_none())
+        {
+            return Err(EngineError::Refused("this Muse-Glimmer model has no vision encoder".into()));
+        }
+
         // Exact multi-turn continuation after a served assistant turn that ended with `<|eot|>`.
         if let Some(live) = &self.live {
             if let Some(served) = &live.served {
@@ -3162,24 +3375,255 @@ impl<'t, O: MuseGlimmerOps> MuseGlimmerEngine<'t, O> {
                         && prev_reply.reasoning.as_deref().unwrap_or("") == served.reasoning
                     {
                         let new_msgs = &request.messages[served.messages.len() + 1..];
-                        let tail = encode_muse_glimmer_more_turns_after(self.tokenizer, &request.messages, new_msgs)
-                            .map_err(|e| EngineError::Failed(e.to_string()))?;
+                        let tail_has_media = new_msgs.iter().any(Message::has_media);
+                        if !tail_has_media {
+                            let tail =
+                                encode_muse_glimmer_more_turns_after(self.tokenizer, &request.messages, new_msgs)
+                                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                            let mut full = served.text.clone();
+                            full.extend_from_slice(&tail);
+                            let reuse = served.text.len();
+                            return Ok(MuseGlimmerPreparedPrompt {
+                                tokens: full,
+                                media: served.media.clone(),
+                                spans: Vec::new(),
+                                reuse_plan: reuse,
+                            });
+                        }
+                        let vtoks = self.vision_tokens.expect("checked above");
+                        let img_cfg = self.image_cfg.expect("checked above");
+                        let vid_cfg = self.video_cfg.expect("checked above");
+                        let mut img_sources = Vec::new();
+                        let mut vid_sources = Vec::new();
+                        let encoded = encode_muse_glimmer_more_turns_after_multimodal(
+                            self.tokenizer,
+                            vtoks,
+                            &request.messages,
+                            new_msgs,
+                            served.text.len(),
+                            |bytes, sha| {
+                                let key = MuseGlimmerMediaCacheKey::image(sha, &img_cfg);
+                                if let Some(n) = self.media_cache.get_image_tokens(&key) {
+                                    img_sources
+                                        .push(MuseGlimmerMediaSource::ImageCached { key, raw_bytes: bytes.to_vec() });
+                                    return Ok(n);
+                                }
+                                let prep = preprocess_muse_glimmer_image_bytes(bytes, &img_cfg)?;
+                                let n = prep.num_tokens;
+                                img_sources.push(MuseGlimmerMediaSource::ImagePatches { key, prep });
+                                Ok(n)
+                            },
+                            |source, sha| {
+                                let key = MuseGlimmerMediaCacheKey::video(sha, &vid_cfg);
+                                if let Some(layout) = self.media_cache.get_video_layout(&key) {
+                                    vid_sources
+                                        .push(MuseGlimmerMediaSource::VideoCached { key, source: source.clone() });
+                                    return Ok(layout);
+                                }
+                                let prep = preprocess_muse_glimmer_video_source(source, &vid_cfg)?;
+                                let layout = MuseGlimmerVideoPromptLayout {
+                                    timestamps: prep.timestamps.clone(),
+                                    tokens_per_group: prep.tokens_per_group,
+                                };
+                                vid_sources.push(MuseGlimmerMediaSource::VideoPatches { key, prep });
+                                Ok(layout)
+                            },
+                        )
+                        .map_err(|e| EngineError::Refused(e.to_string()))?;
                         let mut full = served.text.clone();
-                        full.extend_from_slice(&tail);
+                        full.extend_from_slice(&encoded.tokens);
+                        let mut media = served.media.clone();
+                        let mut spans = Vec::with_capacity(img_sources.len() + vid_sources.len());
+                        for (s, src) in encoded.image_spans.into_iter().zip(img_sources) {
+                            media.push(MediaKey { start: s.start, end: s.end, sha256: s.sha256 });
+                            spans.push(MuseGlimmerPreparedSpan {
+                                start: s.start,
+                                end: s.end,
+                                placeholder_id: vtoks.image_token_id,
+                                source: src,
+                            });
+                        }
+                        for (s, src) in encoded.video_spans.into_iter().zip(vid_sources) {
+                            media.push(MediaKey { start: s.start, end: s.end, sha256: s.sha256 });
+                            spans.push(MuseGlimmerPreparedSpan {
+                                start: s.start,
+                                end: s.end,
+                                placeholder_id: vtoks.video_token_id,
+                                source: src,
+                            });
+                        }
+                        media.sort_by_key(|k| k.start);
+                        spans.sort_by_key(|s| s.start);
                         let reuse = served.text.len();
-                        return Ok((full, reuse));
+                        return Ok(MuseGlimmerPreparedPrompt { tokens: full, media, spans, reuse_plan: reuse });
                     }
                 }
             }
         }
-        let full = encode_muse_glimmer_chat(self.tokenizer, &request.messages, &request.tools, effort)
-            .map_err(|e| EngineError::Failed(e.to_string()))?;
-        let common =
-            self.live.as_ref().map(|l| l.tokens.iter().zip(&full).take_while(|(a, b)| a == b).count()).unwrap_or(0);
-        // Leave at least 1 token to feed so we produce logits for the final prompt position.
-        let max_reuse = common.min(full.len().saturating_sub(1));
-        let reuse = if max_reuse > 0 && self.model.can_truncate_to(max_reuse) { max_reuse } else { 0 };
-        Ok((full, reuse))
+
+        if !has_media {
+            let full = encode_muse_glimmer_chat(self.tokenizer, &request.messages, &request.tools, effort)
+                .map_err(|e| EngineError::Failed(e.to_string()))?;
+            let reuse_plan = self.clamp_reuse(&full, &[]);
+            return Ok(MuseGlimmerPreparedPrompt { tokens: full, media: Vec::new(), spans: Vec::new(), reuse_plan });
+        }
+
+        let vtoks = self.vision_tokens.expect("checked above");
+        let img_cfg = self.image_cfg.expect("checked above");
+        let vid_cfg = self.video_cfg.expect("checked above");
+        let mut img_sources = Vec::new();
+        let mut vid_sources = Vec::new();
+        let encoded = encode_muse_glimmer_chat_multimodal(
+            self.tokenizer,
+            vtoks,
+            &request.messages,
+            &request.tools,
+            effort,
+            |bytes, sha| {
+                let key = MuseGlimmerMediaCacheKey::image(sha, &img_cfg);
+                if let Some(n) = self.media_cache.get_image_tokens(&key) {
+                    img_sources.push(MuseGlimmerMediaSource::ImageCached { key, raw_bytes: bytes.to_vec() });
+                    return Ok(n);
+                }
+                let prep = preprocess_muse_glimmer_image_bytes(bytes, &img_cfg)?;
+                let n = prep.num_tokens;
+                img_sources.push(MuseGlimmerMediaSource::ImagePatches { key, prep });
+                Ok(n)
+            },
+            |source, sha| {
+                let key = MuseGlimmerMediaCacheKey::video(sha, &vid_cfg);
+                if let Some(layout) = self.media_cache.get_video_layout(&key) {
+                    vid_sources.push(MuseGlimmerMediaSource::VideoCached { key, source: source.clone() });
+                    return Ok(layout);
+                }
+                let prep = preprocess_muse_glimmer_video_source(source, &vid_cfg)?;
+                let layout = MuseGlimmerVideoPromptLayout {
+                    timestamps: prep.timestamps.clone(),
+                    tokens_per_group: prep.tokens_per_group,
+                };
+                vid_sources.push(MuseGlimmerMediaSource::VideoPatches { key, prep });
+                Ok(layout)
+            },
+        )
+        .map_err(|e| EngineError::Refused(e.to_string()))?;
+
+        let mut media = Vec::with_capacity(img_sources.len() + vid_sources.len());
+        let mut spans = Vec::with_capacity(img_sources.len() + vid_sources.len());
+        for (s, src) in encoded.image_spans.into_iter().zip(img_sources) {
+            media.push(MediaKey { start: s.start, end: s.end, sha256: s.sha256 });
+            spans.push(MuseGlimmerPreparedSpan {
+                start: s.start,
+                end: s.end,
+                placeholder_id: vtoks.image_token_id,
+                source: src,
+            });
+        }
+        for (s, src) in encoded.video_spans.into_iter().zip(vid_sources) {
+            media.push(MediaKey { start: s.start, end: s.end, sha256: s.sha256 });
+            spans.push(MuseGlimmerPreparedSpan {
+                start: s.start,
+                end: s.end,
+                placeholder_id: vtoks.video_token_id,
+                source: src,
+            });
+        }
+        media.sort_by_key(|k| k.start);
+        spans.sort_by_key(|s| s.start);
+        let reuse_plan = self.clamp_reuse(&encoded.tokens, &media);
+        Ok(MuseGlimmerPreparedPrompt { tokens: encoded.tokens, media, spans, reuse_plan })
+    }
+
+    fn resolve_media_embeds(&mut self, src: &MuseGlimmerMediaSource) -> Result<Vec<f32>, ModelError> {
+        let vision = self
+            .vision
+            .as_deref()
+            .ok_or_else(|| ModelError::Unsupported("Muse-Glimmer engine has no vision encoder".into()))?;
+        match src {
+            MuseGlimmerMediaSource::ImageCached { key, raw_bytes } => {
+                if let Some(embeds) = self.media_cache.get_f32(key) {
+                    return Ok(embeds);
+                }
+                let img_cfg = self.image_cfg.expect("vision attached");
+                let prep = preprocess_muse_glimmer_image_bytes(raw_bytes, &img_cfg)?;
+                let embeds = vision.encode(&prep.patches, &[prep.grid])?;
+                self.media_cache.insert(*key, prep.num_tokens, Vec::new(), &embeds);
+                Ok(embeds)
+            }
+            MuseGlimmerMediaSource::ImagePatches { key, prep } => {
+                if let Some(embeds) = self.media_cache.get_f32(key) {
+                    return Ok(embeds);
+                }
+                let embeds = vision.encode(&prep.patches, &[prep.grid])?;
+                self.media_cache.insert(*key, prep.num_tokens, Vec::new(), &embeds);
+                Ok(embeds)
+            }
+            MuseGlimmerMediaSource::VideoCached { key, source } => {
+                if let Some(embeds) = self.media_cache.get_f32(key) {
+                    return Ok(embeds);
+                }
+                let vid_cfg = self.video_cfg.expect("vision attached");
+                let prep = preprocess_muse_glimmer_video_source(source, &vid_cfg)?;
+                let embeds = vision.encode(&prep.patches, &[prep.grid])?;
+                self.media_cache.insert(*key, prep.tokens_per_group, prep.timestamps, &embeds);
+                Ok(embeds)
+            }
+            MuseGlimmerMediaSource::VideoPatches { key, prep } => {
+                if let Some(embeds) = self.media_cache.get_f32(key) {
+                    return Ok(embeds);
+                }
+                let embeds = vision.encode(&prep.patches, &[prep.grid])?;
+                self.media_cache.insert(*key, prep.tokens_per_group, prep.timestamps.clone(), &embeds);
+                Ok(embeds)
+            }
+        }
+    }
+
+    fn feed_tokens_chunked(
+        &mut self,
+        tokens: &[u32],
+        want_last_logits: bool,
+        on_progress: &mut dyn FnMut() -> bool,
+    ) -> Result<(Option<Vec<f32>>, bool), ModelError> {
+        let chunk_size = self.options.prompt_batch.max(1);
+        let mut fed = 0usize;
+        while fed < tokens.len() {
+            if !on_progress() {
+                return Ok((None, true));
+            }
+            let end = (fed + chunk_size).min(tokens.len());
+            let slice = &tokens[fed..end];
+            if want_last_logits && end == tokens.len() {
+                return Ok((Some(self.model.step_batch(slice)?), false));
+            }
+            self.model.prefill_no_logits(slice)?;
+            fed = end;
+        }
+        Ok((None, false))
+    }
+
+    fn feed_embeds_chunked(
+        &mut self,
+        embeds: &[f32],
+        want_last_logits: bool,
+        on_progress: &mut dyn FnMut() -> bool,
+    ) -> Result<(Option<Vec<f32>>, bool), ModelError> {
+        let d = self.model.cfg().hidden_size;
+        let total = embeds.len() / d;
+        let chunk_size = self.options.prompt_batch.max(1);
+        let mut fed = 0usize;
+        while fed < total {
+            if !on_progress() {
+                return Ok((None, true));
+            }
+            let end = (fed + chunk_size).min(total);
+            let slice = &embeds[fed * d..end * d];
+            if want_last_logits && end == total {
+                return Ok((Some(self.model.step_embeds_batch(slice)?), false));
+            }
+            self.model.prefill_embeds_no_logits(slice)?;
+            fed = end;
+        }
+        Ok((None, false))
     }
 }
 
@@ -3202,14 +3646,9 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         on_progress: &mut dyn FnMut() -> bool,
         sink: &mut dyn FnMut(Delta) -> bool,
     ) -> Result<(Finish, Usage), EngineError> {
-        if request.messages.iter().any(|m| m.has_media()) {
-            return Err(EngineError::Refused(
-                "Muse-Glimmer image/video serving is not wired yet (tracked in #198)".into(),
-            ));
-        }
-
         let effort = MuseGlimmerEffort::from_effort(request.effort.unwrap_or(self.options.effort));
-        let (prompt_tokens, reuse_plan) = self.build_prompt(request, effort)?;
+        let prepared = self.build_prompt(request, effort)?;
+        let prompt_tokens = &prepared.tokens;
         let capacity = self.model.max_seq();
         if prompt_tokens.len() >= capacity {
             return Err(EngineError::Refused(format!(
@@ -3220,47 +3659,115 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let max_new = request.max_tokens.unwrap_or(capacity - prompt_tokens.len()).min(capacity - prompt_tokens.len());
 
         let prompt_started = Instant::now();
-        let reused = if reuse_plan > 0 && self.model.can_truncate_to(reuse_plan) {
-            self.model.truncate(reuse_plan).map_err(|e| EngineError::Failed(e.to_string()))?;
-            reuse_plan
+        let reused = if prepared.reuse_plan > 0 && self.model.can_truncate_to(prepared.reuse_plan) {
+            self.model.truncate(prepared.reuse_plan).map_err(|e| EngineError::Failed(e.to_string()))?;
+            prepared.reuse_plan
         } else {
             self.live = None;
             self.model.reset();
             0
         };
 
-        let to_feed = &prompt_tokens[reused..];
-        let chunk_size = self.options.prompt_batch.max(1);
-        let mut fed = 0usize;
         let mut first_logits = None;
-        while fed < to_feed.len() {
+        let mut cancelled = false;
+        let mut pos = reused;
+        let hidden = self.model.cfg().hidden_size;
+
+        for span in &prepared.spans {
+            if span.end <= pos {
+                continue;
+            }
+            if pos < span.start {
+                let (l, c) = self
+                    .feed_tokens_chunked(&prompt_tokens[pos..span.start], false, on_progress)
+                    .map_err(|e| EngineError::Failed(e.to_string()))?;
+                if c {
+                    cancelled = true;
+                    break;
+                }
+                let _ = l;
+                pos = span.start;
+            }
             if !on_progress() {
-                // Keep whatever prompt prefix has already been committed into KV cache.
-                let committed = self.model.cached();
-                self.live = if committed > 0 && committed <= prompt_tokens.len() {
-                    Some(MuseGlimmerLive { tokens: prompt_tokens[..committed].to_vec(), served: None })
+                cancelled = true;
+                break;
+            }
+            let embeds = self.resolve_media_embeds(&span.source).map_err(|e| EngineError::Failed(e.to_string()))?;
+            let mut emb_cursor = 0usize;
+            while pos < span.end {
+                if prompt_tokens[pos] == span.placeholder_id {
+                    let run_start = pos;
+                    while pos < span.end && prompt_tokens[pos] == span.placeholder_id {
+                        pos += 1;
+                    }
+                    let run_len = pos - run_start;
+                    let emb_end = emb_cursor + run_len;
+                    if emb_end * hidden > embeds.len() {
+                        return Err(EngineError::Failed(format!(
+                            "media placeholder count {emb_end} exceeds encoded feature count {}",
+                            embeds.len() / hidden
+                        )));
+                    }
+                    let is_final = pos == prompt_tokens.len();
+                    let (l, c) = self
+                        .feed_embeds_chunked(&embeds[emb_cursor * hidden..emb_end * hidden], is_final, on_progress)
+                        .map_err(|e| EngineError::Failed(e.to_string()))?;
+                    emb_cursor = emb_end;
+                    if c {
+                        cancelled = true;
+                        break;
+                    }
+                    if l.is_some() {
+                        first_logits = l;
+                    }
                 } else {
-                    None
-                };
-                return Ok((
-                    Finish::Stop,
-                    Usage {
-                        prompt_tokens: prompt_tokens.len(),
-                        reused_tokens: reused,
-                        prompt_seconds: prompt_started.elapsed().as_secs_f64(),
-                        ..Usage::default()
-                    },
-                ));
+                    let run_start = pos;
+                    while pos < span.end && prompt_tokens[pos] != span.placeholder_id {
+                        pos += 1;
+                    }
+                    let is_final = pos == prompt_tokens.len();
+                    let (l, c) = self
+                        .feed_tokens_chunked(&prompt_tokens[run_start..pos], is_final, on_progress)
+                        .map_err(|e| EngineError::Failed(e.to_string()))?;
+                    if c {
+                        cancelled = true;
+                        break;
+                    }
+                    if l.is_some() {
+                        first_logits = l;
+                    }
+                }
             }
-            let end = (fed + chunk_size).min(to_feed.len());
-            let slice = &to_feed[fed..end];
-            if end == to_feed.len() {
-                let logits = self.model.step_batch(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
-                first_logits = Some(logits);
+            if cancelled {
+                break;
+            }
+        }
+        if !cancelled && pos < prompt_tokens.len() {
+            let (l, c) = self
+                .feed_tokens_chunked(&prompt_tokens[pos..], true, on_progress)
+                .map_err(|e| EngineError::Failed(e.to_string()))?;
+            cancelled = c;
+            if l.is_some() {
+                first_logits = l;
+            }
+        }
+        if cancelled {
+            let committed = self.model.cached();
+            self.live = if committed > 0 && committed <= prompt_tokens.len() {
+                let live_media: Vec<MediaKey> = prepared.media.into_iter().filter(|m| m.end <= committed).collect();
+                Some(MuseGlimmerLive { tokens: prompt_tokens[..committed].to_vec(), media: live_media, served: None })
             } else {
-                self.model.prefill_no_logits(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
-            }
-            fed = end;
+                None
+            };
+            return Ok((
+                Finish::Stop,
+                Usage {
+                    prompt_tokens: prompt_tokens.len(),
+                    reused_tokens: reused,
+                    prompt_seconds: prompt_started.elapsed().as_secs_f64(),
+                    ..Usage::default()
+                },
+            ));
         }
         let prompt_seconds = prompt_started.elapsed().as_secs_f64();
 
@@ -3476,14 +3983,17 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
                 tools: request.tools.clone(),
                 effort,
                 text: all_tokens.clone(),
+                media: prepared.media.clone(),
                 content,
                 reasoning,
                 tool_calls: tool_calls.clone(),
             };
-            self.live = Some(MuseGlimmerLive { tokens: all_tokens, served: Some(served) });
+            self.live = Some(MuseGlimmerLive { tokens: all_tokens, media: prepared.media, served: Some(served) });
         } else if self.model.cached() > 0 && self.model.cached() <= all_tokens.len() {
             let committed = self.model.cached();
-            self.live = Some(MuseGlimmerLive { tokens: all_tokens[..committed].to_vec(), served: None });
+            let live_media: Vec<MediaKey> = prepared.media.into_iter().filter(|m| m.end <= committed).collect();
+            self.live =
+                Some(MuseGlimmerLive { tokens: all_tokens[..committed].to_vec(), media: live_media, served: None });
         } else {
             self.live = None;
             self.model.reset();

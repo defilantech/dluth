@@ -598,6 +598,29 @@ at the limit), after one warm-up request, with the same `31,500`-character 8K pr
 - **Speculative decoding is exact.** On the real 30B checkpoint (`real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10`),
   DFlash-2 matches `--guesses 0` token for token across all 128 generated tokens.
 
+## Muse-Glimmer-1.5-30B ViT-G/14 perception encoder (MXFP8 + W4A16 NVFP4) on a GB10, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) with `real_muse_glimmer_30b_vision_cuda_parity_and_end_to_end` and
+live `dluth-cuda serve --draft --kv-cache fp4 --context 262144` on `meta-models/Muse-Glimmer-1.5-30B-NVFP4`
+([#198](https://github.com/defilantech/dluth/issues/198)). The 50-layer 1.8B ViT-G/14 encoder (`1.74 GB` on device:
+MXFP8 `attn.{q_proj,k_proj,v_proj,proj}` and `mlp.fc2` via `mg_vit_mxfp8_gemm_tc`, W4A16 NVFP4 `mlp.fc1` via
+`mg_nvfp4_gemm_tc`, BF16 `patch_embedding`, `vision_adapter`, and `vision_projection`, plus `head_dim = 96` BF16
+Tensor Core FlashAttention `mg_vit_attend_seg_tc_d96`) loads in `4.97 s` (`20.4 GB` total server footprint with
+30B LLM, DFlash-2, 256K NVFP4 global KV, and ViT-G/14 in `21 s`).
+
+| Input | Patch grid (`h x w`) | Unmerged patches | Merged vision tokens | ViT-G/14 encode latency (ms) |
+|---|---|---|---|---|
+| 512 x 512 | `36 x 36` | 1,296 | 324 | 346.2 |
+| 1024 x 1024 | `72 x 72` | 5,184 | 1,296 | 1,522.9 |
+
+- **CUDA vs CPU oracle parity.** On synthetic mixed MXFP8 + W4A16 NVFP4 + BF16 models (`tiny_muse_glimmer_vision_cuda_matches_cpu_oracle`),
+  GPU matches the FP32 CPU oracle within `0.000023` (`head_dim = 8`) and `0.000033` (`head_dim = 96`, `mg_vit_attend_seg_tc_d96`).
+  Across all 50 layers of the real 1.8B ViT-G/14 on a 56x56 image, GPU BF16 Tensor Core output achieves `0.998919`
+  cosine similarity against the FP32 CPU oracle.
+- **End-to-end multimodal serving and prefix isolation.** Live `dluth-cuda serve` accurately described inline PNG
+  images, reused `311/328` live KV tokens on a follow-up turn (`0.16 s` TTFT, `43.0` tok/s with DFlash-2), and
+  keyed media spans by SHA-256 so a different image of identical 224x224 dimensions had `0` false prefix reuse.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

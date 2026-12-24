@@ -3732,3 +3732,152 @@ fn muse_glimmer_engine_answers_and_reuses_live_prefix() {
         .unwrap();
     assert_eq!(out2_warm, out2_cold, "warm MuseGlimmerEngine must match cold output identically");
 }
+
+#[test]
+fn muse_glimmer_engine_multimodal_prevents_same_size_image_prefix_collision() {
+    use dluth_model::muse_glimmer::{
+        load_config, MuseGlimmerCpu, MuseGlimmerImagePreprocessorConfig, MuseGlimmerVideoPreprocessorConfig,
+        MuseGlimmerVisionConfig, MuseGlimmerVisionEncoder, MuseGlimmerVisionLayerKind, MuseGlimmerVisionTokens,
+    };
+    use dluth_serve::engine::MuseGlimmerEngine;
+
+    struct StubVision {
+        vis_cfg: MuseGlimmerVisionConfig,
+        text_hidden: usize,
+    }
+    impl MuseGlimmerVisionEncoder for StubVision {
+        fn config(&self) -> &MuseGlimmerVisionConfig {
+            &self.vis_cfg
+        }
+        fn text_hidden_size(&self) -> usize {
+            self.text_hidden
+        }
+        fn encode(
+            &self,
+            patches: &[f32],
+            grids: &[dluth_model::qwen4::GridThw],
+        ) -> Result<Vec<f32>, dluth_model::ModelError> {
+            let total_patches: usize = grids.iter().map(|g| g.t * g.h * g.w).sum();
+            let n_tokens = total_patches / (self.vis_cfg.merge_size * self.vis_cfg.merge_size);
+            let mean: f32 = patches.iter().sum::<f32>() / (patches.len().max(1) as f32);
+            let mut out = vec![0.0f32; n_tokens * self.text_hidden];
+            for t in 0..n_tokens {
+                for d in 0..self.text_hidden {
+                    out[t * self.text_hidden + d] = ((t + d) as f32 * 0.1 + mean).sin();
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-muse-glimmer");
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    let vis_cfg = MuseGlimmerVisionConfig {
+        num_hidden_layers: 1,
+        hidden_size: 16,
+        intermediate_size: 32,
+        num_attention_heads: 2,
+        patch_size: 2,
+        patch_temporal: 2,
+        merge_size: 2,
+        pos_emb_height: 2,
+        pos_emb_width: 2,
+        max_position_embeddings: 4,
+        layer_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        video_compression_ratio: 1,
+        layer_types: vec![MuseGlimmerVisionLayerKind::FullAttention],
+        out_hidden_size: 64,
+        projector_hidden_size: 32,
+    };
+    let img_cfg = MuseGlimmerImagePreprocessorConfig::default_for(&vis_cfg);
+    let vid_cfg = MuseGlimmerVideoPreprocessorConfig::default_for(&vis_cfg);
+    // Tiny fixture tokenizer may not have the full 200k vision token IDs; use distinct in-vocab IDs.
+    let vtoks = MuseGlimmerVisionTokens {
+        image_token_id: 10,
+        image_start_token_id: 11,
+        image_end_token_id: 12,
+        video_token_id: 13,
+        video_start_token_id: 14,
+        video_end_token_id: 15,
+        video_sep_token_id: 16,
+    };
+
+    let make_eng = || {
+        let model = MuseGlimmerCpu::new(cfg.clone(), &weights, 1024).unwrap();
+        MuseGlimmerEngine::new(model, &tokenizer, Options { prompt_batch: 64, ..Options::default() }).with_vision(
+            Box::new(StubVision { vis_cfg: vis_cfg.clone(), text_hidden: cfg.hidden_size }),
+            vtoks,
+            img_cfg,
+            vid_cfg,
+        )
+    };
+
+    let img_a = make_bmp(8, 8, |_, _| [240, 10, 10]);
+    let img_b = make_bmp(8, 8, |_, _| [10, 20, 240]);
+
+    let make_req = |msg: Message| ChatRequest {
+        model: None,
+        messages: vec![msg],
+        tools: Vec::new(),
+        max_tokens: Some(4),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(0),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::Low),
+    };
+
+    let mut eng = make_eng();
+    let req_a = make_req(user_with_image("describe", img_a));
+    let mut out_a = String::new();
+    let (_, u_a) = eng
+        .chat(&req_a, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out_a.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(u_a.reused_tokens, 0);
+
+    // Same-size different image must NOT reuse Image A's image tokens in KV cache, and must match a cold run!
+    let req_b = make_req(user_with_image("describe", img_b));
+    let mut out_b_warm = String::new();
+    let (_, u_b_warm) = eng
+        .chat(&req_b, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out_b_warm.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert!(u_b_warm.reused_tokens < u_b_warm.prompt_tokens - 4, "must not reuse across different image SHA-256");
+
+    let mut cold = make_eng();
+    let mut out_b_cold = String::new();
+    let _ = cold
+        .chat(&req_b, &mut |d| {
+            if let Delta::Content(s) | Delta::Reasoning(s) = d {
+                out_b_cold.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(out_b_warm, out_b_cold, "same-size different image must match cold run identically");
+
+    // Inline 2-frame video request also succeeds end-to-end.
+    let f0 = make_bmp(8, 8, |_, _| [200, 10, 10]);
+    let f1 = make_bmp(8, 8, |_, _| [10, 200, 10]);
+    let req_v = make_req(user_with_video_frames("video", vec![f0, f1], Some(2.0)));
+    let (_, u_v) = eng.chat(&req_v, &mut |_| true).unwrap();
+    assert_eq!(u_v.completion_tokens, 4);
+}

@@ -1,15 +1,14 @@
 # test: cargo test -p dluth-model model_kind_reports_qwen4_moe
 # Bug: qwen4_moe is reported as Qwen3.
 diff --git a/crates/dluth-model/src/inkling/config.rs b/crates/dluth-model/src/inkling/config.rs
-index 583978b5..3ad4b3df 100644
 --- a/crates/dluth-model/src/inkling/config.rs
 +++ b/crates/dluth-model/src/inkling/config.rs
-@@ -33,7 +33,7 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
+@@ -35,7 +35,7 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
      match kind.model_type.as_str() {
          "qwen3" => Ok(ModelKind::Qwen3),
          "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
 -        "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
 +        "qwen4_moe" => Ok(ModelKind::Qwen3),
          "deepseek_v41" => Ok(ModelKind::DeepseekV41),
+         "muse_glimmer" | "muse_glimmer_text" => Ok(ModelKind::MuseGlimmer),
          other => Err(ModelError::Unsupported(format!(
-             "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\" and \"deepseek_v41\""

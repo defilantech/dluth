@@ -11,6 +11,7 @@ use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
 use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
+use dluth_cuda::muse_glimmer_vision::CudaMuseGlimmerVision;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
 use dluth_cuda::rdma::{RdmaComm, RdmaConfig};
@@ -427,9 +428,6 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
 }
 
 fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
-    if args.max_image_pixels_given || args.max_video_frames_given {
-        return Err("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into());
-    }
     if args.max_batch_given && args.max_batch > 1 {
         return Err("--max-batch > 1 is not yet supported for Muse-Glimmer models".into());
     }
@@ -494,15 +492,35 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
         cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
     };
     let started = Instant::now();
-    let mut ops =
-        CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg, &weights, context, kv_mode).map_err(|e| text(&e))?;
+    let mut ops = CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg.clone(), &weights, context, kv_mode)
+        .map_err(|e| text(&e))?;
     let has_draft = draft_loaded.is_some();
     if let Some((dcfg, dw)) = draft_loaded {
         ops.attach_dflash2(&module, dcfg, &dw).map_err(|e| text(&e))?;
     }
+    let vision = if let Some(vis_cfg) = cfg.vision.as_ref() {
+        let (mut img_cfg, mut vid_cfg) =
+            muse_glimmer::load_processor_configs(&args.model, vis_cfg).map_err(|e| text(&e))?;
+        if args.max_image_pixels_given {
+            img_cfg = img_cfg.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+            vid_cfg = vid_cfg.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+        }
+        if args.max_video_frames_given {
+            vid_cfg = vid_cfg.with_max_frames(args.max_video_frames).map_err(|e| text(&e))?;
+        }
+        let vtoks = muse_glimmer::MuseGlimmerVisionTokens::resolve(&cfg, &tokenizer).map_err(|e| text(&e))?;
+        let enc = CudaMuseGlimmerVision::load(&dev, &module, &cfg, &weights).map_err(|e| text(&e))?;
+        Some((enc, vtoks, img_cfg, vid_cfg))
+    } else {
+        if args.max_image_pixels_given || args.max_video_frames_given {
+            return Err("this Muse-Glimmer model has no vision encoder".into());
+        }
+        None
+    };
+    let total_bytes = ops.weight_bytes() + vision.as_ref().map_or(0, |(v, _, _, _)| v.weight_bytes());
     eprintln!(
         "{:.1} GB of weights and KV cache on the device after {:.0} s",
-        ops.weight_bytes() as f64 / 1e9,
+        total_bytes as f64 / 1e9,
         started.elapsed().as_secs_f64()
     );
     let model = MuseGlimmer::from_ops(ops);
@@ -515,6 +533,10 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
     };
     if kv_mode == muse_glimmer::MuseGlimmerKvMode::Nvfp4Global {
         summary.push_str(", NVFP4 global KV");
+    }
+    if let Some((enc, vtoks, img_cfg, vid_cfg)) = vision {
+        engine = engine.with_vision(Box::new(enc), vtoks, img_cfg, vid_cfg);
+        summary.push_str(", vision");
     }
     cli::serve_engine(&mut engine, &args, &summary)
 }

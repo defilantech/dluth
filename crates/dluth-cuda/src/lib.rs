@@ -27,6 +27,7 @@ mod module;
 pub mod moe_bf16;
 pub mod moe_nvfp4;
 pub mod muse_glimmer;
+pub mod muse_glimmer_vision;
 pub mod ops;
 pub mod ple_io;
 pub mod probe;

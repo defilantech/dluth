@@ -9,8 +9,10 @@
 //! - ends with `<|start|>assistant` to open generation.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
+use crate::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall, VideoSource};
+use crate::muse_glimmer::config::MuseGlimmerConfig;
 use crate::muse_glimmer::model::{escape_user_text, MuseGlimmerEffort};
+use crate::qwen4::prompt::{EncodedMultimodal, ImageSpan, VideoSpan};
 use crate::tokenizer::Tokenizer;
 use serde_json::Value;
 
@@ -274,6 +276,228 @@ pub fn encode_more_turns_after(
     new_messages: &[Message],
 ) -> Result<Vec<u32>, ModelError> {
     tok.encode(&render_more_turns_after(all_messages, new_messages))
+}
+
+/// Token layout for one preprocessed Muse-Glimmer video inside a prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MuseGlimmerVideoPromptLayout {
+    /// One timestamp in seconds per temporal group (`grid.t` entries).
+    pub timestamps: Vec<f64>,
+    /// Merged vision tokens per temporal group (`(grid.h * grid.w) / merge_size^2`).
+    pub tokens_per_group: usize,
+}
+
+/// Special token IDs used for Muse-Glimmer multimodal prompt expansion (`MuseGlimmerProcessor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MuseGlimmerVisionTokens {
+    pub image_token_id: u32,
+    pub image_start_token_id: u32,
+    pub image_end_token_id: u32,
+    pub video_token_id: u32,
+    pub video_start_token_id: u32,
+    pub video_end_token_id: u32,
+    pub video_sep_token_id: u32,
+}
+
+impl MuseGlimmerVisionTokens {
+    /// Resolves the vision delimiter and placeholder token IDs from `cfg` and `tok`.
+    pub fn resolve(cfg: &MuseGlimmerConfig, tok: &Tokenizer) -> Result<Self, ModelError> {
+        let need = |s: &str| -> Result<u32, ModelError> {
+            tok.token_id(s)
+                .ok_or_else(|| ModelError::Format(format!("tokenizer is missing vision special token {s:?}")))
+        };
+        let image_token_id = match cfg.image_token_id {
+            Some(id) => id,
+            None => need("<|patch|>")?,
+        };
+        let video_token_id = match cfg.video_token_id {
+            Some(id) => id,
+            None => need("<|video|>")?,
+        };
+        Ok(Self {
+            image_token_id,
+            image_start_token_id: need("<|image_start|>")?,
+            image_end_token_id: need("<|image_end|>")?,
+            video_token_id,
+            video_start_token_id: need("<|vid_start|>")?,
+            video_end_token_id: need("<|vid_end|>")?,
+            video_sep_token_id: need("<|vid_frame_separator|>")?,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_turns_multimodal(
+    tok: &Tokenizer,
+    vtoks: MuseGlimmerVisionTokens,
+    all_messages: &[Message],
+    slice: &[Message],
+    token_offset: usize,
+    out: &mut Vec<u32>,
+    image_spans: &mut Vec<ImageSpan>,
+    video_spans: &mut Vec<VideoSpan>,
+    image_count_for: &mut impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    video_layout_for: &mut impl FnMut(&VideoSource, [u8; 32]) -> Result<MuseGlimmerVideoPromptLayout, ModelError>,
+) -> Result<(), ModelError> {
+    for (idx, msg) in slice.iter().enumerate() {
+        if !msg.has_media() {
+            let mut s = String::new();
+            render_turns(all_messages, &slice[idx..idx + 1], &mut s);
+            // Fix `<|eom|>` vs `<|eot|>` when consecutive messages share role.
+            if idx + 1 < slice.len() && slice[idx + 1].role == msg.role && s.ends_with("<|eot|>") {
+                let n = s.len() - "<|eot|>".len();
+                s.truncate(n);
+                s.push_str("<|eom|>");
+            }
+            out.extend(tok.encode(&s)?);
+            continue;
+        }
+        let (open, close) = match msg.role {
+            Role::User => ("<|start|>user<|message|>".to_string(), "<|eot|>".to_string()),
+            Role::Tool => {
+                let tname = resolve_tool_name(all_messages, msg);
+                (
+                    format!(
+                        "<|start|>tool {}<|message|><tool_output name=\"{}\">\n",
+                        esc_header(&tname),
+                        esc_attr(&tname)
+                    ),
+                    "\n</tool_output><|eot|>".to_string(),
+                )
+            }
+            Role::System | Role::Assistant => {
+                return Err(ModelError::Unsupported(
+                    "media content is only supported in user and tool messages".into(),
+                ));
+            }
+        };
+        out.extend(tok.encode(&open)?);
+        for part in &msg.parts {
+            match part {
+                ContentPart::Text(text) => {
+                    if !text.is_empty() {
+                        out.extend(tok.encode(&escape_user_text(text))?);
+                    }
+                }
+                ContentPart::Image { bytes, sha256 } => {
+                    let count = image_count_for(bytes, *sha256)?;
+                    let start = token_offset + out.len();
+                    out.push(vtoks.image_start_token_id);
+                    out.extend(std::iter::repeat_n(vtoks.image_token_id, count));
+                    out.push(vtoks.image_end_token_id);
+                    let image_index = image_spans.len();
+                    image_spans.push(ImageSpan { start, end: token_offset + out.len(), sha256: *sha256, image_index });
+                }
+                ContentPart::Video { source, sha256 } => {
+                    let layout = video_layout_for(source, *sha256)?;
+                    let start = token_offset + out.len();
+                    out.push(vtoks.video_start_token_id);
+                    let n_groups = layout.timestamps.len();
+                    for (g, &ts) in layout.timestamps.iter().enumerate() {
+                        let ts_str = format!("Time: {ts:.1}s");
+                        out.extend(tok.encode(&ts_str)?);
+                        out.extend(std::iter::repeat_n(vtoks.video_token_id, layout.tokens_per_group));
+                        out.push(if g + 1 < n_groups { vtoks.video_sep_token_id } else { vtoks.video_end_token_id });
+                    }
+                    if n_groups == 0 {
+                        out.push(vtoks.video_end_token_id);
+                    }
+                    let video_index = video_spans.len();
+                    video_spans.push(VideoSpan { start, end: token_offset + out.len(), sha256: *sha256, video_index });
+                }
+            }
+        }
+        out.extend(tok.encode(&close)?);
+    }
+    Ok(())
+}
+
+/// Encodes a full multimodal Muse-Glimmer conversation into tokens + exact image/video spans.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_chat_multimodal(
+    tok: &Tokenizer,
+    vtoks: MuseGlimmerVisionTokens,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: MuseGlimmerEffort,
+    mut image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut video_layout_for: impl FnMut(&VideoSource, [u8; 32]) -> Result<MuseGlimmerVideoPromptLayout, ModelError>,
+) -> Result<EncodedMultimodal, ModelError> {
+    let (instructions, rest) = match messages.first() {
+        Some(m) if m.role == Role::System => {
+            if m.has_media() {
+                return Err(ModelError::Unsupported("media content is not supported in system messages".into()));
+            }
+            (Some(normalize_instructions(&m.content)), &messages[1..])
+        }
+        _ => (None, messages),
+    };
+
+    let mut parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs".into(),
+        "Knowledge cutoff: 2026-02-28.".into(),
+    ];
+    if let Some(ref ins) = instructions {
+        if !ins.is_empty() {
+            parts.push(ins.clone());
+        }
+    }
+    if !tools.is_empty() {
+        parts.push(render_tool_defs(tools));
+    }
+    if !instructions.as_deref().unwrap_or("").to_ascii_lowercase().contains("reasoning strength:") {
+        parts.push(format!("Reasoning strength: {}.", effort.strength()));
+    }
+    parts.push(render_valid_recipients(tools));
+
+    let header = format!("<|begin_of_text|><|start|>system<|message|>{}<|eot|>", parts.join("\n\n"));
+    let mut tokens = tok.encode(&header)?;
+    let mut image_spans = Vec::new();
+    let mut video_spans = Vec::new();
+    encode_turns_multimodal(
+        tok,
+        vtoks,
+        messages,
+        rest,
+        0,
+        &mut tokens,
+        &mut image_spans,
+        &mut video_spans,
+        &mut image_count_for,
+        &mut video_layout_for,
+    )?;
+    tokens.extend(tok.encode("<|start|>assistant")?);
+    Ok(EncodedMultimodal { tokens, image_spans, video_spans })
+}
+
+/// Encodes newly appended multimodal turns after a completed assistant turn.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_more_turns_after_multimodal(
+    tok: &Tokenizer,
+    vtoks: MuseGlimmerVisionTokens,
+    all_messages: &[Message],
+    new_messages: &[Message],
+    token_offset: usize,
+    mut image_count_for: impl FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    mut video_layout_for: impl FnMut(&VideoSource, [u8; 32]) -> Result<MuseGlimmerVideoPromptLayout, ModelError>,
+) -> Result<EncodedMultimodal, ModelError> {
+    let mut tokens = Vec::new();
+    let mut image_spans = Vec::new();
+    let mut video_spans = Vec::new();
+    encode_turns_multimodal(
+        tok,
+        vtoks,
+        all_messages,
+        new_messages,
+        token_offset,
+        &mut tokens,
+        &mut image_spans,
+        &mut video_spans,
+        &mut image_count_for,
+        &mut video_layout_for,
+    )?;
+    tokens.extend(tok.encode("<|start|>assistant")?);
+    Ok(EncodedMultimodal { tokens, image_spans, video_spans })
 }
 
 #[cfg(test)]

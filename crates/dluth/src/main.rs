@@ -5,7 +5,10 @@ use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort, Deepsee
 use dluth_model::inkling::prompt::{single_turn, Effort};
 use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
-use dluth_model::muse_glimmer::{self, MuseGlimmerCpu, MuseGlimmerEffort};
+use dluth_model::muse_glimmer::{
+    self, CpuMuseGlimmerVision, MuseGlimmerCpu, MuseGlimmerEffort, MuseGlimmerVideoPromptLayout,
+    MuseGlimmerVisionEncoder, MuseGlimmerVisionTokens,
+};
 use dluth_model::qwen3::Qwen3Cpu;
 use dluth_model::qwen4::prompt::Qwen4Effort;
 use dluth_model::qwen4::{self, Qwen4Cpu};
@@ -117,6 +120,89 @@ impl Generator for MuseGlimmerCpu<'_> {
             stops.push(eos);
         }
         self.generate_greedy_with(prompt, max_new, &stops, on_token)
+    }
+}
+
+struct MuseGlimmerMultimodal<'w> {
+    model: MuseGlimmerCpu<'w>,
+    spans: Vec<(usize, usize, u32, Vec<f32>)>,
+}
+
+impl Generator for MuseGlimmerMultimodal<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        if prompt.is_empty() {
+            return Err(ModelError::Capacity("prompt must not be empty".into()));
+        }
+        if prompt.len() + max_new > self.model.max_seq() {
+            return Err(ModelError::Capacity(format!(
+                "prompt ({}) + max_new ({max_new}) exceeds max_seq ({})",
+                prompt.len(),
+                self.model.max_seq()
+            )));
+        }
+        self.model.reset();
+        let d = self.model.cfg().hidden_size;
+        let mut first_logits = None;
+        let mut pos = 0usize;
+        for (start, end, placeholder, embeds) in &self.spans {
+            if pos < *start {
+                self.model.prefill_no_logits(&prompt[pos..*start])?;
+                pos = *start;
+            }
+            let mut emb_cursor = 0usize;
+            while pos < *end {
+                if prompt[pos] == *placeholder {
+                    let r0 = pos;
+                    while pos < *end && prompt[pos] == *placeholder {
+                        pos += 1;
+                    }
+                    let rlen = pos - r0;
+                    let slice = &embeds[emb_cursor * d..(emb_cursor + rlen) * d];
+                    emb_cursor += rlen;
+                    if pos == prompt.len() {
+                        first_logits = Some(self.model.step_embeds_batch(slice)?);
+                    } else {
+                        self.model.prefill_embeds_no_logits(slice)?;
+                    }
+                } else {
+                    let r0 = pos;
+                    while pos < *end && prompt[pos] != *placeholder {
+                        pos += 1;
+                    }
+                    if pos == prompt.len() {
+                        first_logits = Some(self.model.step_batch(&prompt[r0..pos])?);
+                    } else {
+                        self.model.prefill_no_logits(&prompt[r0..pos])?;
+                    }
+                }
+            }
+        }
+        if pos < prompt.len() {
+            first_logits = Some(self.model.step_batch(&prompt[pos..])?);
+        }
+        let mut stops = self.model.cfg().eos_token_ids.clone();
+        if !stops.contains(&eos) {
+            stops.push(eos);
+        }
+        let mut out = Vec::with_capacity(max_new);
+        let logits = first_logits.expect("non-empty prompt produces logits");
+        let mut next =
+            logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(eos);
+        for step_idx in 0..max_new {
+            out.push(next);
+            on_token(next);
+            if stops.contains(&next) || step_idx + 1 == max_new {
+                break;
+            }
+            next = self.model.step_argmax(next)?;
+        }
+        Ok(out)
     }
 }
 
@@ -437,12 +523,6 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             }
         }
         ModelKind::MuseGlimmer => {
-            if !args.images.is_empty() || args.max_image_pixels.is_some() {
-                return Err(Failure::Refused("Muse-Glimmer vision encoding is not wired yet (tracked in #198)".into()));
-            }
-            if !args.videos.is_empty() || args.max_video_frames.is_some() {
-                return Err(Failure::Refused("Muse-Glimmer vision encoding is not wired yet (tracked in #198)".into()));
-            }
             let effort = MuseGlimmerEffort::parse(args.effort.as_deref().unwrap_or("low")).map_err(refused)?;
             let cfg = muse_glimmer::load_config(&args.model).map_err(refused)?;
             let mut stops = cfg.eos_token_ids.clone();
@@ -452,10 +532,94 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
                 }
             }
             let eos = stops.last().copied().unwrap_or_else(|| cfg.primary_eos());
-            let prompt_text = muse_glimmer::single_turn_prompt(&args.prompt, effort);
-            let ids = tokenizer.encode(&prompt_text).map_err(refused)?;
-            let model = MuseGlimmerCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
-            (Box::new(model), eos, ids, stops)
+            if args.images.is_empty() && args.videos.is_empty() {
+                if args.max_image_pixels.is_some() || args.max_video_frames.is_some() {
+                    return Err(Failure::Refused(
+                        "--max-image-pixels and --max-video-frames require at least one --image or --video".into(),
+                    ));
+                }
+                let prompt_text = muse_glimmer::single_turn_prompt(&args.prompt, effort);
+                let ids = tokenizer.encode(&prompt_text).map_err(refused)?;
+                let model = MuseGlimmerCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+                (Box::new(model), eos, ids, stops)
+            } else {
+                let vis_cfg = cfg
+                    .vision
+                    .as_ref()
+                    .ok_or_else(|| Failure::Refused("this Muse-Glimmer model has no vision encoder".into()))?;
+                let (mut img_cfg, mut vid_cfg) =
+                    muse_glimmer::load_processor_configs(&args.model, vis_cfg).map_err(refused)?;
+                if let Some(cap) = args.max_image_pixels {
+                    img_cfg = img_cfg.with_max_pixels(cap).map_err(refused)?;
+                    vid_cfg = vid_cfg.with_max_pixels(cap).map_err(refused)?;
+                }
+                if let Some(cap) = args.max_video_frames {
+                    vid_cfg = vid_cfg.with_max_frames(cap).map_err(refused)?;
+                }
+                let vtoks = MuseGlimmerVisionTokens::resolve(&cfg, &tokenizer).map_err(refused)?;
+                let vision = CpuMuseGlimmerVision::load(&cfg, &weights).map_err(refused)?;
+
+                let mut parts = Vec::with_capacity(args.images.len() + args.videos.len() + 1);
+                let mut img_encoded = Vec::with_capacity(args.images.len());
+                for path in &args.images {
+                    let prep = muse_glimmer::preprocess_image_file(path, &img_cfg).map_err(refused)?;
+                    let embeds = vision.encode(&prep.patches, &[prep.grid]).map_err(refused)?;
+                    img_encoded.push((prep.num_tokens, embeds));
+                    parts.push(ContentPart::Image { bytes: Vec::new(), sha256: [0; 32] });
+                }
+                let mut vid_encoded = Vec::with_capacity(args.videos.len());
+                for path in &args.videos {
+                    let prep = muse_glimmer::preprocess_video_file(path, &vid_cfg).map_err(refused)?;
+                    let embeds = vision.encode(&prep.patches, &[prep.grid]).map_err(refused)?;
+                    let layout = MuseGlimmerVideoPromptLayout {
+                        timestamps: prep.timestamps,
+                        tokens_per_group: prep.tokens_per_group,
+                    };
+                    vid_encoded.push((layout, embeds));
+                    parts.push(ContentPart::Video {
+                        source: dluth_model::inkling::prompt::VideoSource::Frames {
+                            frames: Vec::new(),
+                            fps_bits: None,
+                        },
+                        sha256: [0; 32],
+                    });
+                }
+                if !args.prompt.is_empty() {
+                    parts.push(ContentPart::Text(args.prompt.clone()));
+                }
+                let msgs = [Message::with_parts(Role::User, parts)];
+                let mut ii = 0usize;
+                let mut vi = 0usize;
+                let encoded = muse_glimmer::encode_chat_multimodal(
+                    &tokenizer,
+                    vtoks,
+                    &msgs,
+                    &[],
+                    effort,
+                    |_, _| {
+                        let count = img_encoded[ii].0;
+                        ii += 1;
+                        Ok(count)
+                    },
+                    |_, _| {
+                        let layout = vid_encoded[vi].0.clone();
+                        vi += 1;
+                        Ok(layout)
+                    },
+                )
+                .map_err(refused)?;
+                let mut spans: Vec<(usize, usize, u32, Vec<f32>)> =
+                    Vec::with_capacity(img_encoded.len() + vid_encoded.len());
+                for (s, (_, emb)) in encoded.image_spans.into_iter().zip(img_encoded) {
+                    spans.push((s.start, s.end, vtoks.image_token_id, emb));
+                }
+                for (s, (_, emb)) in encoded.video_spans.into_iter().zip(vid_encoded) {
+                    spans.push((s.start, s.end, vtoks.video_token_id, emb));
+                }
+                spans.sort_by_key(|s| s.0);
+                let model = MuseGlimmerCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+                (Box::new(MuseGlimmerMultimodal { model, spans }), eos, encoded.tokens, stops)
+            }
         }
     };
 
@@ -693,9 +857,6 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
         ModelKind::MuseGlimmer => {
-            if args.max_image_pixels_given || args.max_video_frames_given {
-                return Err(Failure::Refused("Muse-Glimmer vision serving is not wired yet (tracked in #198)".into()));
-            }
             if args.max_batch > 1 {
                 return Err(Failure::Refused("--max-batch > 1 is not yet supported for Muse-Glimmer models".into()));
             }
@@ -748,13 +909,36 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             } else {
                 options.guesses = 0;
             }
+            let vision = if let Some(vis_cfg) = cfg.vision.as_ref() {
+                let (mut img_cfg, mut vid_cfg) =
+                    muse_glimmer::load_processor_configs(&args.model, vis_cfg).map_err(refused)?;
+                if args.max_image_pixels_given {
+                    img_cfg = img_cfg.with_max_pixels(args.max_image_pixels).map_err(refused)?;
+                    vid_cfg = vid_cfg.with_max_pixels(args.max_image_pixels).map_err(refused)?;
+                }
+                if args.max_video_frames_given {
+                    vid_cfg = vid_cfg.with_max_frames(args.max_video_frames).map_err(refused)?;
+                }
+                let vtoks = MuseGlimmerVisionTokens::resolve(&cfg, &tokenizer).map_err(refused)?;
+                let enc = CpuMuseGlimmerVision::load(&cfg, &weights).map_err(refused)?;
+                Some((enc, vtoks, img_cfg, vid_cfg))
+            } else {
+                if args.max_image_pixels_given || args.max_video_frames_given {
+                    return Err(Failure::Refused("this Muse-Glimmer model has no vision encoder".into()));
+                }
+                None
+            };
             let model = muse_glimmer::MuseGlimmer::from_ops(ops);
-            let summary = if has_draft && options.guesses > 0 {
+            let mut summary = if has_draft && options.guesses > 0 {
                 format!("context {context} tokens, {} DFlash-2 guesses per sweep", options.guesses)
             } else {
                 format!("context {context} tokens")
             };
             let mut engine = dluth_serve::engine::MuseGlimmerEngine::new(model, &tokenizer, options);
+            if let Some((enc, vtoks, img_cfg, vid_cfg)) = vision {
+                engine = engine.with_vision(Box::new(enc), vtoks, img_cfg, vid_cfg);
+                summary.push_str(", vision");
+            }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }
