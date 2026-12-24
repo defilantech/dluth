@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_muse_glimmer_golden tiny_muse_glimmer_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: omit the 1.0 centering offset in rmsnorm_centered.
+diff --git a/crates/dluth-kernels/src/cpu.rs b/crates/dluth-kernels/src/cpu.rs
+--- a/crates/dluth-kernels/src/cpu.rs
++++ b/crates/dluth-kernels/src/cpu.rs
+@@ -47,7 +47,7 @@ pub fn rmsnorm_centered(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+     let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+     let scale = 1.0 / (mean_square + eps).sqrt();
+     for ((o, &v), &g) in out.iter_mut().zip(x).zip(w) {
+-        *o = v * scale * (1.0 + g);
++        *o = v * scale * g;
+     }
+ }
+ 

@@ -14,9 +14,10 @@ A lean, from-scratch LLM inference engine in Rust. Planned targets: Apple Silico
 GB10 and B200. The engine contains no Python and does no just-in-time compilation; kernels are compiled ahead
 of time.
 
-Status: early, and usable for one model on one machine. Inkling 2 Mini and Qwen4-35B-A3B run on an NVIDIA GB10
-with every value of the forward pass on the GPU, and can be served in the chat-completions format. All three
-supported models run on the CPU, slowly, as the reference each faster path is checked against.
+Status: early, and usable for one model on one machine. Inkling 2 Mini, Qwen4-35B-A3B, DeepSeek-V4.1-Flash,
+and Muse-Glimmer-1.5-30B run on an NVIDIA GB10 with every value of the forward pass on the GPU, and can be
+served in the chat-completions format. All supported models run on the CPU, slowly, as the reference each
+faster path is checked against.
 
 - **Qwen3-8B** (dense), CPU only. Its output matches the reference implementation token for token.
 - **Inkling 2 Mini** (text input only, no images): a looped mixture-of-experts model with 4-bit and 8-bit
@@ -44,6 +45,24 @@ supported models run on the CPU, slowly, as the reference each faster path is ch
   routed MoE with parallel token grouping, overlapped background Engram prefetch, 8-thread slab weight
   loading, GPU-side greedy verification, and pure-Rust sharding (`--world-size`) over direct-mesh
   `libibverbs` RoCE v2 inline control and 8 MiB single-round collective RDMA or TCP (no NCCL).
+
+- **Muse-Glimmer-1.5-30B** (`muse_glimmer`, BF16 or ModelOpt `MIXED_PRECISION` NVFP4 + MXFP8): a
+  52-layer dense transformer with a 3:1 `[sliding_attention, sliding_attention, sliding_attention, full_attention]`
+  pattern (2,048-token RoPE sliding window on local layers, NoPE on global layers), centered pre/post norms,
+  weightless Q/K RMSNorm with `qk_scale_factor`, sigmoid attention gating, logit softcapping, a 50-layer
+  ViT-G/14 perception encoder (MXFP8 attention and `fc2`, W4A16 NVFP4 `fc1`, BF16 `patch_embedding`,
+  `vision_adapter`, and `vision_projection`, weightless `perception_emb_norm`), Harmony reasoning
+  (`to=self` / `to=user` / `to=commentary`), and ATEM `<atem:function_calls>` tool calling. Runs on
+  the CPU reference oracle (`dluth generate` with repeatable `--image`/`--video` and `dluth serve`, verified
+  against a pure-Python tiny fixture and a recorded 30B greedy golden) and on an NVIDIA GB10 via `dluth-cuda serve`
+  with native `sm_121a` `m16n8k64` NVFP4 block-scaled MMA prefill and verify, FlashDecoding split-K attention,
+  Tensor Core MXFP8 + W4A16 NVFP4 ViT-G/14 encoding (`head_dim = 96` BF16 TC FlashAttention, `346.2 ms` at
+  512x512 and `1,522.9 ms` at 1024x1024), optional W4A16 NVFP4 DFlash-2 block-diffusion speculative decoding
+  (`--draft`, `block_size = 16`, non-causal draft block), and optional unit-global-scale NVFP4 global KV
+  compression (`--kv-cache fp4`, 3.56x smaller global KV). With `--draft`, `--kv-cache fp4`, and the 1.74 GB
+  vision encoder at `--context 262144`, it holds `20.4 GB` on the GB10 after `21 s`, reads 8K prompts at
+  `241.2` tokens/s, and decodes at `33.4` median generated tokens/s (`34.9` peak, `5.45` tokens/sweep,
+  matching `--guesses 0` token for token) and `18.4` tokens/s at 8K context.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -94,24 +113,26 @@ Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
 The program reads the model type from the directory's `config.json`. `--effort` sets the reasoning effort:
 `none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, `off`, `low`, `high`, `xhigh` for Qwen4,
-and `off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1 (the default is `high`).
+`off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1, and `low`, `medium`, `high`, `xhigh`
+for Muse-Glimmer-1.5 (the default is `high`).
 
 ## Serve
 
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
 
-serves an Inkling 2, Qwen4 or DeepSeek-V4.1 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
+serves an Inkling 2, Qwen4, DeepSeek-V4.1, or Muse-Glimmer-1.5 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
 the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
 whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 15 with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
-| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 | none |
+| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
+| `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4), or 4096 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
@@ -123,8 +144,8 @@ whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 and DeepSeek-V4.1 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
-| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4 and DeepSeek-V4.1 models | 4194304 |
-| `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 models | 64 |
+| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, and Muse-Glimmer-1.5 models | 4194304 |
+| `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 and Muse-Glimmer-1.5 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
 | `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
 | `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` (falls back to `DLUTH_MASTER_ADDR`, or `MASTER_ADDR` with `MASTER_PORT`, default 29500) | none |
@@ -159,7 +180,7 @@ What to know before relying on it:
   Qwen4, `<think>` and `</think>` split the stream when reasoning is enabled, `reasoning_effort: "off"` emits
   only `content`, and a positive `thinking_budget` (or `--thinking-budget`) forces `</think>` once the cap is
   reached so the model continues with its answer.
-- Vision-capable Qwen4 checkpoints accept inline OpenAI `image_url` (`data:image/<type>;base64,...`),
+- Vision-capable Qwen4 and Muse-Glimmer-1.5 checkpoints accept inline OpenAI `image_url` (`data:image/<type>;base64,...`),
   `input_image`, `video_url` (`data:video/<type>;base64,...`), and `video` (inline container URI or array of
   `data:image/<type>;base64,...` frame URIs with optional `fps`) parts in `user` and `tool` messages. Local
   `dluth generate` also accepts repeatable `--image <path>` and `--video <path>` (a frame directory in pure

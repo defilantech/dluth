@@ -1,0 +1,570 @@
+//! GPU parity and benchmark tests for `CudaMuseGlimmerOps` on GB10 (`sm_121a`).
+
+use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
+use dluth_cuda::{CudaDevice, Module};
+use dluth_model::muse_glimmer::{load_config, single_turn_prompt, MuseGlimmer, MuseGlimmerCpu, MuseGlimmerEffort};
+use dluth_model::tokenizer::Tokenizer;
+use dluth_model::weights::Weights;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn log_softmax(x: &[f32]) -> Vec<f32> {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = x.iter().map(|v| (v - max).exp()).sum::<f32>().ln();
+    x.iter().map(|v| v - max - log_sum).collect()
+}
+
+fn tiny_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-muse-glimmer")
+}
+
+#[test]
+fn tiny_muse_glimmer_cuda_matches_cpu_oracle_and_golden() {
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+
+    let dir = tiny_fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let steps = golden["steps"].as_array().unwrap();
+
+    let mut cpu = MuseGlimmerCpu::new(cfg.clone(), &weights, 64).unwrap();
+    let mut gpu = MuseGlimmer::from_ops(CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &weights, 64).unwrap());
+
+    // Raw un-normed embedding parity (needed for DFlash-2).
+    let mut raw_cpu = vec![0.0f32; cfg.hidden_size];
+    let mut raw_gpu = vec![0.0f32; cfg.hidden_size];
+    cpu.raw_embed(cfg.bos_token_id, &mut raw_cpu).unwrap();
+    gpu.raw_embed(cfg.bos_token_id, &mut raw_gpu).unwrap();
+    for (i, (&c, &g)) in raw_cpu.iter().zip(&raw_gpu).enumerate() {
+        assert!((c - g).abs() <= 1e-6, "raw_embed[{i}]: cpu={c} gpu={g}");
+    }
+
+    // Batched prefill + 6 decode steps (exercises sliding-window ring wrap-around).
+    let mut cpu_logits = cpu.step_batch(&prompt).unwrap();
+    let mut gpu_logits = gpu.step_batch(&prompt).unwrap();
+    let mut max_lp_diff = 0.0f32;
+
+    for (step_idx, step) in steps.iter().enumerate() {
+        let lp_cpu = log_softmax(&cpu_logits);
+        let lp_gpu = log_softmax(&gpu_logits);
+        let want_tok = step["token"].as_u64().unwrap() as u32;
+        let got_tok = lp_gpu.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        assert_eq!(got_tok, want_tok, "step {step_idx}: GPU top token {got_tok} != {want_tok}");
+
+        let top_ids: Vec<usize> =
+            step["top_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        for &id in &top_ids {
+            let diff = (lp_gpu[id] - lp_cpu[id]).abs();
+            max_lp_diff = max_lp_diff.max(diff);
+            // GPU stores KV in BF16 (matching Muse-Glimmer serving spec) while CPU oracle keeps KV
+            // in F32; measured max top-5 drift on the tiny random-weight model is ~0.007.
+            assert!(
+                diff <= 0.02,
+                "step {step_idx} token {id}: gpu logprob {} vs cpu {} (diff {diff})",
+                lp_gpu[id],
+                lp_cpu[id]
+            );
+        }
+        if step_idx + 1 < steps.len() {
+            cpu_logits = cpu.step(want_tok).unwrap();
+            gpu_logits = gpu.step(want_tok).unwrap();
+        }
+    }
+
+    // Single-token GPU stepping must agree with batched prefill GPU stepping.
+    let mut gpu_single = MuseGlimmer::from_ops(CudaMuseGlimmerOps::new(&dev, &module, cfg, &weights, 64).unwrap());
+    let mut single_logits = Vec::new();
+    for &tid in &prompt {
+        single_logits = gpu_single.step(tid).unwrap();
+    }
+    gpu.reset();
+    let batch_logits = gpu.step_batch(&prompt).unwrap();
+    for (i, (&a, &b)) in single_logits.iter().zip(&batch_logits).enumerate() {
+        assert!((a - b).abs() <= 1e-4, "batch vs single logit[{i}]: {a} vs {b}");
+    }
+    eprintln!("tiny_muse_glimmer_cuda: max top-5 logprob diff vs CPU = {max_lp_diff:.6}");
+}
+
+#[test]
+fn tiny_muse_glimmer_cuda_dflash2_matches_cpu_oracle() {
+    use dluth_core::f32_to_bf16;
+    use dluth_model::muse_glimmer::{load_dflash2_config, CpuMuseGlimmerDFlash, CpuMuseGlimmerOps};
+
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+
+    let target_dir = tiny_fixture_dir();
+    let cfg = load_config(&target_dir).unwrap();
+    let target_w = Weights::open_dir(&target_dir).unwrap();
+
+    // Build a deterministic tiny NVFP4 non-causal DFlash-2 draft checkpoint in a temp dir.
+    let tmp = std::env::temp_dir().join(format!("dluth-cuda-mg-dflash2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let h = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let (heads, kv_heads, hd) = (4usize, 2usize, 16usize);
+    let (q_w, kv_w) = (heads * hd, kv_heads * hd);
+    let (block_size, ksz, gsz) = (4usize, 2usize, 16usize);
+    let conv_out = 2 * ksz * (h / gsz);
+    let (rank, top_k) = (8usize, 4usize);
+    let taps = [1usize, 3usize];
+
+    let dcfg_json = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": h,
+        "intermediate_size": inter,
+        "num_hidden_layers": 2,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": hd,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
+        "vocab_size": cfg.vocab_size,
+        "hidden_act": "silu",
+        "attention_bias": false,
+        "tie_word_embeddings": false,
+        "is_causal": false,
+        "num_target_layers": cfg.num_hidden_layers,
+        "sliding_window": 4,
+        "use_sliding_window": true,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "dflash_config": {
+            "block_size": block_size,
+            "mask_token_id": 0,
+            "target_layer_ids": taps,
+            "conv_kernel_size": ksz,
+            "conv_group_size": gsz,
+            "selector_rank": rank,
+            "selector_top_k": top_k
+        },
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "W4A16_NVFP4",
+            "group_size": 16,
+            "kv_cache_quant_algo": null
+        }
+    });
+    std::fs::write(tmp.join("config.json"), dcfg_json.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let add_raw = |header: &mut serde_json::Map<String, Value>,
+                   data: &mut Vec<u8>,
+                   name: &str,
+                   dtype: &str,
+                   shape: &[usize],
+                   bytes: &[u8]| {
+        let start = data.len();
+        data.extend_from_slice(bytes);
+        let end = data.len();
+        header.insert(
+            name.to_string(),
+            serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }),
+        );
+    };
+    let add_bf16 =
+        |header: &mut serde_json::Map<String, Value>, data: &mut Vec<u8>, name: &str, shape: &[usize], val: f32| {
+            let n: usize = shape.iter().product();
+            let raw: Vec<u8> = (0..n).flat_map(|_| f32_to_bf16(val).to_le_bytes()).collect();
+            add_raw(header, data, name, "BF16", shape, &raw);
+        };
+    let add_nvfp4 = |header: &mut serde_json::Map<String, Value>,
+                     data: &mut Vec<u8>,
+                     prefix: &str,
+                     rows: usize,
+                     cols: usize,
+                     seed: u8| {
+        let codes: Vec<u8> = (0..rows * (cols / 2)).map(|i| ((i as u8).wrapping_add(seed)) & 0x77).collect();
+        let scales = vec![0x38u8; rows * (cols / 16)];
+        let scale2 = 0.05f32.to_le_bytes();
+        add_raw(header, data, &format!("{prefix}.weight"), "U8", &[rows, cols / 2], &codes);
+        add_raw(header, data, &format!("{prefix}.weight_scale"), "F8_E4M3", &[rows, cols / 16], &scales);
+        add_raw(header, data, &format!("{prefix}.weight_scale_2"), "F32", &[], &scale2);
+    };
+
+    add_nvfp4(&mut header, &mut data, "fc", h, taps.len() * h, 1);
+    add_bf16(&mut header, &mut data, "hidden_norm.weight", &[h], 1.0);
+    add_bf16(&mut header, &mut data, "norm.weight", &[h], 1.0);
+    add_bf16(&mut header, &mut data, "candidate_selector.hidden_projection.weight", &[rank, h], 0.02);
+    add_bf16(&mut header, &mut data, "candidate_selector.predecessor_codebook", &[cfg.vocab_size, rank], 0.01);
+    add_bf16(&mut header, &mut data, "candidate_selector.successor_codebook", &[cfg.vocab_size, rank], 0.01);
+    for i in 0..2 {
+        let p = format!("layers.{i}");
+        add_bf16(&mut header, &mut data, &format!("{p}.input_layernorm.weight"), &[h], 1.0);
+        add_bf16(&mut header, &mut data, &format!("{p}.post_attention_layernorm.weight"), &[h], 1.0);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.q_proj"), q_w, h, 2 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.k_proj"), kv_w, h, 3 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.v_proj"), kv_w, h, 4 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.self_attn.o_proj"), h, q_w, 5 + i as u8);
+        add_bf16(&mut header, &mut data, &format!("{p}.self_attn.q_norm.weight"), &[hd], 1.0);
+        add_bf16(&mut header, &mut data, &format!("{p}.self_attn.k_norm.weight"), &[hd], 1.0);
+        add_bf16(&mut header, &mut data, &format!("{p}.attention_conv.base_kernel"), &[2, ksz, h], 0.5);
+        add_bf16(&mut header, &mut data, &format!("{p}.attention_conv.kernel_projection.weight"), &[conv_out, h], 0.01);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.gate_proj"), inter, h, 6 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.up_proj"), inter, h, 7 + i as u8);
+        add_nvfp4(&mut header, &mut data, &format!("{p}.mlp.down_proj"), h, inter, 8 + i as u8);
+        add_bf16(&mut header, &mut data, &format!("{p}.mlp_conv.base_kernel"), &[2, ksz, h], 0.5);
+        add_bf16(&mut header, &mut data, &format!("{p}.mlp_conv.kernel_projection.weight"), &[conv_out, h], 0.01);
+    }
+    let header_bytes = Value::Object(header).to_string().into_bytes();
+    let mut st = Vec::with_capacity(8 + header_bytes.len() + data.len());
+    st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&header_bytes);
+    st.extend_from_slice(&data);
+    std::fs::write(tmp.join("model.safetensors"), st).unwrap();
+
+    let dcfg = load_dflash2_config(&tmp, &cfg).unwrap();
+    let draft_w = Weights::open_dir(&tmp).unwrap();
+
+    let mut cpu_ops = CpuMuseGlimmerOps::new(cfg.clone(), &target_w, 64).unwrap();
+    let cpu_d = CpuMuseGlimmerDFlash::new(dcfg.clone(), &draft_w, &cfg, &target_w).unwrap();
+    cpu_ops.attach_drafter(cpu_d).unwrap();
+    let mut cpu = MuseGlimmer::from_ops(cpu_ops);
+
+    let mut gpu_ops = CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &target_w, 64).unwrap();
+    gpu_ops.attach_dflash2(&module, dcfg, &draft_w).unwrap();
+    let mut gpu = MuseGlimmer::from_ops(gpu_ops);
+
+    let prompt = [1u32, 2, 3, 4, 5, 6];
+    let cpu_l = cpu.step_batch(&prompt).unwrap();
+    let gpu_l = gpu.step_batch(&prompt).unwrap();
+    let anchor = cpu_l.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+    let gpu_anchor = gpu_l.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+    assert_eq!(gpu_anchor, anchor);
+
+    let cpu_guesses = cpu.draft_step(anchor, 3).unwrap();
+    let gpu_guesses = gpu.draft_step(anchor, 3).unwrap();
+    assert_eq!(gpu_guesses, cpu_guesses, "CUDA DFlash-2 proposals must match CPU oracle");
+
+    let mut batch = vec![anchor];
+    batch.extend_from_slice(&gpu_guesses);
+    let start_pos = gpu.cached();
+    let cpu_ver = cpu.verify_batch_argmax(&batch).unwrap();
+    let gpu_ver = gpu.verify_batch_argmax(&batch).unwrap();
+    assert_eq!(gpu_ver, cpu_ver, "CUDA verify_batch_argmax must match CPU oracle");
+    cpu.commit_verified(start_pos, 1).unwrap();
+    gpu.commit_verified(start_pos, 1).unwrap();
+    assert_eq!(gpu.draft_step(gpu_ver[0], 3).unwrap(), cpu.draft_step(cpu_ver[0], 3).unwrap());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tiny_muse_glimmer_cuda_nvfp4_global_kv_matches_cpu_oracle() {
+    use dluth_core::f32_to_bf16;
+    use dluth_model::muse_glimmer::{CpuMuseGlimmerOps, MuseGlimmerKvMode};
+
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+
+    // Tiny fixture has head_dim=8 (< 16), so Nvfp4Global must be refused cleanly.
+    let tiny_dir = tiny_fixture_dir();
+    let tiny_cfg = load_config(&tiny_dir).unwrap();
+    let tiny_w = Weights::open_dir(&tiny_dir).unwrap();
+    assert!(CpuMuseGlimmerOps::with_kv_mode(tiny_cfg.clone(), &tiny_w, 32, MuseGlimmerKvMode::Nvfp4Global).is_err());
+    assert!(
+        CudaMuseGlimmerOps::with_kv_mode(&dev, &module, tiny_cfg, &tiny_w, 32, MuseGlimmerKvMode::Nvfp4Global).is_err()
+    );
+
+    // Build a tiny 2-layer BF16 Muse-Glimmer model with head_dim=16 (1 sliding + 1 global NoPE).
+    let tmp = std::env::temp_dir().join(format!("dluth-cuda-mg-fp4kv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (vocab, h, inter, heads, kv_heads, hd) = (32usize, 32usize, 64usize, 2usize, 1usize, 16usize);
+    let (q_w, kv_w) = (heads * hd, kv_heads * hd);
+    let cfg_json = serde_json::json!({
+        "model_type": "muse_glimmer",
+        "text_config": {
+            "model_type": "muse_glimmer_text",
+            "vocab_size": vocab,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 2,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": hd,
+            "hidden_activation": "silu",
+            "rms_norm_eps": 1e-5,
+            "post_norm_eps": 1e-8,
+            "qk_scale_factor": 3.87,
+            "output_multiplier": 0.2,
+            "final_logit_softcapping": 20.0,
+            "max_position_embeddings": 128,
+            "sliding_window": 4,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "layer_rope_theta": [500000.0, 0.0],
+            "rope_parameters": { "rope_type": "default", "rope_theta": 500000.0 },
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+            "pad_token_id": 0,
+            "tie_word_embeddings": false
+        }
+    });
+    std::fs::write(tmp.join("config.json"), cfg_json.to_string()).unwrap();
+
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    let mut add = |name: &str, shape: &[usize], seed: usize| {
+        let n: usize = shape.iter().product();
+        let raw: Vec<u8> = (0..n)
+            .flat_map(|i| {
+                let v = ((((i * 37 + seed * 17) % 19) as f32) - 9.0) * 0.04;
+                f32_to_bf16(v).to_le_bytes()
+            })
+            .collect();
+        let start = data.len();
+        data.extend_from_slice(&raw);
+        let end = data.len();
+        header.insert(
+            name.to_string(),
+            serde_json::json!({ "dtype": "BF16", "shape": shape, "data_offsets": [start, end] }),
+        );
+    };
+    add("model.language_model.embed_tokens.weight", &[vocab, h], 1);
+    add("model.language_model.norm.weight", &[h], 2);
+    add("lm_head.weight", &[vocab, h], 3);
+    for i in 0..2 {
+        let p = format!("model.language_model.layers.{i}");
+        add(&format!("{p}.input_layernorm.weight"), &[h], 10 + i);
+        add(&format!("{p}.post_attention_layernorm.weight"), &[h], 12 + i);
+        add(&format!("{p}.pre_feedforward_layernorm.weight"), &[h], 14 + i);
+        add(&format!("{p}.post_feedforward_layernorm.weight"), &[h], 16 + i);
+        add(&format!("{p}.self_attn.q_proj.weight"), &[q_w, h], 20 + i);
+        add(&format!("{p}.self_attn.k_proj.weight"), &[kv_w, h], 22 + i);
+        add(&format!("{p}.self_attn.v_proj.weight"), &[kv_w, h], 24 + i);
+        add(&format!("{p}.self_attn.gate_proj.weight"), &[q_w, h], 26 + i);
+        add(&format!("{p}.self_attn.o_proj.weight"), &[h, q_w], 28 + i);
+        add(&format!("{p}.mlp.gate_proj.weight"), &[inter, h], 30 + i);
+        add(&format!("{p}.mlp.up_proj.weight"), &[inter, h], 32 + i);
+        add(&format!("{p}.mlp.down_proj.weight"), &[h, inter], 34 + i);
+    }
+    let header_bytes = Value::Object(header).to_string().into_bytes();
+    let mut st = Vec::with_capacity(8 + header_bytes.len() + data.len());
+    st.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    st.extend_from_slice(&header_bytes);
+    st.extend_from_slice(&data);
+    std::fs::write(tmp.join("model.safetensors"), st).unwrap();
+
+    let cfg = load_config(&tmp).unwrap();
+    let weights = Weights::open_dir(&tmp).unwrap();
+    let prompt = [1u32, 3, 5, 7, 9, 11];
+
+    let mut cpu = MuseGlimmer::from_ops(
+        CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, 64, MuseGlimmerKvMode::Nvfp4Global).unwrap(),
+    );
+    let mut gpu = MuseGlimmer::from_ops(
+        CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg, &weights, 64, MuseGlimmerKvMode::Nvfp4Global).unwrap(),
+    );
+
+    let mut cpu_l = cpu.step_batch(&prompt).unwrap();
+    let mut gpu_l = gpu.step_batch(&prompt).unwrap();
+    let mut max_lp_diff = 0.0f32;
+    for step in 0..6 {
+        let lp_c = log_softmax(&cpu_l);
+        let lp_g = log_softmax(&gpu_l);
+        let tok_c = lp_c.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        let tok_g = lp_g.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        assert_eq!(tok_g, tok_c, "NVFP4 global KV step {step}: gpu={tok_g} != cpu={tok_c}");
+        let diff = (lp_g[tok_c as usize] - lp_c[tok_c as usize]).abs();
+        max_lp_diff = max_lp_diff.max(diff);
+        assert!(diff <= 0.02, "NVFP4 global KV step {step}: top-1 logprob diff {diff}");
+        if step + 1 < 6 {
+            cpu_l = cpu.step(tok_c).unwrap();
+            gpu_l = gpu.step(tok_c).unwrap();
+        }
+    }
+    eprintln!("tiny_muse_glimmer_cuda NVFP4 global KV: max top-1 logprob diff vs CPU = {max_lp_diff:.6}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore]
+fn real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10() {
+    let Ok(dir) = std::env::var("DLUTH_MUSE_GLIMMER_30B") else {
+        eprintln!("skip: DLUTH_MUSE_GLIMMER_30B not set");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let dev = CudaDevice::open(0).expect("open GB10 device");
+    let module = Module::load_embedded(&dev).expect("load embedded cubin");
+
+    let cfg = load_config(dir).unwrap();
+    let tok = Tokenizer::from_dir(dir).unwrap();
+    let weights = Weights::open_dir(dir).unwrap();
+
+    let t_load = Instant::now();
+    let ops = CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &weights, 4096).unwrap();
+    let weight_gb = ops.weight_bytes() as f64 / 1e9;
+    eprintln!("loaded Muse-Glimmer-1.5-30B-NVFP4 ({weight_gb:.2} GB) in {:.2} s", t_load.elapsed().as_secs_f64());
+    let mut gpu = MuseGlimmer::from_ops(ops);
+
+    // 1. Verify exact parity against recorded CPU golden fixture.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/muse-glimmer-1.5-30b-greedy.json");
+    let golden: Value = serde_json::from_str(&std::fs::read_to_string(&fixture).unwrap()).unwrap();
+    let case = &golden["cases"][0];
+    let prompt: Vec<u32> = serde_json::from_value(case["prompt_ids"].clone()).unwrap();
+    let want: Vec<u32> = serde_json::from_value(case["generated_ids"].clone()).unwrap();
+
+    let mut logits = gpu.step_batch(&prompt).unwrap();
+    let mut max_diff = 0.0f32;
+    for (step, &expected) in want.iter().enumerate() {
+        let lp = log_softmax(&logits);
+        let got = lp.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        assert_eq!(got, expected, "real 30B step {step}: GPU chose {got} instead of {expected}");
+        let ids: Vec<u32> = serde_json::from_value(case["top5"][step]["ids"].clone()).unwrap();
+        let lps: Vec<f32> = serde_json::from_value(case["top5"][step]["logprobs"].clone()).unwrap();
+        for (&id, &want_lp) in ids.iter().zip(&lps) {
+            let diff = (lp[id as usize] - want_lp).abs();
+            max_diff = max_diff.max(diff);
+            // Measured max top-5 logprob diff on the real 30B checkpoint (BF16 KV vs F32 CPU KV) is ~0.004.
+            assert!(
+                diff <= 0.02,
+                "real 30B step {step} token {id}: gpu logprob {} vs cpu oracle {want_lp} (diff {diff})",
+                lp[id as usize]
+            );
+        }
+        if step + 1 < want.len() {
+            logits = gpu.step(expected).unwrap();
+        }
+    }
+    eprintln!("real 30B golden: {} tokens matched, max top-5 logprob diff = {max_diff:.5}", want.len());
+
+    // 2. Real chat prompt generation & GB10 speed measurement.
+    let chat_prompt = single_turn_prompt("What is the capital of Ireland? Answer in one word.", MuseGlimmerEffort::Low);
+    let chat_ids = tok.encode(&chat_prompt).unwrap();
+    let mut stops = cfg.eos_token_ids.clone();
+    if let Some(eot) = tok.token_id("<|eot|>") {
+        stops.push(eot);
+    }
+
+    let t0 = Instant::now();
+    let mut first_at = None;
+    let out = gpu
+        .generate_greedy_with(&chat_ids, 64, &stops, &mut |_| {
+            first_at.get_or_insert_with(Instant::now);
+        })
+        .unwrap();
+    let t1 = Instant::now();
+    let first = first_at.unwrap_or(t1);
+    let prefill_s = (first - t0).as_secs_f64();
+    let decode_s = (t1 - first).as_secs_f64();
+    let decoded = out.len().saturating_sub(1);
+    let reply = tok.decode(&out);
+    eprintln!(
+        "GB10 chat: prompt {} tok in {:.3} s ({:.1} tok/s), decode {} tok in {:.3} s ({:.2} tok/s)\nreply: {reply:?}",
+        chat_ids.len(),
+        prefill_s,
+        chat_ids.len() as f64 / prefill_s.max(1e-9),
+        decoded,
+        decode_s,
+        decoded as f64 / decode_s.max(1e-9),
+    );
+    assert!(reply.contains("Dublin"), "expected Dublin in reply: {reply:?}");
+
+    // 3. Real 30B + real 1.7 GB W4A16 NVFP4 DFlash-2 drafter exactness & acceptance benchmark.
+    let Ok(draft_dir) = std::env::var("DLUTH_MUSE_GLIMMER_30B_DRAFT") else {
+        eprintln!("skip: DLUTH_MUSE_GLIMMER_30B_DRAFT not set");
+        return;
+    };
+    let draft_dir = Path::new(&draft_dir);
+    let dcfg = dluth_model::muse_glimmer::load_dflash2_config(draft_dir, &cfg).unwrap();
+    let dweights = Weights::open_dir(draft_dir).unwrap();
+
+    let t_dload = Instant::now();
+    // Compute plain greedy baseline first and free `gpu` before allocating `ops_spec` so memory stays minimal.
+    let code_prompt = single_turn_prompt(
+        "Write a Python function that merges overlapping intervals. Explain it briefly and include tests.",
+        MuseGlimmerEffort::Low,
+    );
+    let code_ids = tok.encode(&code_prompt).unwrap();
+    let max_new = 128usize;
+
+    let t_plain = Instant::now();
+    let plain_out = gpu.generate_greedy(&code_ids, max_new, &stops).unwrap();
+    let plain_s = t_plain.elapsed().as_secs_f64();
+    drop(gpu);
+
+    let mut ops_spec = CudaMuseGlimmerOps::new(&dev, &module, cfg.clone(), &weights, 4096).unwrap();
+    ops_spec.attach_dflash2(&module, dcfg, &dweights).unwrap();
+    eprintln!(
+        "loaded Muse-Glimmer-1.5-30B + DFlash-2 ({:.2} GB total) in {:.2} s",
+        ops_spec.weight_bytes() as f64 / 1e9,
+        t_dload.elapsed().as_secs_f64()
+    );
+    let mut spec = MuseGlimmer::from_ops(ops_spec);
+
+    // Test multiple guess depths (15 = block_size - 1, plus 7) on the same prompt.
+    for &guesses_k in &[15usize, 7usize] {
+        spec.reset();
+        let first_logits = spec.step_batch(&code_ids).unwrap();
+        let t_first = Instant::now();
+        let mut cur = first_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).unwrap().0 as u32;
+        let mut spec_out = vec![cur];
+        let mut sweeps = 1usize;
+        let mut total_guessed = 0usize;
+        let mut total_accepted = 0usize;
+
+        while spec_out.len() < max_new && !stops.contains(&cur) {
+            let rem = max_new - spec_out.len();
+            let k = guesses_k.min(spec.max_draft()).min(rem);
+            let start_pos = spec.cached();
+            let guesses = spec.draft_step(cur, k).unwrap();
+            total_guessed += guesses.len();
+            let mut batch = Vec::with_capacity(1 + guesses.len());
+            batch.push(cur);
+            batch.extend_from_slice(&guesses);
+            let verified = spec.verify_batch_argmax(&batch).unwrap();
+            sweeps += 1;
+
+            let mut acc = 0usize;
+            while acc < guesses.len() && verified[acc] == guesses[acc] {
+                acc += 1;
+            }
+            let mut emitted_acc = 0usize;
+            let mut stopped = false;
+            for &g in &guesses[..acc] {
+                emitted_acc += 1;
+                spec_out.push(g);
+                if stops.contains(&g) || spec_out.len() >= max_new {
+                    stopped = true;
+                    break;
+                }
+            }
+            total_accepted += emitted_acc;
+            spec.commit_verified(start_pos, 1 + emitted_acc).unwrap();
+            if stopped {
+                break;
+            }
+            let bonus = verified[acc];
+            spec_out.push(bonus);
+            cur = bonus;
+        }
+        let t_s1 = Instant::now();
+        let decode_s = (t_s1 - t_first).as_secs_f64();
+        let decoded = spec_out.len().saturating_sub(1);
+        eprintln!(
+            "GB10 DFlash-2 (guesses={guesses_k}): {} tok in {:.3} s ({:.2} tok/s), sweeps={sweeps}, \
+             accepted={total_accepted}/{total_guessed} ({:.1}%), avg {:.2} tok/sweep (plain total {:.3} s)",
+            spec_out.len(),
+            decode_s,
+            decoded as f64 / decode_s.max(1e-9),
+            if total_guessed > 0 { 100.0 * total_accepted as f64 / total_guessed as f64 } else { 0.0 },
+            spec_out.len() as f64 / sweeps as f64,
+            plain_s,
+        );
+        assert_eq!(
+            spec_out,
+            plain_out,
+            "DFlash-2 (guesses={guesses_k}) diverged from plain greedy! spec={:?} plain={:?}",
+            tok.decode(&spec_out),
+            tok.decode(&plain_out)
+        );
+    }
+}

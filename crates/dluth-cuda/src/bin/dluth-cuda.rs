@@ -10,6 +10,8 @@ use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes,
 use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
+use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
+use dluth_cuda::muse_glimmer_vision::CudaMuseGlimmerVision;
 use dluth_cuda::ops::CudaOps;
 use dluth_cuda::qwen4::{estimate_device_bytes, CudaQwen4Ops};
 use dluth_cuda::rdma::{RdmaComm, RdmaConfig};
@@ -22,18 +24,22 @@ use dluth_model::deepseek_v41::{
 };
 use dluth_model::inkling::mtp::load_mtp_config;
 use dluth_model::inkling::{load_config, model_kind, Drafter, Inkling, ModelKind};
+use dluth_model::muse_glimmer::{self, MuseGlimmer};
 use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
-use dluth_serve::engine::{DeepseekV41Engine, Qwen4Engine};
+use dluth_serve::engine::{DeepseekV41Engine, MuseGlimmerEngine, Qwen4Engine};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
-        return Err("--draft is only supported with Qwen4 models".into());
+        return Err("--draft is only supported with Qwen4 and Muse-Glimmer models".into());
+    }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
     }
     if args.max_image_pixels_given {
         return Err("--max-image-pixels is only supported with Qwen4 vision models".into());
@@ -123,6 +129,9 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
 fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.world_size > 1 {
         return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
+    }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     if !args.prompt_batch_given {
@@ -296,6 +305,9 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     if args.draft.is_some() {
         return Err("--draft is not supported for DeepSeek-V4.1 models".into());
     }
+    if args.kv_cache_given {
+        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
+    }
     if args.max_video_frames_given {
         return Err("--max-video-frames is only supported with Qwen4 vision models".into());
     }
@@ -415,6 +427,120 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     result
 }
 
+fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.max_batch_given && args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for Muse-Glimmer models".into());
+    }
+    if args.world_size > 1 {
+        return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = muse_glimmer::load_config(&args.model).map_err(|e| text(&e))?;
+    let context = if args.context_given {
+        args.context
+    } else {
+        cfg.max_position_embeddings.min(cli::MUSE_GLIMMER_DEFAULT_CONTEXT)
+    };
+    if context == 0 || context > cfg.max_position_embeddings {
+        return Err(format!("--context {context} must be between 1 and {}", cfg.max_position_embeddings));
+    }
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 128;
+    }
+    if let Ok(Some(gen_defaults)) = qwen4::config::load_generation_defaults(&args.model) {
+        if !args.temperature_given {
+            if let Some(t) = gen_defaults.temperature {
+                args.options.temperature = t;
+            }
+        }
+        if !args.top_p_given {
+            if let Some(p) = gen_defaults.top_p {
+                args.options.top_p = p;
+            }
+        }
+        if !args.top_k_given {
+            if let Some(k) = gen_defaults.top_k {
+                args.options.top_k = k;
+            }
+        }
+    }
+
+    let draft_loaded = match args.draft.as_ref() {
+        Some(dir) => {
+            let dcfg = muse_glimmer::load_dflash2_config(dir, &cfg).map_err(|e| text(&e))?;
+            let dw = Weights::open_dir(dir).map_err(|e| text(&e))?;
+            if !args.guesses_given {
+                args.options.guesses = dcfg.max_proposals();
+            } else {
+                args.options.guesses = args.options.guesses.min(dcfg.max_proposals());
+            }
+            Some((dcfg, dw))
+        }
+        None => {
+            args.options.guesses = 0;
+            None
+        }
+    };
+
+    let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+
+    let kv_mode = match args.kv_cache {
+        cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
+        cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+    };
+    let started = Instant::now();
+    let mut ops = CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg.clone(), &weights, context, kv_mode)
+        .map_err(|e| text(&e))?;
+    let has_draft = draft_loaded.is_some();
+    if let Some((dcfg, dw)) = draft_loaded {
+        ops.attach_dflash2(&module, dcfg, &dw).map_err(|e| text(&e))?;
+    }
+    let vision = if let Some(vis_cfg) = cfg.vision.as_ref() {
+        let (mut img_cfg, mut vid_cfg) =
+            muse_glimmer::load_processor_configs(&args.model, vis_cfg).map_err(|e| text(&e))?;
+        if args.max_image_pixels_given {
+            img_cfg = img_cfg.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+            vid_cfg = vid_cfg.with_max_pixels(args.max_image_pixels).map_err(|e| text(&e))?;
+        }
+        if args.max_video_frames_given {
+            vid_cfg = vid_cfg.with_max_frames(args.max_video_frames).map_err(|e| text(&e))?;
+        }
+        let vtoks = muse_glimmer::MuseGlimmerVisionTokens::resolve(&cfg, &tokenizer).map_err(|e| text(&e))?;
+        let enc = CudaMuseGlimmerVision::load(&dev, &module, &cfg, &weights).map_err(|e| text(&e))?;
+        Some((enc, vtoks, img_cfg, vid_cfg))
+    } else {
+        if args.max_image_pixels_given || args.max_video_frames_given {
+            return Err("this Muse-Glimmer model has no vision encoder".into());
+        }
+        None
+    };
+    let total_bytes = ops.weight_bytes() + vision.as_ref().map_or(0, |(v, _, _, _)| v.weight_bytes());
+    eprintln!(
+        "{:.1} GB of weights and KV cache on the device after {:.0} s",
+        total_bytes as f64 / 1e9,
+        started.elapsed().as_secs_f64()
+    );
+    let model = MuseGlimmer::from_ops(ops);
+    let mut engine = MuseGlimmerEngine::new(model, &tokenizer, args.options.clone());
+    let mut summary = if has_draft && args.options.guesses > 0 {
+        let noun = if args.options.guesses == 1 { "guess" } else { "guesses" };
+        format!("context {context} tokens, {} {noun} per sweep from DFlash-2", args.options.guesses)
+    } else {
+        format!("context {context} tokens")
+    };
+    if kv_mode == muse_glimmer::MuseGlimmerKvMode::Nvfp4Global {
+        summary.push_str(", NVFP4 global KV");
+    }
+    if let Some((enc, vtoks, img_cfg, vid_cfg)) = vision {
+        engine = engine.with_vision(Box::new(enc), vtoks, img_cfg, vid_cfg);
+        summary.push_str(", vision");
+    }
+    cli::serve_engine(&mut engine, &args, &summary)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -436,6 +562,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::Qwen4Moe => serve_qwen4(args),
         ModelKind::Qwen3 => Err("serve takes an Inkling 2, Qwen4 or DeepSeek-V4.1 model".into()),
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
+        ModelKind::MuseGlimmer => serve_muse_glimmer(args),
     }
 }
 

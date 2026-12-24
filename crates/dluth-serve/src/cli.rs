@@ -16,13 +16,23 @@ pub const QWEN4_DEFAULT_CONTEXT: usize = 262_144;
 /// Default context length for DeepSeek-V4.1 when `--context` is not given.
 pub const DEEPSEEK_V41_DEFAULT_CONTEXT: usize = 163_840;
 
+/// Default context length for Muse-Glimmer-1.5 when `--context` is not given.
+pub const MUSE_GLIMMER_DEFAULT_CONTEXT: usize = 65_536;
+
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] [--max-batch <requests>] \
-[--head on|off] [--draft <directory>] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
+[--head on|off] [--draft <directory>] [--kv-cache bf16|fp4] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
 [--max-video-frames <frames>] [--rank <rank>] [--world-size <ranks>] [--master-addr <host:port>] \
 [--comm auto|rdma|tcp]";
+
+/// Global KV cache precision override (`--kv-cache`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCacheKind {
+    Bf16,
+    Fp4,
+}
 
 /// Collective transport selection for multi-node serving (`--world-size > 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,8 +80,11 @@ pub struct ServeArgs {
     pub top_k_given: bool,
     /// Whether the model's own draft head is to be used where there is one.
     pub head: bool,
-    /// Optional external draft model directory (e.g. a Qwen4 DFlash2 checkpoint).
+    /// Optional external draft model directory (e.g. a Qwen4 or Muse-Glimmer DFlash-2 checkpoint).
     pub draft: Option<PathBuf>,
+    /// Global KV cache precision (`bf16` default, `fp4` for unit-scale NVFP4 on Muse-Glimmer global layers).
+    pub kv_cache: KvCacheKind,
+    pub kv_cache_given: bool,
     /// Maximum decoded pixel area (`width * height`) allowed per input image.
     pub max_image_pixels: usize,
     /// Whether `--max-image-pixels` was explicitly passed on the command line.
@@ -112,6 +125,8 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         top_k_given: false,
         head: true,
         draft: None,
+        kv_cache: KvCacheKind::Bf16,
+        kv_cache_given: false,
         max_image_pixels: dluth_model::qwen4::DEFAULT_MAX_IMAGE_PIXELS,
         max_image_pixels_given: false,
         max_video_frames: dluth_model::qwen4::DEFAULT_MAX_VIDEO_FRAMES,
@@ -218,6 +233,14 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.world_size_given = true;
             }
             "--master-addr" => out.master_addr = Some(value.clone()),
+            "--kv-cache" => {
+                out.kv_cache = match value.as_str() {
+                    "bf16" => KvCacheKind::Bf16,
+                    "fp4" => KvCacheKind::Fp4,
+                    other => return Err(format!("--kv-cache {other}: bf16 or fp4 is needed")),
+                };
+                out.kv_cache_given = true;
+            }
             "--comm" => {
                 out.comm = match value.as_str() {
                     "auto" => CommKind::Auto,

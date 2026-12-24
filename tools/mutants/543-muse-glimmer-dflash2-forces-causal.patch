@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model muse_glimmer::dflash2::tests::loads_nvfp4_and_bf16_dflash2_and_non_causal_changes_output
+# Bug: ignore `is_causal = false` and force causal draft-block attention in Muse-Glimmer DFlash-2.
+diff --git a/crates/dluth-model/src/muse_glimmer/dflash2.rs b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+--- a/crates/dluth-model/src/muse_glimmer/dflash2.rs
++++ b/crates/dluth-model/src/muse_glimmer/dflash2.rs
+@@ -835,7 +835,7 @@ impl<'w> CpuMuseGlimmerDFlash<'w> {
+                 let min_pos = (q_pos + 1).saturating_sub(win);
+                 let ctx_start = min_pos.min(pos);
+                 let ctx_len = pos - ctx_start;
+-                let draft_len = if self.cfg.is_causal { t + 1 } else { bs };
++                let draft_len = t + 1;
+                 let total_len = ctx_len + draft_len;
+                 let mut scores = vec![0.0f32; total_len];
+                 for head in 0..heads {

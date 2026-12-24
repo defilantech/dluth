@@ -772,6 +772,261 @@ impl<'t> DeepseekV41ReplyReader<'t> {
     }
 }
 
+/// Special-token IDs structuring a Muse-Glimmer-1.5 Harmony reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MuseGlimmerMarkers {
+    pub start: Option<u32>,
+    pub message: Option<u32>,
+    pub eom: Option<u32>,
+    pub eot: Option<u32>,
+    pub end_of_text: Option<u32>,
+}
+
+impl MuseGlimmerMarkers {
+    pub fn of(tokenizer: &Tokenizer) -> Self {
+        Self {
+            start: tokenizer.token_id("<|start|>"),
+            message: tokenizer.token_id("<|message|>"),
+            eom: tokenizer.token_id("<|eom|>"),
+            eot: tokenizer.token_id("<|eot|>"),
+            end_of_text: tokenizer.token_id("<|end_of_text|>"),
+        }
+    }
+
+    pub fn is_turn_end(self, token: u32) -> bool {
+        self.eot == Some(token) || self.end_of_text == Some(token)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MuseGlimmerChannel {
+    /// Reading `assistant to=<recipient>` before `<|message|>`.
+    Header,
+    /// Between `<|eom|>` and the next `<|start|>`.
+    Outside,
+    /// `to=self` private reasoning channel.
+    Thinking,
+    /// `to=user` or `to=commentary` user-visible text channel.
+    Text,
+    /// `to=<tool_name>` ATEM XML tool invocation channel.
+    ToolCall,
+    Done,
+}
+
+fn unescape_xml_attr(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+fn find_attr_value<'a>(tag_attrs: &'a str, attr_name: &str) -> Option<&'a str> {
+    let needle = format!("{attr_name}=\"");
+    let start = tag_attrs.find(&needle)? + needle.len();
+    let rest = &tag_attrs[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn tool_param_is_string(tools: &[Tool], tool_name: &str, param_name: &str) -> bool {
+    tools
+        .iter()
+        .find(|t| t.name == tool_name)
+        .and_then(|t| t.definition.get("function").unwrap_or(&t.definition).pointer("/parameters/properties"))
+        .and_then(|p| p.get(param_name))
+        .and_then(|s| s.get("type"))
+        .and_then(Value::as_str)
+        == Some("string")
+}
+
+/// Parses one ATEM `<atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke>`
+/// block into `(tool_name, json_arguments)`.
+fn parse_atem_tool_call(body: &str, tools: &[Tool]) -> Option<(String, String)> {
+    let invoke_open = body.find("<atem:invoke")?;
+    let after_open = &body[invoke_open + "<atem:invoke".len()..];
+    let gt = after_open.find('>')?;
+    let invoke_attrs = &after_open[..gt];
+    let name = unescape_xml_attr(find_attr_value(invoke_attrs, "name")?);
+    let inner_start = &after_open[gt + 1..];
+    let invoke_close = inner_start.find("</atem:invoke>")?;
+    let mut rest = &inner_start[..invoke_close];
+
+    let mut args = Map::new();
+    while let Some(p_open) = rest.find("<atem:parameter") {
+        let after_p = &rest[p_open + "<atem:parameter".len()..];
+        let Some(p_gt) = after_p.find('>') else { break };
+        let p_attrs = &after_p[..p_gt];
+        let p_body_start = &after_p[p_gt + 1..];
+        let Some(p_close) = p_body_start.find("</atem:parameter>") else { break };
+        let raw_val = &p_body_start[..p_close];
+        if let Some(key_raw) = find_attr_value(p_attrs, "name") {
+            let key = unescape_xml_attr(key_raw);
+            let parsed = if tool_param_is_string(tools, &name, &key) {
+                Value::String(raw_val.to_string())
+            } else {
+                serde_json::from_str::<Value>(raw_val).unwrap_or_else(|_| Value::String(raw_val.to_string()))
+            };
+            args.insert(key, parsed);
+        }
+        rest = &p_body_start[p_close + "</atem:parameter>".len()..];
+    }
+
+    Some((name, serde_json::to_string(&Value::Object(args)).unwrap_or_else(|_| "{}".into())))
+}
+
+/// Streaming parser for Muse-Glimmer-1.5 Harmony replies (`to=self`, `to=user`, `to=commentary`,
+/// and `to=<tool_name>` with `<atem:function_calls>`).
+pub struct MuseGlimmerReplyReader<'t> {
+    tokenizer: &'t Tokenizer,
+    markers: MuseGlimmerMarkers,
+    tools: Cow<'t, [Tool]>,
+    call_id_prefix: String,
+    next_tool_index: usize,
+    channel: MuseGlimmerChannel,
+    header_tokens: Vec<u32>,
+    pending: Vec<u32>,
+    tool_tokens: Vec<u32>,
+    reasoning_tokens: usize,
+}
+
+impl<'t> MuseGlimmerReplyReader<'t> {
+    pub fn new(
+        tokenizer: &'t Tokenizer,
+        markers: MuseGlimmerMarkers,
+        tools: &'t [Tool],
+        call_id_prefix: impl Into<String>,
+    ) -> Self {
+        Self {
+            tokenizer,
+            markers,
+            tools: Cow::Borrowed(tools),
+            call_id_prefix: call_id_prefix.into(),
+            next_tool_index: 0,
+            // Prompt ends with `<|start|>assistant`, so generation opens directly in the header.
+            channel: MuseGlimmerChannel::Header,
+            header_tokens: Vec::new(),
+            pending: Vec::new(),
+            tool_tokens: Vec::new(),
+            reasoning_tokens: 0,
+        }
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    fn flush_pending(&mut self, out: &mut Vec<Delta>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let text = self.tokenizer.decode(&self.pending);
+        self.pending.clear();
+        match self.channel {
+            MuseGlimmerChannel::Thinking => out.push(Delta::Reasoning(text)),
+            MuseGlimmerChannel::Text => out.push(Delta::Content(text)),
+            MuseGlimmerChannel::Header
+            | MuseGlimmerChannel::Outside
+            | MuseGlimmerChannel::ToolCall
+            | MuseGlimmerChannel::Done => {}
+        }
+    }
+
+    fn flush_tool_block(&mut self, out: &mut Vec<Delta>) {
+        if self.tool_tokens.is_empty() {
+            return;
+        }
+        let body = self.tokenizer.decode(&self.tool_tokens);
+        self.tool_tokens.clear();
+        match parse_atem_tool_call(&body, self.tools.as_ref()) {
+            Some((name, arguments)) => {
+                let index = self.next_tool_index;
+                self.next_tool_index += 1;
+                let id = format!("{}_{index}", self.call_id_prefix);
+                out.push(Delta::ToolCall { index, call: ToolCall { id, name, arguments } });
+            }
+            None => out.push(Delta::Content(body)),
+        }
+    }
+
+    fn resolve_header_channel(&mut self) {
+        let header = self.tokenizer.decode(&self.header_tokens);
+        self.header_tokens.clear();
+        let trimmed = header.trim();
+        let recipient =
+            trimmed.rsplit("to=").next().filter(|_| trimmed.contains("to=")).map(str::trim).unwrap_or("user");
+        self.channel = match recipient {
+            "self" => MuseGlimmerChannel::Thinking,
+            "user" | "commentary" | "" => MuseGlimmerChannel::Text,
+            _ if !self.tools.is_empty() => MuseGlimmerChannel::ToolCall,
+            _ => MuseGlimmerChannel::Text,
+        };
+    }
+
+    pub fn push(&mut self, token: u32, out: &mut Vec<Delta>) {
+        if self.channel == MuseGlimmerChannel::Done {
+            return;
+        }
+        let m = self.markers;
+        if m.is_turn_end(token) {
+            if self.channel == MuseGlimmerChannel::ToolCall {
+                self.flush_tool_block(out);
+            } else {
+                self.flush_pending(out);
+            }
+            self.header_tokens.clear();
+            self.channel = MuseGlimmerChannel::Done;
+            return;
+        }
+        if m.eom == Some(token) {
+            if self.channel == MuseGlimmerChannel::ToolCall {
+                self.flush_tool_block(out);
+            } else {
+                self.flush_pending(out);
+            }
+            self.header_tokens.clear();
+            self.channel = MuseGlimmerChannel::Outside;
+            return;
+        }
+        if m.start == Some(token) {
+            if self.channel == MuseGlimmerChannel::ToolCall {
+                self.flush_tool_block(out);
+            } else {
+                self.flush_pending(out);
+            }
+            self.header_tokens.clear();
+            self.channel = MuseGlimmerChannel::Header;
+            return;
+        }
+        if m.message == Some(token) {
+            if self.channel == MuseGlimmerChannel::Header {
+                self.resolve_header_channel();
+            }
+            return;
+        }
+        match self.channel {
+            MuseGlimmerChannel::Header => self.header_tokens.push(token),
+            MuseGlimmerChannel::Outside | MuseGlimmerChannel::Done => {}
+            MuseGlimmerChannel::ToolCall => self.tool_tokens.push(token),
+            MuseGlimmerChannel::Thinking | MuseGlimmerChannel::Text => {
+                if self.channel == MuseGlimmerChannel::Thinking {
+                    self.reasoning_tokens += 1;
+                }
+                self.pending.push(token);
+                let text = self.tokenizer.decode(&self.pending);
+                if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+                    return;
+                }
+                self.flush_pending(out);
+            }
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<Delta>) {
+        if self.channel == MuseGlimmerChannel::ToolCall {
+            self.flush_tool_block(out);
+        } else {
+            self.flush_pending(out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1192,5 +1447,84 @@ mod tests {
             .collect();
         assert_eq!(content, raw);
         assert!(!deltas.iter().any(|d| matches!(d, Delta::ToolCall { .. })));
+    }
+
+    #[test]
+    fn muse_glimmer_reply_reader_parses_reasoning_content_and_atem_tools() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/tiny-muse-glimmer/tokenizer.json");
+        let tok = Tokenizer::from_file(&path).unwrap();
+        let markers = MuseGlimmerMarkers::of(&tok);
+        let tools = vec![Tool {
+            name: "calc".into(),
+            definition: serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "calc",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "expr": { "type": "string" },
+                            "precision": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
+        }];
+
+        // 1. Reasoning + final answer.
+        let reply1 = " to=self<|message|>Think Dublin.<|eom|><|start|>assistant to=user<|message|>Dublin<|eot|>";
+        let mut r1 = MuseGlimmerReplyReader::new(&tok, markers, &[], "call");
+        let mut d1 = Vec::new();
+        for id in tok.encode(reply1).unwrap() {
+            r1.push(id, &mut d1);
+        }
+        r1.finish(&mut d1);
+        let reasoning: String = d1
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = d1
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "Think Dublin.");
+        assert_eq!(content, "Dublin");
+        assert!(r1.reasoning_tokens() > 0);
+
+        // 2. Commentary + ATEM tool call with typed parameters.
+        let reply2 = " to=commentary<|message|>Computing...<|eom|><|start|>assistant to=calc<|message|><atem:function_calls>\n<atem:invoke name=\"calc\">\n<atem:parameter name=\"expr\"> 2 + 2 </atem:parameter>\n<atem:parameter name=\"precision\">4</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let mut r2 = MuseGlimmerReplyReader::new(&tok, markers, &tools, "call");
+        let mut d2 = Vec::new();
+        for id in tok.encode(reply2).unwrap() {
+            r2.push(id, &mut d2);
+        }
+        r2.finish(&mut d2);
+        let content2: String = d2
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content2, "Computing...");
+        let calls: Vec<&ToolCall> = d2
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "calc");
+        let parsed: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(parsed["expr"], Value::String(" 2 + 2 ".into()));
+        assert_eq!(parsed["precision"], serde_json::json!(4));
     }
 }

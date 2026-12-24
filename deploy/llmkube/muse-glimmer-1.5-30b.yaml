@@ -1,0 +1,105 @@
+# Muse-Glimmer-1.5-30B (ModelOpt NVFP4) served by Dlúth on one GB10 machine through
+# LLMKube's `generic` runtime. See docs/llmkube.md.
+#
+# Replace the REPLACE_ values (the PVC name holding the pre-staged weights and the GB10 node
+# name) before applying.
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: muse-glimmer-1-5-30b-dluth
+  namespace: default
+spec:
+  # Pre-staged model directory on a local PVC on the GB10 node.
+  source: pvc://REPLACE_WITH_MODELS_PVC/Muse-Glimmer-1.5-30B-NVFP4
+  format: safetensors
+  refreshPolicy: IfNotPresent
+  hardware:
+    accelerator: cuda
+    gpu:
+      enabled: true
+      count: 1
+      vendor: nvidia
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: muse-glimmer-1-5-30b-dluth
+  namespace: default
+  annotations:
+    inference.llmkube.dev/idle-endpoint: /idle
+spec:
+  modelRef: muse-glimmer-1-5-30b-dluth
+  runtime: generic
+  image: ghcr.io/defilantech/dluth-cuda-gb10:v0.1.10
+  args:
+    - serve
+    - --model
+    - /models/Muse-Glimmer-1.5-30B-NVFP4
+    - --draft
+    - /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+    - --kv-cache
+    - fp4
+    - --listen
+    - 0.0.0.0:8080
+    - --name
+    - muse-glimmer-1.5-30b
+    - --context
+    - "262144"
+  containerPort: 8080
+  endpoint:
+    port: 8080
+    path: /v1/chat/completions
+    type: ClusterIP
+  replicas: 1
+  rolloutPolicy:
+    waitForIdle: true
+  # The kernels in the image are compiled for the GB10 only (compute capability 12.1).
+  nodeSelector:
+    kubernetes.io/hostname: REPLACE_WITH_GB10_NODE
+  tolerations:
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+  resources:
+    gpu: 1
+    cpu: "8"
+    # No memory limit here: on the GB10 unified-memory weights are charged outside the pod's
+    # host memory figure. Leave room on the node (~16 GB device weights plus KV cache).
+  extraVolumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: REPLACE_WITH_MODELS_PVC
+        readOnly: true
+  extraVolumeMounts:
+    - name: models
+      mountPath: /models
+      readOnly: true
+  # Optional: require a key on /v1/. The Secret is yours to create; /health stays open.
+  # env:
+  #   - name: DLUTH_API_KEY
+  #     valueFrom:
+  #       secretKeyRef: {name: dluth-api-key, key: key}
+  probeOverrides:
+    # The server listens only once the weights are on the device (~10 s on a GB10).
+    startup:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 60
+    readiness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 4

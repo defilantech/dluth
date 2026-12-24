@@ -543,6 +543,84 @@ prompt tokens) after a warm-up request.
   BF16, `bf16_tiles_g128` keeps exact two-piece BF16 arithmetic, and the real-model NVFP4 batched prefill, MTP,
   and DFlash2 tests match `--guesses 0` with zero leaked device buffers.
 
+## Muse-Glimmer-1.5-30B ModelOpt NVFP4 initial serving baseline on a GB10, 2026-12-24 (UTC)
+
+Measured on the GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8088`) with `dluth-cuda serve --context 65536`
+on `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (`16.6 GB` of device weights and BF16 KV cache loaded in `11 s`,
+`sm_121a` BF16 Tensor Core W4A16 NVFP4 prefill GEMM `mg_nvfp4_gemm_tc`, vectorized `uint4` `lm_head`, GPU-side
+2-stage `argmax`, no speculative decoding yet). Requests used temperature `0`, reasoning effort `low`, `--cold`,
+`--max-tokens 128` (every answer cut at the limit), after one warm-up request, with the first `16,000` and
+`31,500` characters of `docs/learning/*.md` prepended for the 4K and 8K cases.
+
+| case | runs | prompt tokens | reused tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context | 3 | 170 | 149 | 0.56 | 304.3 | 13.1 |
+| 4K context | 1 | 3,992 | 141 | 26.76 | 149.2 | 9.5 |
+| 8K context | 1 | 7,520 | 0 | 54.82 | 137.2 | 8.6 |
+
+- **System-prompt prefix reuse works automatically within the sliding window.** Because Muse-Glimmer-1.5 places
+  the system prompt before the user message, empty-context and 4K `--cold` runs reused `138` to `149` live
+  system-prompt tokens while the live sequence stayed within the 2,048-token sliding window.
+- **This is the pre-DFlash-2, pre-FlashDecoding baseline.** Solo decode runs without CUDA Graphs or DFlash-2
+  speculation, and the 13 global NoPE layers scan their BF16 KV cache with one warp per head. NVFP4 DFlash-2
+  drafting, FlashDecoding split-K, and optional NVFP4 global KV compression are tracked in
+  [#197](https://github.com/defilantech/dluth/issues/197).
+
+## Muse-Glimmer-1.5-30B ModelOpt NVFP4 with DFlash-2, `sm_121a` FP4 MMA, and NVFP4 global KV on a GB10, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) over loopback (`127.0.0.1:8089`) with `dluth-cuda serve` on
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` paired with `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`
+(`--draft`, `--kv-cache fp4`, `--context 262144`, `15` guesses per sweep, `18.7 GB` of weights and 256K KV
+cache loaded in `15 s`). Changes for [#197](https://github.com/defilantech/dluth/issues/197): 2-stage
+`cp.async` Blackwell `sm_121a` `m16n8k64.kind::mxf4nvf4` NVFP4 block-scaled MMA dense GEMM and fused SwiGLU
+with `K_TILE = 128` 64-byte LPDDR5X bursts for `B <= 16` draft and verify sweeps, vectorized `uint4` BF16
+GEMM for DFlash-2 dynamic convolutions, FlashDecoding split-K attention for `eff_kv >= 512`, W4A16 NVFP4
+non-causal DFlash-2 block-diffusion drafter sharing raw target `embed_tokens` and `lm_head`, and
+unit-global-scale NVFP4 (`1x16` E2M1 + E4M3 scales, scale `1.0`) global NoPE KV cache (3.56x smaller global
+KV). Requests used temperature `0`, reasoning effort `low`, `--cold`, `--max-tokens 256` (every answer cut
+at the limit), after one warm-up request, with the same `31,500`-character 8K prefix (`7,520` prompt tokens).
+
+| case | runs | prompt tokens | reused tokens | first token, s | prompt tokens/s | generated tokens/s |
+|---|---|---|---|---|---|---|
+| empty context (`--draft --kv-cache fp4`, 256K) | 3 | 170 | 149 | 0.33 | 514.0 | 33.4 |
+| 8K context (`--draft --kv-cache fp4`, 256K) | 1 | 7,520 | 141 | 31.17 | 241.2 | 18.4 |
+
+- **Empty-context decode rose 2.55 times over the non-speculative baseline.** Median generation rose from
+  `13.1` to `33.4` tokens/s (`32.1` to `34.9` across 3 runs, accepting `206` to `210` guesses per 256-token
+  reply across `47` to `51` sweeps, up to `5.45` committed tokens per sweep).
+- **8K prompt reading rose 1.76 times and 8K decode rose 2.14 times.** First-token time at `7,520` prompt
+  tokens fell from `54.82 s` (`137.2` prompt tokens/s) to `31.17 s` (`241.2` prompt tokens/s), and 8K
+  generation rose from `8.6` to `18.4` tokens/s (`197` guesses accepted in `60` sweeps, `4.27` tokens per
+  sweep).
+- **256K context with DFlash-2 fits in `18.7 GB`.** Unit-global-scale NVFP4 global KV cuts the 13 global
+  layers' 256K KV allocation from `3.49 GB` (BF16) to `0.98 GB`, and `tiny_muse_glimmer_cuda_nvfp4_global_kv_matches_cpu_oracle`
+  matches the CPU oracle within `0.000225` top-1 log-probability.
+- **Speculative decoding is exact.** On the real 30B checkpoint (`real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10`),
+  DFlash-2 matches `--guesses 0` token for token across all 128 generated tokens.
+
+## Muse-Glimmer-1.5-30B ViT-G/14 perception encoder (MXFP8 + W4A16 NVFP4) on a GB10, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) with `real_muse_glimmer_30b_vision_cuda_parity_and_end_to_end` and
+live `dluth-cuda serve --draft --kv-cache fp4 --context 262144` on `meta-models/Muse-Glimmer-1.5-30B-NVFP4`
+([#198](https://github.com/defilantech/dluth/issues/198)). The 50-layer 1.8B ViT-G/14 encoder (`1.74 GB` on device:
+MXFP8 `attn.{q_proj,k_proj,v_proj,proj}` and `mlp.fc2` via `mg_vit_mxfp8_gemm_tc`, W4A16 NVFP4 `mlp.fc1` via
+`mg_nvfp4_gemm_tc`, BF16 `patch_embedding`, `vision_adapter`, and `vision_projection`, plus `head_dim = 96` BF16
+Tensor Core FlashAttention `mg_vit_attend_seg_tc_d96`) loads in `4.97 s` (`20.4 GB` total server footprint with
+30B LLM, DFlash-2, 256K NVFP4 global KV, and ViT-G/14 in `21 s`).
+
+| Input | Patch grid (`h x w`) | Unmerged patches | Merged vision tokens | ViT-G/14 encode latency (ms) |
+|---|---|---|---|---|
+| 512 x 512 | `36 x 36` | 1,296 | 324 | 346.2 |
+| 1024 x 1024 | `72 x 72` | 5,184 | 1,296 | 1,522.9 |
+
+- **CUDA vs CPU oracle parity.** On synthetic mixed MXFP8 + W4A16 NVFP4 + BF16 models (`tiny_muse_glimmer_vision_cuda_matches_cpu_oracle`),
+  GPU matches the FP32 CPU oracle within `0.000023` (`head_dim = 8`) and `0.000033` (`head_dim = 96`, `mg_vit_attend_seg_tc_d96`).
+  Across all 50 layers of the real 1.8B ViT-G/14 on a 56x56 image, GPU BF16 Tensor Core output achieves `0.998919`
+  cosine similarity against the FP32 CPU oracle.
+- **End-to-end multimodal serving and prefix isolation.** Live `dluth-cuda serve` accurately described inline PNG
+  images, reused `311/328` live KV tokens on a follow-up turn (`0.16 s` TTFT, `43.0` tok/s with DFlash-2), and
+  keyed media spans by SHA-256 so a different image of identical 224x224 dimensions had `0` false prefix reuse.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

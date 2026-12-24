@@ -82,6 +82,9 @@ Sample manifests live under `deploy/llmkube/`:
 
 - [`deploy/llmkube/qwen4-35b-a3b.yaml`](../deploy/llmkube/qwen4-35b-a3b.yaml) serves Qwen4-35B-A3B NVFP4
   with optional DFlash2 drafting, continuous batching (`--max-batch`), and `--cache-mb 4096` from a pre-staged PVC.
+- [`deploy/llmkube/muse-glimmer-1.5-30b.yaml`](../deploy/llmkube/muse-glimmer-1.5-30b.yaml) serves
+  Muse-Glimmer-1.5-30B NVFP4 with DFlash-2 drafting (`--draft`), unit-scale NVFP4 global KV (`--kv-cache fp4`),
+  and `--context 262144` on one GB10 node from a pre-staged PVC.
 - [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) stages Inkling 2 Mini from
   Hugging Face via `stageModel: true`.
 - [`deploy/llmkube/deepseek-v41-flash-1214.yaml`](../deploy/llmkube/deepseek-v41-flash-1214.yaml) deploys

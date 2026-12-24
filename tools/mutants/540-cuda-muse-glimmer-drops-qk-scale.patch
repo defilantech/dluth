@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-cuda --test muse_glimmer_cuda tiny_muse_glimmer_cuda_matches_cpu_oracle_and_golden
+# needs: gpu
+# Bug: drop qk_scale multiplier on Q inside mg_qk_norm_rope_kv_write.
+diff --git a/crates/dluth-cuda/kernels/muse_glimmer.cu b/crates/dluth-cuda/kernels/muse_glimmer.cu
+--- a/crates/dluth-cuda/kernels/muse_glimmer.cu
++++ b/crates/dluth-cuda/kernels/muse_glimmer.cu
+@@ -632,7 +632,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write(float* q, const float* k, co
+     __syncthreads();
+ 
+     if (tid < head_dim) {
+-        float s = is_q ? (inv_rms * qk_scale) : inv_rms;
++        float s = inv_rms;
+         buf[tid] = val * s;
+     }
+     __syncthreads();

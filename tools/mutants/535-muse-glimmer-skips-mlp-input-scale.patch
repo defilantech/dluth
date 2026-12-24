@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model validates_tiny_nvfp4_and_vision_weights
+# Bug: skip validating MLP input_scale tensors in need_nvfp4.
+diff --git a/crates/dluth-model/src/muse_glimmer/config.rs b/crates/dluth-model/src/muse_glimmer/config.rs
+--- a/crates/dluth-model/src/muse_glimmer/config.rs
++++ b/crates/dluth-model/src/muse_glimmer/config.rs
+@@ -658,7 +658,7 @@ fn need_nvfp4(w: &Weights, prefix: &str, rows: usize, cols: usize, need_input_sc
+     need(w, format!("{prefix}.weight"), &[rows, cols / 2], U8)?;
+     need(w, format!("{prefix}.weight_scale"), &[rows, cols / 16], F8E4M3)?;
+     need_f32_scalar(w, format!("{prefix}.weight_scale_2"))?;
+-    if need_input_scale {
++    if false && need_input_scale {
+         need_f32_scalar(w, format!("{prefix}.input_scale"))?;
+     }
+     Ok(())

@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_muse_glimmer_golden tiny_muse_glimmer_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: skip sigmoid attention output gating before o_proj.
+diff --git a/crates/dluth-model/src/muse_glimmer/model.rs b/crates/dluth-model/src/muse_glimmer/model.rs
+--- a/crates/dluth-model/src/muse_glimmer/model.rs
++++ b/crates/dluth-model/src/muse_glimmer/model.rs
+@@ -421,7 +421,6 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
+             );
+ 
+             // 6. Sigmoid attention output gating and O projection
+-            cpu::sigmoid_mul_inplace(&mut self.s.attended, &self.s.attn_gate);
+             layer.o_proj.matvec(h, q_dim, &self.s.attended, &mut self.s.delta);
+ 
+             // 7. Post-attention centered RMSNorm (post_norm_eps) + residual

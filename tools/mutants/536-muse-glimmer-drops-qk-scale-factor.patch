@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_muse_glimmer_golden tiny_muse_glimmer_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: drop qk_scale_factor multiplier after weightless Q RMSNorm.
+diff --git a/crates/dluth-model/src/muse_glimmer/model.rs b/crates/dluth-model/src/muse_glimmer/model.rs
+--- a/crates/dluth-model/src/muse_glimmer/model.rs
++++ b/crates/dluth-model/src/muse_glimmer/model.rs
+@@ -387,7 +387,7 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
+             for head in self.s.q.chunks_exact_mut(hd) {
+                 cpu::rmsnorm_plain(head, eps, &mut self.s.head_tmp);
+                 for (q, &t) in head.iter_mut().zip(&self.s.head_tmp) {
+-                    *q = t * qk_scale;
++                    *q = t;
+                 }
+             }
+             for head in self.s.k.chunks_exact_mut(hd) {

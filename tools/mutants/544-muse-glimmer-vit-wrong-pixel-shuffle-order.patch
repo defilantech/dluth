@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model pixel_shuffle_uses_channel_major_order_and_matches_exact_index
+# Bug: fold 2x2 spatial patches in spatial-major `(m2, D)` order instead of channel-major `(D, m2)` in Muse-Glimmer ViT pixel_shuffle.
+diff --git a/crates/dluth-model/src/muse_glimmer/vision.rs b/crates/dluth-model/src/muse_glimmer/vision.rs
+--- a/crates/dluth-model/src/muse_glimmer/vision.rs
++++ b/crates/dluth-model/src/muse_glimmer/vision.rs
+@@ -1423,7 +1423,7 @@ impl MuseGlimmerVisionEncoder for CpuMuseGlimmerVision {
+                 let patch_idx = shuffle_index[t * m2 + s];
+                 let src = &normed[patch_idx * d..(patch_idx + 1) * d];
+                 for c in 0..d {
+-                    shuffled[c * m2 + s] = src[c];
++                    shuffled[s * d + c] = src[c];
+                 }
+             }
+             // 7. vision_adapter: gelu(fc2(gelu(fc1(x)))), no bias.
