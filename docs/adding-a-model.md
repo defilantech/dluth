@@ -124,10 +124,11 @@ gate, not in the CPU sandbox.
 These are the assumptions the code makes about a model right now. Each one is a
 place where a new model either fits or has to change the engine.
 
-- **The model type is one of three.** `model_kind` in
+- **The model type is one of five.** `model_kind` in
   `crates/dluth-model/src/inkling/config.rs` maps `model_type` to `qwen3`,
-  `inkling2_loop`, or `qwen4_moe` (including multimodal checkpoints that carry
-  `text_config.model_type = "qwen4_moe"` plus `vision_config`) and refuses anything else.
+  `inkling2_loop`, `qwen4_moe` (including multimodal checkpoints that carry
+  `text_config.model_type = "qwen4_moe"` plus `vision_config`), `deepseek_v41`,
+  or `muse_glimmer` (`muse_glimmer_text`) and refuses anything else.
 - **A dense decoder is a plain Qwen3.** `load_config` in
   `crates/dluth-model/src/config.rs` refuses `rope_scaling`, non-default
   `rope_parameters`, any `layer_types` other than `full_attention`,

@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --test tiny_muse_glimmer_golden tiny_muse_glimmer_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: skip output_multiplier and final_logit_softcapping after lm_head.
+diff --git a/crates/dluth-model/src/muse_glimmer/model.rs b/crates/dluth-model/src/muse_glimmer/model.rs
+--- a/crates/dluth-model/src/muse_glimmer/model.rs
++++ b/crates/dluth-model/src/muse_glimmer/model.rs
+@@ -449,7 +449,6 @@ impl MuseGlimmerOps for CpuMuseGlimmerOps<'_> {
+         cpu::rmsnorm(&self.s.x, &self.final_norm, eps, &mut self.s.normed);
+         let mut logits = vec![0.0f32; self.cfg.vocab_size];
+         self.lm_head.matvec(self.cfg.vocab_size, h, &self.s.normed, &mut logits);
+-        cpu::scale_softcap_inplace(&mut logits, self.cfg.output_multiplier, self.cfg.final_logit_softcapping);
+         Ok(Some(logits))
+     }
+ }

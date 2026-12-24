@@ -5,6 +5,7 @@ use dluth_model::deepseek_v41::{self, DeepseekV41Cpu, DeepseekV41Effort, Deepsee
 use dluth_model::inkling::prompt::{single_turn, Effort};
 use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{self, InklingCpu, ModelKind};
+use dluth_model::muse_glimmer::{self, MuseGlimmerCpu, MuseGlimmerEffort};
 use dluth_model::qwen3::Qwen3Cpu;
 use dluth_model::qwen4::prompt::Qwen4Effort;
 use dluth_model::qwen4::{self, Qwen4Cpu};
@@ -100,6 +101,22 @@ impl Generator for DeepseekV41Cpu<'_> {
         on_token: &mut dyn FnMut(u32),
     ) -> Result<Vec<u32>, ModelError> {
         self.generate(prompt, max_new, eos, &mut |t| on_token(t))
+    }
+}
+
+impl Generator for MuseGlimmerCpu<'_> {
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u32>, ModelError> {
+        let mut stops = self.cfg().eos_token_ids.clone();
+        if !stops.contains(&eos) {
+            stops.push(eos);
+        }
+        self.generate_greedy_with(prompt, max_new, &stops, on_token)
     }
 }
 
@@ -420,7 +437,25 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             }
         }
         ModelKind::MuseGlimmer => {
-            return Err(Failure::Refused("Muse-Glimmer generation is not wired yet (tracked in #192)".into()));
+            if !args.images.is_empty() || args.max_image_pixels.is_some() {
+                return Err(Failure::Refused("Muse-Glimmer vision encoding is not wired yet (tracked in #198)".into()));
+            }
+            if !args.videos.is_empty() || args.max_video_frames.is_some() {
+                return Err(Failure::Refused("Muse-Glimmer vision encoding is not wired yet (tracked in #198)".into()));
+            }
+            let effort = MuseGlimmerEffort::parse(args.effort.as_deref().unwrap_or("low")).map_err(refused)?;
+            let cfg = muse_glimmer::load_config(&args.model).map_err(refused)?;
+            let mut stops = cfg.eos_token_ids.clone();
+            if let Some(eot) = tokenizer.token_id("<|eot|>") {
+                if !stops.contains(&eot) {
+                    stops.push(eot);
+                }
+            }
+            let eos = stops.last().copied().unwrap_or_else(|| cfg.primary_eos());
+            let prompt_text = muse_glimmer::single_turn_prompt(&args.prompt, effort);
+            let ids = tokenizer.encode(&prompt_text).map_err(refused)?;
+            let model = MuseGlimmerCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+            (Box::new(model), eos, ids, stops)
         }
     };
 

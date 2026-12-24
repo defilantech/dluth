@@ -34,6 +34,40 @@ pub fn rmsnorm_plain(x: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// Centered root-mean-square normalization (Gemma / Muse-Glimmer):
+/// `out[i] = x[i] / sqrt(mean(x^2) + eps) * (1.0 + w[i])`.
+pub fn rmsnorm_centered(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+    assert!(
+        !x.is_empty() && x.len() == w.len() && x.len() == out.len(),
+        "rmsnorm_centered: lengths {} {} {}",
+        x.len(),
+        w.len(),
+        out.len()
+    );
+    let mean_square = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (mean_square + eps).sqrt();
+    for ((o, &v), &g) in out.iter_mut().zip(x).zip(w) {
+        *o = v * scale * (1.0 + g);
+    }
+}
+
+/// Elementwise sigmoid output gating: `x[i] *= sigmoid(gate[i])`.
+pub fn sigmoid_mul_inplace(x: &mut [f32], gate: &[f32]) {
+    assert!(x.len() == gate.len(), "sigmoid_mul_inplace: lengths {} {}", x.len(), gate.len());
+    for (v, &g) in x.iter_mut().zip(gate) {
+        *v *= sigmoid(g);
+    }
+}
+
+/// Logit pre-scaling followed by tanh softcapping:
+/// `logits[i] = cap * tanh((logits[i] * multiplier) / cap)`.
+pub fn scale_softcap_inplace(logits: &mut [f32], multiplier: f32, cap: f32) {
+    assert!(cap > 0.0 && cap.is_finite(), "scale_softcap_inplace: invalid cap {cap}");
+    for v in logits.iter_mut() {
+        *v = softcap(*v * multiplier, cap);
+    }
+}
+
 /// Shortens a vector to length `threshold` if it is longer; shorter vectors are unchanged.
 ///
 /// The factor is `min(1, threshold / (length + 1e-6))`. The small constant keeps a zero
@@ -213,6 +247,71 @@ pub fn attention_one_query(
         for (s, &weight) in weights.iter().enumerate() {
             let at = s * stride + kv_head * head_dim;
             for (o, &value) in result.iter_mut().zip(&v_cache[at..at + head_dim]) {
+                *o += weight * value;
+            }
+        }
+    }
+}
+
+/// Grouped-query causal attention over a ring-buffered (or linear) KV cache with an optional
+/// sliding window.
+///
+/// Position `t` in `0..seq_len` is stored at slot `t % ring_cap` in `k_ring` and `v_ring`,
+/// each laid out as `[ring_cap][n_kv][head_dim]`. When `window > 0`, only the most recent
+/// `window` positions (`seq_len.saturating_sub(window)..seq_len`) are attended, and `ring_cap`
+/// must be at least `window.min(seq_len)`. When `window == 0`, all `0..seq_len` positions are
+/// attended and `ring_cap` must be at least `seq_len`.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_one_query_ring(
+    q: &[f32],
+    k_ring: &[f32],
+    v_ring: &[f32],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    ring_cap: usize,
+    seq_len: usize,
+    window: usize,
+    out: &mut [f32],
+) {
+    let stride = n_kv * head_dim;
+    assert!(
+        q.len() == n_heads * head_dim && out.len() == q.len(),
+        "attention_one_query_ring: q {} out {}",
+        q.len(),
+        out.len()
+    );
+    assert!(
+        seq_len > 0 && n_kv > 0 && n_heads.is_multiple_of(n_kv),
+        "attention_one_query_ring: {n_heads} heads, {n_kv} kv heads, {seq_len} positions"
+    );
+    let start = if window == 0 { 0 } else { seq_len.saturating_sub(window) };
+    let span = seq_len - start;
+    assert!(
+        ring_cap >= span && k_ring.len() >= ring_cap * stride && v_ring.len() >= ring_cap * stride,
+        "attention_one_query_ring: ring_cap {ring_cap} (bufs {} / {}) cannot hold {span} positions",
+        k_ring.len(),
+        v_ring.len()
+    );
+    let group = n_heads / n_kv;
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let mut weights = vec![0.0f32; span];
+    for h in 0..n_heads {
+        let kv_head = h / group;
+        let query = &q[h * head_dim..(h + 1) * head_dim];
+        for (idx, weight) in weights.iter_mut().enumerate() {
+            let slot = (start + idx) % ring_cap;
+            let at = slot * stride + kv_head * head_dim;
+            let key = &k_ring[at..at + head_dim];
+            *weight = query.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale;
+        }
+        softmax_inplace(&mut weights);
+        let result = &mut out[h * head_dim..(h + 1) * head_dim];
+        result.fill(0.0);
+        for (idx, &weight) in weights.iter().enumerate() {
+            let slot = (start + idx) % ring_cap;
+            let at = slot * stride + kv_head * head_dim;
+            for (o, &value) in result.iter_mut().zip(&v_ring[at..at + head_dim]) {
                 *o += weight * value;
             }
         }
@@ -466,6 +565,47 @@ mod tests {
         let mut o = [0.0; 3];
         vecadd(&[1.0, 2.0, 3.0], &[0.5, -2.0, 10.0], &mut o);
         close(&o, &[1.5, 0.0, 13.0], 0.0);
+    }
+
+    #[test]
+    fn rmsnorm_centered_known() {
+        // Zero weights match rmsnorm_plain (since 1.0 + 0.0 == 1.0).
+        let x = [3.0f32, 4.0];
+        let mut plain = [0.0f32; 2];
+        let mut centered = [0.0f32; 2];
+        rmsnorm_plain(&x, 1e-5, &mut plain);
+        rmsnorm_centered(&x, &[0.0, 0.0], 1e-5, &mut centered);
+        close(&centered, &plain, 1e-7);
+
+        // Non-zero weights apply (1.0 + w[i]).
+        rmsnorm_centered(&x, &[0.5, -0.25], 0.0, &mut centered);
+        let rms = 12.5f32.sqrt();
+        close(&centered, &[3.0 / rms * 1.5, 4.0 / rms * 0.75], 1e-6);
+    }
+
+    #[test]
+    fn sigmoid_mul_and_scale_softcap_known() {
+        let mut x = [2.0f32, -4.0];
+        sigmoid_mul_inplace(&mut x, &[0.0, 100.0]);
+        close(&x, &[1.0, -4.0], 1e-6);
+
+        let mut logits = [0.0f32, 1000.0, -1000.0, 10.0];
+        scale_softcap_inplace(&mut logits, 0.5, 20.0);
+        let want3 = 20.0 * (5.0f32 / 20.0).tanh();
+        close(&logits, &[0.0, 20.0, -20.0, want3], 1e-5);
+    }
+
+    #[test]
+    fn attention_ring_window_evicts_old_tokens_and_wraps() {
+        // Window of 2 stored in a ring of capacity 2, after 3 positions (0, 1, 2):
+        // slot 0 holds pos 2 (overwrote pos 0), slot 1 holds pos 1.
+        // Only pos 1 and pos 2 are attended.
+        let k_ring = [0.0f32, 3f32.ln()]; // slot 0 = pos 2 (k=0), slot 1 = pos 1 (k=ln 3)
+        let v_ring = [8.0f32, 4.0]; // slot 0 = pos 2 (v=8), slot 1 = pos 1 (v=4)
+        let mut o = [0.0f32];
+        attention_one_query_ring(&[1.0], &k_ring, &v_ring, 1, 1, 1, 2, 3, 2, &mut o);
+        // pos 1 weight = 3/4, pos 2 weight = 1/4 => 0.75 * 4 + 0.25 * 8 = 5.0.
+        close(&o, &[5.0], 1e-5);
     }
 
     #[test]
