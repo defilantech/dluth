@@ -684,6 +684,51 @@ baseline (`997b44d2`):
   log-probability diff; `nvfp4_quantize_acts_smem_matches_wide_bit_for_bit` verifies `mg_nvfp4_quantize_acts_3p_smem`
   matches `mg_nvfp4_quantize_acts_3p_wide` bit-for-bit at `cols = 24,576`.
 
+## Muse-Glimmer-1.5-30B GB10 Pass 5 decode, top-k verify, and prefill polish, 2026-12-24 (UTC)
+
+Measured on the same GB10 (`afi-spark-003`) with `dluth-cuda serve --draft --kv-cache fp4 --context 65536` (`19.7 GB`
+total device footprint, boot `24 s`, adaptive `7..=15` DFlash-2 guesses, `--prompt-batch 1024`). Changes over Pass 4
+(`062c3922`):
+
+- **32-row/CTA (`2` M-tiles/CTA) NVFP4 MMA decode with cross-CTA split-K and max smem carveout**
+  (`mg_nvfp4_mma_gemm_b16_k128_m32`, `_m32_splitk`, `_qkvg_m32`, `_softcap_m32`, `_argmax_m32`, `mg_splitk_reduce`,
+  `REG:80-84 STACK:0`). Reuses every L1/L2 `__ldg` activation read across 2 M-tiles, requests max smem carveout for
+  3 CTAs/SM (`30.3 KB` static smem) across `m32` and `gate_up_b16_k128`, and splits K (`split_k = 2` on `o_proj`,
+  `split_k = 4` on `mlp_down_proj` and small draft projections) to eliminate 48-SM tail-wave starvation (`o_proj +
+  mlp_down_proj` dropped from `41.47 ms` to `32.22 ms + 0.74 ms` reduce, `verify16_arg` from `105.29 ms` to `97.19 ms`).
+- **CUDA-Graphed `verify_batch_topk` (`k <= 64`) and `verify_batch_logits`** (`mg_nvfp4_mma_gemm_b16_k128_softcap_m32`
+  + `mg_topk_stage1` + O(k) pointer-merge `mg_topk_stage2`, `REG:40-46 STACK:0`). Default Muse-Glimmer sampling
+  (`temperature=1.0, top_p=0.95, top_k=64`) now runs inside a captured CUDA graph transferring `8 KB` instead of
+  `12.9 MB` per sweep (`verify16_topk64 = 96.86 ms` vs `115.48 ms` + CPU scan before), matching greedy sweep latency
+  within `0.4 ms/sweep` and matching full-vocab `Sampler::pick` bit-for-bit.
+- **Coalesced dynamic-smem `mg_post_norm_res_pre_norm_q3p` and `mg_nvfp4_quantize_acts_3p`** (`cols <= 8192`,
+  `REG:44-48 STACK:0`). Replaces 64-byte-strided `16 * tid` DRAM loads/stores with coalesced `float4`/`uint2` bursts
+  staged through `<= 32 KB` smem (`mg_post_norm_res_pre_norm_q3p` dropped from `67.01 ms` to `41.43 ms` per 1024-token
+  prefill chunk; `mg_nvfp4_quantize_acts_3p` dropped from `~12 ms` to `5.73 ms`).
+- **2-row/warp `mg_bf16_gemm_b16` (`REG:72 STACK:0`) and drafter/engine polish.** Unrolls `batch <= 16` into registers,
+  deduplicates `quantize_acts(d.ing_ctx_buf)` in `ingest_drafter_from_tapped` (10 launches -> 1), and aligns
+  `MuseGlimmerEngine::build_prompt` with `Qwen4Engine` so multi-turn follow-ups that omit prior `reasoning` reuse
+  100% of the previous turn's KV cache.
+
+| Case | Pass 4 (`062c3922`) | Pass 5 (this pass) | Delta |
+|---|---|---|---|
+| Greedy prose decode (`temp=0`) | `106.7-110.0 ms/sweep` | `105.1 ms/sweep` (`22.0 tok/s`) | `-2 to -5 ms/sweep` |
+| Default sampling prose (`temp=1.0, top_p=0.95, top_k=64`) | `~134-136 ms/sweep` (ungraphed `verify_batch_logits`) | `105.5 ms/sweep` (`21.7 tok/s`) | `-28 to -30 ms/sweep` |
+| Greedy JSON decode (`temp=0`, adaptive `7..=15`) | `55.3 tok/s` (`112.9 ms/sweep`) | `87.3 tok/s` (`105.8 ms/sweep`) | `-7.1 ms/sweep` |
+| Default sampling JSON (`temp=1.0, top_p=0.95, top_k=64`) | ungraphed `verify_batch_logits` | `90.7 tok/s` (`106.0 ms/sweep`) | matches greedy |
+| Multi-turn follow-up omitting `reasoning` | re-prefilled full prior assistant turn | `339/352` tokens reused (`0.10 s` prompt) | 100% prior turn reuse |
+| Cold 5.8K prefill (`5,661` new) | `1,134.7 tok/s` new (at 4.8K) | `1,169.6 tok/s` new (`1,198.1` E2E, `4.84 s`) | `+35 tok/s` |
+| Cold 11.4K prefill (`11,439` new) | `1,104.9 tok/s` (at 9.3K) | `1,143.9 tok/s` (`10.00 s`) | `+39 tok/s` |
+| Cold 22.7K prefill (`22,719` new) | `1,078.4 tok/s` (at 18.3K) | `1,097.5 tok/s` (`20.70 s`) | `+19 tok/s` |
+| Long-context decode (22.7K prompt) | `113.6 ms/sweep` (at 18.3K) | `111.4 ms/sweep` (`51.2 tok/s` at 22.7K) | `-2.2 ms/sweep` |
+| Real 30B DFlash-2 parity (`guesses=7` / `guesses=15`) | `29.75` / `28.89 tok/s` | `32.37` / `31.07 tok/s` (`128/128` exact) | `+8.8%` / `+7.5%` |
+
+- **Zero accuracy drift.** `real_muse_glimmer_30b_cuda_matches_recorded_golden_and_benchmarks_gb10` matches all 6
+  golden tokens (`0.00590` max top-5 log-probability diff, limit `0.02`) and `128/128` exact DFlash-2 parity.
+  `gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle` additionally verifies graphed `verify_batch_topk`
+  capture and replay match `verify_batch_logits` and `Sampler::pick` bit-for-bit and preserve KV continuity across
+  advancing `start_pos` (`0.00589` max logprob diff vs CPU).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve --test engine muse_glimmer_engine_reuses_prefix_when_turn_omits_reasoning_and_uses_topk_verify
+# Bug: MuseGlimmerEngine multi-turn prefix reuse rejects follow-up turns that omit prior reasoning.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -3376,11 +3376,7 @@ impl<O: MuseGlimmerOps> MuseGlimmerEngine<'_, O> {
+                     let prev_reply = &request.messages[served.messages.len()];
+                     if prev_reply.role == Role::Assistant
+                         && prev_reply.content.trim() == served.content.trim()
+                         && prev_reply.tool_calls == served.tool_calls
+-                        && prev_reply
+-                            .reasoning
+-                            .as_deref()
+-                            .filter(|r| !r.is_empty())
+-                            .is_none_or(|r| r.trim() == served.reasoning.trim())
++                        && prev_reply.reasoning.as_deref().unwrap_or("") == served.reasoning
+                     {
+                         let new_msgs = &request.messages[served.messages.len() + 1..];

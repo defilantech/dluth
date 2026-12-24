@@ -626,8 +626,59 @@ fn gqa16_hd128_nvfp4_tc_prefill_and_k512_decode_match_cpu_oracle() {
     let max_d5 = lp_c5.iter().zip(&lp_g5).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_d5 <= 0.01, "GQA-16 post-graph-replay KV continuity max logprob diff {max_d5} > 0.01");
 
+    // 5. Graphed `verify_batch_topk` (k=16) capture + replay must match `verify_batch_logits`
+    // bit-for-bit on `(id, val)` and under `Sampler::pick_from_top`, and advance KV cleanly.
+    let base_pos = gpu.cached();
+    let gpu_logits1 = gpu.verify_batch_logits(&ver_batch).unwrap();
+    let gpu_logits2 = gpu.verify_batch_logits(&ver_batch2).unwrap();
+    gpu.truncate(base_pos).unwrap();
+
+    let gpu_topk1 = gpu.verify_batch_topk(&ver_batch, 16).unwrap();
+    let gpu_topk2 = gpu.verify_batch_topk(&ver_batch2, 16).unwrap();
+    let cpu_topk1 = cpu.verify_batch_topk(&ver_batch, 16).unwrap();
+    let cpu_topk2 = cpu.verify_batch_topk(&ver_batch2, 16).unwrap();
+
+    let sampling = dluth_model::inkling::sample::Sampling {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 16,
+        presence_penalty: 0.0,
+        seed: 7,
+    };
+    let mut s_full = dluth_model::inkling::sample::Sampler::new(sampling);
+    let mut s_topk = dluth_model::inkling::sample::Sampler::new(sampling);
+    for (pass_idx, (g_logits, g_topk, c_topk)) in
+        [(&gpu_logits1, &gpu_topk1, &cpu_topk1), (&gpu_logits2, &gpu_topk2, &cpu_topk2)].into_iter().enumerate()
+    {
+        for (row_idx, ((lrow, trow), crow)) in g_logits.iter().zip(g_topk).zip(c_topk).enumerate() {
+            let mut want: Vec<(u32, f32)> = lrow.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            want.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            want.truncate(16);
+            assert_eq!(
+                trow, &want,
+                "verify_batch_topk pass {pass_idx} row {row_idx} must match verify_batch_logits top-16 bit-for-bit"
+            );
+            assert_eq!(
+                s_topk.pick_from_top(trow),
+                s_full.pick(lrow),
+                "pick_from_top pass {pass_idx} row {row_idx} must match full-vocab pick bit-for-bit"
+            );
+            assert_eq!(
+                trow[0].0, crow[0].0,
+                "verify_batch_topk pass {pass_idx} row {row_idx} top-1 must match CPU oracle"
+            );
+        }
+    }
+
+    let cpu_l6 = cpu.step(19).unwrap();
+    let gpu_l6 = gpu.step(19).unwrap();
+    let lp_c6 = log_softmax(&cpu_l6);
+    let lp_g6 = log_softmax(&gpu_l6);
+    let max_d6 = lp_c6.iter().zip(&lp_g6).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_d6 <= 0.01, "GQA-16 post-topk-replay KV continuity max logprob diff {max_d6} > 0.01");
+
     eprintln!(
-        "gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}, b1={max_d4:.6}, replay_kv={max_d5:.6}"
+        "gqa16_hd128_nvfp4_tc_prefill: prefill={max_d1:.6}, splitk={max_d2:.6}, wrap={max_d3:.6}, b1={max_d4:.6}, replay_kv={max_d5:.6}, topk_replay_kv={max_d6:.6}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
