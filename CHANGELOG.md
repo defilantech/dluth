@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.11](https://github.com/defilantech/dluth/compare/v0.1.10...v0.1.11) (2026-12-24)
+
+
+### Features
+
+* **muse_glimmer:** add Muse-Glimmer-1.5-30B inference, DFlash-2, NVFP4 KV, and ViT-G/14 on GB10 ([#199](https://github.com/defilantech/dluth/issues/199)) ([997b44d](https://github.com/defilantech/dluth/commit/997b44d21f1d5370b50b563ed1f4fe0ca81ef2b2))
+
+
+### Bug Fixes
+
+* **muse_glimmer:** normalize ATEM tool prefixes and add DFlash-2 ring rewind slack ([#203](https://github.com/defilantech/dluth/issues/203)) ([b7d7484](https://github.com/defilantech/dluth/commit/b7d7484eb3d51a5b90503f0fe0cc024ab4bc5d48))
+
+
+### Performance Improvements
+
+* **cuda:** optimize Muse-Glimmer GB10 prefill, decode, and TC attention ([#201](https://github.com/defilantech/dluth/issues/201)) ([062c392](https://github.com/defilantech/dluth/commit/062c392250f9a3b7724e6be7538850c311e930f6))
+* **muse_glimmer:** add 32-row split-K decode, graphed top-k verify, and coalesced norm/quantize ([#202](https://github.com/defilantech/dluth/issues/202)) ([424c163](https://github.com/defilantech/dluth/commit/424c1637eaae405ab10ba051fe3fd23afb7178a5))
+
 ## [0.1.10](https://github.com/defilantech/dluth/compare/v0.1.9...v0.1.10) (2026-12-22)
 
 
