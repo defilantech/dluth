@@ -432,3 +432,20 @@ fn generates_from_the_tiny_muse_glimmer_model_end_to_end() {
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
     assert!(stderr.contains("generated: 4 tokens"), "stderr: {stderr}");
 }
+
+#[test]
+fn generates_from_the_tiny_nemochonk_model_end_to_end() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-nemochonk")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let run = || {
+        dluth(&["generate", "--model", &dir, "--prompt", "hi", "--effort", "low", "--max-new", "4", "--max-seq", "64"])
+    };
+    let out = run();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.contains("generated: 4 tokens"), "stderr: {stderr}");
+    assert_eq!(run().stdout, out.stdout, "greedy generation must be repeatable");
+}

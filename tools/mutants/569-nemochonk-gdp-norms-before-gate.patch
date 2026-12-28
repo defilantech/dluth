@@ -1,0 +1,19 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: rmsnorm_gated_after normalizes before applying the SiLU gate instead of after.
+diff --git a/crates/dluth-kernels/src/nemochonk.rs b/crates/dluth-kernels/src/nemochonk.rs
+--- a/crates/dluth-kernels/src/nemochonk.rs
++++ b/crates/dluth-kernels/src/nemochonk.rs
+@@ -140,10 +140,10 @@ pub fn rmsnorm_gated_after(
+     let mut gated = vec![0.0f32; head_dim];
+     for h in 0..heads {
+         let range = h * head_dim..(h + 1) * head_dim;
+-        for ((dst, &xv), &gv) in gated.iter_mut().zip(&x[range.clone()]).zip(&gate[range.clone()]) {
+-            *dst = xv * silu(gv);
++        rmsnorm(&x[range.clone()], &weight[range.clone()], eps, &mut gated);
++        for ((dst, &nv), &gv) in out[range.clone()].iter_mut().zip(&gated).zip(&gate[range]) {
++            *dst = nv * silu(gv);
+         }
+-        rmsnorm(&gated, &weight[range.clone()], eps, &mut out[range]);
+     }
+ }
+ 

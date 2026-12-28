@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: sigmoid_score_bias_route includes the load-balancing bias in the expert weights instead of selection only.
+diff --git a/crates/dluth-kernels/src/nemochonk.rs b/crates/dluth-kernels/src/nemochonk.rs
+--- a/crates/dluth-kernels/src/nemochonk.rs
++++ b/crates/dluth-kernels/src/nemochonk.rs
+@@ -481,7 +481,7 @@ pub fn sigmoid_score_bias_route(logits: &[f32], bias: &[f32], topk: usize, route
+         .collect();
+     keys.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+ 
+-    let mut chosen: Vec<(usize, f32)> = keys[..topk].iter().map(|&(_, idx)| (idx, sigmoid(logits[idx]))).collect();
++    let mut chosen: Vec<(usize, f32)> = keys[..topk].iter().map(|&(score, idx)| (idx, score)).collect();
+     let sum: f32 = chosen.iter().map(|&(_, w)| w).sum();
+     let scale = routed_scale / sum;
+     for (_, w) in &mut chosen {

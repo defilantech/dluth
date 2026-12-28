@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: clamped_relu2_inplace skips squaring the clamped ReLU activation.
+diff --git a/crates/dluth-kernels/src/nemochonk.rs b/crates/dluth-kernels/src/nemochonk.rs
+--- a/crates/dluth-kernels/src/nemochonk.rs
++++ b/crates/dluth-kernels/src/nemochonk.rs
+@@ -87,7 +87,7 @@ pub fn clamped_relu2_inplace(x: &mut [f32], clamp_scale: f32) {
+     for v in x.iter_mut() {
+         let clamped = clamp_scale * (*v * inv).tanh();
+         let relu = if clamped.is_nan() { clamped } else { clamped.max(0.0) };
+-        *v = relu * relu;
++        *v = relu;
+     }
+ }
+ 

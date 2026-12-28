@@ -9,6 +9,7 @@ use dluth_model::muse_glimmer::{
     self, CpuMuseGlimmerVision, MuseGlimmerCpu, MuseGlimmerEffort, MuseGlimmerVideoPromptLayout,
     MuseGlimmerVisionEncoder, MuseGlimmerVisionTokens,
 };
+use dluth_model::nemochonk::{self, NemoChonkCpu, NemoChonkEffort, SpecialTokenPolicy, TekkenTokenizer};
 use dluth_model::qwen3::Qwen3Cpu;
 use dluth_model::qwen4::prompt::Qwen4Effort;
 use dluth_model::qwen4::{self, Qwen4Cpu};
@@ -335,12 +336,71 @@ fn classify(e: ModelError) -> Failure {
     }
 }
 
+fn generate_nemochonk(args: GenerateArgs) -> Result<(), Failure> {
+    let refused = |e: ModelError| Failure::Refused(e.to_string());
+    if !args.images.is_empty() || args.max_image_pixels.is_some() {
+        return Err(Failure::Refused("--image is not yet supported for NemoChonk models".into()));
+    }
+    if !args.videos.is_empty() || args.max_video_frames.is_some() {
+        return Err(Failure::Refused("--video is not supported for NemoChonk models".into()));
+    }
+    let effort = NemoChonkEffort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
+    let cfg = nemochonk::load_config(&args.model).map_err(refused)?;
+    let weights = Weights::open_dir(&args.model).map_err(refused)?;
+    let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(refused)?;
+    let eos = tokenizer.eos_id().map_err(refused)?;
+    let prompt_ids = nemochonk::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?;
+    let mut model = NemoChonkCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
+
+    let started = Instant::now();
+    let mut first_token_at = None;
+    let mut shown = String::new();
+    let mut text_ids: Vec<u32> = Vec::new();
+    let mut stdout = std::io::stdout();
+    let generated = model
+        .generate(&prompt_ids, args.max_new, eos, &mut |token| {
+            first_token_at.get_or_insert_with(Instant::now);
+            if token == eos {
+                return;
+            }
+            text_ids.push(token);
+            let text = tokenizer.decode(&text_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+            if !text.ends_with('\u{FFFD}') && text.len() > shown.len() && text.starts_with(&shown) {
+                let _ = write!(stdout, "{}", &text[shown.len()..]);
+                let _ = stdout.flush();
+                shown = text;
+            }
+        })
+        .map_err(classify)?;
+    let elapsed = started.elapsed();
+    let text = tokenizer.decode(&text_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+    if text.len() > shown.len() && text.starts_with(&shown) {
+        let _ = write!(stdout, "{}", &text[shown.len()..]);
+    }
+    let _ = writeln!(stdout);
+    let _ = stdout.flush();
+
+    let ttft = first_token_at.map(|t| t.duration_since(started).as_secs_f64()).unwrap_or(0.0);
+    let decode_secs =
+        first_token_at.map(|t| elapsed.saturating_sub(t.duration_since(started)).as_secs_f64()).unwrap_or(0.0);
+    let decode_tokens = generated.saturating_sub(1);
+    let decode_rate = if decode_tokens > 0 && decode_secs > 0.0 { decode_tokens as f64 / decode_secs } else { 0.0 };
+    eprintln!(
+        "prompt: {} tokens, generated: {} tokens, ttft: {:.2}s, decode: {:.1} tok/s",
+        prompt_ids.len(),
+        generated,
+        ttft,
+        decode_rate
+    );
+    Ok(())
+}
+
 fn generate(args: GenerateArgs) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
     // The model's own configuration says which model it is.
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
     if kind == ModelKind::NemoChonk {
-        return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
+        return generate_nemochonk(args);
     }
     let weights = Weights::open_dir(&args.model).map_err(refused)?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
