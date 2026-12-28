@@ -231,6 +231,134 @@ impl DsaCache {
     }
 }
 
+struct MtpLayerWeights<'a> {
+    attn_norm: Vec<f32>,
+    wq: &'a [u8],
+    wk: &'a [u8],
+    wv: &'a [u8],
+    wo: &'a [u8],
+    q_input_norm_w: Vec<f32>,
+    q_input_norm_b: Vec<f32>,
+    k_norm_w: Vec<f32>,
+    k_norm_b: Vec<f32>,
+    idx_wq_b: &'a [u8],
+    idx_wk: &'a [u8],
+    idx_weights_proj: &'a [u8],
+    ffn_norm: Vec<f32>,
+    shortcut_norm: Vec<f32>,
+    gate: &'a [u8],
+    router_biases: Vec<f32>,
+    down_proj: &'a [u8],
+    latent_norm: Vec<f32>,
+    up_proj: &'a [u8],
+    shared_w1: &'a [u8],
+    shared_w2: &'a [u8],
+    experts: Vec<ExpertWeights<'a>>,
+}
+
+impl<'a> MtpLayerWeights<'a> {
+    fn load(w: &'a Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
+        let mut experts = Vec::with_capacity(cfg.moe.num_experts);
+        for e in 0..cfg.moe.num_experts {
+            let ep = format!("{p}.experts.{e}");
+            let ew = match cfg.weight_format {
+                NemoChonkWeightFormat::Bf16 => ExpertWeights::Bf16 {
+                    w1: w.bytes(&format!("{ep}.w1.weight"))?,
+                    w2: w.bytes(&format!("{ep}.w2.weight"))?,
+                },
+                NemoChonkWeightFormat::Fp8Mxfp4 => ExpertWeights::Mxfp4 {
+                    w1_codes: w.bytes(&format!("{ep}.w1.weight"))?,
+                    w1_scales: w.bytes(&format!("{ep}.w1.weight_scale"))?,
+                    w2_codes: w.bytes(&format!("{ep}.w2.weight"))?,
+                    w2_scales: w.bytes(&format!("{ep}.w2.weight_scale"))?,
+                },
+            };
+            experts.push(ew);
+        }
+        Ok(Self {
+            attn_norm: load_f32_vec(w, &format!("{p}.attention_norm.weight"))?,
+            wq: w.bytes(&format!("{p}.attention.wq.weight"))?,
+            wk: w.bytes(&format!("{p}.attention.wk.weight"))?,
+            wv: w.bytes(&format!("{p}.attention.wv.weight"))?,
+            wo: w.bytes(&format!("{p}.attention.wo.weight"))?,
+            q_input_norm_w: load_f32_vec(w, &format!("{p}.attention.indexer.q_input_norm.weight"))?,
+            q_input_norm_b: load_f32_vec(w, &format!("{p}.attention.indexer.q_input_norm.bias"))?,
+            k_norm_w: load_f32_vec(w, &format!("{p}.attention.indexer.k_norm.weight"))?,
+            k_norm_b: load_f32_vec(w, &format!("{p}.attention.indexer.k_norm.bias"))?,
+            idx_wq_b: w.bytes(&format!("{p}.attention.indexer.wq_b.weight"))?,
+            idx_wk: w.bytes(&format!("{p}.attention.indexer.wk.weight"))?,
+            idx_weights_proj: w.bytes(&format!("{p}.attention.indexer.weights_proj.weight"))?,
+            ffn_norm: load_f32_vec(w, &format!("{p}.ffn_norm.weight"))?,
+            shortcut_norm: load_f32_vec(w, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
+            gate: w.bytes(&format!("{p}.gate.weight"))?,
+            router_biases: load_f32_vec(w, &format!("{p}.router_biases"))?,
+            down_proj: w.bytes(&format!("{p}.routed_expert_down_proj.weight"))?,
+            latent_norm: load_f32_vec(w, &format!("{p}.routed_expert_norm.weight"))?,
+            up_proj: w.bytes(&format!("{p}.routed_expert_up_proj.weight"))?,
+            shared_w1: w.bytes(&format!("{p}.shared_experts.w1.weight"))?,
+            shared_w2: w.bytes(&format!("{p}.shared_experts.w2.weight"))?,
+            experts,
+        })
+    }
+}
+
+struct MtpCpu<'a> {
+    norm_e: Vec<f32>,
+    norm_h: Vec<f32>,
+    linear: &'a [u8],
+    final_norm: Vec<f32>,
+    layers: Vec<MtpLayerWeights<'a>>,
+    caches: Vec<DsaCache>,
+    pos: usize,
+}
+
+impl<'a> MtpCpu<'a> {
+    fn load(w: &'a Weights, cfg: &NemoChonkConfig, max_seq: usize) -> Result<Option<Self>, ModelError> {
+        let Some(mtp) = cfg.mtp else {
+            return Ok(None);
+        };
+        let mut layers = Vec::with_capacity(mtp.n_layers);
+        let mut caches = Vec::with_capacity(mtp.n_layers);
+        for i in 0..mtp.n_layers {
+            layers.push(MtpLayerWeights::load(w, &format!("mtp_layers.{i}"), cfg)?);
+            caches.push(DsaCache::new(max_seq, cfg.attn_kv_dim(), mtp.dsa.head_dim));
+        }
+        Ok(Some(Self {
+            norm_e: load_f32_vec(w, "mtp_norm_e.weight")?,
+            norm_h: load_f32_vec(w, "mtp_norm_h.weight")?,
+            linear: w.bytes("mtp_linear.weight")?,
+            final_norm: load_f32_vec(w, "mtp_norm.weight")?,
+            layers,
+            caches,
+            pos: 0,
+        }))
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
+        for c in &mut self.caches {
+            c.reset();
+        }
+    }
+}
+
+struct PendingVerifyCpu {
+    start_pos: usize,
+    prev_target_hidden: Vec<f32>,
+    tokens: Vec<u32>,
+    target_hiddens: Vec<Vec<f32>>,
+    gdp_snapshots: Vec<Vec<GdpState>>,
+}
+
+/// Statistics returned by speculative NemoChonk generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpecStats {
+    pub produced: usize,
+    pub sweeps: usize,
+    pub drafted: usize,
+    pub accepted: usize,
+}
+
 /// Backend contract for running Mistral 5 Nano / NemoChonk text decoding.
 pub trait NemoChonkOps {
     fn cfg(&self) -> &NemoChonkConfig;
@@ -241,6 +369,54 @@ pub trait NemoChonkOps {
     /// Advances the model by one token id, returning FP32 `[vocab_size]` logits when `want_logits`
     /// is true (skipping the unembedding projection when false).
     fn step_token_inner(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, ModelError>;
+
+    /// Advances the model by a non-empty prompt chunk, returning logits for the final token when
+    /// `want_last_logits` is true. Backends override this to batch weight reads across the chunk.
+    fn prefill_batch(&mut self, tokens: &[u32], want_last_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("prefill_batch requires at least one token".into()));
+        }
+        let (&last, prefix) = tokens.split_last().expect("non-empty");
+        for &tok in prefix {
+            self.step_token_inner(tok, false)?;
+        }
+        self.step_token_inner(last, want_last_logits)
+    }
+
+    /// Whether the loaded checkpoint includes a built-in MTP speculative draft head.
+    fn has_mtp(&self) -> bool {
+        self.cfg().mtp.is_some()
+    }
+
+    /// Configured MTP draft depth (`0` when absent).
+    fn mtp_depth(&self) -> usize {
+        self.cfg().mtp.map_or(0, |m| m.depth)
+    }
+
+    /// Runs up to `num_drafts` autoregressive MTP draft steps from `(anchor_token, last_hidden)`
+    /// without advancing committed target or MTP state. When `return_logits` is true, also returns
+    /// each draft step's FP32 `[vocab_size]` logits (used by golden and parity tests).
+    fn draft_mtp(
+        &mut self,
+        _anchor_token: u32,
+        _num_drafts: usize,
+        _return_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), ModelError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+
+    /// Runs a batched target verification pass over `tokens` (`1 + K`: anchor plus `K` drafts),
+    /// snapshotting GDP states for rollback, and returns FP32 `[vocab_size]` logits for every
+    /// position `0..=K`. Must be followed by `commit_verified(accepted)`.
+    fn verify_batch(&mut self, _tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        Err(ModelError::Format("verify_batch is not supported by this backend".into()))
+    }
+
+    /// Commits `accepted` drafted tokens (`0..=K`) from the preceding `verify_batch`, rolling back
+    /// rejected target GDP + DSA states and syncing the MTP KV cache with exact target hiddens.
+    fn commit_verified(&mut self, _accepted: usize) -> Result<(), ModelError> {
+        Err(ModelError::Format("commit_verified is not supported by this backend".into()))
+    }
 }
 
 /// CPU reference implementation of `NemoChonkOps` in `f32`.
@@ -255,6 +431,9 @@ pub struct CpuNemoChonkOps<'a> {
     blocks: Vec<BlockWeights<'a>>,
     gdp_states: Vec<GdpState>,
     dsa_caches: Vec<DsaCache>,
+    mtp: Option<MtpCpu<'a>>,
+    last_target_hidden: Vec<f32>,
+    pending_verify: Option<PendingVerifyCpu>,
 }
 
 impl<'a> CpuNemoChonkOps<'a> {
@@ -322,6 +501,9 @@ impl<'a> CpuNemoChonkOps<'a> {
             blocks.push(bw);
         }
 
+        let mtp = MtpCpu::load(weights, &cfg, max_seq)?;
+        let last_target_hidden = vec![0.0f32; cfg.dim];
+
         Ok(Self {
             cfg,
             max_seq,
@@ -333,7 +515,201 @@ impl<'a> CpuNemoChonkOps<'a> {
             blocks,
             gdp_states,
             dsa_caches,
+            mtp,
+            last_target_hidden,
+            pending_verify: None,
         })
+    }
+
+    fn embed_row(&self, token: u32) -> Result<Vec<f32>, ModelError> {
+        let tid = token as usize;
+        if tid >= self.cfg.vocab_size {
+            return Err(ModelError::Format(format!("token id {token} out of range 0..{}", self.cfg.vocab_size)));
+        }
+        let d = self.cfg.dim;
+        let row_bytes = &self.tok_embeddings[tid * d * 2..(tid + 1) * d * 2];
+        Ok(row_bytes.as_chunks::<2>().0.iter().map(|c| bf16_to_f32(u16::from_le_bytes(*c))).collect())
+    }
+
+    fn run_mtp_step_at(
+        &mut self,
+        mtp_pos: usize,
+        token: u32,
+        prev_h: &[f32],
+        want_logits: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        let mtp_cfg = self.cfg.mtp.ok_or_else(|| ModelError::Format("checkpoint has no MTP head".into()))?;
+        if mtp_pos >= self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "MTP position {} exceeds cache of {}",
+                mtp_pos + 1,
+                self.max_seq
+            )));
+        }
+        let emb = self.embed_row(token)?;
+        let d = self.cfg.dim;
+        let eps = self.cfg.norm_eps;
+        let clamp = self.cfg.squared_relu_tanh_clamp_scale;
+        let m_cfg = &self.cfg.moe;
+        let dsa_cfg = mtp_cfg.dsa;
+        let q_dim = self.cfg.attn_q_dim();
+        let kv_dim = self.cfg.attn_kv_dim();
+        let n_heads = self.cfg.n_heads;
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let head_dim = self.cfg.head_dim;
+
+        let mtp = self.mtp.as_mut().expect("mtp weights present");
+        let mut concat = vec![0.0f32; 2 * d];
+        cpu::rmsnorm(&emb, &mtp.norm_e, eps, &mut concat[..d]);
+        cpu::rmsnorm(prev_h, &mtp.norm_h, eps, &mut concat[d..]);
+        let mut residual = vec![0.0f32; d];
+        cpu::matvec_bf16(mtp.linear, d, 2 * d, &concat, &mut residual);
+
+        let mut attn_in = vec![0.0f32; d];
+        let mut shortcut_in = vec![0.0f32; d];
+        let mut ffn_in = vec![0.0f32; d];
+        let mut attn_out = vec![0.0f32; d];
+        let mut shared_out = vec![0.0f32; d];
+
+        for l_idx in 0..mtp.layers.len() {
+            let layer = &mtp.layers[l_idx];
+            cpu::rmsnorm(&residual, &layer.attn_norm, eps, &mut attn_in);
+            cpu::rmsnorm(&residual, &layer.shortcut_norm, eps, &mut shortcut_in);
+
+            let mut q = vec![0.0f32; q_dim];
+            let mut k = vec![0.0f32; kv_dim];
+            let mut v = vec![0.0f32; kv_dim];
+            cpu::matvec_bf16(layer.wq, q_dim, d, &attn_in, &mut q);
+            cpu::matvec_bf16(layer.wk, kv_dim, d, &attn_in, &mut k);
+            cpu::matvec_bf16(layer.wv, kv_dim, d, &attn_in, &mut v);
+
+            let mut q_in_normed = vec![0.0f32; d];
+            layernorm(&attn_in, &layer.q_input_norm_w, &layer.q_input_norm_b, dsa_cfg.norm_eps, &mut q_in_normed);
+            let mut idx_q = vec![0.0f32; dsa_cfg.q_dim()];
+            cpu::matvec_bf16(layer.idx_wq_b, dsa_cfg.q_dim(), d, &q_in_normed, &mut idx_q);
+            let mut idx_k_raw = vec![0.0f32; dsa_cfg.head_dim];
+            cpu::matvec_bf16(layer.idx_wk, dsa_cfg.head_dim, d, &attn_in, &mut idx_k_raw);
+            let mut idx_k = vec![0.0f32; dsa_cfg.head_dim];
+            layernorm(&idx_k_raw, &layer.k_norm_w, &layer.k_norm_b, dsa_cfg.norm_eps, &mut idx_k);
+            let mut idx_w = vec![0.0f32; dsa_cfg.n_heads];
+            cpu::matvec_bf16(layer.idx_weights_proj, dsa_cfg.n_heads, d, &attn_in, &mut idx_w);
+            let w_scale = (dsa_cfg.head_dim as f32).powf(-0.5) * (dsa_cfg.n_heads as f32).powf(-0.5);
+            for val in &mut idx_w {
+                *val *= w_scale;
+            }
+
+            let cache = &mut mtp.caches[l_idx];
+            let kv_off = mtp_pos * cache.kv_stride;
+            let idx_off = mtp_pos * cache.idx_dim;
+            if dsa_cfg.fp8_kv_cache && kv_dim.is_multiple_of(FP8_CACHE_GROUP) {
+                quantize_dequant_fp8_ue8m0(&k, FP8_CACHE_GROUP, 0.0, &mut cache.k[kv_off..kv_off + kv_dim]);
+                quantize_dequant_fp8_ue8m0(&v, FP8_CACHE_GROUP, 0.0, &mut cache.v[kv_off..kv_off + kv_dim]);
+            } else {
+                cache.k[kv_off..kv_off + kv_dim].copy_from_slice(&k);
+                cache.v[kv_off..kv_off + kv_dim].copy_from_slice(&v);
+            }
+            if dsa_cfg.fp8_indexer && dsa_cfg.head_dim.is_multiple_of(FP8_CACHE_GROUP) {
+                quantize_dequant_fp8_ue8m0(
+                    &idx_k,
+                    FP8_CACHE_GROUP,
+                    INDEXER_AMAX_FLOOR,
+                    &mut cache.idx_k[idx_off..idx_off + dsa_cfg.head_dim],
+                );
+                let mut idx_q_quant = vec![0.0f32; dsa_cfg.q_dim()];
+                quantize_dequant_fp8_ue8m0(&idx_q, FP8_CACHE_GROUP, INDEXER_AMAX_FLOOR, &mut idx_q_quant);
+                idx_q = idx_q_quant;
+            } else {
+                cache.idx_k[idx_off..idx_off + dsa_cfg.head_dim].copy_from_slice(&idx_k);
+            }
+
+            let mut selected = Vec::new();
+            dsa_indexer_select(
+                &idx_q,
+                &idx_w,
+                &cache.idx_k,
+                mtp_pos + 1,
+                dsa_cfg.n_heads,
+                dsa_cfg.head_dim,
+                dsa_cfg.topk,
+                &mut selected,
+            );
+            let mut ctx = vec![0.0f32; q_dim];
+            sparse_mqa_step(&q, &cache.k, &cache.v, &selected, n_heads, n_kv_heads, head_dim, &mut ctx);
+            cpu::matvec_bf16(layer.wo, d, q_dim, &ctx, &mut attn_out);
+            for (r, &a) in residual.iter_mut().zip(&attn_out) {
+                *r += a;
+            }
+
+            cpu::rmsnorm(&residual, &layer.ffn_norm, eps, &mut ffn_in);
+            let mut shared_mid = vec![0.0f32; m_cfg.expert_hidden_dim];
+            cpu::matvec_bf16(layer.shared_w1, m_cfg.expert_hidden_dim, d, &ffn_in, &mut shared_mid);
+            clamped_relu2_inplace(&mut shared_mid, clamp);
+            cpu::matvec_bf16(layer.shared_w2, d, m_cfg.expert_hidden_dim, &shared_mid, &mut shared_out);
+
+            let mut router_logits = vec![0.0f32; m_cfg.num_experts];
+            cpu::matvec_bf16(layer.gate, m_cfg.num_experts, d, &shortcut_in, &mut router_logits);
+            let chosen = sigmoid_score_bias_route(
+                &router_logits,
+                &layer.router_biases,
+                m_cfg.num_experts_per_tok,
+                m_cfg.routed_scale,
+            );
+
+            let mut latent = vec![0.0f32; m_cfg.expert_latent_dim];
+            cpu::matvec_bf16(layer.down_proj, m_cfg.expert_latent_dim, d, &shortcut_in, &mut latent);
+            let mut routed_latent = vec![0.0f32; m_cfg.expert_latent_dim];
+            let mut exp_mid = vec![0.0f32; m_cfg.expert_hidden_dim];
+            let mut exp_out = vec![0.0f32; m_cfg.expert_latent_dim];
+            for (eid, weight) in chosen {
+                match &layer.experts[eid] {
+                    ExpertWeights::Bf16 { w1, w2 } => {
+                        cpu::matvec_bf16(w1, m_cfg.expert_hidden_dim, m_cfg.expert_latent_dim, &latent, &mut exp_mid);
+                        clamped_relu2_inplace(&mut exp_mid, clamp);
+                        cpu::matvec_bf16(w2, m_cfg.expert_latent_dim, m_cfg.expert_hidden_dim, &exp_mid, &mut exp_out);
+                    }
+                    ExpertWeights::Mxfp4 { w1_codes, w1_scales, w2_codes, w2_scales } => {
+                        blockfloat::matvec_mxfp4(
+                            w1_codes,
+                            w1_scales,
+                            m_cfg.expert_hidden_dim,
+                            m_cfg.expert_latent_dim,
+                            &latent,
+                            &mut exp_mid,
+                        );
+                        clamped_relu2_inplace(&mut exp_mid, clamp);
+                        blockfloat::matvec_mxfp4(
+                            w2_codes,
+                            w2_scales,
+                            m_cfg.expert_latent_dim,
+                            m_cfg.expert_hidden_dim,
+                            &exp_mid,
+                            &mut exp_out,
+                        );
+                    }
+                }
+                for (acc, &val) in routed_latent.iter_mut().zip(&exp_out) {
+                    *acc += weight * val;
+                }
+            }
+            let mut normed_latent = vec![0.0f32; m_cfg.expert_latent_dim];
+            cpu::rmsnorm(&routed_latent, &layer.latent_norm, eps, &mut normed_latent);
+            let mut routed_out = vec![0.0f32; d];
+            cpu::matvec_bf16(layer.up_proj, d, m_cfg.expert_latent_dim, &normed_latent, &mut routed_out);
+            for ((r, &s), &u) in residual.iter_mut().zip(&shared_out).zip(&routed_out) {
+                *r += s + u;
+            }
+        }
+
+        let mut next_h = vec![0.0f32; d];
+        cpu::rmsnorm(&residual, &mtp.final_norm, eps, &mut next_h);
+        let logits = if want_logits {
+            let mut l = vec![0.0f32; self.cfg.vocab_size];
+            cpu::matvec_bf16(self.output_weight, self.cfg.vocab_size, d, &next_h, &mut l);
+            Some(l)
+        } else {
+            None
+        };
+        Ok((next_h, logits))
     }
 
     fn read_norm(&self, streams: &[f32], read_logit: &[f32], norm_w: &[f32], tmp: &mut [f32], out: &mut [f32]) {
@@ -430,15 +806,141 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
 
     fn reset(&mut self) {
         self.pos = 0;
+        self.pending_verify = None;
+        self.last_target_hidden.fill(0.0);
         for st in &mut self.gdp_states {
             st.reset();
         }
         for cache in &mut self.dsa_caches {
             cache.reset();
         }
+        if let Some(mtp) = &mut self.mtp {
+            mtp.reset();
+        }
     }
 
     fn step_token_inner(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        self.pending_verify = None;
+        if self.mtp.is_some() && self.pos > 0 {
+            let mtp_pos = self.mtp.as_ref().expect("mtp").pos;
+            let prev_h = self.last_target_hidden.clone();
+            let _ = self.run_mtp_step_at(mtp_pos, token, &prev_h, false)?;
+            self.mtp.as_mut().expect("mtp").pos = mtp_pos + 1;
+        }
+        let (final_h, logits) = self.step_target_only(token, want_logits)?;
+        self.last_target_hidden = final_h;
+        Ok(logits)
+    }
+
+    fn draft_mtp(
+        &mut self,
+        anchor_token: u32,
+        num_drafts: usize,
+        return_logits: bool,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>), ModelError> {
+        let Some(mtp_cfg) = self.cfg.mtp else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if num_drafts == 0 || self.pos == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let base_mtp_pos = self.mtp.as_ref().expect("mtp").pos;
+        let room_target = self.max_seq.saturating_sub(self.pos + 1);
+        let room_mtp = self.max_seq.saturating_sub(base_mtp_pos);
+        let steps = num_drafts.min(mtp_cfg.depth).min(room_target).min(room_mtp);
+        if steps == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let mut cur_tok = anchor_token;
+        let mut cur_h = self.last_target_hidden.clone();
+        let mut drafts = Vec::with_capacity(steps);
+        let mut all_logits = if return_logits { Vec::with_capacity(steps) } else { Vec::new() };
+        for d in 0..steps {
+            let (next_h, logits_opt) = self.run_mtp_step_at(base_mtp_pos + d, cur_tok, &cur_h, true)?;
+            let logits = logits_opt.expect("want_logits=true");
+            let next_tok =
+                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0);
+            drafts.push(next_tok);
+            if return_logits {
+                all_logits.push(logits);
+            }
+            cur_tok = next_tok;
+            cur_h = next_h;
+        }
+        Ok((drafts, all_logits))
+    }
+
+    fn verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("verify_batch requires at least one token".into()));
+        }
+        if self.pos + tokens.len() > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "verify_batch ({} + {}) exceeds the cache of {}",
+                self.pos,
+                tokens.len(),
+                self.max_seq
+            )));
+        }
+        let start_pos = self.pos;
+        let prev_target_hidden = self.last_target_hidden.clone();
+        let mut logits_out = Vec::with_capacity(tokens.len());
+        let mut target_hiddens = Vec::with_capacity(tokens.len());
+        let mut gdp_snapshots = Vec::with_capacity(tokens.len().saturating_sub(1));
+
+        for (i, &tok) in tokens.iter().enumerate() {
+            let (h, logits) = self.step_target_only(tok, true)?;
+            target_hiddens.push(h);
+            logits_out.push(logits.expect("want_logits=true"));
+            if i + 1 < tokens.len() {
+                gdp_snapshots.push(self.gdp_states.clone());
+            }
+        }
+        self.pending_verify = Some(PendingVerifyCpu {
+            start_pos,
+            prev_target_hidden,
+            tokens: tokens.to_vec(),
+            target_hiddens,
+            gdp_snapshots,
+        });
+        Ok(logits_out)
+    }
+
+    fn commit_verified(&mut self, accepted: usize) -> Result<(), ModelError> {
+        let pending = self
+            .pending_verify
+            .take()
+            .ok_or_else(|| ModelError::Format("commit_verified called without pending verify_batch".into()))?;
+        let k = pending.tokens.len().saturating_sub(1);
+        if accepted > k {
+            return Err(ModelError::Format(format!("commit_verified({accepted}) exceeds drafted count {k}")));
+        }
+        if accepted < k {
+            self.gdp_states = pending.gdp_snapshots[accepted].clone();
+        }
+        self.pos = pending.start_pos + accepted + 1;
+        self.last_target_hidden = pending.target_hiddens[accepted].clone();
+
+        if self.mtp.is_some() {
+            let base_mtp_pos = pending.start_pos.saturating_sub(1);
+            let mut cur_mtp = base_mtp_pos;
+            for j in 0..=accepted {
+                if pending.start_pos + j == 0 {
+                    continue;
+                }
+                let prev_h = if j == 0 { &pending.prev_target_hidden } else { &pending.target_hiddens[j - 1] };
+                let _ = self.run_mtp_step_at(cur_mtp, pending.tokens[j], prev_h, false)?;
+                cur_mtp += 1;
+            }
+            self.mtp.as_mut().expect("mtp").pos = cur_mtp;
+        }
+        Ok(())
+    }
+}
+
+impl<'a> CpuNemoChonkOps<'a> {
+    fn step_target_only(&mut self, token: u32, want_logits: bool) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         let tid = token as usize;
         if tid >= self.cfg.vocab_size {
             return Err(ModelError::Format(format!("token id {token} out of range 0..{}", self.cfg.vocab_size)));
@@ -699,15 +1201,16 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
         }
 
         self.pos += 1;
-        if !want_logits {
-            return Ok(None);
-        }
-
         let mut final_h = vec![0.0f32; d];
         self.read_norm(&streams, &self.wide_readout, &self.final_norm, &mut tmp, &mut final_h);
-        let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        cpu::matvec_bf16(self.output_weight, self.cfg.vocab_size, d, &final_h, &mut logits);
-        Ok(Some(logits))
+        let logits = if want_logits {
+            let mut l = vec![0.0f32; self.cfg.vocab_size];
+            cpu::matvec_bf16(self.output_weight, self.cfg.vocab_size, d, &final_h, &mut l);
+            Some(l)
+        } else {
+            None
+        };
+        Ok((final_h, logits))
     }
 }
 
@@ -763,14 +1266,134 @@ impl<O: NemoChonkOps> NemoChonk<O> {
 
     /// Prefills a non-empty prompt slice, returning logits for the final prompt token.
     pub fn step_batch(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::Format("step_batch requires at least one token".into()));
+        Ok(self.ops.prefill_batch(tokens, true)?.expect("want_last_logits=true must return logits"))
+    }
+
+    /// Prefills a non-empty prompt slice without computing unembedding logits.
+    pub fn step_batch_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        let _ = self.ops.prefill_batch(tokens, false)?;
+        Ok(())
+    }
+
+    /// Greedy generation using built-in MTP speculation when `guesses > 0` and the checkpoint
+    /// carries an MTP head. Guaranteed to produce the exact same tokens as `guesses = 0`.
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[u32],
+        max_new: usize,
+        eos: u32,
+        guesses: usize,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<SpecStats, ModelError> {
+        if prompt.is_empty() {
+            return Err(ModelError::Format("prompt must contain at least one token".into()));
         }
-        let (&last, prefix) = tokens.split_last().expect("non-empty");
-        for &tok in prefix {
-            self.step_no_logits(tok)?;
+        if prompt.len() + max_new > self.ops.max_seq() {
+            return Err(ModelError::Capacity(format!(
+                "prompt ({}) + max_new ({max_new}) exceeds the cache of {}",
+                prompt.len(),
+                self.ops.max_seq()
+            )));
         }
-        self.step(last)
+        self.reset();
+        let mut stats = SpecStats::default();
+        if max_new == 0 {
+            return Ok(stats);
+        }
+
+        let logits = self.step_batch(prompt)?;
+        let argmax = |v: &[f32]| -> u32 {
+            v.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(eos)
+        };
+        let mut anchor = argmax(&logits);
+        on_token(anchor);
+        stats.produced += 1;
+        stats.sweeps += 1;
+        if anchor == eos || stats.produced == max_new {
+            return Ok(stats);
+        }
+
+        let use_mtp = guesses > 0 && self.ops.has_mtp();
+        if !use_mtp {
+            while stats.produced < max_new {
+                let logits = self.step(anchor)?;
+                anchor = argmax(&logits);
+                on_token(anchor);
+                stats.produced += 1;
+                stats.sweeps += 1;
+                if anchor == eos {
+                    break;
+                }
+            }
+            return Ok(stats);
+        }
+
+        let depth = guesses.min(self.ops.mtp_depth());
+        while stats.produced < max_new {
+            let remaining = max_new - stats.produced;
+            // We always emit at least 1 token (the bonus token) per verification sweep, so we can
+            // draft at most `remaining - 1` speculative tokens in addition to `anchor`.
+            let want = depth.min(remaining.saturating_sub(1));
+            if want == 0 {
+                let logits = self.step(anchor)?;
+                anchor = argmax(&logits);
+                on_token(anchor);
+                stats.produced += 1;
+                stats.sweeps += 1;
+                break;
+            }
+            let (drafts, _) = self.ops.draft_mtp(anchor, want, false)?;
+            if drafts.is_empty() {
+                let logits = self.step(anchor)?;
+                anchor = argmax(&logits);
+                on_token(anchor);
+                stats.produced += 1;
+                stats.sweeps += 1;
+                if anchor == eos {
+                    break;
+                }
+                continue;
+            }
+
+            let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
+            verify_tokens.push(anchor);
+            verify_tokens.extend_from_slice(&drafts);
+            let verify_logits = self.ops.verify_batch(&verify_tokens)?;
+            stats.sweeps += 1;
+            stats.drafted += drafts.len();
+
+            let mut accepted = 0usize;
+            for (j, &d) in drafts.iter().enumerate() {
+                if argmax(&verify_logits[j]) == d {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            let bonus = argmax(&verify_logits[accepted]);
+            stats.accepted += accepted;
+            self.ops.commit_verified(accepted)?;
+
+            let mut hit_eos = false;
+            for &tok in &drafts[..accepted] {
+                on_token(tok);
+                stats.produced += 1;
+                if tok == eos || stats.produced == max_new {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if hit_eos {
+                break;
+            }
+            on_token(bonus);
+            stats.produced += 1;
+            anchor = bonus;
+            if bonus == eos || stats.produced == max_new {
+                break;
+            }
+        }
+        Ok(stats)
     }
 
     /// Greedy generation from `prompt`, stopping after `max_new` tokens or when `eos` is emitted.

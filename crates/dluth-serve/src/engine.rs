@@ -4168,20 +4168,24 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
 
         let prompt_start = Instant::now();
         let to_feed = &prompt_tokens[reused..];
-        let (&last_prompt, prefix) = to_feed.split_last().expect("prompt has at least 1 uncached token");
         let chunk = self.options.prompt_batch.max(1);
-        for (idx, &tok) in prefix.iter().enumerate() {
-            if idx % chunk == 0 && !on_progress() {
+        let mut offset = 0usize;
+        let mut logits = Vec::new();
+        while offset < to_feed.len() {
+            if !on_progress() {
                 return Ok((Finish::Stop, Usage::default()));
             }
-            self.model.step_no_logits(tok).map_err(|e| EngineError::Failed(e.to_string()))?;
-            self.live_tokens.push(tok);
+            let end = (offset + chunk).min(to_feed.len());
+            let slice = &to_feed[offset..end];
+            let is_last = end == to_feed.len();
+            if is_last {
+                logits = self.model.step_batch(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
+            } else {
+                self.model.step_batch_no_logits(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
+            }
+            self.live_tokens.extend_from_slice(slice);
+            offset = end;
         }
-        if !on_progress() {
-            return Ok((Finish::Stop, Usage::default()));
-        }
-        let mut logits = self.model.step(last_prompt).map_err(|e| EngineError::Failed(e.to_string()))?;
-        self.live_tokens.push(last_prompt);
         let prompt_seconds = prompt_start.elapsed().as_secs_f64();
 
         self.next_call_seq += 1;
@@ -4194,6 +4198,9 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
 
         let gen_start = Instant::now();
         let mut generated = 0usize;
+        let mut sweeps = 0usize;
+        let mut guessed = 0usize;
+        let mut guessed_right = 0usize;
         let mut finish = Finish::Length;
         let mut deltas = Vec::new();
         let mut client_gone = false;
@@ -4213,43 +4220,177 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                 }
             };
 
-        while generated < max_new {
-            let token = sampler.pick(&logits);
-            generated += 1;
-            if token == self.eos {
-                finish = Finish::Stop;
-                // Advance the live state by `eos` if room remains so multi-turn reuse matches.
-                if self.live_tokens.len() < max_seq && self.model.step_no_logits(token).is_ok() {
-                    self.live_tokens.push(token);
-                }
-                break;
+        let emit_token = |token: u32,
+                          eos: u32,
+                          reader: &mut NemoChonkReplyReader<'_>,
+                          deltas: &mut Vec<Delta>,
+                          stop_filter: &mut StopFilter,
+                          sink: &mut dyn FnMut(Delta) -> bool|
+         -> (bool, bool, bool) {
+            if token == eos {
+                return (true, false, false);
             }
             deltas.clear();
-            reader.push(token, &mut deltas);
-            let mut stopped = false;
+            reader.push(token, deltas);
             for d in deltas.drain(..) {
-                let (hit, gone) = emit_delta(d, &mut stop_filter, sink);
-                if gone {
-                    client_gone = true;
-                }
-                if hit {
-                    finish = Finish::Stop;
-                    stopped = true;
-                    break;
-                }
-                if client_gone {
-                    break;
+                let (hit, gone) = emit_delta(d, stop_filter, sink);
+                if hit || gone {
+                    return (false, hit, gone);
                 }
             }
-            if stopped || client_gone {
-                break;
+            (false, false, false)
+        };
+
+        let spec_depth = if self.options.guesses > 0 && self.model.ops().has_mtp() {
+            self.options.guesses.min(self.model.ops().mtp_depth())
+        } else {
+            0
+        };
+
+        if max_new > 0 {
+            let mut anchor = sampler.pick(&logits);
+            generated += 1;
+            sweeps += 1;
+            let (is_eos, hit_stop, gone) =
+                emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
+            client_gone = gone;
+            if is_eos {
+                finish = Finish::Stop;
+                if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                    self.live_tokens.push(anchor);
+                }
+            } else if hit_stop {
+                finish = Finish::Stop;
+            } else if !client_gone {
+                while generated < max_new && self.live_tokens.len() < max_seq {
+                    let remaining = max_new - generated;
+                    let room = max_seq.saturating_sub(self.live_tokens.len() + 1);
+                    let want = spec_depth.min(remaining.saturating_sub(1)).min(room);
+                    if want == 0 {
+                        logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                        self.live_tokens.push(anchor);
+                        anchor = sampler.pick(&logits);
+                        generated += 1;
+                        sweeps += 1;
+                        let (e, s, g) = emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
+                        client_gone = g;
+                        if e {
+                            finish = Finish::Stop;
+                            if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                                self.live_tokens.push(anchor);
+                            }
+                            break;
+                        }
+                        if s {
+                            finish = Finish::Stop;
+                            break;
+                        }
+                        if client_gone {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let (drafts, _) = self
+                        .model
+                        .ops_mut()
+                        .draft_mtp(anchor, want, false)
+                        .map_err(|e| EngineError::Failed(e.to_string()))?;
+                    if drafts.is_empty() {
+                        logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                        self.live_tokens.push(anchor);
+                        anchor = sampler.pick(&logits);
+                        generated += 1;
+                        sweeps += 1;
+                        let (e, s, g) = emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
+                        client_gone = g;
+                        if e || s || g {
+                            if e {
+                                finish = Finish::Stop;
+                                if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                                    self.live_tokens.push(anchor);
+                                }
+                            } else if s {
+                                finish = Finish::Stop;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
+                    verify_tokens.push(anchor);
+                    verify_tokens.extend_from_slice(&drafts);
+                    let verify_logits = self
+                        .model
+                        .ops_mut()
+                        .verify_batch(&verify_tokens)
+                        .map_err(|e| EngineError::Failed(e.to_string()))?;
+                    sweeps += 1;
+                    guessed += drafts.len();
+
+                    let mut accepted = 0usize;
+                    let mut bonus_opt: Option<u32> = None;
+                    let mut accepted_hit_eos = false;
+                    for (j, &d) in drafts.iter().enumerate() {
+                        let picked = sampler.pick(&verify_logits[j]);
+                        if picked == d {
+                            accepted += 1;
+                            if picked == self.eos {
+                                accepted_hit_eos = true;
+                                break;
+                            }
+                        } else {
+                            bonus_opt = Some(picked);
+                            break;
+                        }
+                    }
+                    let bonus = if accepted_hit_eos {
+                        None
+                    } else {
+                        Some(bonus_opt.unwrap_or_else(|| sampler.pick(&verify_logits[accepted])))
+                    };
+                    guessed_right += accepted;
+                    self.model.ops_mut().commit_verified(accepted).map_err(|e| EngineError::Failed(e.to_string()))?;
+                    self.live_tokens.extend_from_slice(&verify_tokens[..=accepted]);
+
+                    let mut done = false;
+                    for &tok in &drafts[..accepted] {
+                        generated += 1;
+                        let (e, s, g) = emit_token(tok, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
+                        client_gone = g;
+                        if e || s || g || generated == max_new {
+                            if e || s {
+                                finish = Finish::Stop;
+                            }
+                            done = true;
+                            break;
+                        }
+                    }
+                    if done {
+                        break;
+                    }
+                    if let Some(b_tok) = bonus {
+                        generated += 1;
+                        let (e, s, g) = emit_token(b_tok, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
+                        client_gone = g;
+                        if e {
+                            finish = Finish::Stop;
+                            if self.live_tokens.len() < max_seq && self.model.step_no_logits(b_tok).is_ok() {
+                                self.live_tokens.push(b_tok);
+                            }
+                            break;
+                        }
+                        if s || g {
+                            if s {
+                                finish = Finish::Stop;
+                            }
+                            break;
+                        }
+                        anchor = b_tok;
+                    }
+                }
             }
-            if generated == max_new || self.live_tokens.len() >= max_seq {
-                finish = Finish::Length;
-                break;
-            }
-            logits = self.model.step(token).map_err(|e| EngineError::Failed(e.to_string()))?;
-            self.live_tokens.push(token);
         }
 
         if !client_gone {
@@ -4285,9 +4426,9 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
             completion_tokens: generated,
             reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
-            sweeps: generated,
-            guessed: 0,
-            guessed_right: 0,
+            sweeps,
+            guessed,
+            guessed_right,
             prompt_seconds,
             generation_seconds,
         };
@@ -4447,5 +4588,57 @@ mod tests {
             .unwrap();
         assert_eq!(u_cold.reused_tokens, 0);
         assert_eq!(warm, cold, "prefix-reused continuation must match a cold forward pass");
+
+        // Speculative MTP decoding (guesses = 3) must match guesses = 0 bit-for-bit on both
+        // greedy (temperature = 0) and seeded sampled (temperature = 0.8) requests.
+        for temp in [0.0f32, 0.8f32] {
+            let mut req_s = req1.clone();
+            req_s.max_tokens = Some(8);
+            req_s.temperature = Some(temp);
+            req_s.seed = Some(42);
+
+            let mut e0 = NemoChonkEngine::new(
+                NemoChonkCpu::new(load_config(&dir).unwrap(), &weights, 128).unwrap(),
+                &tok,
+                Options {
+                    name: "tiny-nemochonk".into(),
+                    guesses: 0,
+                    temperature: temp,
+                    effort: Effort::Low,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let mut e3 = NemoChonkEngine::new(
+                NemoChonkCpu::new(load_config(&dir).unwrap(), &weights, 128).unwrap(),
+                &tok,
+                Options {
+                    name: "tiny-nemochonk".into(),
+                    guesses: 3,
+                    temperature: temp,
+                    effort: Effort::Low,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+
+            let mut out0 = Vec::new();
+            let (_, u0) = e0
+                .chat(&req_s, &mut |d| {
+                    out0.push(d);
+                    true
+                })
+                .unwrap();
+            let mut out3 = Vec::new();
+            let (_, u3) = e3
+                .chat(&req_s, &mut |d| {
+                    out3.push(d);
+                    true
+                })
+                .unwrap();
+            assert_eq!(out3, out0, "MTP guesses=3 must match guesses=0 at temp={temp}");
+            assert_eq!(u0.guessed, 0);
+            assert!(u3.guessed > 0, "MTP guesses=3 must draft tokens at temp={temp}");
+        }
     }
 }

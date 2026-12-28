@@ -1011,18 +1011,29 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             if args.max_batch > 1 {
                 return Err(Failure::Refused("--max-batch > 1 is not yet supported for NemoChonk models".into()));
             }
+            let mut options = args.options.clone();
             let cfg = nemochonk::load_config(&args.model).map_err(refused)?;
             let context = if args.context_given {
                 args.context
             } else {
                 cfg.max_position_embeddings.min(dluth_serve::cli::NEMOCHONK_DEFAULT_CONTEXT)
             };
+            let mtp_depth = cfg.mtp.map_or(0, |m| m.depth);
+            if !args.head {
+                options.guesses = 0;
+            } else if !args.guesses_given {
+                options.guesses = mtp_depth;
+            }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(refused)?;
             let model = NemoChonkCpu::new(cfg, &weights, context).map_err(refused)?;
             let mut engine =
-                dluth_serve::engine::NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(refused)?;
-            let summary = format!("context {context} tokens");
+                dluth_serve::engine::NemoChonkEngine::new(model, &tokenizer, options.clone()).map_err(refused)?;
+            let summary = if options.guesses > 0 && mtp_depth > 0 {
+                format!("context {context} tokens, {} MTP guesses", options.guesses.min(mtp_depth))
+            } else {
+                format!("context {context} tokens")
+            };
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }

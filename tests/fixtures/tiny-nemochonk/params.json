@@ -100,5 +100,28 @@
   },
   "converted": {
     "PackMxfp4RoutedExperts": true
+  },
+  "mtp": {
+    "n_layers": 1,
+    "depth": 3,
+    "ragged_attention": null,
+    "target_activation_layers": "-1",
+    "norm_strategy": "megatron",
+    "dspark": null,
+    "is_moe": true,
+    "nope": "nope",
+    "shortcut_moe": true,
+    "dsa": {
+      "topk": 4,
+      "n_heads": 2,
+      "head_dim": 8,
+      "rope_head_dim": 0,
+      "match_nope": true,
+      "ssmax_scaling": false,
+      "norm_eps": 1e-06,
+      "sharing": null,
+      "fp8_indexer": false,
+      "fp8_kv_cache": false
+    }
   }
 }

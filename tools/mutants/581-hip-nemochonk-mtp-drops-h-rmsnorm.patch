@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle
+# Bug: nemochonk_mtp_fuse_norm omits the norm_h scale factor when writing the second half of concat.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1532,7 +1532,7 @@ extern "C" __global__ void nemochonk_mtp_fuse_norm(
+     __syncthreads();
+     float sc_h = sh_red[0];
+     for (uint32_t i = tid; i < dim; i += blockDim.x) {
+-        out_h[i] = hb[i] * sc_h * norm_h[i];
++        out_h[i] = hb[i] * norm_h[i];
+     }
+ }
+ 

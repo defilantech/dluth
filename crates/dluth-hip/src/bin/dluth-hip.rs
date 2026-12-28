@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-fn serve_nemochonk(args: cli::ServeArgs) -> Result<(), String> {
+fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     if args.max_batch_given && args.max_batch > 1 {
         return Err("--max-batch > 1 is not yet supported for NemoChonk models".into());
     }
@@ -25,6 +25,15 @@ fn serve_nemochonk(args: cli::ServeArgs) -> Result<(), String> {
     let cfg = nemochonk::load_config(&args.model).map_err(|e| text(&e))?;
     let context =
         if args.context_given { args.context } else { cfg.max_position_embeddings.min(cli::NEMOCHONK_DEFAULT_CONTEXT) };
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 32;
+    }
+    let mtp_depth = cfg.mtp.map_or(0, |m| m.depth);
+    if !args.head {
+        args.options.guesses = 0;
+    } else if !args.guesses_given {
+        args.options.guesses = mtp_depth;
+    }
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
     let dev = HipDevice::open(0).map_err(|e| text(&e))?;
@@ -36,7 +45,12 @@ fn serve_nemochonk(args: cli::ServeArgs) -> Result<(), String> {
 
     let model = HipNemoChonk::from_ops(ops);
     let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
-    let summary = format!("{} context {context} tokens", dev.gcn_arch());
+    let summary = format!(
+        "{} context {context} tokens, {} MTP guesses, prompt batch {}",
+        dev.gcn_arch(),
+        args.options.guesses.min(mtp_depth),
+        args.options.prompt_batch
+    );
     cli::serve_engine(&mut engine, &args, &summary)
 }
 
@@ -46,6 +60,7 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let mut effort_str = String::from("high");
     let mut max_new = 64usize;
     let mut max_seq: Option<usize> = None;
+    let mut guesses: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -78,6 +93,15 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "--max-seq must be a positive integer")?,
                 );
             }
+            "--guesses" => {
+                i += 1;
+                guesses = Some(
+                    args.get(i)
+                        .ok_or("--guesses needs a number")?
+                        .parse()
+                        .map_err(|_| "--guesses must be a non-negative integer")?,
+                );
+            }
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
@@ -92,6 +116,7 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let effort = NemoChonkEffort::parse(&effort_str).map_err(|e| text(&e))?;
     let cfg = nemochonk::load_config(&model_dir).map_err(|e| text(&e))?;
     let max_seq = max_seq.unwrap_or_else(|| cfg.max_position_embeddings.min(4096));
+    let guesses = guesses.unwrap_or_else(|| cfg.mtp.map_or(0, |m| m.depth));
     let weights = Weights::open_dir(&model_dir).map_err(|e| text(&e))?;
     let tok = TekkenTokenizer::from_dir(&model_dir).map_err(|e| text(&e))?;
     let eos = tok.eos_id().map_err(|e| text(&e))?;
@@ -105,35 +130,30 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let load_s = t_load.elapsed().as_secs_f64();
 
     let started = Instant::now();
-    let (&last, prefix) = prompt_ids.split_last().ok_or("prompt is empty")?;
-    for &tid in prefix {
-        model.step_no_logits(tid).map_err(|e| text(&e))?;
-    }
-    let mut cur = model.ops_mut().step_greedy(last).map_err(|e| text(&e))?;
-    let ttft = started.elapsed().as_secs_f64();
-
-    let decode_start = Instant::now();
+    let mut decode_start = started;
+    let mut ttft = 0.0f64;
     let mut stdout = std::io::stdout();
     let mut out_ids = Vec::new();
     let mut shown = String::new();
-    let mut generated = 0usize;
-    while generated < max_new {
-        generated += 1;
-        if cur == eos {
-            break;
-        }
-        out_ids.push(cur);
-        let decoded = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
-        if !decoded.ends_with('\u{FFFD}') && decoded.len() > shown.len() && decoded.starts_with(&shown) {
-            let _ = write!(stdout, "{}", &decoded[shown.len()..]);
-            let _ = stdout.flush();
-            shown = decoded;
-        }
-        if generated == max_new {
-            break;
-        }
-        cur = model.ops_mut().step_greedy(cur).map_err(|e| text(&e))?;
-    }
+    let stats = model
+        .ops_mut()
+        .generate_greedy_speculative(&prompt_ids, max_new, eos, guesses, &mut |tid| {
+            if out_ids.is_empty() && ttft == 0.0 {
+                ttft = started.elapsed().as_secs_f64();
+                decode_start = Instant::now();
+            }
+            if tid == eos {
+                return;
+            }
+            out_ids.push(tid);
+            let decoded = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+            if !decoded.ends_with('\u{FFFD}') && decoded.len() > shown.len() && decoded.starts_with(&shown) {
+                let _ = write!(stdout, "{}", &decoded[shown.len()..]);
+                let _ = stdout.flush();
+                shown = decoded;
+            }
+        })
+        .map_err(|e| text(&e))?;
     let decode_s = decode_start.elapsed().as_secs_f64();
     let decoded = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
     if decoded.len() > shown.len() && decoded.starts_with(&shown) {
@@ -142,14 +162,17 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let _ = writeln!(stdout);
     let _ = stdout.flush();
 
-    let decode_toks = generated.saturating_sub(1);
+    let decode_toks = stats.produced.saturating_sub(1);
     let decode_rate = if decode_toks > 0 && decode_s > 0.0 { decode_toks as f64 / decode_s } else { 0.0 };
     eprintln!(
-        "device: {}, load: {:.2}s, prompt: {} tokens, generated: {} tokens, ttft: {:.2}s, decode: {:.2} tok/s",
+        "device: {}, load: {:.2}s, prompt: {} tokens, generated: {} tokens, sweeps: {}, accepted: {}/{}, ttft: {:.2}s, decode: {:.2} tok/s",
         dev.gcn_arch(),
         load_s,
         prompt_ids.len(),
-        generated,
+        stats.produced,
+        stats.sweeps,
+        stats.accepted,
+        stats.drafted,
         ttft,
         decode_rate
     );

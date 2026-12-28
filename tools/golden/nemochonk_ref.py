@@ -397,6 +397,29 @@ def build_params_json() -> dict:
             "quantize_indexer_q_projection": True,
         },
         "converted": {"PackMxfp4RoutedExperts": True},
+        "mtp": {
+            "n_layers": 1,
+            "depth": 3,
+            "ragged_attention": None,
+            "target_activation_layers": "-1",
+            "norm_strategy": "megatron",
+            "dspark": None,
+            "is_moe": True,
+            "nope": "nope",
+            "shortcut_moe": True,
+            "dsa": {
+                "topk": DSA_TOPK,
+                "n_heads": DSA_N_HEADS,
+                "head_dim": DSA_HEAD_DIM,
+                "rope_head_dim": 0,
+                "match_nope": True,
+                "ssmax_scaling": False,
+                "norm_eps": DSA_NORM_EPS,
+                "sharing": None,
+                "fp8_indexer": False,
+                "fp8_kv_cache": False,
+            },
+        },
     }
 
 
@@ -528,6 +551,47 @@ def generate(out_root: Path):
             add_dense_ffn(p)
         if "E" in kind:
             add_moe(p)
+
+    # Optional 1-layer depth-3 Shortcut-MoE MTP head (added AFTER backbone so backbone RNG is unchanged).
+    def add_mtp():
+        add_bf16_vec("mtp_norm_e.weight", DIM)
+        add_bf16_vec("mtp_norm_h.weight", DIM)
+        add_qlinear("mtp_linear", DIM, 2 * DIM)
+        add_bf16_vec("mtp_norm.weight", DIM)
+        p = "mtp_layers.0"
+        add_bf16_vec(f"{p}.attention_norm.weight", DIM)
+        add_qlinear(f"{p}.attention.wq", Q_DIM, DIM)
+        add_qlinear(f"{p}.attention.wk", KV_DIM, DIM)
+        add_qlinear(f"{p}.attention.wv", KV_DIM, DIM)
+        add_qlinear(f"{p}.attention.wo", DIM, Q_DIM)
+        add_bf16_vec(f"{p}.attention.indexer.q_input_norm.weight", DIM)
+        add_bf16_vec(f"{p}.attention.indexer.q_input_norm.bias", DIM, mean=0.0, std=0.05)
+        add_bf16_vec(f"{p}.attention.indexer.k_norm.weight", DSA_HEAD_DIM)
+        add_bf16_vec(f"{p}.attention.indexer.k_norm.bias", DSA_HEAD_DIM, mean=0.0, std=0.05)
+        add_qlinear(f"{p}.attention.indexer.wq_b", DSA_N_HEADS * DSA_HEAD_DIM, DIM)
+        add_bf16_mat(f"{p}.attention.indexer.wk.weight", DSA_HEAD_DIM, DIM)
+        add_bf16_mat(f"{p}.attention.indexer.weights_proj.weight", DSA_N_HEADS, DIM)
+        add_bf16_vec(f"{p}.ffn_norm.weight", DIM)
+        add_bf16_vec(f"{p}.shortcut_moe_pre_norm.weight", DIM)
+        add_bf16_mat(f"{p}.gate.weight", NUM_EXPERTS, DIM, std=0.2)
+        add_f32_vec(f"{p}.router_biases", NUM_EXPERTS, std=0.3)
+        add_bf16_mat(f"{p}.routed_expert_down_proj.weight", EXPERT_LATENT, DIM)
+        add_bf16_vec(f"{p}.routed_expert_norm.weight", EXPERT_LATENT)
+        add_bf16_mat(f"{p}.routed_expert_up_proj.weight", DIM, EXPERT_LATENT)
+        add_qlinear(f"{p}.shared_experts.w1", EXPERT_HIDDEN, DIM)
+        add_qlinear(f"{p}.shared_experts.w2", DIM, EXPERT_HIDDEN)
+        for e in range(NUM_EXPERTS):
+            ep = f"{p}.experts.{e}"
+            c1, s1, d1 = make_mxfp4_mat(rng, EXPERT_HIDDEN, EXPERT_LATENT, 0.1)
+            tensors[f"{ep}.w1.weight"] = ("U8", [EXPERT_HIDDEN, EXPERT_LATENT // 2], c1)
+            tensors[f"{ep}.w1.weight_scale"] = ("U8", [EXPERT_HIDDEN, EXPERT_LATENT // 32], s1)
+            w[f"{ep}.w1.weight"] = d1
+            c2, s2, d2 = make_mxfp4_mat(rng, EXPERT_LATENT, EXPERT_HIDDEN, 0.1)
+            tensors[f"{ep}.w2.weight"] = ("U8", [EXPERT_LATENT, EXPERT_HIDDEN // 2], c2)
+            tensors[f"{ep}.w2.weight_scale"] = ("U8", [EXPERT_LATENT, EXPERT_HIDDEN // 32], s2)
+            w[f"{ep}.w2.weight"] = d2
+
+    add_mtp()
 
     # Run independent reference forward pass.
     gdp_states = {
@@ -713,34 +777,151 @@ def generate(out_root: Path):
                 )
 
         final_h = wide_read_norm(streams, w["wide_residual_readout.read_logit"], w["norm.weight"])
-        return matvec(w["output.weight"], final_h)
+        return final_h, matvec(w["output.weight"], final_h)
+
+    mtp_cache = {"k": [], "v": [], "idx_k": []}
+
+    def forward_mtp(token_id: int, prev_h: list[float]) -> tuple[list[float], list[float]]:
+        e_norm = rmsnorm(w["tok_embeddings.weight"][token_id], w["mtp_norm_e.weight"], NORM_EPS)
+        h_norm = rmsnorm(prev_h, w["mtp_norm_h.weight"], NORM_EPS)
+        x = matvec(w["mtp_linear.weight"], e_norm + h_norm)
+        p = "mtp_layers.0"
+        residual = list(x)
+        attn_in = rmsnorm(x, w[f"{p}.attention_norm.weight"], NORM_EPS)
+        shortcut_in = rmsnorm(residual, w[f"{p}.shortcut_moe_pre_norm.weight"], NORM_EPS)
+
+        q = matvec(w[f"{p}.attention.wq.weight"], attn_in)
+        k = matvec(w[f"{p}.attention.wk.weight"], attn_in)
+        v = matvec(w[f"{p}.attention.wv.weight"], attn_in)
+        q_in_ln = layernorm(
+            attn_in,
+            w[f"{p}.attention.indexer.q_input_norm.weight"],
+            w[f"{p}.attention.indexer.q_input_norm.bias"],
+            DSA_NORM_EPS,
+        )
+        idx_q = matvec(w[f"{p}.attention.indexer.wq_b.weight"], q_in_ln)
+        idx_k = layernorm(
+            matvec(w[f"{p}.attention.indexer.wk.weight"], attn_in),
+            w[f"{p}.attention.indexer.k_norm.weight"],
+            w[f"{p}.attention.indexer.k_norm.bias"],
+            DSA_NORM_EPS,
+        )
+        w_scale = (DSA_HEAD_DIM ** -0.5) * (DSA_N_HEADS ** -0.5)
+        idx_w = [val * w_scale for val in matvec(w[f"{p}.attention.indexer.weights_proj.weight"], attn_in)]
+        mtp_cache["k"].append(k)
+        mtp_cache["v"].append(v)
+        mtp_cache["idx_k"].append(idx_k)
+        seq_len = len(mtp_cache["k"])
+        if seq_len <= DSA_TOPK:
+            selected = list(range(seq_len))
+        else:
+            scored = []
+            for t in range(seq_len):
+                kt = mtp_cache["idx_k"][t]
+                sc = 0.0
+                for h_i in range(DSA_N_HEADS):
+                    qh = idx_q[h_i * DSA_HEAD_DIM : (h_i + 1) * DSA_HEAD_DIM]
+                    dot = sum(a * b for a, b in zip(qh, kt))
+                    if dot > 0.0:
+                        sc += idx_w[h_i] * dot
+                scored.append((-sc, t))
+            scored.sort()
+            selected = sorted(t for _, t in scored[:DSA_TOPK])
+        scale = HEAD_DIM ** -0.5
+        ctx = []
+        for hq in range(N_HEADS):
+            qh = q[hq * HEAD_DIM : (hq + 1) * HEAD_DIM]
+            raw_s = [sum(a * b for a, b in zip(qh, mtp_cache["k"][t])) * scale for t in selected]
+            m = max(raw_s)
+            exps = [math.exp(s - m) for s in raw_s]
+            inv_sum = 1.0 / sum(exps)
+            oh = [0.0] * HEAD_DIM
+            for e_val, t in zip(exps, selected):
+                prob = e_val * inv_sum
+                vt = mtp_cache["v"][t]
+                for j in range(HEAD_DIM):
+                    oh[j] += prob * vt[j]
+            ctx.extend(oh)
+        attn_out = matvec(w[f"{p}.attention.wo.weight"], ctx)
+        residual = [a + b for a, b in zip(residual, attn_out)]
+
+        ffn_in = rmsnorm(residual, w[f"{p}.ffn_norm.weight"], NORM_EPS)
+        shared_mid = clamped_relu2(matvec(w[f"{p}.shared_experts.w1.weight"], ffn_in), CLAMP_SCALE)
+        shared_out = matvec(w[f"{p}.shared_experts.w2.weight"], shared_mid)
+
+        r_logits = matvec(w[f"{p}.gate.weight"], shortcut_in)
+        r_bias = w[f"{p}.router_biases"]
+        keys = [(-(sigmoid(l) + b), e) for e, (l, b) in enumerate(zip(r_logits, r_bias))]
+        keys.sort()
+        chosen = [e for _, e in keys[:TOP_K_EXPERTS]]
+        raw_w = [sigmoid(r_logits[e]) for e in chosen]
+        norm_scale = ROUTED_SCALE / sum(raw_w)
+        weights_k = [rw * norm_scale for rw in raw_w]
+
+        latent = matvec(w[f"{p}.routed_expert_down_proj.weight"], shortcut_in)
+        routed_latent = [0.0] * EXPERT_LATENT
+        for e, wk in zip(chosen, weights_k):
+            emid = clamped_relu2(matvec(w[f"{p}.experts.{e}.w1.weight"], latent), CLAMP_SCALE)
+            eout = matvec(w[f"{p}.experts.{e}.w2.weight"], emid)
+            for j in range(EXPERT_LATENT):
+                routed_latent[j] += wk * eout[j]
+        routed_latent = rmsnorm(routed_latent, w[f"{p}.routed_expert_norm.weight"], NORM_EPS)
+        routed_out = matvec(w[f"{p}.routed_expert_up_proj.weight"], routed_latent)
+        residual = [r + s + u for r, s, u in zip(residual, shared_out, routed_out)]
+        next_h = rmsnorm(residual, w["mtp_norm.weight"], NORM_EPS)
+        return next_h, matvec(w["output.weight"], next_h)
+
+    def record_step(logits_vec: list[float]) -> dict:
+        m = max(logits_vec)
+        log_z = m + math.log(sum(math.exp(x - m) for x in logits_vec))
+        lps = [x - log_z for x in logits_vec]
+        ranked = sorted(range(VOCAB_SIZE), key=lambda i: (-lps[i], i))
+        top5 = ranked[:5]
+        return {
+            "token": top5[0],
+            "top_ids": top5,
+            "top_logprobs": [lps[i] for i in top5],
+        }
 
     # 6-token prompt (> conv_kernel=4 and > dsa.topk=4) + 6 greedy decode steps.
     prompt = [1, 3, NUM_SPECIAL + ord("H"), NUM_SPECIAL + ord("i"), NUM_SPECIAL + ord("!"), 4]
     logits = None
+    prompt_hiddens = []
     for tid in prompt:
-        logits = forward_token(tid)
+        final_h, logits = forward_token(tid)
+        prompt_hiddens.append(final_h)
+
+    # Feed prompt pairs (prompt[t+1], target_hidden[t]) into the MTP KV cache, then draft depth=3.
+    for t in range(len(prompt) - 1):
+        forward_mtp(prompt[t + 1], prompt_hiddens[t])
 
     steps = []
-    for _ in range(6):
-        assert logits is not None
-        m = max(logits)
-        log_z = m + math.log(sum(math.exp(x - m) for x in logits))
-        lps = [x - log_z for x in logits]
-        ranked = sorted(range(VOCAB_SIZE), key=lambda i: (-lps[i], i))
-        top5 = ranked[:5]
-        steps.append({
-            "token": top5[0],
-            "top_ids": top5,
-            "top_logprobs": [lps[i] for i in top5],
-        })
-        logits = forward_token(top5[0])
+    first_step = record_step(logits)
+    steps.append(first_step)
+
+    mtp_steps = []
+    cur_tok = first_step["token"]
+    cur_h = prompt_hiddens[-1]
+    for _ in range(3):
+        cur_h, mtp_logits = forward_mtp(cur_tok, cur_h)
+        rec = record_step(mtp_logits)
+        mtp_steps.append(rec)
+        cur_tok = rec["token"]
+
+    # Remaining 5 backbone greedy steps.
+    _, logits = forward_token(first_step["token"])
+    for _ in range(5):
+        rec = record_step(logits)
+        steps.append(rec)
+        _, logits = forward_token(rec["token"])
 
     (out_dir / "params.json").write_text(json.dumps(build_params_json(), indent=2) + "\n")
     (out_dir / "tekken.json").write_text(json.dumps(build_tekken_json(), indent=2) + "\n")
     write_safetensors(out_dir / "consolidated.safetensors", tensors)
-    (out_dir / "golden.json").write_text(json.dumps({"prompt": prompt, "steps": steps}, indent=2) + "\n")
-    print(f"wrote {out_dir} ({len(tensors)} tensors, {len(steps)} golden steps)")
+    (out_dir / "golden.json").write_text(
+        json.dumps({"prompt": prompt, "steps": steps, "mtp_steps": mtp_steps}, indent=2) + "\n"
+    )
+    print(f"wrote {out_dir} ({len(tensors)} tensors, {len(steps)} golden steps, {len(mtp_steps)} mtp steps)")
 
 
 if __name__ == "__main__":
