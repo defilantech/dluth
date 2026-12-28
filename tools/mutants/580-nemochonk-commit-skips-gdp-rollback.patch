@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_speculative_matches_greedy_and_rolls_back_gdp
+# Bug: commit_verified skips restoring GDP recurrent and conv state snapshots on partial acceptance.
+diff --git a/crates/dluth-model/src/nemochonk/model.rs b/crates/dluth-model/src/nemochonk/model.rs
+--- a/crates/dluth-model/src/nemochonk/model.rs
++++ b/crates/dluth-model/src/nemochonk/model.rs
+@@ -916,7 +916,7 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
+         if accepted > k {
+             return Err(ModelError::Format(format!("commit_verified({accepted}) exceeds drafted count {k}")));
+         }
+-        if accepted < k {
++        if false && accepted < k {
+             self.gdp_states = pending.gdp_snapshots[accepted].clone();
+         }
+         self.pos = pending.start_pos + accepted + 1;

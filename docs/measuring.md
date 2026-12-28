@@ -756,8 +756,32 @@ around `60 GiB` with `60 GiB` available).
 
 - **Remaining headroom:** BF16 dense, GDP, attention, shared-expert, and `lm_head` projections account for
   `8.14 GB/tok` of the `9.08 GB/tok` active footprint (`0.94 GB/tok` is the 10 active MXFP4 routed experts).
-  Follow-up work covers HIP Graph decode capture, chunked prefill GEMMs, MXFP8 quantization of BF16 linear
-  projections with `qscale_weight`, and the checkpoint's built-in 3-token MoE MTP draft head (#207).
+  Follow-up work covers HIP Graph decode capture, MXFP8 quantization of BF16 linear projections with
+  `qscale_weight`, and the 30-layer vision encoder (#207).
+
+## NemoChonk-Nano-95B-A7B-Preview batched prefill and 3-token MoE MTP on AMD Strix Halo (gfx1151), 2026-12-28 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 128 GB unified LPDDR5X, `225 GB/s`
+STREAM ceiling, ROCm `7.2.4`) against `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`128` greedy tokens on a
+33-token coding prompt, `effort: low`, after a 4-token warm-up). Changes over the `3c23a0d3` baseline:
+
+- **Batched Wave32 BF16 matmul (`nemochonk_matmul_bf16`, `BT = 16`, specialized `nb = 2, 3, 4, 8, 16`) and
+  batched MoE/DSA/Wide-Residual kernels** sharing one BF16 weight load across up to 16 prompt tokens or `1 + K`
+  verification tokens.
+- **Built-in 1-layer depth-3 Shortcut-MoE MTP drafter (`HipMtpState` / `CpuNemoChonkOps`)** with zero host
+  sync between autoregressive draft steps, GDP recurrent+conv state snapshots and rollback on partial
+  acceptance, and slot-0 MTP KV reuse on `commit_verified`.
+- **Exact parity:** `tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle` matches CPU MTP logits within
+  `1e-4` and rolls back GDP/DSA/MTP states across partial acceptance `0, 1, 2`. On the real 95.2B model,
+  `guesses = 1, 2, 3` match `guesses = 0` on all `128/128` generated tokens.
+
+| Case | Sweeps (128 tok) | Accepted / Drafted | TTFT / Prompt rate | Decode throughput | Latency / sweep | Speedup vs plain |
+|---|---|---|---|---|---|---|
+| Plain decode (`guesses = 0`, batched prefill) | `128` | `0 / 0` | `0.38 s` (`87.7 tok/s`) | `18.04 tok/s` | `55.4 ms` | `1.00x` |
+| MTP `guesses = 1` | `74` | `54 / 73` (`74.0%`) | `0.38 s` | `24.96 tok/s` | `69.7 ms` | `1.38x` |
+| MTP `guesses = 2` | `61` | `67 / 118` (`56.8%`) | `0.38 s` | `24.28 tok/s` | `87.2 ms` | `1.35x` |
+| MTP `guesses = 3` (default) | `51` | `77 / 148` (`52.0%`) | `0.38 s` | `25.45 tok/s` | `99.8 ms` | `1.41x` |
+| Batched prefill (`250` tokens, `--prompt-batch 32`) | - | - | `2.68 s` (`93.2 tok/s`) | - | - | `~6x` vs single-token |
 
 ## The target for the first release
 

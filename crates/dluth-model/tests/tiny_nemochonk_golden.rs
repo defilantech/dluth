@@ -6,7 +6,9 @@
 //! `conv_kernel_size = 4` and `dsa.topk = 4`, plus 6 greedy decode steps).
 
 use dluth_model::inkling::{model_kind, ModelKind};
-use dluth_model::nemochonk::{load_config, validate_weights, NemoChonkCpu, NemoChonkWeightFormat, TekkenTokenizer};
+use dluth_model::nemochonk::{
+    load_config, validate_weights, NemoChonkCpu, NemoChonkOps, NemoChonkWeightFormat, TekkenTokenizer,
+};
 use dluth_model::weights::Weights;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -175,4 +177,87 @@ fn tiny_nemochonk_bf16_path_matches_mxfp4_decoded() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn tiny_nemochonk_cpu_mtp_matches_reference_top5_logprobs_and_tokens() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let first_tok = golden["steps"][0]["token"].as_u64().unwrap() as u32;
+    let mtp_steps = golden["mtp_steps"].as_array().unwrap();
+    assert_eq!(mtp_steps.len(), 3);
+
+    let mut model = NemoChonkCpu::new(cfg, &weights, 64).unwrap();
+    assert!(model.ops().has_mtp());
+    assert_eq!(model.ops().mtp_depth(), 3);
+    let _ = model.step_batch(&prompt).unwrap();
+
+    let (drafts, draft_logits) = model.ops_mut().draft_mtp(first_tok, 3, true).unwrap();
+    assert_eq!(drafts.len(), 3);
+    assert_eq!(draft_logits.len(), 3);
+
+    for (d, step) in mtp_steps.iter().enumerate() {
+        let want_tok = step["token"].as_u64().unwrap() as u32;
+        assert_eq!(drafts[d], want_tok, "MTP depth {d}: top token mismatch");
+        let lp = log_softmax(&draft_logits[d]);
+        let top_ids: Vec<usize> =
+            step["top_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+        let top_lps: Vec<f32> =
+            step["top_logprobs"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+        for (&id, &want_lp) in top_ids.iter().zip(&top_lps) {
+            let diff = (lp[id] - want_lp).abs();
+            assert!(diff <= 1e-4, "MTP depth {d} token {id}: logprob {} vs reference {want_lp} (diff {diff})", lp[id]);
+        }
+    }
+}
+
+#[test]
+fn tiny_nemochonk_cpu_speculative_matches_greedy_and_rolls_back_gdp() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+
+    let mut plain = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+    let mut plain_toks = Vec::new();
+    let s0 = plain.generate_speculative(&prompt, 12, 2, 0, &mut |t| plain_toks.push(t)).unwrap();
+    assert_eq!(s0.produced, 12);
+    assert_eq!(s0.drafted, 0);
+
+    let mut spec = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+    let mut spec_toks = Vec::new();
+    let s3 = spec.generate_speculative(&prompt, 12, 2, 3, &mut |t| spec_toks.push(t)).unwrap();
+    assert_eq!(spec_toks, plain_toks, "MTP speculative decoding must match plain greedy token for token");
+    assert!(s3.drafted > 0, "MTP speculative decoding must draft tokens");
+
+    // Verify explicit partial rollback (accepted = 0, 1, 2 out of 3) restores GDP, DSA, and MTP
+    // state bit-for-bit against clean stepping.
+    for accept in 0..=2usize {
+        let mut ref_m = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+        let mut test_m = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+        let _ = ref_m.step_batch(&prompt).unwrap();
+        let _ = test_m.step_batch(&prompt).unwrap();
+
+        let verify_seq = [10u32, 20, 30, 40];
+        let _ = test_m.ops_mut().verify_batch(&verify_seq).unwrap();
+        test_m.ops_mut().commit_verified(accept).unwrap();
+
+        for &tok in &verify_seq[..=accept] {
+            let _ = ref_m.step(tok).unwrap();
+        }
+        assert_eq!(test_m.cached(), ref_m.cached());
+        // Next step logits and next MTP draft logits must match bit-for-bit.
+        let ref_next = ref_m.step(55).unwrap();
+        let test_next = test_m.step(55).unwrap();
+        assert_eq!(test_next, ref_next, "rollback(accept={accept}): target logits diverged");
+
+        let (ref_d, ref_dl) = ref_m.ops_mut().draft_mtp(77, 2, true).unwrap();
+        let (test_d, test_dl) = test_m.ops_mut().draft_mtp(77, 2, true).unwrap();
+        assert_eq!(test_d, ref_d, "rollback(accept={accept}): MTP draft tokens diverged");
+        assert_eq!(test_dl, ref_dl, "rollback(accept={accept}): MTP draft logits diverged");
+    }
 }

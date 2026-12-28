@@ -12,6 +12,6 @@ pub use config::{
     NemoChonkConfig, NemoChonkDsaConfig, NemoChonkGdpConfig, NemoChonkMoeConfig, NemoChonkMtpConfig,
     NemoChonkQuantConfig, NemoChonkVisionConfig, NemoChonkWeightFormat, NemoChonkWideResidualConfig,
 };
-pub use model::{CpuNemoChonkOps, NemoChonk, NemoChonkCpu, NemoChonkOps};
+pub use model::{CpuNemoChonkOps, NemoChonk, NemoChonkCpu, NemoChonkOps, SpecStats};
 pub use prompt::{encode_chat, encode_single_turn, parse_completion, NemoChonkEffort, ParsedNemoChonkCompletion};
 pub use tekken::{SpecialTokenInfo, SpecialTokenPolicy, TekkenImageConfig, TekkenModelSettings, TekkenTokenizer};

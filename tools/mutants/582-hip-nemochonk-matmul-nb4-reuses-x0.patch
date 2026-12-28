@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle
+# Bug: nemochonk_matmul_bf16 nb==4 fast path reads slot 0 instead of slot 1 for token 1.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1138,7 +1138,7 @@ extern "C" __global__ void nemochonk_matmul_bf16(
+         } else if (nb == 4u) {
+             for (uint32_t k = lane; k < nvec; k += WARP) {
+                 LOAD_W8();
+-                DOT_J(0); DOT_J(1); DOT_J(2); DOT_J(3);
++                DOT_J(0); DOT_J(0); DOT_J(2); DOT_J(3);
+             }
+         } else if (nb == 3u) {
+             for (uint32_t k = lane; k < nvec; k += WARP) {
