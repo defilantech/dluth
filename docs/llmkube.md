@@ -5,7 +5,7 @@ has no Dlúth runtime yet, so Dlúth runs under its `generic` runtime: you give 
 its arguments, and the operator does the rest (staging the model, the Deployment, the Service, the
 probes).
 
-This page covers Qwen4-35B-A3B and Inkling 2 Mini on one GB10 machine.
+This page covers serving on an NVIDIA GB10 (`dluth-cuda-gb10`) and an AMD Strix Halo (`dluth-hip-strix-halo`).
 
 ## State of this page
 
@@ -29,36 +29,43 @@ library is checked by the `image` and `release` workflows on every build.
 ## What you need
 
 - A cluster with LLMKube 0.10.2 or later (the first release with `stageModel`).
-- A GB10 node (compute capability 12.1) with the NVIDIA device plugin and container runtime. The image's
-  kernels are compiled for that architecture and the server refuses any other.
-- NVIDIA driver 580 or later on that node, which CUDA 13 needs. The server has run on 580.173. On an older
-  driver it fails when it opens the device, and the pod restarts in a loop.
+- For GB10: a node of compute capability 12.1 with the NVIDIA device plugin, container runtime, and NVIDIA
+  driver 580 or later (which CUDA 13 needs; verified on 580.173). The `dluth-cuda-gb10` image's kernels are
+  compiled for `sm_121a` and the server refuses any other architecture.
+- For Strix Halo: an AMD Strix Halo (`gfx1151`, 128 GB unified memory) node running Linux with the `amdgpu`
+  and `kfd` kernel drivers and a Kubernetes device plugin exposing `/dev/kfd` and `/dev/dri` (such as the AMD
+  GPU device plugin or a DRI render device plugin). The `dluth-hip-strix-halo` image's kernels are compiled
+  for `gfx1151` and the server refuses any other architecture.
 - A node that can pull from `ghcr.io`, or your own registry if you build the image yourself.
-- About 19 GB (18.6 GiB) in the operator's model cache for the checkpoint.
+- Enough storage in the operator's model cache or a pre-staged PVC for the checkpoint (~19 GB for Inkling 2
+  Mini, ~25 GB for Qwen4-35B-A3B NVFP4, ~64 GB for NemoChonk-Nano-95B-A7B-Preview).
 
-## 1. The image
+## 1. The images
 
-The `image` workflow builds `deploy/Dockerfile.gb10` when a change to `main` touches the code, the
-Dockerfile or the toolchain, and publishes the result, which is public:
+The `image` workflow builds `deploy/Dockerfile.gb10` (`linux/arm64`) and `deploy/Dockerfile.strix-halo`
+(`linux/amd64`) when a change to `main` touches the code, either Dockerfile, or the toolchain, and publishes
+both to the GitHub container registry (public):
 
     ghcr.io/defilantech/dluth-cuda-gb10
+    ghcr.io/defilantech/dluth-hip-strix-halo
 
 Each `main` build publishes the first 12 characters of its commit and `main`. Pushing a `v*` tag on `main`
 triggers the `release` workflow, which publishes that version tag (for example `:v0.1.0`), the 12-character
-commit tag, `:latest`, and a GitHub release carrying the standalone `dluth-cuda` GB10 binary and its SHA-256
-checksum. Run `dluth-cuda --version` to print `<version> (<commit>)`.
+commit tag, `:latest`, and a GitHub release carrying both standalone binaries (`dluth-cuda` for GB10 and
+`dluth-hip` for Strix Halo) and their SHA-256 checksums. Run `dluth-cuda --version` or `dluth-hip --version`
+to print `<version> (<commit>)`.
 
 **Version tag vs digest:**
 
-- Use a **version tag** (such as `ghcr.io/defilantech/dluth-cuda-gb10:v0.1.0`) when you want a readable
-  release name to cite in bug reports and upgrade deliberately between releases.
-- Pin by **digest** (`ghcr.io/defilantech/dluth-cuda-gb10@sha256:...`) when you need immutable,
-  content-addressed deploys and rollbacks that cannot change if a tag is ever moved. Take the digest from
-  the workflow run summary, the GitHub release notes, or the
-  [package page](https://github.com/defilantech/dluth/pkgs/container/dluth-cuda-gb10).
+- Use a **version tag** (such as `ghcr.io/defilantech/dluth-cuda-gb10:v0.1.0` or
+  `ghcr.io/defilantech/dluth-hip-strix-halo:v0.1.0`) when you want a readable release name to cite in bug
+  reports and upgrade deliberately between releases.
+- Pin by **digest** (`@sha256:...`) when you need immutable, content-addressed deploys and rollbacks that
+  cannot change if a tag is ever moved. Take the digest from the workflow run summary, the GitHub release
+  notes, or the package page on GitHub.
 - Avoid `:main` or `:latest` in production manifests because they move on every merge or release.
 
-To build it yourself instead, on an arm64 machine, from the repository root, with Docker:
+To build the GB10 image yourself on an arm64 machine, from the repository root, with Docker:
 
     docker build -f deploy/Dockerfile.gb10 --build-arg DLUTH_GIT_SHA=$(git rev-parse --short=12 HEAD) -t <registry>/dluth-cuda-gb10:<tag> .
     docker push <registry>/dluth-cuda-gb10:<tag>
@@ -68,13 +75,20 @@ or with Apple's `container` tool on an Apple Silicon Mac, which needs neither Do
     container build -f deploy/Dockerfile.gb10 --build-arg DLUTH_GIT_SHA=$(git rev-parse --short=12 HEAD) -t <registry>/dluth-cuda-gb10:<tag> .
     container image push <registry>/dluth-cuda-gb10:<tag>
 
+To build the Strix Halo image yourself on an x86_64 machine, from the repository root:
+
+    docker build -f deploy/Dockerfile.strix-halo --build-arg DLUTH_GIT_SHA=$(git rev-parse --short=12 HEAD) -t <registry>/dluth-hip-strix-halo:<tag> .
+    docker push <registry>/dluth-hip-strix-halo:<tag>
+
 Build from a fresh checkout. A working copy with gigabytes of build output in `target/` made the
 `container` tool spend most of an hour reading the folder before it started, although `.dockerignore`
 leaves that folder out of the image.
 
-The build needs no GPU. The image holds `dluth-cuda`, `ffmpeg` and `ffprobe` (for bounded
-`.mp4`/`.webm`/`.mov`/`.mkv` video container decoding; images and video frame arrays decode in pure Rust),
-and no CUDA libraries: the NVIDIA container runtime supplies the driver's library when the pod asks for a GPU.
+Neither build needs a GPU. The GB10 image holds `dluth-cuda`, `ffmpeg`, `ffprobe`, and `libibverbs1`, with no
+CUDA libraries (the NVIDIA container runtime supplies `libcuda.so.1` from the host driver). The Strix Halo
+image holds `dluth-hip`, `ffmpeg`, `ffprobe`, and the minimal ROCm userspace runtime shared libraries
+(`libamdhip64`, `libhsa-runtime64`, `libamd_comgr`, `librocprofiler-register`, `libhsa-amd-aqlprofile64`),
+which talk directly to the host kernel's `/dev/kfd` and `/dev/dri` devices.
 
 ## 2. Apply the Model and the InferenceService
 
@@ -85,6 +99,9 @@ Sample manifests live under `deploy/llmkube/`:
 - [`deploy/llmkube/muse-glimmer-1.5-30b.yaml`](../deploy/llmkube/muse-glimmer-1.5-30b.yaml) serves
   Muse-Glimmer-1.5-30B NVFP4 with DFlash-2 drafting (`--draft`), unit-scale NVFP4 global KV (`--kv-cache fp4`),
   and `--context 262144` on one GB10 node from a pre-staged PVC.
+- [`deploy/llmkube/nemochonk-nano-95b.yaml`](../deploy/llmkube/nemochonk-nano-95b.yaml) serves
+  NemoChonk-Nano-95B-A7B-Preview (`--context 65536`) on one AMD Strix Halo (`gfx1151`, 128 GB unified memory)
+  node using `ghcr.io/defilantech/dluth-hip-strix-halo` from a pre-staged PVC.
 - [`deploy/llmkube/inkling-2-mini.yaml`](../deploy/llmkube/inkling-2-mini.yaml) stages Inkling 2 Mini from
   Hugging Face via `stageModel: true`.
 - [`deploy/llmkube/deepseek-v41-flash-1214.yaml`](../deploy/llmkube/deepseek-v41-flash-1214.yaml) deploys
@@ -220,8 +237,9 @@ The fields not shown (`scrape_interval` and the rest) land on Prometheus's defau
 
 - **Autoscaling.** Nothing wires `dluth_requests_waiting` to an autoscaler yet; scale by hand or add a
   HorizontalPodAutoscaler on the gauge `/metrics` serves.
-- **Other GPUs.** One image serves one GPU architecture. For another, the kernels have to be built for it
-  (`BUILT_FOR` in `crates/dluth-cuda/build.rs`). Nobody has tried that build yet.
+- **Other GPUs.** Each image serves one GPU architecture (`BUILT_FOR` in `crates/dluth-cuda/build.rs` for
+  GB10 `sm_121a`, and `BUILT_FOR` in `crates/dluth-hip/build.rs` for Strix Halo `gfx1151`). Other
+  architectures have not been tested.
 - The limits of the server itself are in the README's Serve section: Qwen4 supports text, inline images, inline
   video, tool calls, and `--max-batch` continuous batching; Inkling is text only and single-sequence; the server
   speaks plain HTTP.

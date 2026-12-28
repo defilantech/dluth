@@ -1,0 +1,104 @@
+# NemoChonk-Nano-95B-A7B-Preview served by Dlúth on one AMD Strix Halo (gfx1151, 128 GB
+# unified memory) node through LLMKube's `generic` runtime. See docs/llmkube.md.
+#
+# Replace the REPLACE_ values (the PVC name holding the pre-staged weights, the model
+# directory path under that PVC, and the Strix Halo node selector) before applying.
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: nemochonk-nano-95b-dluth
+  namespace: default
+spec:
+  # Pre-staged model directory on a PVC accessible from the Strix Halo node.
+  source: pvc://REPLACE_WITH_MODELS_PVC/NemoChonk-Nano-95B-A7B-Preview
+  format: safetensors
+  refreshPolicy: IfNotPresent
+  hardware:
+    accelerator: rocm
+    gpu:
+      enabled: true
+      count: 1
+      vendor: amd
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: nemochonk-nano-95b-dluth
+  namespace: default
+  annotations:
+    inference.llmkube.dev/idle-endpoint: /idle
+spec:
+  modelRef: nemochonk-nano-95b-dluth
+  runtime: generic
+  image: ghcr.io/defilantech/dluth-hip-strix-halo:main
+  args:
+    - serve
+    - --model
+    - /models/NemoChonk-Nano-95B-A7B-Preview
+    - --listen
+    - 0.0.0.0:8080
+    - --name
+    - nemochonk-nano-95b
+    - --context
+    - "65536"
+  containerPort: 8080
+  endpoint:
+    port: 8080
+    path: /v1/chat/completions
+    type: ClusterIP
+  replicas: 1
+  rolloutPolicy:
+    waitForIdle: true
+  # The kernels in the image are compiled for AMD Strix Halo only (gfx1151).
+  nodeSelector:
+    kubernetes.io/hostname: REPLACE_WITH_STRIX_HALO_NODE
+  # If your cluster uses the host `render` / `video` group for `/dev/kfd` and `/dev/dri`,
+  # uncomment supplementalGroups with the node's `render` GID.
+  # podSecurityContext:
+  #   supplementalGroups:
+  #     - 991
+  resources:
+    gpu: 1
+    cpu: "8"
+    # On Strix Halo unified memory, the 60.5 GB text backbone is uploaded into hipMalloc
+    # while releasing mapped file pages via MADV_DONTNEED. Leave at least 64-80 GiB on
+    # the node for weights plus KV/recurrent state.
+  extraVolumes:
+    - name: models
+      persistentVolumeClaim:
+        claimName: REPLACE_WITH_MODELS_PVC
+        readOnly: true
+  extraVolumeMounts:
+    - name: models
+      mountPath: /models
+      readOnly: true
+  # Optional: require a key on /v1/. The Secret is yours to create; /health stays open.
+  # env:
+  #   - name: DLUTH_API_KEY
+  #     valueFrom:
+  #       secretKeyRef: {name: dluth-api-key, key: key}
+  probeOverrides:
+    # The server listens only after all text weights are uploaded to the device (about 1 to 4
+    # minutes depending on storage bandwidth).
+    startup:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 5
+      timeoutSeconds: 5
+      failureThreshold: 120
+    readiness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 4

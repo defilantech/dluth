@@ -1,7 +1,8 @@
 name: image
-# Builds the GPU serving image for the GB10 and, on main, publishes it to the GitHub
-# container registry. Building needs no GPU: the kernels are compiled ahead of time.
-# Versioned releases (`v*` tags on main) are built and published by release.yml.
+# Builds the GPU serving images (GB10 CUDA and Strix Halo HIP) and, on main, publishes
+# them to the GitHub container registry. Building needs no GPU: the kernels are compiled
+# ahead of time. Versioned releases (`v*` tags on main) are built and published by
+# release.yml.
 on:
   push:
     branches: [main]
@@ -11,11 +12,13 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - deploy/Dockerfile.gb10
+      - deploy/Dockerfile.strix-halo
       - .dockerignore
       - .github/workflows/image.yml
   pull_request:
     paths:
       - deploy/Dockerfile.gb10
+      - deploy/Dockerfile.strix-halo
       - .dockerignore
       - .github/workflows/image.yml
   workflow_dispatch:
@@ -47,6 +50,43 @@ jobs:
           echo "${missing}"
           test "$(echo "${missing}" | grep -c .)" = 1
           echo "${missing}" | grep -q 'libcuda.so.1'
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${GITHUB_SHA::12}"
+          docker push "${IMAGE}:main"
+          {
+            echo "Published:"
+            echo
+            echo '```'
+            docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${GITHUB_SHA::12}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+  strix-halo:
+    # The image is x86_64, like the AMD Strix Halo processor (gfx1151).
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/dluth-hip-strix-halo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: |
+          sha12="${GITHUB_SHA::12}"
+          pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1)
+          docker build -f deploy/Dockerfile.strix-halo \
+            --build-arg "DLUTH_GIT_SHA=${sha12}" \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.version="${pkg_version}" \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "${IMAGE}:${sha12}" -t "${IMAGE}:main" .
+      - name: The program links cleanly inside the runtime image
+        run: |
+          missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:main" -c 'ldd /usr/local/bin/dluth-hip' | grep 'not found' || true)
+          echo "${missing}"
+          test -z "${missing}"
+          docker run --rm "${IMAGE}:main" --version
       - name: Publish
         if: github.event_name != 'pull_request'
         run: |

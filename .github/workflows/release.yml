@@ -1,7 +1,8 @@
 name: release
-# Builds and publishes a versioned GB10 image and GitHub release artifacts when a `v*` tag
-# is pushed to a commit on main or when called by release-please.yml. Attaches the
-# standalone `dluth-cuda` binary and its SHA-256 checksum.
+# Builds and publishes versioned GB10 (CUDA) and Strix Halo (HIP) images and GitHub
+# release artifacts when a `v*` tag is pushed to a commit on main or when called by
+# release-please.yml. Attaches the standalone `dluth-cuda` and `dluth-hip` binaries
+# and their SHA-256 checksums.
 on:
   push:
     tags:
@@ -94,6 +95,95 @@ jobs:
             gh release upload "${tag}" "${bin}" "${bin}.sha256" --clobber
             existing=$(gh release view "${tag}" --json body -q .body)
             if ! echo "${existing}" | grep -q 'GB10 container image:'; then
+              combined=$(printf '%s\n\n---\n\n%s\n' "${existing}" "${notes}")
+              gh release edit "${tag}" --notes "${combined}"
+            fi
+          else
+            gh release create "${tag}" "${bin}" "${bin}.sha256" \
+              --title "Dlúth ${tag}" \
+              --notes "${notes}" \
+              --generate-notes
+          fi
+  strix-halo:
+    needs: [gb10]
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/dluth-hip-strix-halo
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - name: Check version tag is on main and matches Cargo.toml
+        run: |
+          tag="${TAG}"
+          commit_sha=$(git rev-parse HEAD)
+          echo "COMMIT_SHA=${commit_sha}" >> "${GITHUB_ENV}"
+          git fetch origin main --depth=50 || git fetch origin main
+          git merge-base --is-ancestor "${commit_sha}" origin/main || {
+            echo "tag ${tag} (${commit_sha}) is not on main" >&2
+            exit 1
+          }
+          pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1)
+          if [ "v${pkg_version}" != "${tag}" ]; then
+            echo "tag ${tag} does not match Cargo.toml workspace version v${pkg_version}" >&2
+            exit 1
+          fi
+      - name: Build
+        run: |
+          tag="${TAG}"
+          sha12="${COMMIT_SHA::12}"
+          pkg_version="${tag#v}"
+          docker build -f deploy/Dockerfile.strix-halo \
+            --build-arg "DLUTH_GIT_SHA=${sha12}" \
+            --label org.opencontainers.image.source="https://github.com/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.revision="${COMMIT_SHA}" \
+            --label org.opencontainers.image.version="${pkg_version}" \
+            --label org.opencontainers.image.licenses=Apache-2.0 \
+            -t "${IMAGE}:${tag}" \
+            -t "${IMAGE}:${sha12}" \
+            -t "${IMAGE}:latest" .
+      - name: The program links cleanly inside the runtime image
+        run: |
+          tag="${TAG}"
+          missing=$(docker run --rm --entrypoint /bin/sh "${IMAGE}:${tag}" -c 'ldd /usr/local/bin/dluth-hip' | grep 'not found' || true)
+          echo "${missing}"
+          test -z "${missing}"
+          docker run --rm "${IMAGE}:${tag}" --version
+      - name: Publish image
+        run: |
+          tag="${TAG}"
+          sha12="${COMMIT_SHA::12}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${IMAGE}:${tag}"
+          docker push "${IMAGE}:${sha12}"
+          docker push "${IMAGE}:latest"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}:${tag}")
+          echo "DIGEST=${digest}" >> "${GITHUB_ENV}"
+          {
+            echo "Published ${tag}:"
+            echo
+            echo '```'
+            echo "${digest}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${TAG}"
+          bin="dluth-hip-${tag}-linux-x86_64-strix-halo"
+          cid=$(docker create "${IMAGE}:${tag}")
+          docker cp "${cid}:/usr/local/bin/dluth-hip" "${bin}"
+          docker rm "${cid}"
+          chmod +x "${bin}"
+          sha256sum "${bin}" > "${bin}.sha256"
+          notes=$(printf 'Strix Halo container image:\n\n- `%s:%s`\n- `%s`\n\nStandalone binary (`linux/x86_64`, AMD ROCm `gfx1151` / Strix Halo):\n\n- `%s`\n- `%s.sha256`\n' "${IMAGE}" "${tag}" "${DIGEST}" "${bin}" "${bin}")
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${bin}" "${bin}.sha256" --clobber
+            existing=$(gh release view "${tag}" --json body -q .body)
+            if ! echo "${existing}" | grep -q 'Strix Halo container image:'; then
               combined=$(printf '%s\n\n---\n\n%s\n' "${existing}" "${notes}")
               gh release edit "${tag}" --notes "${combined}"
             fi
