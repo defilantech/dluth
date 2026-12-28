@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model nemochonk::config::tests::rejects_wrong_tensor_shape_and_dtype
+# Bug: check_tensor skips tensor shape validation, letting wrong packed expert shapes pass.
+diff --git a/crates/dluth-model/src/nemochonk/config.rs b/crates/dluth-model/src/nemochonk/config.rs
+--- a/crates/dluth-model/src/nemochonk/config.rs
++++ b/crates/dluth-model/src/nemochonk/config.rs
+@@ -780,9 +780,6 @@ fn check_tensor(weights: &Weights, name: &str, dtype: DType, expected: &[usize])
+     if info.dtype != dtype {
+         return Err(ModelError::Format(format!("{name}: dtype is {:?}, expected {:?}", info.dtype, dtype)));
+     }
+-    if info.shape != expected {
+-        return Err(ModelError::Format(format!("{name}: shape is {:?}, expected {expected:?}", info.shape)));
+-    }
+     Ok(())
+ }
+ 

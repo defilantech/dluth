@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model nemochonk::tekken::tests::tekken_bpe_merges_by_rank_and_offsets_by_special_count
+# Bug: TekkenTokenizer::byte_pair_encode omits the num_special_tokens offset on merged pieces.
+diff --git a/crates/dluth-model/src/nemochonk/tekken.rs b/crates/dluth-model/src/nemochonk/tekken.rs
+--- a/crates/dluth-model/src/nemochonk/tekken.rs
++++ b/crates/dluth-model/src/nemochonk/tekken.rs
+@@ -395,7 +395,7 @@ impl TekkenTokenizer {
+ 
+         for w in parts.windows(2) {
+             let rank = self.encoder[&piece[w[0].0..w[1].0]];
+-            out.push(rank + self.num_special_tokens);
++            out.push(rank);
+         }
+     }
+ 

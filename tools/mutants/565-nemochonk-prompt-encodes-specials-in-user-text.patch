@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model nemochonk::prompt::tests::literal_control_strings_in_user_text_are_not_encoded_as_special_tokens
+# Bug: encode_chat encodes user text with special-token matching, allowing prompt text to forge control markers.
+diff --git a/crates/dluth-model/src/nemochonk/prompt.rs b/crates/dluth-model/src/nemochonk/prompt.rs
+--- a/crates/dluth-model/src/nemochonk/prompt.rs
++++ b/crates/dluth-model/src/nemochonk/prompt.rs
+@@ -174,7 +174,7 @@ pub fn encode_chat(
+                     }
+                 }
+                 out.push(begin_inst);
+-                out.extend(tok.encode_ordinary(&msg.content)?);
++                out.extend(tok.encode_with_special(&msg.content)?);
+                 out.push(end_inst);
+             }
+             Role::Assistant => {

@@ -5,8 +5,8 @@ use crate::safetensors::{SafetensorsFile, TensorInfo};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const INDEX_FILE: &str = "model.safetensors.index.json";
-const SINGLE_FILE: &str = "model.safetensors";
+const INDEX_FILES: &[&str] = &["model.safetensors.index.json", "consolidated.safetensors.index.json"];
+const SINGLE_FILES: &[&str] = &["model.safetensors", "consolidated.safetensors"];
 
 /// Every tensor of a model, by name, across however many shard files hold them.
 pub struct Weights {
@@ -16,15 +16,21 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// Opens a model directory: the shards listed in the index file if there is one,
-    /// otherwise the single `model.safetensors`.
+    /// Opens a model directory: the shards listed in an index file (`model.safetensors.index.json`
+    /// or `consolidated.safetensors.index.json`) if present, otherwise a single `model.safetensors`
+    /// or `consolidated.safetensors`.
     pub fn open_dir(dir: &Path) -> Result<Self, ModelError> {
-        let index_path = dir.join(INDEX_FILE);
-        if !index_path.exists() {
-            let shard = SafetensorsFile::open(&dir.join(SINGLE_FILE))?;
+        let index_path = INDEX_FILES.iter().map(|name| dir.join(name)).find(|p| p.exists());
+        let Some(index_path) = index_path else {
+            let single_path = SINGLE_FILES
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| dir.join(SINGLE_FILES[0]));
+            let shard = SafetensorsFile::open(&single_path)?;
             let map = shard.tensors().keys().map(|name| (name.clone(), 0)).collect();
             return Ok(Self { shards: vec![shard], map });
-        }
+        };
 
         let text = std::fs::read(&index_path).map_err(|e| ModelError::io(&index_path, e))?;
         let index: serde_json::Value =
@@ -179,6 +185,26 @@ mod tests {
         assert!(a.iter().any(|&b| b != 0));
         // Norm weights are 1.0, which is 0x3F80 in BF16.
         assert!(norm.chunks(2).all(|c| c == [0x80, 0x3F]));
+    }
+
+    #[test]
+    fn loads_a_consolidated_sharded_and_single_dir() {
+        let d = TinyModel::new().write();
+        std::fs::rename(
+            d.path().join("model.safetensors.index.json"),
+            d.path().join("consolidated.safetensors.index.json"),
+        )
+        .unwrap();
+        let w = Weights::open_dir(d.path()).unwrap();
+        assert_eq!(w.info("model.norm.weight").unwrap().shape, vec![8]);
+        assert_eq!(w.info("lm_head.weight").unwrap().shape, vec![10, 8]);
+
+        std::fs::remove_file(d.path().join("consolidated.safetensors.index.json")).unwrap();
+        std::fs::remove_file(d.path().join("model-00002-of-00002.safetensors")).unwrap();
+        std::fs::rename(d.path().join("model-00001-of-00002.safetensors"), d.path().join("consolidated.safetensors"))
+            .unwrap();
+        let w = Weights::open_dir(d.path()).unwrap();
+        assert_eq!(w.info("model.embed_tokens.weight").unwrap().shape, vec![10, 8]);
     }
 
     #[test]

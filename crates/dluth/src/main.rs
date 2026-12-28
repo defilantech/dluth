@@ -339,6 +339,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
     // The model's own configuration says which model it is.
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
+    if kind == ModelKind::NemoChonk {
+        return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
+    }
     let weights = Weights::open_dir(&args.model).map_err(refused)?;
     let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
     let (mut model, eos, prompt_ids, stops): (Box<dyn Generator + '_>, u32, Vec<u32>, Vec<u32>) = match kind {
@@ -620,6 +623,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
                 let model = MuseGlimmerCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
                 (Box::new(MuseGlimmerMultimodal { model, spans }), eos, encoded.tokens, stops)
             }
+        }
+        ModelKind::NemoChonk => {
+            return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
         }
     };
 
@@ -941,6 +947,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
+        ModelKind::NemoChonk => Err(Failure::Refused("NemoChonk serving is not implemented yet".into())),
     }
 }
 
