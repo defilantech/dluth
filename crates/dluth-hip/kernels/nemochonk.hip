@@ -403,8 +403,125 @@ extern "C" __global__ void nemochonk_dsa_indexer_scores(
     }
 }
 
-// 10. DSA top-k selection on GPU (single block for simplicity and determinism; handles
-//     `seq_len <= topk` in O(seq_len) and `seq_len > topk` cleanly).
+__device__ __forceinline__ uint32_t f32_to_sortable_u32(float f) {
+    if (f == 0.0f) f = 0.0f;
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+// 4-pass 8-bit IEEE-754 radix histogram top-k with exact lowest-index tie-breaking (256 threads).
+// Runs in O(seq_len) (~400x faster than iterative O(topk * seq_len) selection at >2K context).
+__device__ __forceinline__ void dsa_select_topk_radix_256(
+    const float* __restrict__ scores,
+    uint32_t* __restrict__ selected,
+    uint32_t seq_len,
+    uint32_t topk
+) {
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    __shared__ uint32_t sh_hist[256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ uint32_t sh_rem;
+    __shared__ uint32_t sh_gt_w[8];
+    __shared__ uint32_t sh_eq_w[8];
+    __shared__ uint32_t sh_gt_off[8];
+    __shared__ uint32_t sh_eq_off[8];
+    __shared__ uint32_t sh_gt_chunk;
+    __shared__ uint32_t sh_eq_chunk;
+
+    uint32_t prefix = 0u;
+    uint32_t rem = topk;
+    for (uint32_t pass = 0u; pass < 4u; ++pass) {
+        uint32_t shift = 24u - pass * 8u;
+        uint32_t mask = (pass == 0u) ? 0u : (0xFFFFFFFFu << (shift + 8u));
+        sh_hist[tid] = 0u;
+        __syncthreads();
+
+        for (uint32_t t = tid; t < seq_len; t += 256u) {
+            uint32_t key = f32_to_sortable_u32(scores[t]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t acc = 0u;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                uint32_t c = sh_hist[b];
+                if (acc + c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    rem -= acc;
+                    break;
+                }
+                acc += c;
+            }
+            prefix |= (chosen << shift);
+            sh_prefix = prefix;
+            sh_rem = rem;
+        }
+        __syncthreads();
+        prefix = sh_prefix;
+        rem = sh_rem;
+    }
+
+    uint32_t thresh = prefix;
+    uint32_t gt_total = topk - rem;
+    uint32_t gt_written = 0u;
+    uint32_t eq_written = 0u;
+    uint32_t lane_mask = (1u << lane) - 1u;
+
+    for (uint32_t t0 = 0u; t0 < seq_len; t0 += 256u) {
+        if (gt_written == gt_total && eq_written >= rem) break;
+        uint32_t t = t0 + tid;
+        bool is_gt = false;
+        bool is_eq = false;
+        if (t < seq_len) {
+            uint32_t key = f32_to_sortable_u32(scores[t]);
+            is_gt = (key > thresh);
+            is_eq = (key == thresh);
+        }
+        uint32_t w_gt = static_cast<uint32_t>(__ballot(is_gt));
+        uint32_t w_eq = static_cast<uint32_t>(__ballot(is_eq));
+        if (lane == 0u) {
+            sh_gt_w[wave] = __popc(w_gt);
+            sh_eq_w[wave] = __popc(w_eq);
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            uint32_t g_acc = 0u;
+            uint32_t e_acc = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                sh_gt_off[w] = g_acc;
+                sh_eq_off[w] = e_acc;
+                g_acc += sh_gt_w[w];
+                e_acc += sh_eq_w[w];
+            }
+            sh_gt_chunk = g_acc;
+            sh_eq_chunk = e_acc;
+        }
+        __syncthreads();
+
+        if (is_gt) {
+            uint32_t pos = gt_written + sh_gt_off[wave] + __popc(w_gt & lane_mask);
+            selected[pos] = t;
+        } else if (is_eq) {
+            uint32_t rank = eq_written + sh_eq_off[wave] + __popc(w_eq & lane_mask);
+            if (rank < rem) {
+                selected[gt_total + rank] = t;
+            }
+        }
+        gt_written += sh_gt_chunk;
+        eq_written += sh_eq_chunk;
+        __syncthreads();
+    }
+}
+
+// 10. DSA top-k selection on GPU (O(seq_len) radix histogram with exact lowest-index tie-breaking).
 extern "C" __global__ void nemochonk_dsa_select_topk(
     const float* __restrict__ scores,
     uint32_t* __restrict__ selected,
@@ -418,62 +535,7 @@ extern "C" __global__ void nemochonk_dsa_select_topk(
         }
         return;
     }
-    // Single-block exact top-k selection (highest score, tie-break lower position).
-    // Uses iterative parallel max reduction across 256 threads (`topk` <= 2048).
-    __shared__ float sh_val[8];
-    __shared__ uint32_t sh_idx[8];
-    __shared__ float sh_best_v;
-    __shared__ uint32_t sh_best_i;
-
-    uint32_t wave = tid >> 5;
-    uint32_t lane = tid & 31u;
-
-    // Track already-picked threshold: pick k-th highest strictly in order without mutating `scores`.
-    float prev_v = INFINITY;
-    uint32_t prev_i = 0u;
-    for (uint32_t k = 0; k < topk; ++k) {
-        float best_v = -INFINITY;
-        uint32_t best_i = 0xFFFFFFFFu;
-        for (uint32_t t = tid; t < seq_len; t += blockDim.x) {
-            float v = scores[t];
-            // Strictly after (prev_v, prev_i) in descending-score, ascending-index order.
-            bool eligible = (k == 0u) || (v < prev_v) || (v == prev_v && t > prev_i);
-            if (eligible && (v > best_v || (v == best_v && t < best_i))) {
-                best_v = v;
-                best_i = t;
-            }
-        }
-        // Wave reduce (best_v, best_i).
-        for (int off = WARP / 2; off > 0; off >>= 1) {
-            float ov = __shfl_down(best_v, off, WARP);
-            uint32_t oi = __shfl_down(best_i, off, WARP);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
-            }
-        }
-        if (lane == 0u) {
-            sh_val[wave] = best_v;
-            sh_idx[wave] = best_i;
-        }
-        __syncthreads();
-        if (tid == 0u) {
-            float bv = -INFINITY;
-            uint32_t bi = 0xFFFFFFFFu;
-            for (uint32_t w = 0; w < 8u; ++w) {
-                if (sh_val[w] > bv || (sh_val[w] == bv && sh_idx[w] < bi)) {
-                    bv = sh_val[w];
-                    bi = sh_idx[w];
-                }
-            }
-            sh_best_v = bv;
-            sh_best_i = bi;
-            selected[k] = bi;
-        }
-        __syncthreads();
-        prev_v = sh_best_v;
-        prev_i = sh_best_i;
-    }
+    dsa_select_topk_radix_256(scores, selected, seq_len, topk);
 }
 
 // 11. Sparse MQA attention over `selected[0..n_sel]` positions.
@@ -3711,6 +3773,167 @@ extern "C" __global__ void nemochonk_dsa_mqa_prefill(
         __syncthreads();
 
         for (uint32_t j = 0; j < tn; ++j) {
+            const float* kj = sh_k[j];
+            const float* vj = sh_v[j];
+            float dot = q_reg[0] * kj[lane] + q_reg[1] * kj[lane + 32u]
+                      + q_reg[2] * kj[lane + 64u] + q_reg[3] * kj[lane + 96u]
+                      + q_reg[4] * kj[lane + 128u] + q_reg[5] * kj[lane + 160u]
+                      + q_reg[6] * kj[lane + 192u] + q_reg[7] * kj[lane + 224u];
+            float score = __shfl(warp_sum(dot), 0, WARP);
+            float new_m = fmaxf(m, score);
+            float alpha = (m == -INFINITY) ? 0.0f : expf(m - new_m);
+            float beta = expf(score - new_m);
+            l = l * alpha + beta;
+            m = new_m;
+            #pragma unroll
+            for (uint32_t c = 0; c < 8u; ++c) {
+                o_reg[c] = o_reg[c] * alpha + beta * vj[lane + c * WARP];
+            }
+        }
+        __syncthreads();
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    float* oh = out + static_cast<uint64_t>(b) * (16u * 256u) + static_cast<uint64_t>(hq) * 256u;
+    #pragma unroll
+    for (uint32_t c = 0; c < 8u; ++c) {
+        oh[lane + c * WARP] = o_reg[c] * inv_l;
+    }
+}
+
+// 56. Batched DSA lightning indexer scores across `sub` tokens simultaneously (`float4` fast path
+//     for `head_dim == 128`). Grid: (ceil(max_sl / 4), sub, 1), Block: (128, 1, 1).
+extern "C" __global__ void nemochonk_dsa_indexer_scores_batch(
+    const float* __restrict__ idx_q_batch,
+    const float* __restrict__ idx_w_batch,
+    const float* __restrict__ idx_k_cache,
+    float* __restrict__ scores_batch,
+    uint32_t start_pos,
+    uint32_t sub,
+    uint32_t score_stride,
+    uint32_t topk,
+    uint32_t n_heads,
+    uint32_t head_dim,
+    float w_scale
+) {
+    uint32_t b = blockIdx.y;
+    if (b >= sub) return;
+    uint32_t sl = start_pos + b + 1u;
+    if (sl <= topk) return;
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t t = blockIdx.x * 4u + wave;
+    if (t >= sl) return;
+
+    const float* iq = idx_q_batch + static_cast<uint64_t>(b) * n_heads * head_dim;
+    const float* iw = idx_w_batch + static_cast<uint64_t>(b) * n_heads;
+    float total = 0.0f;
+    if (head_dim == 128u) {
+        float4 kt = reinterpret_cast<const float4*>(idx_k_cache + static_cast<uint64_t>(t) * 128u)[lane];
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            float4 qh = reinterpret_cast<const float4*>(iq + static_cast<uint64_t>(h) * 128u)[lane];
+            float dot = qh.x * kt.x + qh.y * kt.y + qh.z * kt.z + qh.w * kt.w;
+            dot = warp_sum(dot);
+            if (lane == 0u && dot > 0.0f) {
+                total += (iw[h] * w_scale) * dot;
+            }
+        }
+    } else {
+        const float* kt = idx_k_cache + static_cast<uint64_t>(t) * head_dim;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float* qh = iq + static_cast<uint64_t>(h) * head_dim;
+            float dot = 0.0f;
+            for (uint32_t d = lane; d < head_dim; d += WARP) {
+                dot += qh[d] * kt[d];
+            }
+            dot = warp_sum(dot);
+            if (lane == 0u && dot > 0.0f) {
+                total += (iw[h] * w_scale) * dot;
+            }
+        }
+    }
+    if (lane == 0u) {
+        scores_batch[static_cast<uint64_t>(b) * score_stride + t] = total;
+    }
+}
+
+// 57. Batched O(seq_len) radix top-k selection across `sub` tokens simultaneously (all 40 CUs!).
+//     Grid: (sub, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_dsa_select_topk_batch(
+    const float* __restrict__ scores_batch,
+    uint32_t* __restrict__ selected_batch,
+    uint32_t start_pos,
+    uint32_t sub,
+    uint32_t score_stride,
+    uint32_t topk
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= sub) return;
+    uint32_t sl = start_pos + b + 1u;
+    uint32_t* sel = selected_batch + static_cast<uint64_t>(b) * topk;
+    if (sl <= topk) {
+        for (uint32_t i = threadIdx.x; i < sl; i += blockDim.x) {
+            sel[i] = i;
+        }
+        return;
+    }
+    dsa_select_topk_radix_256(scores_batch + static_cast<uint64_t>(b) * score_stride, sel, sl, topk);
+}
+
+// 58. Batched 16-wave Shared-KV FlashAttention MQA over sparse `selected_batch` indices
+//     (`n_heads == 16, n_kv_heads == 1, head_dim == 256`). Grid: (sub, 1, 1), Block: (512, 1, 1).
+extern "C" __global__ void nemochonk_dsa_mqa_selected_batch(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    const uint32_t* __restrict__ selected_batch,
+    float* __restrict__ out,
+    uint32_t start_pos,
+    uint32_t sub,
+    uint32_t topk
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= sub) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t hq = tid >> 5;   // 0..15 (1 wave per query head!)
+    uint32_t lane = tid & 31u;
+    uint32_t sl = start_pos + b + 1u;
+    uint32_t n_sel = (sl < topk) ? sl : topk;
+    const uint32_t* sel_b = selected_batch + static_cast<uint64_t>(b) * topk;
+    float scale = rsqrtf(256.0f);
+
+    __shared__ float sh_k[16][256];
+    __shared__ float sh_v[16][256];
+
+    const float* qh = q + static_cast<uint64_t>(b) * (16u * 256u) + static_cast<uint64_t>(hq) * 256u;
+    float q_reg[8];
+    float o_reg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll
+    for (uint32_t c = 0; c < 8u; ++c) {
+        q_reg[c] = qh[lane + c * WARP] * scale;
+    }
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    uint32_t load_t = tid >> 6;     // 0..7 (2 passes -> 0..15)
+    uint32_t load_d4 = tid & 63u;   // 0..63 float4s = 256 floats!
+
+    for (uint32_t t0 = 0u; t0 < n_sel; t0 += 16u) {
+        uint32_t tn = (n_sel - t0 < 16u) ? (n_sel - t0) : 16u;
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            uint32_t j = pass * 8u + load_t;
+            if (j < tn) {
+                uint32_t pos = (sl <= topk) ? (t0 + j) : sel_b[t0 + j];
+                uint64_t row4 = static_cast<uint64_t>(pos) * 64u + load_d4;
+                reinterpret_cast<float4*>(sh_k[j])[load_d4] = reinterpret_cast<const float4*>(k_cache)[row4];
+                reinterpret_cast<float4*>(sh_v[j])[load_d4] = reinterpret_cast<const float4*>(v_cache)[row4];
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t j = 0u; j < tn; ++j) {
             const float* kj = sh_k[j];
             const float* vj = sh_v[j];
             float dot = q_reg[0] * kj[lane] + q_reg[1] * kj[lane + 32u]

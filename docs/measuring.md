@@ -824,8 +824,11 @@ Q8_0 (strictly verified against the exact BF16 target).
   `BK = 64`, 73 VGPRs, 0 spill, 1 thread per 32-weight MXFP4 block with `uint4` loads, BF16 `exp_mid`
   intermediate); `float4`-vectorized split-row GDP prefill (`nemochonk_gdp_prep_prefill` +
   `nemochonk_gdp_prefill_split` + `nemochonk_gdp_post_norm_batch`) and register sliding-window
-  `nemochonk_gdp_conv1d_silu_prefill`; 16-wave shared-KV `nemochonk_dsa_mqa_prefill`; and 1-pass register
-  `wide_read_rmsnorm_batch` + shared-weight `wide_write_batch`.
+  `nemochonk_gdp_conv1d_silu_prefill`; 16-wave shared-KV `nemochonk_dsa_mqa_prefill`; `O(seq_len)` 4-pass
+  radix top-k (`dsa_select_topk_radix_256`) with exact lowest-index tie-breaking plus batched `>2K` sparse
+  DSA prefill (`nemochonk_dsa_indexer_scores_batch`, `nemochonk_dsa_select_topk_batch`,
+  `nemochonk_dsa_mqa_selected_batch`); and 1-pass register `wide_read_rmsnorm_batch` + shared-weight
+  `wide_write_batch`.
 - **Exact parity:** `tiny_nemochonk_gpu_matches_cpu_oracle_and_golden`,
   `tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle`,
   `tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle`, and
@@ -841,6 +844,7 @@ Q8_0 (strictly verified against the exact BF16 target).
 | TTFT (33-token prompt) | `0.38 s` (`87.7 tok/s`) | **`0.19 s`** (`171.5 tok/s`) | `2.00x` |
 | Batched prefill (`250` tokens) | `2.68 s` (`93.2 tok/s`) | **`0.38 s`** (`658.3 tok/s`) | `7.06x` |
 | Batched prefill (`991` tokens, `--prompt-batch 1024`) | - | **`0.88 s`** (`1,125.4 tok/s`) | `12.08x` vs `93.2` |
+| Cold 8K prefill + MTP decode (`8,101` prompt tok, `128` gen, `>2K` sparse DSA) | - | **`9.25 s`** (`875.8` prompt / **`27.7`** gen tok/s) | `O(seq_len)` radix top-k |
 | Pixtral vision encode (`20x20` patches, `100` tokens) | `581.6 ms` (PR #216) | **`183.5 ms`** (`2.18 s` end-to-end vs `3.81 s`) | `3.17x` (`1.75x` e2e) |
 
 ## The target for the first release

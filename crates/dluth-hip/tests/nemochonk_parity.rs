@@ -849,6 +849,138 @@ fn nemochonk_gpu_prefill_fast_paths_match_cpu_oracle() {
             dev.free(b).unwrap();
         }
     }
+
+    // 6. Batched >topk DSA indexer + O(seq_len) radix top-k selection (with exact tie-breaking
+    //    at 0.0) + 16-wave shared-KV sparse MQA vs CPU `dsa_indexer_select` + `sparse_mqa_step`.
+    {
+        use dluth_kernels::nemochonk::dsa_indexer_select;
+        let (sub, start_pos, topk, n_heads, head_dim) = (8usize, 260usize, 128usize, 16usize, 256usize);
+        let (idx_nh, idx_hd) = (4usize, 128usize);
+        let max_sl = start_pos + sub;
+        let q: Vec<f32> = (0..sub * n_heads * head_dim).map(|_| next_f32(0.5)).collect();
+        let kc: Vec<f32> = (0..max_sl * head_dim).map(|_| next_f32(0.5)).collect();
+        let vc: Vec<f32> = (0..max_sl * head_dim).map(|_| next_f32(0.5)).collect();
+        let idx_q: Vec<f32> = (0..sub * idx_nh * idx_hd).map(|_| next_f32(0.5)).collect();
+        let idx_w: Vec<f32> = (0..sub * idx_nh).map(|_| next_f32(0.5)).collect();
+        let mut idx_k: Vec<f32> = (0..max_sl * idx_hd).map(|_| next_f32(0.5)).collect();
+        // Force a large block of zero-valued keys to exercise exact lowest-index tie-breaking at 0.0.
+        for v in &mut idx_k[100 * idx_hd..180 * idx_hd] {
+            *v = 0.0;
+        }
+
+        let d_q = upload_f32(&q);
+        let d_kc = upload_f32(&kc);
+        let d_vc = upload_f32(&vc);
+        let d_iq = upload_f32(&idx_q);
+        let d_iw = upload_f32(&idx_w);
+        let d_ik = upload_f32(&idx_k);
+        let d_sc = dev.alloc(sub * max_sl * 4).unwrap();
+        let d_sel = dev.alloc(sub * topk * 4).unwrap();
+        let d_out = dev.alloc(sub * n_heads * head_dim * 4).unwrap();
+
+        let k_idx = module.kernel("nemochonk_dsa_indexer_scores_batch").unwrap();
+        let k_sel = module.kernel("nemochonk_dsa_select_topk_batch").unwrap();
+        let k_mqa = module.kernel("nemochonk_dsa_mqa_selected_batch").unwrap();
+
+        let mut p_iq = d_iq.handle;
+        let mut p_iw = d_iw.handle;
+        let mut p_ik = d_ik.handle;
+        let mut p_sc = d_sc.handle;
+        let mut sp = start_pos as u32;
+        let mut sb = sub as u32;
+        let mut ss = max_sl as u32;
+        let mut tk = topk as u32;
+        let mut nh = idx_nh as u32;
+        let mut hd = idx_hd as u32;
+        let mut w_scale = (idx_hd as f32).powf(-0.5) * (idx_nh as f32).powf(-0.5);
+        let mut a1 = [
+            ptr_arg(&mut p_iq),
+            ptr_arg(&mut p_iw),
+            ptr_arg(&mut p_ik),
+            ptr_arg(&mut p_sc),
+            u32_arg(&mut sp),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+            u32_arg(&mut nh),
+            u32_arg(&mut hd),
+            f32_arg(&mut w_scale),
+        ];
+        // SAFETY: `d_sc` holds `sub * max_sl` f32s; `d_ik` holds `max_sl * idx_hd` f32s.
+        unsafe { k_idx.launch((ss.div_ceil(4), sb, 1), (128, 1, 1), &mut a1) }.unwrap();
+
+        let mut p_sel = d_sel.handle;
+        let mut a2 = [
+            ptr_arg(&mut p_sc),
+            ptr_arg(&mut p_sel),
+            u32_arg(&mut sp),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: `d_sel` holds `sub * topk` u32s.
+        unsafe { k_sel.launch((sb, 1, 1), (256, 1, 1), &mut a2) }.unwrap();
+
+        let mut p_q = d_q.handle;
+        let mut p_kc = d_kc.handle;
+        let mut p_vc = d_vc.handle;
+        let mut p_out = d_out.handle;
+        let mut a3 = [
+            ptr_arg(&mut p_q),
+            ptr_arg(&mut p_kc),
+            ptr_arg(&mut p_vc),
+            ptr_arg(&mut p_sel),
+            ptr_arg(&mut p_out),
+            u32_arg(&mut sp),
+            u32_arg(&mut sb),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: `n_heads == 16`, `head_dim == 256`, `d_sel` holds `sub * topk` u32s.
+        unsafe { k_mqa.launch((sb, 1, 1), (512, 1, 1), &mut a3) }.unwrap();
+
+        let got_sel = download_u32(&d_sel, sub * topk);
+        let got_out = download_f32(&d_out, sub * n_heads * head_dim);
+
+        let mut max_diff = 0.0f32;
+        let mut ref_o = vec![0.0f32; n_heads * head_dim];
+        let mut cpu_sel = Vec::new();
+        for b in 0..sub {
+            let sl = start_pos + b + 1;
+            dsa_indexer_select(
+                &idx_q[b * idx_nh * idx_hd..(b + 1) * idx_nh * idx_hd],
+                &idx_w[b * idx_nh..(b + 1) * idx_nh],
+                &idx_k,
+                sl,
+                idx_nh,
+                idx_hd,
+                topk,
+                &mut cpu_sel,
+            );
+            let mut gpu_sorted: Vec<usize> = got_sel[b * topk..(b + 1) * topk].iter().map(|&x| x as usize).collect();
+            let mut cpu_sorted = cpu_sel.clone();
+            gpu_sorted.sort_unstable();
+            cpu_sorted.sort_unstable();
+            assert_eq!(gpu_sorted, cpu_sorted, "batched radix top-k selection mismatch on slot {b}");
+
+            sparse_mqa_step(
+                &q[b * n_heads * head_dim..(b + 1) * n_heads * head_dim],
+                &kc,
+                &vc,
+                &cpu_sel,
+                n_heads,
+                1,
+                head_dim,
+                &mut ref_o,
+            );
+            for i in 0..n_heads * head_dim {
+                max_diff = max_diff.max((got_out[b * n_heads * head_dim + i] - ref_o[i]).abs());
+            }
+        }
+        assert!(max_diff < 1e-4, "dsa_mqa_selected_batch max diff {max_diff}");
+        for b in [d_q, d_kc, d_vc, d_iq, d_iw, d_ik, d_sc, d_sel, d_out] {
+            dev.free(b).unwrap();
+        }
+    }
 }
 
 #[test]
