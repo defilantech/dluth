@@ -10,7 +10,7 @@ use crate::api::{ChatRequest, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{
     DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, MuseGlimmerMarkers, MuseGlimmerReplyReader,
-    Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
+    NemoChonkMarkers, NemoChonkReplyReader, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
 };
 use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 use dluth_model::deepseek_v41::{
@@ -32,6 +32,9 @@ use dluth_model::muse_glimmer::{
     MuseGlimmerImagePreprocessorConfig, MuseGlimmerOps, MuseGlimmerVideoPreprocessorConfig,
     MuseGlimmerVideoPromptLayout, MuseGlimmerVisionEncoder, MuseGlimmerVisionTokens, PreprocessedMuseGlimmerImage,
     PreprocessedMuseGlimmerVideo,
+};
+use dluth_model::nemochonk::{
+    encode_chat as encode_nemochonk_chat, NemoChonk, NemoChonkEffort, NemoChonkOps, TekkenTokenizer,
 };
 use dluth_model::qwen4::prompt::{
     encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
@@ -4082,6 +4085,216 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
     }
 }
 
+/// A Mistral 5 Nano / NemoChonk model answering chat requests over any `NemoChonkOps` backend.
+pub struct NemoChonkEngine<'t, O: NemoChonkOps> {
+    model: NemoChonk<O>,
+    tokenizer: &'t TekkenTokenizer,
+    markers: NemoChonkMarkers,
+    eos: u32,
+    options: Options,
+    live_tokens: Vec<u32>,
+    next_call_seq: u64,
+}
+
+impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
+    pub fn new(model: NemoChonk<O>, tokenizer: &'t TekkenTokenizer, options: Options) -> Result<Self, ModelError> {
+        let eos = tokenizer.eos_id()?;
+        let markers = NemoChonkMarkers::of(tokenizer);
+        Ok(Self { model, tokenizer, markers, eos, options, live_tokens: Vec::new(), next_call_seq: 0 })
+    }
+
+    fn effective_sampling(&self, request: &ChatRequest) -> Sampling {
+        Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(self.options.top_p),
+            top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ self.next_call_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        }
+    }
+}
+
+impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+    fn name(&self) -> &str {
+        &self.options.name
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        let effort = NemoChonkEffort::from_effort(request.effort.unwrap_or(self.options.effort));
+        let prompt_tokens = encode_nemochonk_chat(self.tokenizer, &request.messages, &request.tools, Some(effort))
+            .map_err(|e| EngineError::Refused(e.to_string()))?;
+        if prompt_tokens.is_empty() {
+            return Err(EngineError::Refused("prompt encoded to zero tokens".into()));
+        }
+        let max_seq = self.model.ops().max_seq();
+        if prompt_tokens.len() >= max_seq {
+            return Err(EngineError::Refused(format!(
+                "prompt ({} tokens) reaches or exceeds context limit ({max_seq})",
+                prompt_tokens.len()
+            )));
+        }
+
+        // Exact-prefix reuse: GDP linear attention is recurrent, so we can continue only when
+        // the new prompt strictly extends the exact live token sequence already in state.
+        let reused = if !self.live_tokens.is_empty()
+            && self.live_tokens.len() < prompt_tokens.len()
+            && prompt_tokens.starts_with(&self.live_tokens)
+            && self.model.cached() == self.live_tokens.len()
+        {
+            self.live_tokens.len()
+        } else {
+            self.model.reset();
+            self.live_tokens.clear();
+            0
+        };
+
+        let prompt_start = Instant::now();
+        let to_feed = &prompt_tokens[reused..];
+        let (&last_prompt, prefix) = to_feed.split_last().expect("prompt has at least 1 uncached token");
+        let chunk = self.options.prompt_batch.max(1);
+        for (idx, &tok) in prefix.iter().enumerate() {
+            if idx % chunk == 0 && !on_progress() {
+                return Ok((Finish::Stop, Usage::default()));
+            }
+            self.model.step_no_logits(tok).map_err(|e| EngineError::Failed(e.to_string()))?;
+            self.live_tokens.push(tok);
+        }
+        if !on_progress() {
+            return Ok((Finish::Stop, Usage::default()));
+        }
+        let mut logits = self.model.step(last_prompt).map_err(|e| EngineError::Failed(e.to_string()))?;
+        self.live_tokens.push(last_prompt);
+        let prompt_seconds = prompt_start.elapsed().as_secs_f64();
+
+        self.next_call_seq += 1;
+        let sampling = self.effective_sampling(request);
+        let mut sampler = Sampler::new(sampling);
+        let mut reader =
+            NemoChonkReplyReader::new(self.tokenizer, self.markers, format!("call_{}", self.next_call_seq));
+        let mut stop_filter = StopFilter::new(&request.stop);
+        let max_new = request.max_tokens.unwrap_or(max_seq - prompt_tokens.len()).min(max_seq - prompt_tokens.len());
+
+        let gen_start = Instant::now();
+        let mut generated = 0usize;
+        let mut finish = Finish::Length;
+        let mut deltas = Vec::new();
+        let mut client_gone = false;
+
+        let emit_delta =
+            |d: Delta, stop_filter: &mut StopFilter, sink: &mut dyn FnMut(Delta) -> bool| -> (bool, bool) {
+                match d {
+                    Delta::Content(text) => {
+                        let (emit, hit) = stop_filter.push(&text);
+                        let mut gone = false;
+                        if !emit.is_empty() && !sink(Delta::Content(emit)) {
+                            gone = true;
+                        }
+                        (hit, gone)
+                    }
+                    other => (false, !sink(other)),
+                }
+            };
+
+        while generated < max_new {
+            let token = sampler.pick(&logits);
+            generated += 1;
+            if token == self.eos {
+                finish = Finish::Stop;
+                // Advance the live state by `eos` if room remains so multi-turn reuse matches.
+                if self.live_tokens.len() < max_seq && self.model.step_no_logits(token).is_ok() {
+                    self.live_tokens.push(token);
+                }
+                break;
+            }
+            deltas.clear();
+            reader.push(token, &mut deltas);
+            let mut stopped = false;
+            for d in deltas.drain(..) {
+                let (hit, gone) = emit_delta(d, &mut stop_filter, sink);
+                if gone {
+                    client_gone = true;
+                }
+                if hit {
+                    finish = Finish::Stop;
+                    stopped = true;
+                    break;
+                }
+                if client_gone {
+                    break;
+                }
+            }
+            if stopped || client_gone {
+                break;
+            }
+            if generated == max_new || self.live_tokens.len() >= max_seq {
+                finish = Finish::Length;
+                break;
+            }
+            logits = self.model.step(token).map_err(|e| EngineError::Failed(e.to_string()))?;
+            self.live_tokens.push(token);
+        }
+
+        if !client_gone {
+            deltas.clear();
+            reader.finish(&mut deltas);
+            let mut stopped = false;
+            for d in deltas.drain(..) {
+                let (hit, gone) = emit_delta(d, &mut stop_filter, sink);
+                if gone {
+                    client_gone = true;
+                    break;
+                }
+                if hit {
+                    finish = Finish::Stop;
+                    stopped = true;
+                    break;
+                }
+            }
+            if !stopped && !client_gone {
+                let tail = stop_filter.finish();
+                if !tail.is_empty() {
+                    let _ = sink(Delta::Content(tail));
+                }
+            }
+        }
+
+        if finish == Finish::Stop && reader.has_tool_calls() {
+            finish = Finish::ToolCalls;
+        }
+        let generation_seconds = gen_start.elapsed().as_secs_f64();
+        let usage = Usage {
+            prompt_tokens: prompt_tokens.len(),
+            completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
+            reused_tokens: reused,
+            sweeps: generated,
+            guessed: 0,
+            guessed_right: 0,
+            prompt_seconds,
+            generation_seconds,
+        };
+        Ok((finish, usage))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{effective_prefill_chunk, ImageEmbedCache, ImageEmbedKey, INTERLEAVED_PREFILL_CHUNK};
@@ -4138,5 +4351,101 @@ mod tests {
         assert_eq!(cache.get_num_tokens(&k2), None, "LRU entry k2 must be evicted");
         assert_eq!(cache.get_num_tokens(&k1), Some(8), "touched entry k1 must stay");
         assert_eq!(cache.get_f32(&k3), Some(vec![9.0, 10.0, 11.0, 12.0]));
+    }
+
+    #[test]
+    fn nemochonk_engine_answers_tiny_chat_and_reuses_exact_prefix() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Engine, NemoChonkEngine, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::nemochonk::{load_config, NemoChonkCpu, TekkenTokenizer};
+        use dluth_model::weights::Weights;
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-nemochonk");
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+        let model = NemoChonkCpu::new(cfg, &weights, 128).unwrap();
+        let opts =
+            Options { name: "tiny-nemochonk".into(), temperature: 0.0, effort: Effort::Low, ..Options::default() };
+        let mut engine = NemoChonkEngine::new(model, &tok, opts).unwrap();
+
+        let req1 = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: Some(4),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::Low),
+        };
+        let mut got1 = Vec::new();
+        let (_, usage1) = engine
+            .chat(&req1, &mut |d| {
+                got1.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(usage1.completion_tokens, 4);
+        assert_eq!(usage1.reused_tokens, 0);
+
+        // Second request with the same prompt resets cleanly and produces repeatable output.
+        let mut got2 = Vec::new();
+        let (_, usage2) = engine
+            .chat(&req1, &mut |d| {
+                got2.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(got1, got2, "greedy NemoChonkEngine output must be deterministic");
+        assert_eq!(usage2.reused_tokens, 0);
+
+        // Turn 1 with max_tokens=1 leaves the exact prompt live in the recurrent state; a
+        // follow-up turn extending that exact prefix must reuse all prompt tokens and match a
+        // cold engine bit-for-bit.
+        let mut req_turn1 = req1.clone();
+        req_turn1.max_tokens = Some(1);
+        let (_, u_t1) = engine.chat(&req_turn1, &mut |_| true).unwrap();
+        assert_eq!(u_t1.reused_tokens, 0);
+
+        let mut req_turn2 = req1.clone();
+        req_turn2.messages = vec![
+            Message::text(Role::User, "hi"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "more"),
+        ];
+        let mut warm = Vec::new();
+        let (_, u_warm) = engine
+            .chat(&req_turn2, &mut |d| {
+                warm.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(u_warm.reused_tokens, u_t1.prompt_tokens, "exact prefix must be reused");
+
+        let cold_model = NemoChonkCpu::new(load_config(&dir).unwrap(), &weights, 128).unwrap();
+        let mut cold_engine = NemoChonkEngine::new(
+            cold_model,
+            &tok,
+            Options { name: "tiny-nemochonk".into(), temperature: 0.0, effort: Effort::Low, ..Options::default() },
+        )
+        .unwrap();
+        let mut cold = Vec::new();
+        let (_, u_cold) = cold_engine
+            .chat(&req_turn2, &mut |d| {
+                cold.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(u_cold.reused_tokens, 0);
+        assert_eq!(warm, cold, "prefix-reused continuation must match a cold forward pass");
     }
 }

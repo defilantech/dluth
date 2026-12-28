@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve nemochonk_reply_reader_streams_reasoning_content_and_tool_calls
+# Bug: NemoChonkReplyReader ignores [ARGS] so tool arguments are merged into the tool name.
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -1177,7 +1177,7 @@ impl<'t> NemoChonkReplyReader<'t> {
+             self.channel = NemoChonkChannel::ToolName;
+             return;
+         }
+-        if self.markers.args == Some(token) && self.channel == NemoChonkChannel::ToolName {
++        if false && self.markers.args == Some(token) && self.channel == NemoChonkChannel::ToolName {
+             self.channel = NemoChonkChannel::ToolArgs;
+             return;
+         }

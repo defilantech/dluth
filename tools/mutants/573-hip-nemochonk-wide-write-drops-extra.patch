@@ -1,0 +1,16 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_matches_cpu_oracle_and_golden
+# Bug: nemochonk_wide_write drops extra_update (discarding the routed MoE contribution).
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -173,9 +173,6 @@ extern "C" __global__ void nemochonk_wide_write(
+     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= dim) return;
+     float u = update[i];
+-    if (extra_update != nullptr) {
+-        u += extra_update[i];
+-    }
+     for (uint32_t s = 0; s < num_streams; ++s) {
+         float w = 2.0f * sigmoidf_f32(write_logit[s]);
+         float r = 1.0f - max_forget * sigmoidf_f32(-retention_logit[s]);

@@ -1,0 +1,191 @@
+//! Runs or serves a model from an AMD HIP device (Strix Halo / `gfx1151`).
+//!
+//!     dluth-hip serve --model <directory> [--listen <address:port>] [--context <tokens>] ...
+//!     dluth-hip generate --model <directory> --prompt "..." [--effort low|high|max] [--max-new N] [--max-seq N]
+
+use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, Module};
+use dluth_model::inkling::{model_kind, ModelKind};
+use dluth_model::nemochonk::{self, NemoChonkEffort, SpecialTokenPolicy, TekkenTokenizer};
+use dluth_model::weights::Weights;
+use dluth_serve::cli;
+use dluth_serve::engine::NemoChonkEngine;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+fn serve_nemochonk(args: cli::ServeArgs) -> Result<(), String> {
+    if args.max_batch_given && args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for NemoChonk models".into());
+    }
+    if args.world_size > 1 {
+        return Err("--world-size > 1 is not supported on HIP".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = nemochonk::load_config(&args.model).map_err(|e| text(&e))?;
+    let context =
+        if args.context_given { args.context } else { cfg.max_position_embeddings.min(cli::NEMOCHONK_DEFAULT_CONTEXT) };
+    let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+    let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = HipDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+
+    let t0 = Instant::now();
+    let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
+    eprintln!("dluth-hip: loaded NemoChonk onto {} in {:.2}s", dev.gcn_arch(), t0.elapsed().as_secs_f64());
+
+    let model = HipNemoChonk::from_ops(ops);
+    let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
+    let summary = format!("{} context {context} tokens", dev.gcn_arch());
+    cli::serve_engine(&mut engine, &args, &summary)
+}
+
+fn generate_cmd(args: &[String]) -> Result<(), String> {
+    let mut model_dir: Option<PathBuf> = None;
+    let mut prompt: Option<String> = None;
+    let mut effort_str = String::from("high");
+    let mut max_new = 64usize;
+    let mut max_seq: Option<usize> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_dir = Some(PathBuf::from(args.get(i).ok_or("--model needs a directory")?));
+            }
+            "--prompt" => {
+                i += 1;
+                prompt = Some(args.get(i).ok_or("--prompt needs a string")?.clone());
+            }
+            "--effort" => {
+                i += 1;
+                effort_str = args.get(i).ok_or("--effort needs low, high, or max")?.clone();
+            }
+            "--max-new" => {
+                i += 1;
+                max_new = args
+                    .get(i)
+                    .ok_or("--max-new needs a number")?
+                    .parse()
+                    .map_err(|_| "--max-new must be a positive integer")?;
+            }
+            "--max-seq" => {
+                i += 1;
+                max_seq = Some(
+                    args.get(i)
+                        .ok_or("--max-seq needs a number")?
+                        .parse()
+                        .map_err(|_| "--max-seq must be a positive integer")?,
+                );
+            }
+            other => return Err(format!("unknown flag {other:?}")),
+        }
+        i += 1;
+    }
+    let model_dir = model_dir.ok_or("--model is required")?;
+    let prompt = prompt.ok_or("--prompt is required")?;
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+
+    if model_kind(&model_dir).map_err(|e| text(&e))? != ModelKind::NemoChonk {
+        return Err("dluth-hip generate currently supports NemoChonk checkpoints".into());
+    }
+    let effort = NemoChonkEffort::parse(&effort_str).map_err(|e| text(&e))?;
+    let cfg = nemochonk::load_config(&model_dir).map_err(|e| text(&e))?;
+    let max_seq = max_seq.unwrap_or_else(|| cfg.max_position_embeddings.min(4096));
+    let weights = Weights::open_dir(&model_dir).map_err(|e| text(&e))?;
+    let tok = TekkenTokenizer::from_dir(&model_dir).map_err(|e| text(&e))?;
+    let eos = tok.eos_id().map_err(|e| text(&e))?;
+    let prompt_ids = nemochonk::encode_single_turn(&tok, &prompt, effort).map_err(|e| text(&e))?;
+
+    let dev = HipDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+    let t_load = Instant::now();
+    let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, max_seq).map_err(|e| text(&e))?;
+    let mut model = HipNemoChonk::from_ops(ops);
+    let load_s = t_load.elapsed().as_secs_f64();
+
+    let started = Instant::now();
+    let (&last, prefix) = prompt_ids.split_last().ok_or("prompt is empty")?;
+    for &tid in prefix {
+        model.step_no_logits(tid).map_err(|e| text(&e))?;
+    }
+    let mut cur = model.ops_mut().step_greedy(last).map_err(|e| text(&e))?;
+    let ttft = started.elapsed().as_secs_f64();
+
+    let decode_start = Instant::now();
+    let mut stdout = std::io::stdout();
+    let mut out_ids = Vec::new();
+    let mut shown = String::new();
+    let mut generated = 0usize;
+    while generated < max_new {
+        generated += 1;
+        if cur == eos {
+            break;
+        }
+        out_ids.push(cur);
+        let decoded = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+        if !decoded.ends_with('\u{FFFD}') && decoded.len() > shown.len() && decoded.starts_with(&shown) {
+            let _ = write!(stdout, "{}", &decoded[shown.len()..]);
+            let _ = stdout.flush();
+            shown = decoded;
+        }
+        if generated == max_new {
+            break;
+        }
+        cur = model.ops_mut().step_greedy(cur).map_err(|e| text(&e))?;
+    }
+    let decode_s = decode_start.elapsed().as_secs_f64();
+    let decoded = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+    if decoded.len() > shown.len() && decoded.starts_with(&shown) {
+        let _ = write!(stdout, "{}", &decoded[shown.len()..]);
+    }
+    let _ = writeln!(stdout);
+    let _ = stdout.flush();
+
+    let decode_toks = generated.saturating_sub(1);
+    let decode_rate = if decode_toks > 0 && decode_s > 0.0 { decode_toks as f64 / decode_s } else { 0.0 };
+    eprintln!(
+        "device: {}, load: {:.2}s, prompt: {} tokens, generated: {} tokens, ttft: {:.2}s, decode: {:.2} tok/s",
+        dev.gcn_arch(),
+        load_s,
+        prompt_ids.len(),
+        generated,
+        ttft,
+        decode_rate
+    );
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            println!("usage: dluth-hip {}\n       dluth-hip generate --model <dir> --prompt \"...\" [--effort low|high|max] [--max-new N] [--max-seq N]", cli::USAGE);
+            return Ok(());
+        }
+        Some("--version" | "-V") => {
+            println!("{}", cli::version_line("dluth-hip"));
+            return Ok(());
+        }
+        Some("generate") => return generate_cmd(&args[1..]),
+        Some("serve") => {}
+        _ => return Err(format!("usage: dluth-hip {}", cli::USAGE)),
+    }
+    let args = cli::parse(&args[1..])?;
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    match model_kind(&args.model).map_err(|e| text(&e))? {
+        ModelKind::NemoChonk => serve_nemochonk(args),
+        other => Err(format!("dluth-hip serve does not support {other:?} yet; supported is NemoChonk")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            let line: String = message.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            eprintln!("dluth-hip: {line}");
+            ExitCode::from(1)
+        }
+    }
+}

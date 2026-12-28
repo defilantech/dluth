@@ -90,7 +90,7 @@ fn main() {
             "hipInit|hipGetDeviceCount|hipDeviceGet|hipGetDevicePropertiesR0600|hipSetDevice\
              |hipStreamCreateWithFlags|hipStreamDestroy|hipStreamSynchronize\
              |hipMalloc|hipFree|hipMemGetInfo|hipHostMalloc|hipHostFree|hipHostGetDevicePointer\
-             |hipMemcpyHtoDAsync|hipMemcpyDtoHAsync|hipMemcpyDtoDAsync\
+             |hipMemcpyHtoDAsync|hipMemcpyDtoHAsync|hipMemcpyDtoDAsync|hipMemsetAsync\
              |hipModuleLoadData|hipModuleUnload|hipModuleGetFunction|hipModuleLaunchKernel\
              |hipGetErrorString\
              |hipStreamBeginCapture|hipStreamEndCapture|hipGraphInstantiateWithFlags\

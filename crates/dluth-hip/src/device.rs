@@ -294,6 +294,39 @@ impl HipDevice {
         check("hipMemcpyHtoDAsync", code, "").map_err(backend)
     }
 
+    /// Enqueues an asynchronous host-to-device copy into `buf` starting at byte `offset`.
+    /// Caller must keep `src` alive until `synchronize()` completes.
+    pub fn upload_at_async(&self, buf: &Buffer, offset: usize, src: &[u8]) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        if offset > capacity || src.len() > capacity - offset {
+            return Err(CoreError::OutOfBounds { bytes: offset.saturating_add(src.len()), capacity });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.make_current().map_err(backend)?;
+        // SAFETY: destination range `offset..offset + src.len()` lies inside the live allocation
+        // `buf`, and `src` is valid for `src.len()` bytes until the caller synchronizes.
+        let code = unsafe {
+            sys::hipMemcpyHtoDAsync(
+                (buf.handle + offset as u64) as usize as *mut c_void,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                self.stream,
+            )
+        };
+        check("hipMemcpyHtoDAsync", code, "").map_err(backend)
+    }
+
+    /// Zeroes an entire live device buffer asynchronously on `self.stream`.
+    pub fn zero_async(&self, buf: &Buffer) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        self.make_current().map_err(backend)?;
+        // SAFETY: `buf.handle` is a live allocation of `capacity` bytes on this device.
+        let code = unsafe { sys::hipMemsetAsync(buf.handle as usize as *mut c_void, 0, capacity, self.stream) };
+        check("hipMemsetAsync", code, "").map_err(backend)
+    }
+
     /// Refuses to go on if kernels built for `built_for` would run on a different architecture.
     /// An HSACO holds machine code for one AMD target, so this is checked before any kernel loads.
     pub fn preflight(&self, built_for: &'static str) -> Result<(), HipError> {

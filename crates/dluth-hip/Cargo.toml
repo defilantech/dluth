@@ -14,10 +14,14 @@ workspace = true
 [dependencies]
 # The Backend trait this crate implements for an AMD HIP device, and its buffer and error types.
 dluth-core = { version = "0.1.11", path = "../dluth-core" }
-
-[dev-dependencies]
+# Model configs, weight loaders, tokenizers, and NemoChonkOps trait implemented on the GPU.
+dluth-model = { version = "0.1.11", path = "../dluth-model" }
 # The CPU reference every GPU kernel is compared with in tests.
 dluth-kernels = { version = "0.1.11", path = "../dluth-kernels" }
+# The chat-completions server, for serving models directly from the AMD GPU.
+dluth-serve = { version = "0.1.11", path = "../dluth-serve" }
+# Reads golden recordings in integration tests.
+serde_json = "1.0.154"
 
 [build-dependencies]
 # Generates Rust declarations for the HIP runtime API from AMD's own header at build time,

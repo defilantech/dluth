@@ -1,0 +1,18 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_matches_cpu_oracle_and_golden
+# Bug: nemochonk_dsa_select_topk picks the first topk positions instead of the highest-scoring positions.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -544,8 +544,9 @@ extern "C" __global__ void nemochonk_dsa_select_topk(
+     uint32_t topk
+ ) {
+     uint32_t tid = threadIdx.x;
+-    if (seq_len <= topk) {
+-        for (uint32_t i = tid; i < seq_len; i += blockDim.x) {
++    if (true) {
++        uint32_t n = seq_len < topk ? seq_len : topk;
++        for (uint32_t i = tid; i < n; i += blockDim.x) {
+             selected[i] = i;
+         }
+         return;
