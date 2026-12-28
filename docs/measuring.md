@@ -783,6 +783,28 @@ STREAM ceiling, ROCm `7.2.4`) against `mistralai/NemoChonk-Nano-95B-A7B-Preview`
 | MTP `guesses = 3` (default) | `51` | `77 / 148` (`52.0%`) | `0.38 s` | `25.45 tok/s` | `99.8 ms` | `1.41x` |
 | Batched prefill (`250` tokens, `--prompt-batch 32`) | - | - | `2.68 s` (`93.2 tok/s`) | - | - | `~6x` vs single-token |
 
+## NemoChonk-Nano-95B-A7B-Preview Pixtral vision encoder on AMD Strix Halo (gfx1151), 2026-12-28 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 128 GB unified LPDDR5X, ROCm `7.2.4`)
+against `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`real_nemochonk_gpu_vision_understands_synthetic_image`):
+
+- **Implementation:** 30-layer Pixtral ViT (`patch_conv`, `ln_pre`, 2D complex RoPE, streaming online-softmax
+  bidirectional multi-head attention, SwiGLU FFN, `pre_mm_projector_norm`), channel-outer spatial
+  `PatchMerger`, and `VisionLanguageAdapter` (`w_in -> gelu_tanh -> w_out`) across both the CPU oracle
+  (`CpuNemoChonkVision`) and ahead-of-time Wave32 HIP kernels (`HipNemoChonkVision`), plus mixed text+image
+  batched prefill, multimodal `NemoChonkEngine` with SHA-256 media-aware exact-prefix reuse, and `--image`
+  in `dluth` and `dluth-hip`.
+- **Staged unified-memory weight upload:** `HipDevice::upload_staged_at` and `upload_staged_slices` stage
+  weights through a single reusable 16 MiB pinned host buffer alongside `POSIX_FADV_DONTNEED`, keeping host
+  `RssFile` at `~228 MiB` (down from `55.6 GiB`) while loading both the vision encoder and the 60.5 GB text
+  backbone on 121 GiB unified memory.
+- **Accuracy & latency:** `tiny_nemochonk_cpu_vision_and_multimodal_match_reference` and
+  `tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle` match within `1e-4` (including post-multimodal
+  MTP drafting). On the real 95.2B checkpoint, `HipNemoChonkVision` encodes a `256x256` test image (`20x20`
+  patches, `100` merged image tokens) in **`581.6 ms`**, followed by `139`-token multimodal prefill and `62`
+  tokens of 3-token MTP speculative decode (`39/69` accepted, `3.81 s` total) accurately identifying `"A red
+  square centered on a solid blue background."`.
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

@@ -420,6 +420,25 @@ def build_params_json() -> dict:
                 "fp8_kv_cache": False,
             },
         },
+        "vision_encoder": {
+            "image_token_id": 10,
+            "image_break_token_id": 12,
+            "image_end_token_id": 13,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "mm_projector_id": "patch_merge",
+            "spatial_merge_size": 2,
+            "hidden_size": 16,
+            "num_channels": 3,
+            "image_size": 32,
+            "max_image_size": 32,
+            "patch_size": 4,
+            "rope_theta": 10000.0,
+            "add_pre_mm_projector_layer_norm": True,
+            "adapter_bias": False,
+            "projector_gelu_tanh_approximate": True,
+        },
     }
 
 
@@ -593,6 +612,42 @@ def generate(out_root: Path):
 
     add_mtp()
 
+    # Optional 2-layer Pixtral vision encoder + patch_merger + vision_language_adapter
+    # (added AFTER MTP so backbone and MTP RNG streams stay bit-for-bit unchanged).
+    VIS_LAYERS = 2
+    VIS_DIM = 16
+    VIS_HEADS = 2
+    VIS_HEAD_DIM = VIS_DIM // VIS_HEADS
+    VIS_INTER = 32
+    VIS_PATCH = 4
+    VIS_MERGE = 2
+    VIS_CH = 3
+    VIS_PATCH_FLAT = VIS_CH * VIS_PATCH * VIS_PATCH
+    VIS_MERGED_DIM = VIS_DIM * VIS_MERGE * VIS_MERGE
+
+    def add_vision():
+        raw, mat = make_bf16_mat(rng, VIS_DIM, VIS_PATCH_FLAT, 0.12)
+        tensors["vision_encoder.patch_conv.weight"] = ("BF16", [VIS_DIM, VIS_CH, VIS_PATCH, VIS_PATCH], raw)
+        w["vision_encoder.patch_conv.weight"] = mat
+        add_bf16_vec("vision_encoder.ln_pre.weight", VIS_DIM)
+        for l in range(VIS_LAYERS):
+            p = f"vision_encoder.transformer.layers.{l}"
+            add_bf16_vec(f"{p}.attention_norm.weight", VIS_DIM)
+            add_bf16_mat(f"{p}.attention.wq.weight", VIS_DIM, VIS_DIM)
+            add_bf16_mat(f"{p}.attention.wk.weight", VIS_DIM, VIS_DIM)
+            add_bf16_mat(f"{p}.attention.wv.weight", VIS_DIM, VIS_DIM)
+            add_bf16_mat(f"{p}.attention.wo.weight", VIS_DIM, VIS_DIM)
+            add_bf16_vec(f"{p}.ffn_norm.weight", VIS_DIM)
+            add_bf16_mat(f"{p}.feed_forward.w1.weight", VIS_INTER, VIS_DIM)
+            add_bf16_mat(f"{p}.feed_forward.w2.weight", VIS_DIM, VIS_INTER)
+            add_bf16_mat(f"{p}.feed_forward.w3.weight", VIS_INTER, VIS_DIM)
+        add_bf16_vec("pre_mm_projector_norm.weight", VIS_DIM)
+        add_bf16_mat("patch_merger.merging_layer.weight", VIS_DIM, VIS_MERGED_DIM)
+        add_bf16_mat("vision_language_adapter.w_in.weight", DIM, VIS_DIM)
+        add_bf16_mat("vision_language_adapter.w_out.weight", DIM, DIM)
+
+    add_vision()
+
     # Run independent reference forward pass.
     gdp_states = {
         idx: {
@@ -606,8 +661,7 @@ def generate(out_root: Path):
     }
     dsa_caches = {idx: {"k": [], "v": [], "idx_k": []} for idx, kind in blocks if "*" in kind}
 
-    def forward_token(token_id: int) -> list[float]:
-        emb = w["tok_embeddings.weight"][token_id]
+    def forward_embed(emb: list[float]) -> tuple[list[float], list[float]]:
         streams = [list(emb) for _ in range(NUM_RESIDUALS)]
         for idx, kind in blocks:
             p = f"layers.{idx}"
@@ -779,6 +833,102 @@ def generate(out_root: Path):
         final_h = wide_read_norm(streams, w["wide_residual_readout.read_logit"], w["norm.weight"])
         return final_h, matvec(w["output.weight"], final_h)
 
+    def forward_token(token_id: int) -> tuple[list[float], list[float]]:
+        return forward_embed(w["tok_embeddings.weight"][token_id])
+
+    def gelu_tanh(x: float) -> float:
+        return 0.5 * x * (1.0 + math.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * x * x * x)))
+
+    def forward_vision(patches: list[list[float]], grid_h: int, grid_w: int) -> list[list[float]]:
+        n_tok = grid_h * grid_w
+        assert len(patches) == n_tok
+        x = [rmsnorm(matvec(w["vision_encoder.patch_conv.weight"], p), w["vision_encoder.ln_pre.weight"], 1e-5) for p in patches]
+
+        # 2D RoPE frequencies: freqs = 1 / theta^(arange(0, head_dim, 2) / head_dim)
+        # freqs_h uses freqs[::2], freqs_w uses freqs[1::2], concatenated [freqs_h, freqs_w].
+        freqs = [1.0 / (10000.0 ** (2.0 * i / VIS_HEAD_DIM)) for i in range(VIS_HEAD_DIM // 2)]
+        freqs_h_base = freqs[0::2]
+        freqs_w_base = freqs[1::2]
+        cos_sin = []
+        for py in range(grid_h):
+            for px in range(grid_w):
+                angles = [py * f for f in freqs_h_base] + [px * f for f in freqs_w_base]
+                cos_sin.append([(math.cos(a), math.sin(a)) for a in angles])
+
+        def apply_rope(vec_list: list[list[float]]) -> list[list[float]]:
+            out_list = []
+            for t in range(n_tok):
+                v = list(vec_list[t])
+                cs = cos_sin[t]
+                for h_i in range(VIS_HEADS):
+                    base = h_i * VIS_HEAD_DIM
+                    for k_i, (c, s) in enumerate(cs):
+                        re = v[base + 2 * k_i]
+                        im = v[base + 2 * k_i + 1]
+                        v[base + 2 * k_i] = re * c - im * s
+                        v[base + 2 * k_i + 1] = re * s + im * c
+                out_list.append(v)
+            return out_list
+
+        scale = VIS_HEAD_DIM ** -0.5
+        for l in range(VIS_LAYERS):
+            p = f"vision_encoder.transformer.layers.{l}"
+            normed = [rmsnorm(t, w[f"{p}.attention_norm.weight"], 1e-5) for t in x]
+            qs = apply_rope([matvec(w[f"{p}.attention.wq.weight"], t) for t in normed])
+            ks = apply_rope([matvec(w[f"{p}.attention.wk.weight"], t) for t in normed])
+            vs = [matvec(w[f"{p}.attention.wv.weight"], t) for t in normed]
+            attn_outs = []
+            for tq in range(n_tok):
+                ctx = []
+                for h_i in range(VIS_HEADS):
+                    qh = qs[tq][h_i * VIS_HEAD_DIM : (h_i + 1) * VIS_HEAD_DIM]
+                    scores = [
+                        sum(a * b for a, b in zip(qh, ks[tk][h_i * VIS_HEAD_DIM : (h_i + 1) * VIS_HEAD_DIM])) * scale
+                        for tk in range(n_tok)
+                    ]
+                    m = max(scores)
+                    exps = [math.exp(s - m) for s in scores]
+                    inv_s = 1.0 / sum(exps)
+                    oh = [0.0] * VIS_HEAD_DIM
+                    for tk, e_v in enumerate(exps):
+                        prob = e_v * inv_s
+                        vh = vs[tk][h_i * VIS_HEAD_DIM : (h_i + 1) * VIS_HEAD_DIM]
+                        for j in range(VIS_HEAD_DIM):
+                            oh[j] += prob * vh[j]
+                    ctx.extend(oh)
+                attn_outs.append(matvec(w[f"{p}.attention.wo.weight"], ctx))
+            h_mid = [[a + b for a, b in zip(xt, at)] for xt, at in zip(x, attn_outs)]
+            ffn_in = [rmsnorm(t, w[f"{p}.ffn_norm.weight"], 1e-5) for t in h_mid]
+            ffn_out = []
+            for t in ffn_in:
+                g = matvec(w[f"{p}.feed_forward.w1.weight"], t)
+                u = matvec(w[f"{p}.feed_forward.w3.weight"], t)
+                mid = [silu(gv) * uv for gv, uv in zip(g, u)]
+                ffn_out.append(matvec(w[f"{p}.feed_forward.w2.weight"], mid))
+            x = [[a + b for a, b in zip(ht, ft)] for ht, ft in zip(h_mid, ffn_out)]
+
+        # pre_mm_projector_norm uses text norm_eps (MistralLarge5ForConditionalGeneration).
+        x = [rmsnorm(t, w["pre_mm_projector_norm.weight"], NORM_EPS) for t in x]
+
+        # PatchMerger: F.unfold([1, D, H, W], s, s) -> channel outer, (dy, dx) inner!
+        mh, mw = grid_h // VIS_MERGE, grid_w // VIS_MERGE
+        merged = []
+        for by in range(mh):
+            for bx in range(mw):
+                vec = []
+                for c in range(VIS_DIM):
+                    for dy in range(VIS_MERGE):
+                        for dx in range(VIS_MERGE):
+                            vec.append(x[(by * VIS_MERGE + dy) * grid_w + (bx * VIS_MERGE + dx)][c])
+                merged.append(matvec(w["patch_merger.merging_layer.weight"], vec))
+
+        # VisionLanguageAdapter with tanh-approximate GELU.
+        embeds = []
+        for mv in merged:
+            hi = [gelu_tanh(v) for v in matvec(w["vision_language_adapter.w_in.weight"], mv)]
+            embeds.append(matvec(w["vision_language_adapter.w_out.weight"], hi))
+        return embeds
+
     mtp_cache = {"k": [], "v": [], "idx_k": []}
 
     def forward_mtp(token_id: int, prev_h: list[float]) -> tuple[list[float], list[float]]:
@@ -915,13 +1065,69 @@ def generate(out_root: Path):
         steps.append(rec)
         _, logits = forward_token(rec["token"])
 
+    # Seeded 4x4 patch image -> 2x2 merged vision embeddings + multimodal forward step.
+    vis_grid_h, vis_grid_w = 4, 4
+    vis_patches = [
+        [round(rng.gauss(0.0, 0.5), 4) for _ in range(VIS_PATCH_FLAT)]
+        for _ in range(vis_grid_h * vis_grid_w)
+    ]
+    vis_embeds = forward_vision(vis_patches, vis_grid_h, vis_grid_w)
+
+    # Fresh state for multimodal prompt: [BOS, [INST], IMG, IMG, IMG_BREAK, IMG, IMG, IMG_END, [/INST]]
+    for st in gdp_states.values():
+        for h_row in st["q_hist"]:
+            for j in range(len(h_row)):
+                h_row[j] = 0.0
+        for h_row in st["k_hist"]:
+            for j in range(len(h_row)):
+                h_row[j] = 0.0
+        for h_row in st["v_hist"]:
+            for j in range(len(h_row)):
+                h_row[j] = 0.0
+        for hv in range(GDP_V_HEADS):
+            for dv in range(GDP_V_DIM):
+                for dk in range(GDP_QK_DIM):
+                    st["S"][hv][dv][dk] = 0.0
+    for c in dsa_caches.values():
+        c["k"].clear()
+        c["v"].clear()
+        c["idx_k"].clear()
+
+    mm_tokens = [1, 3, 10, 10, 12, 10, 10, 13, 4]
+    mm_logits = None
+    img_cursor = 0
+    for tid in mm_tokens:
+        if tid == 10:
+            _, mm_logits = forward_embed(vis_embeds[img_cursor])
+            img_cursor += 1
+        else:
+            _, mm_logits = forward_token(tid)
+    assert img_cursor == len(vis_embeds)
+    mm_step = record_step(mm_logits)
+
     (out_dir / "params.json").write_text(json.dumps(build_params_json(), indent=2) + "\n")
     (out_dir / "tekken.json").write_text(json.dumps(build_tekken_json(), indent=2) + "\n")
     write_safetensors(out_dir / "consolidated.safetensors", tensors)
     (out_dir / "golden.json").write_text(
-        json.dumps({"prompt": prompt, "steps": steps, "mtp_steps": mtp_steps}, indent=2) + "\n"
+        json.dumps(
+            {
+                "prompt": prompt,
+                "steps": steps,
+                "mtp_steps": mtp_steps,
+                "vision": {
+                    "grid_h": vis_grid_h,
+                    "grid_w": vis_grid_w,
+                    "patches": vis_patches,
+                    "embeds": vis_embeds,
+                    "mm_tokens": mm_tokens,
+                    "mm_step": mm_step,
+                },
+            },
+            indent=2,
+        )
+        + "\n"
     )
-    print(f"wrote {out_dir} ({len(tensors)} tensors, {len(steps)} golden steps, {len(mtp_steps)} mtp steps)")
+    print(f"wrote {out_dir} ({len(tensors)} tensors, {len(steps)} golden steps, {len(mtp_steps)} mtp steps, vision {vis_grid_h}x{vis_grid_w})")
 
 
 if __name__ == "__main__":

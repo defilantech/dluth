@@ -9,7 +9,10 @@ use dluth_model::muse_glimmer::{
     self, CpuMuseGlimmerVision, MuseGlimmerCpu, MuseGlimmerEffort, MuseGlimmerVideoPromptLayout,
     MuseGlimmerVisionEncoder, MuseGlimmerVisionTokens,
 };
-use dluth_model::nemochonk::{self, NemoChonkCpu, NemoChonkEffort, SpecialTokenPolicy, TekkenTokenizer};
+use dluth_model::nemochonk::{
+    self, CpuNemoChonkVision, NemoChonkCpu, NemoChonkEffort, NemoChonkVisionEncoder, SpecialTokenPolicy,
+    TekkenTokenizer, DEFAULT_MAX_IMAGE_PIXELS,
+};
 use dluth_model::qwen3::Qwen3Cpu;
 use dluth_model::qwen4::prompt::Qwen4Effort;
 use dluth_model::qwen4::{self, Qwen4Cpu};
@@ -338,18 +341,48 @@ fn classify(e: ModelError) -> Failure {
 
 fn generate_nemochonk(args: GenerateArgs) -> Result<(), Failure> {
     let refused = |e: ModelError| Failure::Refused(e.to_string());
-    if !args.images.is_empty() || args.max_image_pixels.is_some() {
-        return Err(Failure::Refused("--image is not yet supported for NemoChonk models".into()));
-    }
     if !args.videos.is_empty() || args.max_video_frames.is_some() {
         return Err(Failure::Refused("--video is not supported for NemoChonk models".into()));
+    }
+    if args.images.is_empty() && args.max_image_pixels.is_some() {
+        return Err(Failure::Refused("--max-image-pixels requires --image".into()));
     }
     let effort = NemoChonkEffort::parse(args.effort.as_deref().unwrap_or("high")).map_err(refused)?;
     let cfg = nemochonk::load_config(&args.model).map_err(refused)?;
     let weights = Weights::open_dir(&args.model).map_err(refused)?;
     let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(refused)?;
     let eos = tokenizer.eos_id().map_err(refused)?;
-    let prompt_ids = nemochonk::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?;
+
+    let (prompt_ids, image_embed_pair): (Vec<u32>, Option<(u32, Vec<f32>)>) = if args.images.is_empty() {
+        (nemochonk::encode_single_turn(&tokenizer, &args.prompt, effort).map_err(refused)?, None)
+    } else {
+        let vcfg = cfg.vision.ok_or_else(|| Failure::Refused("this NemoChonk model has no vision encoder".into()))?;
+        let vision = CpuNemoChonkVision::load(&cfg, &weights).map_err(refused)?;
+        let max_px = args.max_image_pixels.unwrap_or(DEFAULT_MAX_IMAGE_PIXELS);
+        let mut parts = Vec::with_capacity(args.images.len() + 1);
+        let mut dims = Vec::with_capacity(args.images.len());
+        let mut all_embeds = Vec::new();
+        for path in &args.images {
+            let prep = nemochonk::preprocess_image_file(path, &vcfg, max_px).map_err(refused)?;
+            let embeds = vision.encode(&prep.patches, prep.grid_h, prep.grid_w).map_err(refused)?;
+            dims.push((prep.merged_h, prep.merged_w));
+            all_embeds.extend_from_slice(&embeds);
+            parts.push(ContentPart::Image { bytes: Vec::new(), sha256: [0; 32] });
+        }
+        if !args.prompt.is_empty() {
+            parts.push(ContentPart::Text(args.prompt.clone()));
+        }
+        let msgs = [Message::with_parts(Role::User, parts)];
+        let mut idx = 0usize;
+        let ids = nemochonk::encode_chat_multimodal(&tokenizer, Some(&vcfg), &msgs, &[], Some(effort), |_, _| {
+            let d = dims[idx];
+            idx += 1;
+            Ok(d)
+        })
+        .map_err(refused)?;
+        (ids, Some((vcfg.image_token_id, all_embeds)))
+    };
+
     let mut model = NemoChonkCpu::new(cfg, &weights, args.max_seq).map_err(refused)?;
 
     let started = Instant::now();
@@ -357,21 +390,53 @@ fn generate_nemochonk(args: GenerateArgs) -> Result<(), Failure> {
     let mut shown = String::new();
     let mut text_ids: Vec<u32> = Vec::new();
     let mut stdout = std::io::stdout();
-    let generated = model
-        .generate(&prompt_ids, args.max_new, eos, &mut |token| {
-            first_token_at.get_or_insert_with(Instant::now);
-            if token == eos {
-                return;
+    let mut emit = |token: u32| {
+        first_token_at.get_or_insert_with(Instant::now);
+        if token == eos {
+            return;
+        }
+        text_ids.push(token);
+        let text = tokenizer.decode(&text_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
+        if !text.ends_with('\u{FFFD}') && text.len() > shown.len() && text.starts_with(&shown) {
+            let _ = write!(stdout, "{}", &text[shown.len()..]);
+            let _ = stdout.flush();
+            shown = text;
+        }
+    };
+    let generated = if let Some((img_tok, img_embeds)) = image_embed_pair {
+        if prompt_ids.is_empty() {
+            return Err(Failure::Refused("prompt must contain at least one token".into()));
+        }
+        if prompt_ids.len() + args.max_new > args.max_seq {
+            return Err(Failure::Refused(format!(
+                "prompt ({}) + max_new ({}) exceeds the cache of {}",
+                prompt_ids.len(),
+                args.max_new,
+                args.max_seq
+            )));
+        }
+        let mut produced = 0usize;
+        if args.max_new > 0 {
+            let mut logits = model.step_mixed_batch(&prompt_ids, img_tok, &img_embeds).map_err(classify)?;
+            for _ in 0..args.max_new {
+                let next = logits
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                    .map(|(i, _)| i as u32)
+                    .unwrap_or(eos);
+                emit(next);
+                produced += 1;
+                if next == eos || produced == args.max_new {
+                    break;
+                }
+                logits = model.step(next).map_err(classify)?;
             }
-            text_ids.push(token);
-            let text = tokenizer.decode(&text_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
-            if !text.ends_with('\u{FFFD}') && text.len() > shown.len() && text.starts_with(&shown) {
-                let _ = write!(stdout, "{}", &text[shown.len()..]);
-                let _ = stdout.flush();
-                shown = text;
-            }
-        })
-        .map_err(classify)?;
+        }
+        produced
+    } else {
+        model.generate(&prompt_ids, args.max_new, eos, &mut emit).map_err(classify)?
+    };
     let elapsed = started.elapsed();
     let text = tokenizer.decode(&text_ids, SpecialTokenPolicy::Keep).unwrap_or_default();
     if text.len() > shown.len() && text.starts_with(&shown) {
@@ -1026,14 +1091,26 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(refused)?;
+            let vision = if cfg.vision.is_some() {
+                Some(CpuNemoChonkVision::load(&cfg, &weights).map_err(refused)?)
+            } else {
+                if args.max_image_pixels_given {
+                    return Err(Failure::Refused("this NemoChonk model has no vision encoder".into()));
+                }
+                None
+            };
             let model = NemoChonkCpu::new(cfg, &weights, context).map_err(refused)?;
             let mut engine =
                 dluth_serve::engine::NemoChonkEngine::new(model, &tokenizer, options.clone()).map_err(refused)?;
-            let summary = if options.guesses > 0 && mtp_depth > 0 {
+            let mut summary = if options.guesses > 0 && mtp_depth > 0 {
                 format!("context {context} tokens, {} MTP guesses", options.guesses.min(mtp_depth))
             } else {
                 format!("context {context} tokens")
             };
+            if let Some(vis) = vision {
+                engine = engine.with_vision(Box::new(vis), args.max_image_pixels);
+                summary.push_str(", vision");
+            }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }

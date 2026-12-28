@@ -18,9 +18,11 @@ pub mod error;
 pub mod image;
 pub mod module;
 pub mod nemochonk;
+pub mod nemochonk_vision;
 pub mod probe;
 
 pub use device::{HipDevice, HipGraphExec, KernelTimes, MappedBuffer};
 pub use error::HipError;
 pub use module::{Kernel, Module};
 pub use nemochonk::{HipNemoChonk, HipNemoChonkOps};
+pub use nemochonk_vision::HipNemoChonkVision;

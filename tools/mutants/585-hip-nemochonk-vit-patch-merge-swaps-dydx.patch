@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle
+# Bug: nemochonk_vit_patch_merge swaps dy and dx inside the spatial unfold index.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1820,7 +1820,7 @@ extern "C" __global__ void nemochonk_vit_patch_merge(
+         uint32_t sub = idx % m2;
+         uint32_t dy = sub / merge;
+         uint32_t dx = sub % merge;
+-        uint32_t tok_i = (by * merge + dy) * grid_w + (bx * merge + dx);
++        uint32_t tok_i = (by * merge + dx) * grid_w + (bx * merge + dy);
+         out_row[idx] = src[static_cast<uint64_t>(tok_i) * dv + c];
+     }
+ }

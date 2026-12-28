@@ -449,3 +449,46 @@ fn generates_from_the_tiny_nemochonk_model_end_to_end() {
     assert!(stderr.contains("generated: 4 tokens"), "stderr: {stderr}");
     assert_eq!(run().stdout, out.stdout, "greedy generation must be repeatable");
 }
+
+#[test]
+fn generates_from_the_tiny_nemochonk_multimodal_model_with_image() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/tiny-nemochonk")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let img_path = std::env::temp_dir().join(format!("dluth-cli-nemochonk-img-{}.bmp", std::process::id()));
+    write_test_bmp(&img_path, 16, 16, 1);
+    let img_s = img_path.to_str().unwrap();
+
+    let out_txt =
+        dluth(&["generate", "--model", &dir, "--prompt", "hi", "--effort", "low", "--max-new", "4", "--max-seq", "64"]);
+    let out_img = dluth(&[
+        "generate",
+        "--model",
+        &dir,
+        "--image",
+        img_s,
+        "--prompt",
+        "hi",
+        "--effort",
+        "low",
+        "--max-new",
+        "4",
+        "--max-seq",
+        "64",
+    ]);
+    let _ = std::fs::remove_file(&img_path);
+
+    let stderr_txt = String::from_utf8_lossy(&out_txt.stderr);
+    let stderr_img = String::from_utf8_lossy(&out_img.stderr);
+    assert_eq!(out_img.status.code(), Some(0), "stderr: {stderr_img}");
+    assert!(stderr_img.contains("generated: 4 tokens"), "stderr: {stderr_img}");
+    let parse_prompt = |s: &str| -> usize {
+        s.split("prompt: ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+    };
+    assert!(
+        parse_prompt(&stderr_img) > parse_prompt(&stderr_txt),
+        "image prompt must add visual tokens: {stderr_img} vs {stderr_txt}"
+    );
+}

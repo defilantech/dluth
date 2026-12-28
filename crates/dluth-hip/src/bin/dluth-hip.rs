@@ -3,9 +3,12 @@
 //!     dluth-hip serve --model <directory> [--listen <address:port>] [--context <tokens>] ...
 //!     dluth-hip generate --model <directory> --prompt "..." [--effort low|high|max] [--max-new N] [--max-seq N]
 
-use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, Module};
+use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module};
+use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{model_kind, ModelKind};
-use dluth_model::nemochonk::{self, NemoChonkEffort, SpecialTokenPolicy, TekkenTokenizer};
+use dluth_model::nemochonk::{
+    self, NemoChonkEffort, NemoChonkVisionEncoder, SpecialTokenPolicy, TekkenTokenizer, DEFAULT_MAX_IMAGE_PIXELS,
+};
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
 use dluth_serve::engine::NemoChonkEngine;
@@ -40,17 +43,29 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
 
     let t0 = Instant::now();
+    let vision = if cfg.vision.is_some() {
+        Some(HipNemoChonkVision::load(&dev, &module, &cfg, &weights).map_err(|e| text(&e))?)
+    } else {
+        if args.max_image_pixels_given {
+            return Err("this NemoChonk model has no vision encoder".into());
+        }
+        None
+    };
     let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
     eprintln!("dluth-hip: loaded NemoChonk onto {} in {:.2}s", dev.gcn_arch(), t0.elapsed().as_secs_f64());
 
     let model = HipNemoChonk::from_ops(ops);
     let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
-    let summary = format!(
+    let mut summary = format!(
         "{} context {context} tokens, {} MTP guesses, prompt batch {}",
         dev.gcn_arch(),
         args.options.guesses.min(mtp_depth),
         args.options.prompt_batch
     );
+    if let Some(vis) = vision {
+        engine = engine.with_vision(Box::new(vis), args.max_image_pixels);
+        summary.push_str(", vision");
+    }
     cli::serve_engine(&mut engine, &args, &summary)
 }
 
@@ -61,6 +76,8 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let mut max_new = 64usize;
     let mut max_seq: Option<usize> = None;
     let mut guesses: Option<usize> = None;
+    let mut images: Vec<PathBuf> = Vec::new();
+    let mut max_image_pixels: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -102,12 +119,28 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "--guesses must be a non-negative integer")?,
                 );
             }
+            "--image" => {
+                i += 1;
+                images.push(PathBuf::from(args.get(i).ok_or("--image needs a file path")?));
+            }
+            "--max-image-pixels" => {
+                i += 1;
+                max_image_pixels = Some(
+                    args.get(i)
+                        .ok_or("--max-image-pixels needs a number")?
+                        .parse()
+                        .map_err(|_| "--max-image-pixels must be a positive integer")?,
+                );
+            }
             other => return Err(format!("unknown flag {other:?}")),
         }
         i += 1;
     }
     let model_dir = model_dir.ok_or("--model is required")?;
     let prompt = prompt.ok_or("--prompt is required")?;
+    if images.is_empty() && max_image_pixels.is_some() {
+        return Err("--max-image-pixels requires --image".into());
+    }
     let text = |e: &dyn std::fmt::Display| e.to_string();
 
     if model_kind(&model_dir).map_err(|e| text(&e))? != ModelKind::NemoChonk {
@@ -120,11 +153,39 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let weights = Weights::open_dir(&model_dir).map_err(|e| text(&e))?;
     let tok = TekkenTokenizer::from_dir(&model_dir).map_err(|e| text(&e))?;
     let eos = tok.eos_id().map_err(|e| text(&e))?;
-    let prompt_ids = nemochonk::encode_single_turn(&tok, &prompt, effort).map_err(|e| text(&e))?;
 
     let dev = HipDevice::open(0).map_err(|e| text(&e))?;
     let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
     let t_load = Instant::now();
+    let (prompt_ids, img_embeds): (Vec<u32>, Option<(u32, Vec<f32>)>) = if images.is_empty() {
+        (nemochonk::encode_single_turn(&tok, &prompt, effort).map_err(|e| text(&e))?, None)
+    } else {
+        let vcfg = cfg.vision.ok_or("this NemoChonk model has no vision encoder")?;
+        let vision = HipNemoChonkVision::load(&dev, &module, &cfg, &weights).map_err(|e| text(&e))?;
+        let max_px = max_image_pixels.unwrap_or(DEFAULT_MAX_IMAGE_PIXELS);
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        let mut dims = Vec::with_capacity(images.len());
+        let mut all_embeds = Vec::new();
+        for path in &images {
+            let prep = nemochonk::preprocess_image_file(path, &vcfg, max_px).map_err(|e| text(&e))?;
+            let embeds = vision.encode(&prep.patches, prep.grid_h, prep.grid_w).map_err(|e| text(&e))?;
+            dims.push((prep.merged_h, prep.merged_w));
+            all_embeds.extend_from_slice(&embeds);
+            parts.push(ContentPart::Image { bytes: Vec::new(), sha256: [0; 32] });
+        }
+        if !prompt.is_empty() {
+            parts.push(ContentPart::Text(prompt.clone()));
+        }
+        let msgs = [Message::with_parts(Role::User, parts)];
+        let mut idx = 0usize;
+        let ids = nemochonk::encode_chat_multimodal(&tok, Some(&vcfg), &msgs, &[], Some(effort), |_, _| {
+            let d = dims[idx];
+            idx += 1;
+            Ok(d)
+        })
+        .map_err(|e| text(&e))?;
+        (ids, Some((vcfg.image_token_id, all_embeds)))
+    };
     let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, max_seq).map_err(|e| text(&e))?;
     let mut model = HipNemoChonk::from_ops(ops);
     let load_s = t_load.elapsed().as_secs_f64();
@@ -135,9 +196,10 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let mut stdout = std::io::stdout();
     let mut out_ids = Vec::new();
     let mut shown = String::new();
+    let img_arg = img_embeds.as_ref().map(|(id, emb)| (*id, emb.as_slice()));
     let stats = model
         .ops_mut()
-        .generate_greedy_speculative(&prompt_ids, max_new, eos, guesses, &mut |tid| {
+        .generate_greedy_speculative_mixed(&prompt_ids, img_arg, max_new, eos, guesses, &mut |tid| {
             if out_ids.is_empty() && ttft == 0.0 {
                 ttft = started.elapsed().as_secs_f64();
                 decode_start = Instant::now();

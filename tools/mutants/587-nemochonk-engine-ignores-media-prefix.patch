@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve nemochonk_engine_multimodal_and_media_aware_prefix_reuse
+# Bug: NemoChonkEngine ignores media SHA-256 spans during exact-prefix reuse, colliding on same-size images.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4202,7 +4202,6 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+         let reused = if !self.live_tokens.is_empty()
+             && self.live_tokens.len() < prompt_tokens.len()
+             && prompt_tokens.starts_with(&self.live_tokens)
+-            && media_prefix_matches(self.live_tokens.len(), &self.live_media, &prompt_media)
+             && self.model.cached() == self.live_tokens.len()
+         {
+             self.live_tokens.len()

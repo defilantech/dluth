@@ -198,10 +198,10 @@ struct MoeDevWeights {
     experts: DevExperts,
 }
 
-impl MoeDevWeights {
+impl DevExperts {
     fn upload(dev: &HipDevice, w: &Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
         let m = &cfg.moe;
-        let experts = match cfg.weight_format {
+        match cfg.weight_format {
             NemoChonkWeightFormat::Fp8Mxfp4 => {
                 let bs = cfg.quant.expect("quant present for Fp8Mxfp4").block_size_in;
                 let w1_code_stride = m.expert_hidden_dim * (m.expert_latent_dim / 2);
@@ -214,34 +214,46 @@ impl MoeDevWeights {
                 let w2_codes = dev.alloc(m.num_experts * w2_code_stride).map_err(core_err)?;
                 let w2_scales = dev.alloc(m.num_experts * w2_scale_stride).map_err(core_err)?;
 
+                let mut w1c = Vec::with_capacity(m.num_experts);
+                let mut w1s = Vec::with_capacity(m.num_experts);
+                let mut w2c = Vec::with_capacity(m.num_experts);
+                let mut w2s = Vec::with_capacity(m.num_experts);
                 for e in 0..m.num_experts {
                     let ep = format!("{p}.experts.{e}");
-                    dev.upload_at_async(&w1_codes, e * w1_code_stride, w.bytes(&format!("{ep}.w1.weight"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w1_scales, e * w1_scale_stride, w.bytes(&format!("{ep}.w1.weight_scale"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w2_codes, e * w2_code_stride, w.bytes(&format!("{ep}.w2.weight"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w2_scales, e * w2_scale_stride, w.bytes(&format!("{ep}.w2.weight_scale"))?)
-                        .map_err(core_err)?;
+                    w1c.push(w.bytes(&format!("{ep}.w1.weight"))?);
+                    w1s.push(w.bytes(&format!("{ep}.w1.weight_scale"))?);
+                    w2c.push(w.bytes(&format!("{ep}.w2.weight"))?);
+                    w2s.push(w.bytes(&format!("{ep}.w2.weight_scale"))?);
                 }
-                dev.synchronize().map_err(core_err)?;
-                DevExperts::Mxfp4 { w1_codes, w1_scales, w2_codes, w2_scales }
+                dev.upload_staged_slices(&w1_codes, &w1c).map_err(core_err)?;
+                dev.upload_staged_slices(&w1_scales, &w1s).map_err(core_err)?;
+                dev.upload_staged_slices(&w2_codes, &w2c).map_err(core_err)?;
+                dev.upload_staged_slices(&w2_scales, &w2s).map_err(core_err)?;
+                Ok(DevExperts::Mxfp4 { w1_codes, w1_scales, w2_codes, w2_scales })
             }
             NemoChonkWeightFormat::Bf16 => {
                 let w1_stride = m.expert_hidden_dim * m.expert_latent_dim * 2;
                 let w2_stride = m.expert_latent_dim * m.expert_hidden_dim * 2;
                 let w1 = dev.alloc(m.num_experts * w1_stride).map_err(core_err)?;
                 let w2 = dev.alloc(m.num_experts * w2_stride).map_err(core_err)?;
+                let mut w1s = Vec::with_capacity(m.num_experts);
+                let mut w2s = Vec::with_capacity(m.num_experts);
                 for e in 0..m.num_experts {
                     let ep = format!("{p}.experts.{e}");
-                    dev.upload_at_async(&w1, e * w1_stride, w.bytes(&format!("{ep}.w1.weight"))?).map_err(core_err)?;
-                    dev.upload_at_async(&w2, e * w2_stride, w.bytes(&format!("{ep}.w2.weight"))?).map_err(core_err)?;
+                    w1s.push(w.bytes(&format!("{ep}.w1.weight"))?);
+                    w2s.push(w.bytes(&format!("{ep}.w2.weight"))?);
                 }
-                dev.synchronize().map_err(core_err)?;
-                DevExperts::Bf16 { w1, w2 }
+                dev.upload_staged_slices(&w1, &w1s).map_err(core_err)?;
+                dev.upload_staged_slices(&w2, &w2s).map_err(core_err)?;
+                Ok(DevExperts::Bf16 { w1, w2 })
             }
-        };
+        }
+    }
+}
+
+impl MoeDevWeights {
+    fn upload(dev: &HipDevice, w: &Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
+        let experts = DevExperts::upload(dev, w, p, cfg)?;
 
         Ok(Self {
             ffn_norm: upload_f32_tensor(dev, w, &format!("{p}.ffn_norm.weight"))?,
@@ -331,48 +343,7 @@ struct MtpLayerDev {
 
 impl MtpLayerDev {
     fn upload(dev: &HipDevice, w: &Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
-        let m = &cfg.moe;
-        let experts = match cfg.weight_format {
-            NemoChonkWeightFormat::Fp8Mxfp4 => {
-                let bs = cfg.quant.expect("quant present for Fp8Mxfp4").block_size_in;
-                let w1_code_stride = m.expert_hidden_dim * (m.expert_latent_dim / 2);
-                let w1_scale_stride = m.expert_hidden_dim * (m.expert_latent_dim / bs);
-                let w2_code_stride = m.expert_latent_dim * (m.expert_hidden_dim / 2);
-                let w2_scale_stride = m.expert_latent_dim * (m.expert_hidden_dim / bs);
-
-                let w1_codes = dev.alloc(m.num_experts * w1_code_stride).map_err(core_err)?;
-                let w1_scales = dev.alloc(m.num_experts * w1_scale_stride).map_err(core_err)?;
-                let w2_codes = dev.alloc(m.num_experts * w2_code_stride).map_err(core_err)?;
-                let w2_scales = dev.alloc(m.num_experts * w2_scale_stride).map_err(core_err)?;
-
-                for e in 0..m.num_experts {
-                    let ep = format!("{p}.experts.{e}");
-                    dev.upload_at_async(&w1_codes, e * w1_code_stride, w.bytes(&format!("{ep}.w1.weight"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w1_scales, e * w1_scale_stride, w.bytes(&format!("{ep}.w1.weight_scale"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w2_codes, e * w2_code_stride, w.bytes(&format!("{ep}.w2.weight"))?)
-                        .map_err(core_err)?;
-                    dev.upload_at_async(&w2_scales, e * w2_scale_stride, w.bytes(&format!("{ep}.w2.weight_scale"))?)
-                        .map_err(core_err)?;
-                }
-                dev.synchronize().map_err(core_err)?;
-                DevExperts::Mxfp4 { w1_codes, w1_scales, w2_codes, w2_scales }
-            }
-            NemoChonkWeightFormat::Bf16 => {
-                let w1_stride = m.expert_hidden_dim * m.expert_latent_dim * 2;
-                let w2_stride = m.expert_latent_dim * m.expert_hidden_dim * 2;
-                let w1 = dev.alloc(m.num_experts * w1_stride).map_err(core_err)?;
-                let w2 = dev.alloc(m.num_experts * w2_stride).map_err(core_err)?;
-                for e in 0..m.num_experts {
-                    let ep = format!("{p}.experts.{e}");
-                    dev.upload_at_async(&w1, e * w1_stride, w.bytes(&format!("{ep}.w1.weight"))?).map_err(core_err)?;
-                    dev.upload_at_async(&w2, e * w2_stride, w.bytes(&format!("{ep}.w2.weight"))?).map_err(core_err)?;
-                }
-                dev.synchronize().map_err(core_err)?;
-                DevExperts::Bf16 { w1, w2 }
-            }
-        };
+        let experts = DevExperts::upload(dev, w, p, cfg)?;
 
         Ok(Self {
             attn_norm: upload_f32_tensor(dev, w, &format!("{p}.attention_norm.weight"))?,
@@ -515,6 +486,9 @@ impl DevDsaCache {
 
 struct Scratch {
     token_ids: Buffer,
+    img_slot_ids: Buffer,
+    mixed_img_embeds: Buffer,
+    flat_embeds: Buffer,
     streams: Buffer,
     attn_in: Buffer,
     shortcut_in: Buffer,
@@ -575,6 +549,9 @@ impl Scratch {
         let topk_cap = cfg.dsa.topk.max(cfg.mtp.map_or(0, |mt| mt.dsa.topk)).min(max_seq).max(1);
         Ok(Self {
             token_ids: alloc_zero_f32(dev, b)?,
+            img_slot_ids: alloc_zero_f32(dev, b)?,
+            mixed_img_embeds: alloc_zero_f32(dev, b * d)?,
+            flat_embeds: alloc_zero_f32(dev, b * d)?,
             streams: alloc_zero_f32(dev, b * cfg.wide_residual.num_residuals * d)?,
             attn_in: alloc_zero_f32(dev, b * d)?,
             shortcut_in: alloc_zero_f32(dev, b * d)?,
@@ -650,6 +627,8 @@ struct Kernels<'m> {
     rmsnorm_batch: Kernel<'m>,
     add_inplace: Kernel<'m>,
     argmax_batch: Kernel<'m>,
+    embed_mixed_batch: Kernel<'m>,
+    mtp_fuse_norm_f32: Kernel<'m>,
 }
 
 impl<'m> Kernels<'m> {
@@ -684,6 +663,8 @@ impl<'m> Kernels<'m> {
             rmsnorm_batch: module.kernel("nemochonk_rmsnorm_batch").map_err(hip_err)?,
             add_inplace: module.kernel("nemochonk_add_inplace").map_err(hip_err)?,
             argmax_batch: module.kernel("nemochonk_argmax_batch").map_err(hip_err)?,
+            embed_mixed_batch: module.kernel("nemochonk_embed_mixed_batch").map_err(hip_err)?,
+            mtp_fuse_norm_f32: module.kernel("nemochonk_mtp_fuse_norm_f32").map_err(hip_err)?,
         })
     }
 }
@@ -796,7 +777,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             };
             blocks.push(blk);
             // Release host page cache periodically so unified-memory pods stay well within limits.
-            if (i + 1) % 4 == 0 {
+            if (i + 1) % 2 == 0 {
                 weights.advise_dontneed_all();
             }
         }
@@ -1492,6 +1473,14 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     }
 
     fn upload_u32s(&self, buf: &Buffer, vals: &[u32]) -> Result<(), ModelError> {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.dev.upload(buf, &bytes).map_err(core_err)
+    }
+
+    fn upload_f32s(&self, buf: &Buffer, vals: &[f32]) -> Result<(), ModelError> {
         let mut bytes = Vec::with_capacity(vals.len() * 4);
         for &v in vals {
             bytes.extend_from_slice(&v.to_le_bytes());
@@ -2348,7 +2337,9 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         out_h_ptr: u64,
         want_last_logits: bool,
     ) -> Result<(), ModelError> {
-        let mtp_cfg = self.cfg.mtp.ok_or_else(|| ModelError::Format("checkpoint has no MTP head".into()))?;
+        if self.cfg.mtp.is_none() {
+            return Err(ModelError::Format("checkpoint has no MTP head".into()));
+        }
         if mtp_start_pos + batch > self.max_seq {
             return Err(ModelError::Capacity(format!(
                 "MTP batch ({} + {}) exceeds cache of {}",
@@ -2386,6 +2377,65 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         }
 
         // `mtp.residual[batch, d] = mtp_linear @ mtp.concat`.
+        self.enqueue_mtp_after_fuse(mtp, mtp_start_pos, batch, out_h_ptr, want_last_logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mtp_batch_f32(
+        &self,
+        mtp: &MtpDev,
+        mtp_start_pos: usize,
+        flat_embeds_ptr: u64,
+        prev_h_ptr: u64,
+        batch: usize,
+        out_h_ptr: u64,
+        want_last_logits: bool,
+    ) -> Result<(), ModelError> {
+        if mtp_start_pos + batch > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "MTP batch ({} + {}) exceeds cache of {}",
+                mtp_start_pos, batch, self.max_seq
+            )));
+        }
+        let d = self.cfg.dim;
+        let eps = self.cfg.norm_eps;
+        let nb = batch as u32;
+        {
+            let mut fe = flat_embeds_ptr;
+            let mut ph = prev_h_ptr;
+            let mut ne = mtp.norm_e.handle;
+            let mut nh = mtp.norm_h.handle;
+            let mut out = mtp.concat.handle;
+            let mut b = nb;
+            let mut dim = d as u32;
+            let mut e = eps;
+            let mut args = [
+                ptr_arg(&mut fe),
+                ptr_arg(&mut ph),
+                ptr_arg(&mut ne),
+                ptr_arg(&mut nh),
+                ptr_arg(&mut out),
+                u32_arg(&mut b),
+                u32_arg(&mut dim),
+                f32_arg(&mut e),
+            ];
+            // SAFETY: `flat_embeds_ptr[batch, dim]`, `prev_h_ptr[batch, dim]`, and `mtp.concat[batch, 2*dim]` are valid.
+            unsafe { self.k.mtp_fuse_norm_f32.launch((nb, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
+        }
+        self.enqueue_mtp_after_fuse(mtp, mtp_start_pos, batch, out_h_ptr, want_last_logits)
+    }
+
+    fn enqueue_mtp_after_fuse(
+        &self,
+        mtp: &MtpDev,
+        mtp_start_pos: usize,
+        batch: usize,
+        out_h_ptr: u64,
+        want_last_logits: bool,
+    ) -> Result<(), ModelError> {
+        let mtp_cfg = self.cfg.mtp.ok_or_else(|| ModelError::Format("checkpoint has no MTP head".into()))?;
+        let d = self.cfg.dim;
+        let eps = self.cfg.norm_eps;
         self.launch_matmul_bf16_ptr(&mtp.linear, mtp.concat.handle, mtp.residual.handle, d, 2 * d, batch, false)?;
 
         for (l_idx, layer) in mtp.layers.iter().enumerate() {
@@ -2523,6 +2573,19 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             unsafe { self.k.embed_broadcast_batch.launch((dim.div_ceil(256), nb, 1), (256, 1, 1), &mut args) }
                 .map_err(hip_err)?;
         }
+
+        self.enqueue_target_batch_from_streams(start_pos, batch, save_gdp_snapshots, want_all_logits, want_last_logits)
+    }
+
+    fn enqueue_target_batch_from_streams(
+        &mut self,
+        start_pos: usize,
+        batch: usize,
+        save_gdp_snapshots: bool,
+        want_all_logits: bool,
+        want_last_logits: bool,
+    ) -> Result<(), ModelError> {
+        let d = self.cfg.dim;
 
         for blk in &self.blocks {
             match blk {
@@ -2701,6 +2764,19 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         guesses: usize,
         on_token: &mut dyn FnMut(u32),
     ) -> Result<dluth_model::nemochonk::SpecStats, ModelError> {
+        self.generate_greedy_speculative_mixed(prompt, None, max_new, eos, guesses, on_token)
+    }
+
+    /// Runs greedy MTP speculative decoding entirely on GPU from a text or mixed text+image prompt.
+    pub fn generate_greedy_speculative_mixed(
+        &mut self,
+        prompt: &[u32],
+        image: Option<(u32, &[f32])>,
+        max_new: usize,
+        eos: u32,
+        guesses: usize,
+        on_token: &mut dyn FnMut(u32),
+    ) -> Result<dluth_model::nemochonk::SpecStats, ModelError> {
         let mut stats = dluth_model::nemochonk::SpecStats::default();
         if prompt.is_empty() {
             return Err(ModelError::Format("prompt must contain at least one token".into()));
@@ -2717,7 +2793,14 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             return Ok(stats);
         }
 
-        let mut anchor = self.prefill_greedy(prompt)?;
+        let mut anchor = if let Some((image_token_id, image_embeds)) = image {
+            let logits = self
+                .prefill_mixed(prompt, image_token_id, image_embeds, true)?
+                .ok_or_else(|| ModelError::Format("prefill_mixed returned no logits".into()))?;
+            logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(eos)
+        } else {
+            self.prefill_greedy(prompt)?
+        };
         on_token(anchor);
         stats.produced += 1;
         stats.sweeps += 1;
@@ -2949,6 +3032,173 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
             self.prefill_chunk_inner(&tokens[offset..end], is_last && want_last_logits)?;
             offset = end;
         }
+        if !want_last_logits {
+            return Ok(None);
+        }
+        let mut bytes = vec![0u8; self.cfg.vocab_size * 4];
+        self.dev.download(&self.scratch.logits, &mut bytes).map_err(core_err)?;
+        let logits: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+        Ok(Some(logits))
+    }
+
+    fn step_embed_inner(&mut self, embed: &[f32], want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        let d = self.cfg.dim;
+        if embed.len() != d {
+            return Err(ModelError::Format(format!("embed length {} != dim {d}", embed.len())));
+        }
+        self.prefill_mixed(&[0], 0, embed, want_logits)
+    }
+
+    fn prefill_mixed(
+        &mut self,
+        tokens: &[u32],
+        image_token_id: u32,
+        image_embeds: &[f32],
+        want_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("prefill_mixed requires at least one token".into()));
+        }
+        if image_embeds.is_empty() {
+            return self.prefill_batch(tokens, want_last_logits);
+        }
+        let d = self.cfg.dim;
+        let n_img = tokens.iter().filter(|&&t| t == image_token_id).count();
+        if image_embeds.len() != n_img * d {
+            return Err(ModelError::Format(format!(
+                "prefill_mixed: {n_img} image tokens require {} floats, got {}",
+                n_img * d,
+                image_embeds.len()
+            )));
+        }
+        if self.pos + tokens.len() > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "sequence length {} exceeds the cache of {}",
+                self.pos + tokens.len(),
+                self.max_seq
+            )));
+        }
+        self.pending_verify = None;
+        self.mtp_slot0_synced = None;
+
+        let total = tokens.len();
+        let mut offset = 0usize;
+        let mut img_cursor = 0usize;
+        while offset < total {
+            let end = (offset + MAX_GPU_BATCH).min(total);
+            let chunk = &tokens[offset..end];
+            let b = chunk.len();
+            let is_last = end == total;
+            let start_pos = self.pos;
+
+            let mut slots = Vec::with_capacity(b);
+            let mut chunk_imgs = Vec::new();
+            let mut local_slot = 0u32;
+            for &tok in chunk {
+                if tok == image_token_id {
+                    slots.push(local_slot);
+                    local_slot += 1;
+                    chunk_imgs.extend_from_slice(&image_embeds[img_cursor * d..(img_cursor + 1) * d]);
+                    img_cursor += 1;
+                } else {
+                    if (tok as usize) >= self.cfg.vocab_size {
+                        return Err(ModelError::Format(format!(
+                            "token id {tok} out of range 0..{}",
+                            self.cfg.vocab_size
+                        )));
+                    }
+                    slots.push(u32::MAX);
+                }
+            }
+
+            if local_slot == 0 {
+                self.prefill_chunk_inner(chunk, is_last && want_last_logits)?;
+            } else {
+                if let Some(mtp) = &self.mtp {
+                    if start_pos > 0 {
+                        self.dev
+                            .copy_dto_d(&mtp.prev_h_batch, 0, &mtp.last_target_hidden, 0, d * 4)
+                            .map_err(core_err)?;
+                    }
+                }
+                self.upload_u32s(&self.scratch.token_ids, chunk)?;
+                self.upload_u32s(&self.scratch.img_slot_ids, &slots)?;
+                self.upload_f32s(&self.scratch.mixed_img_embeds, &chunk_imgs)?;
+
+                {
+                    let mut tbl = self.tok_embeddings.handle;
+                    let mut tids = self.scratch.token_ids.handle;
+                    let mut sl = self.scratch.img_slot_ids.handle;
+                    let mut ie = self.scratch.mixed_img_embeds.handle;
+                    let mut st = self.scratch.streams.handle;
+                    let mut fe = if self.mtp.is_some() { self.scratch.flat_embeds.handle } else { 0u64 };
+                    let mut nb = b as u32;
+                    let mut ns = self.cfg.wide_residual.num_residuals as u32;
+                    let mut dim = d as u32;
+                    let mut args = [
+                        ptr_arg(&mut tbl),
+                        ptr_arg(&mut tids),
+                        ptr_arg(&mut sl),
+                        ptr_arg(&mut ie),
+                        ptr_arg(&mut st),
+                        ptr_arg(&mut fe),
+                        u32_arg(&mut nb),
+                        u32_arg(&mut ns),
+                        u32_arg(&mut dim),
+                    ];
+                    // SAFETY: all text token ids < vocab_size, image slots < local_slot, and scratch holds `MAX_GPU_BATCH`.
+                    unsafe { self.k.embed_mixed_batch.launch((dim.div_ceil(256), nb, 1), (256, 1, 1), &mut args) }
+                        .map_err(hip_err)?;
+                }
+
+                self.enqueue_target_batch_from_streams(start_pos, b, false, false, is_last && want_last_logits)?;
+
+                if let Some(mtp) = &self.mtp {
+                    if start_pos == 0 {
+                        let count = b.saturating_sub(1);
+                        self.dev
+                            .copy_dto_d(&mtp.last_target_hidden, 0, &self.scratch.final_h, (b - 1) * d * 4, d * 4)
+                            .map_err(core_err)?;
+                        if count > 0 {
+                            self.dev
+                                .copy_dto_d(&mtp.prev_h_batch, 0, &self.scratch.final_h, 0, count * d * 4)
+                                .map_err(core_err)?;
+                            self.enqueue_mtp_batch_f32(
+                                mtp,
+                                self.mtp_pos,
+                                self.scratch.flat_embeds.handle + (d * 4) as u64,
+                                mtp.prev_h_batch.handle,
+                                count,
+                                0,
+                                false,
+                            )?;
+                            self.mtp_pos += count;
+                        }
+                    } else {
+                        if b > 1 {
+                            self.dev
+                                .copy_dto_d(&mtp.prev_h_batch, d * 4, &self.scratch.final_h, 0, (b - 1) * d * 4)
+                                .map_err(core_err)?;
+                        }
+                        self.dev
+                            .copy_dto_d(&mtp.last_target_hidden, 0, &self.scratch.final_h, (b - 1) * d * 4, d * 4)
+                            .map_err(core_err)?;
+                        self.enqueue_mtp_batch_f32(
+                            mtp,
+                            self.mtp_pos,
+                            self.scratch.flat_embeds.handle,
+                            mtp.prev_h_batch.handle,
+                            b,
+                            0,
+                            false,
+                        )?;
+                        self.mtp_pos += b;
+                    }
+                }
+            }
+            offset = end;
+        }
+
         if !want_last_logits {
             return Ok(None);
         }
