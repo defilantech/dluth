@@ -3,14 +3,14 @@
 diff --git a/crates/dluth-model/src/nemochonk/model.rs b/crates/dluth-model/src/nemochonk/model.rs
 --- a/crates/dluth-model/src/nemochonk/model.rs
 +++ b/crates/dluth-model/src/nemochonk/model.rs
-@@ -560,8 +560,8 @@ impl<'a> CpuNemoChonkOps<'a> {
+@@ -617,8 +617,8 @@ impl<'a> CpuNemoChonkOps<'a> {
  
          let mtp = self.mtp.as_mut().expect("mtp weights present");
          let mut concat = vec![0.0f32; 2 * d];
--        cpu::rmsnorm(&emb, &mtp.norm_e, eps, &mut concat[..d]);
+-        cpu::rmsnorm(emb, &mtp.norm_e, eps, &mut concat[..d]);
 -        cpu::rmsnorm(prev_h, &mtp.norm_h, eps, &mut concat[d..]);
 +        cpu::rmsnorm(prev_h, &mtp.norm_h, eps, &mut concat[..d]);
-+        cpu::rmsnorm(&emb, &mtp.norm_e, eps, &mut concat[d..]);
++        cpu::rmsnorm(emb, &mtp.norm_e, eps, &mut concat[d..]);
          let mut residual = vec![0.0f32; d];
          cpu::matvec_bf16(mtp.linear, d, 2 * d, &concat, &mut residual);
  

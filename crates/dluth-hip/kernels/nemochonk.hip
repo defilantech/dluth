@@ -1639,3 +1639,282 @@ extern "C" __global__ void nemochonk_argmax_batch(
         out_tokens[b] = bi;
     }
 }
+
+// ============================================================================
+// Vision encoder (Pixtral 30-layer ViT + PatchMerger + Adapter) & Multimodal kernels
+// ============================================================================
+
+// 30. In-place 2D complex RoPE for Pixtral ViT Q and K.
+//     `q`, `k`: `[n_tok, n_heads * head_dim]`, `cos_sin`: `[n_tok, head_dim / 2]` float2.
+//     Grid: (n_tok, n_heads, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_vit_rope_2d(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float2* __restrict__ cos_sin,
+    uint32_t n_tok,
+    uint32_t n_heads,
+    uint32_t head_dim
+) {
+    uint32_t t = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    if (t >= n_tok || h >= n_heads) return;
+    uint32_t half = head_dim >> 1;
+    uint64_t base = (static_cast<uint64_t>(t) * n_heads + h) * head_dim;
+    const float2* cs = cos_sin + static_cast<uint64_t>(t) * half;
+
+    for (uint32_t pair = threadIdx.x; pair < half; pair += blockDim.x) {
+        float2 f = cs[pair];
+        float c = f.x;
+        float s = f.y;
+        float qr = q[base + 2u * pair];
+        float qi = q[base + 2u * pair + 1u];
+        q[base + 2u * pair] = qr * c - qi * s;
+        q[base + 2u * pair + 1u] = qr * s + qi * c;
+
+        float kr = k[base + 2u * pair];
+        float ki = k[base + 2u * pair + 1u];
+        k[base + 2u * pair] = kr * c - ki * s;
+        k[base + 2u * pair + 1u] = kr * s + ki * c;
+    }
+}
+
+// 31. Full bidirectional multi-head self-attention for Pixtral ViT (online streaming softmax,
+//     zero O(N^2) scratch memory, supports `head_dim <= 256` and arbitrary `n_tok`).
+//     Grid: (n_tok, n_heads, 1), Block: (256, 1, 1) (8 Wave32 waves per (query, head)).
+extern "C" __global__ void nemochonk_vit_attn(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ out,
+    uint32_t n_tok,
+    uint32_t n_heads,
+    uint32_t head_dim
+) {
+    uint32_t tq = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    if (tq >= n_tok || h >= n_heads) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t lane = tid & 31u;
+    constexpr uint32_t NWAVES = 8u;
+    uint64_t dv = static_cast<uint64_t>(n_heads) * head_dim;
+    float scale = rsqrtf(static_cast<float>(head_dim));
+
+    __shared__ float sh_q[256];
+    __shared__ float sh_m[8];
+    __shared__ float sh_l[8];
+    __shared__ float sh_o[8][256];
+
+    const float* qh = q + static_cast<uint64_t>(tq) * dv + static_cast<uint64_t>(h) * head_dim;
+    for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
+        sh_q[i] = qh[i];
+    }
+    __syncthreads();
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // up to 8*32 = 256 head_dim
+
+    for (uint32_t tk = wave; tk < n_tok; tk += NWAVES) {
+        const float* kh = k + static_cast<uint64_t>(tk) * dv + static_cast<uint64_t>(h) * head_dim;
+        const float* vh = v + static_cast<uint64_t>(tk) * dv + static_cast<uint64_t>(h) * head_dim;
+        float dot = 0.0f;
+        for (uint32_t i = lane; i < head_dim; i += WARP) {
+            dot += sh_q[i] * kh[i];
+        }
+        dot = __shfl(warp_sum(dot), 0, WARP) * scale;
+        float new_m = fmaxf(m_w, dot);
+        float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - new_m);
+        float beta = expf(dot - new_m);
+        l_w = l_w * alpha + beta;
+        m_w = new_m;
+
+        uint32_t slot = 0u;
+        for (uint32_t i = lane; i < head_dim; i += WARP) {
+            o_reg[slot] = o_reg[slot] * alpha + beta * vh[i];
+            slot += 1u;
+        }
+    }
+
+    if (lane == 0u) {
+        sh_m[wave] = m_w;
+        sh_l[wave] = l_w;
+    }
+    {
+        uint32_t slot = 0u;
+        for (uint32_t i = lane; i < head_dim; i += WARP) {
+            sh_o[wave][i] = o_reg[slot];
+            slot += 1u;
+        }
+    }
+    __syncthreads();
+
+    // Merge the 8 wave accumulators across `0..head_dim`.
+    float global_m = -INFINITY;
+    for (uint32_t w = 0; w < NWAVES; ++w) {
+        if (sh_m[w] > global_m) global_m = sh_m[w];
+    }
+    float global_l = 0.0f;
+    float w_scales[NWAVES];
+    for (uint32_t w = 0; w < NWAVES; ++w) {
+        float sc = (sh_m[w] == -INFINITY) ? 0.0f : expf(sh_m[w] - global_m);
+        w_scales[w] = sc;
+        global_l += sh_l[w] * sc;
+    }
+    float inv_l = (global_l > 0.0f) ? (1.0f / global_l) : 0.0f;
+    float* oh = out + static_cast<uint64_t>(tq) * dv + static_cast<uint64_t>(h) * head_dim;
+    for (uint32_t i = tid; i < head_dim; i += blockDim.x) {
+        float acc = 0.0f;
+        for (uint32_t w = 0; w < NWAVES; ++w) {
+            acc += sh_o[w][i] * w_scales[w];
+        }
+        oh[i] = acc * inv_l;
+    }
+}
+
+// 32. SwiGLU elementwise gate*up: `out[i] = silu(gate[i]) * up[i]`.
+extern "C" __global__ void nemochonk_vit_swiglu_mul(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ out,
+    uint32_t n
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out[i] = siluf_f32(gate[i]) * up[i];
+}
+
+// 33. In-place tanh-approximate GELU (`VisionLanguageAdapter`).
+extern "C" __global__ void nemochonk_vit_gelu_tanh(
+    float* __restrict__ x,
+    uint32_t n
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+}
+
+// 34. Pixtral PatchMerger spatial unfold permutation: channel-outer, (dy, dx)-inner.
+//     `src`: `[grid_h * grid_w, dv]`, `dst`: `[merged_h * merged_w, dv * merge * merge]`.
+//     Grid: (merged_h * merged_w, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_vit_patch_merge(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    uint32_t grid_h,
+    uint32_t grid_w,
+    uint32_t dv,
+    uint32_t merge
+) {
+    uint32_t mw = grid_w / merge;
+    uint32_t merged_idx = blockIdx.x;
+    uint32_t by = merged_idx / mw;
+    uint32_t bx = merged_idx % mw;
+    uint32_t m2 = merge * merge;
+    uint32_t merged_dim = dv * m2;
+    float* out_row = dst + static_cast<uint64_t>(merged_idx) * merged_dim;
+
+    for (uint32_t idx = threadIdx.x; idx < merged_dim; idx += blockDim.x) {
+        uint32_t c = idx / m2;
+        uint32_t sub = idx % m2;
+        uint32_t dy = sub / merge;
+        uint32_t dx = sub % merge;
+        uint32_t tok_i = (by * merge + dy) * grid_w + (bx * merge + dx);
+        out_row[idx] = src[static_cast<uint64_t>(tok_i) * dv + c];
+    }
+}
+
+// 35. Mixed text + image embedding broadcast across `num_streams` wide-residual streams.
+//     If `img_slot_ids[b] != 0xFFFFFFFFu`, reads `img_embeds[slot, i]`; else reads BF16
+//     `tok_embeddings[token_ids[b], i]`. Optionally writes flat `[batch, dim]` to `flat_out`.
+//     Grid: (ceil(dim / 256), batch, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_embed_mixed_batch(
+    const uint16_t* __restrict__ tok_embeddings,
+    const uint32_t* __restrict__ token_ids,
+    const uint32_t* __restrict__ img_slot_ids,
+    const float* __restrict__ img_embeds,
+    float* __restrict__ streams,
+    float* __restrict__ flat_out,
+    uint32_t batch,
+    uint32_t num_streams,
+    uint32_t dim
+) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t b = blockIdx.y;
+    if (i >= dim || b >= batch) return;
+    uint32_t slot = img_slot_ids[b];
+    float v = (slot != 0xFFFFFFFFu)
+        ? img_embeds[static_cast<uint64_t>(slot) * dim + i]
+        : bf16_to_f32(tok_embeddings[static_cast<uint64_t>(token_ids[b]) * dim + i]);
+    float* dst = streams + static_cast<uint64_t>(b) * num_streams * dim;
+    for (uint32_t s = 0; s < num_streams; ++s) {
+        dst[static_cast<uint64_t>(s) * dim + i] = v;
+    }
+    if (flat_out != nullptr) {
+        flat_out[static_cast<uint64_t>(b) * dim + i] = v;
+    }
+}
+
+// 36. MTP input fusion from F32 flat embeddings (used during multimodal prefill).
+//     Grid: (batch, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_mtp_fuse_norm_f32(
+    const float* __restrict__ flat_embeds,
+    const float* __restrict__ prev_h,
+    const float* __restrict__ norm_e,
+    const float* __restrict__ norm_h,
+    float* __restrict__ concat_out,
+    uint32_t batch,
+    uint32_t dim,
+    float eps
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= batch) return;
+    __shared__ float sh_red[8];
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    const float* eb = flat_embeds + static_cast<uint64_t>(b) * dim;
+    const float* hb = prev_h + static_cast<uint64_t>(b) * dim;
+    float* out_e = concat_out + static_cast<uint64_t>(b) * (2u * dim);
+    float* out_h = out_e + dim;
+
+    float ss_e = 0.0f;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        float v = eb[i];
+        ss_e += v * v;
+    }
+    ss_e = warp_sum(ss_e);
+    if (lane == 0u) sh_red[wave] = ss_e;
+    __syncthreads();
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint32_t w = 0; w < 8u; ++w) total += sh_red[w];
+        sh_red[0] = rsqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    float sc_e = sh_red[0];
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        out_e[i] = eb[i] * sc_e * norm_e[i];
+    }
+
+    float ss_h = 0.0f;
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        float v = hb[i];
+        ss_h += v * v;
+    }
+    ss_h = warp_sum(ss_h);
+    if (lane == 0u) sh_red[wave] = ss_h;
+    __syncthreads();
+    if (tid == 0u) {
+        float total = 0.0f;
+        for (uint32_t w = 0; w < 8u; ++w) total += sh_red[w];
+        sh_red[0] = rsqrtf(total / static_cast<float>(dim) + eps);
+    }
+    __syncthreads();
+    float sc_h = sh_red[0];
+    for (uint32_t i = tid; i < dim; i += blockDim.x) {
+        out_h[i] = hb[i] * sc_h * norm_h[i];
+    }
+}

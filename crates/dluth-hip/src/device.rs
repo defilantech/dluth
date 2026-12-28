@@ -22,6 +22,9 @@ pub struct HipDevice {
     live: RefCell<HashMap<u64, usize>>,
     /// While kernels are being timed: per kernel name and grid size, the time and the count.
     timed: RefCell<Option<KernelTimes>>,
+    /// Reusable pinned host staging buffer for chunked uploads so `hipMemcpyHtoDAsync` never
+    /// pins file-backed `mmap` weight pages in KFD's host-memory cache.
+    staging: RefCell<Option<(*mut c_void, usize)>>,
 }
 
 /// An instantiated executable HIP graph, destroyed through `HipDevice::destroy_graph`.
@@ -120,6 +123,7 @@ impl HipDevice {
             gcn_arch,
             live: RefCell::new(HashMap::new()),
             timed: RefCell::new(None),
+            staging: RefCell::new(None),
         })
     }
 
@@ -318,6 +322,115 @@ impl HipDevice {
         check("hipMemcpyHtoDAsync", code, "").map_err(backend)
     }
 
+    /// Returns (and lazily allocates) a 16 MiB pinned host staging buffer reused across weight
+    /// uploads so ROCm never registers or pins large file-backed `mmap` ranges.
+    fn staging_buf(&self) -> Result<(*mut u8, usize), CoreError> {
+        const STAGING_BYTES: usize = 16 * 1024 * 1024;
+        if let Some((ptr, len)) = *self.staging.borrow() {
+            return Ok((ptr as *mut u8, len));
+        }
+        self.make_current().map_err(backend)?;
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `ptr` is a valid out-pointer; `hipHostMalloc` allocates page-locked host memory
+        // that is freed once in `Drop`.
+        check("hipHostMalloc", unsafe { sys::hipHostMalloc(&mut ptr, STAGING_BYTES, 0) }, "16 MiB staging")
+            .map_err(backend)?;
+        *self.staging.borrow_mut() = Some((ptr, STAGING_BYTES));
+        Ok((ptr as *mut u8, STAGING_BYTES))
+    }
+
+    /// Uploads `src` into `buf` starting at `offset` through the reusable 16 MiB pinned staging
+    /// buffer, preventing ROCm from pinning `mmap`'d weight pages on unified-memory APUs.
+    pub fn upload_staged_at(&self, buf: &Buffer, offset: usize, src: &[u8]) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        if offset > capacity || src.len() > capacity - offset {
+            return Err(CoreError::OutOfBounds { bytes: offset.saturating_add(src.len()), capacity });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let (stage_ptr, stage_cap) = self.staging_buf()?;
+        self.make_current().map_err(backend)?;
+        let mut written = 0usize;
+        for chunk in src.chunks(stage_cap) {
+            // SAFETY: `stage_ptr` is a live pinned host allocation of `stage_cap >= chunk.len()`
+            // bytes, non-overlapping with `chunk`, and no prior stream copy reads it after sync.
+            unsafe { std::ptr::copy_nonoverlapping(chunk.as_ptr(), stage_ptr, chunk.len()) };
+            // SAFETY: destination range lies within `buf`, `stage_ptr` holds `chunk.len()` valid
+            // bytes, and we synchronize before the next iteration reuses `stage_ptr`.
+            let code = unsafe {
+                sys::hipMemcpyHtoDAsync(
+                    (buf.handle + (offset + written) as u64) as usize as *mut c_void,
+                    stage_ptr as *const c_void,
+                    chunk.len(),
+                    self.stream,
+                )
+            };
+            check("hipMemcpyHtoDAsync", code, "").map_err(backend)?;
+            // SAFETY: `self.stream` is owned by this device until `Drop`.
+            check("hipStreamSynchronize", unsafe { sys::hipStreamSynchronize(self.stream) }, "").map_err(backend)?;
+            written += chunk.len();
+        }
+        Ok(())
+    }
+
+    /// Packs `slices` contiguously into `buf` through the reusable 16 MiB pinned staging buffer,
+    /// coalescing hundreds of small expert tensors into bulk DMA transfers without pinning `mmap`.
+    pub fn upload_staged_slices(&self, buf: &Buffer, slices: &[&[u8]]) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        let total: usize = slices
+            .iter()
+            .try_fold(0usize, |acc, s| acc.checked_add(s.len()))
+            .ok_or(CoreError::OutOfBounds { bytes: usize::MAX, capacity })?;
+        if total > capacity {
+            return Err(CoreError::OutOfBounds { bytes: total, capacity });
+        }
+        if total == 0 {
+            return Ok(());
+        }
+        let (stage_ptr, stage_cap) = self.staging_buf()?;
+        self.make_current().map_err(backend)?;
+        let mut dev_off = 0usize;
+        let mut fill = 0usize;
+
+        let flush = |dev_off: &mut usize, fill: &mut usize| -> Result<(), CoreError> {
+            if *fill == 0 {
+                return Ok(());
+            }
+            // SAFETY: destination range `*dev_off..*dev_off + *fill` lies inside `buf`, and
+            // `stage_ptr` holds `*fill` valid bytes synchronized before reuse.
+            let code = unsafe {
+                sys::hipMemcpyHtoDAsync(
+                    (buf.handle + *dev_off as u64) as usize as *mut c_void,
+                    stage_ptr as *const c_void,
+                    *fill,
+                    self.stream,
+                )
+            };
+            check("hipMemcpyHtoDAsync", code, "").map_err(backend)?;
+            // SAFETY: `self.stream` is owned by this device until `Drop`.
+            check("hipStreamSynchronize", unsafe { sys::hipStreamSynchronize(self.stream) }, "").map_err(backend)?;
+            *dev_off += *fill;
+            *fill = 0;
+            Ok(())
+        };
+
+        for &slice in slices {
+            let mut rem = slice;
+            while !rem.is_empty() {
+                if fill == stage_cap {
+                    flush(&mut dev_off, &mut fill)?;
+                }
+                let take = rem.len().min(stage_cap - fill);
+                // SAFETY: `stage_ptr.add(fill)` has `take` bytes available and does not overlap `rem`.
+                unsafe { std::ptr::copy_nonoverlapping(rem.as_ptr(), stage_ptr.add(fill), take) };
+                fill += take;
+                rem = &rem[take..];
+            }
+        }
+        flush(&mut dev_off, &mut fill)
+    }
+
     /// Zeroes an entire live device buffer asynchronously on `self.stream`.
     pub fn zero_async(&self, buf: &Buffer) -> Result<(), CoreError> {
         let capacity = self.size_of(buf)?;
@@ -425,6 +538,9 @@ impl Backend for HipDevice {
         if src.is_empty() {
             return Ok(());
         }
+        if src.len() >= 4096 {
+            return self.upload_staged_at(buf, 0, src);
+        }
         self.make_current().map_err(backend)?;
         // SAFETY: destination is a live allocation of at least `src.len()` bytes, `src` is a
         // valid slice of that length, and we synchronize `self.stream` before returning.
@@ -477,6 +593,10 @@ impl Drop for HipDevice {
         if self.make_current().is_ok() {
             // SAFETY: pairs with `hipStreamCreateWithFlags` in `open`.
             unsafe { sys::hipStreamDestroy(self.stream) };
+            if let Some((ptr, _)) = self.staging.borrow_mut().take() {
+                // SAFETY: pairs with `hipHostMalloc` in `staging_buf`.
+                unsafe { sys::hipHostFree(ptr) };
+            }
             for &ptr in self.live.borrow().keys() {
                 // SAFETY: every entry of the table is a live allocation of this device.
                 unsafe { sys::hipFree(ptr as usize as *mut c_void) };

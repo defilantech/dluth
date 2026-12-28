@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_vision_and_multimodal_match_reference
+# Bug: Pixtral PatchMerger iterates spatial (dy, dx) outer instead of channel c outer.
+diff --git a/crates/dluth-model/src/nemochonk/vision.rs b/crates/dluth-model/src/nemochonk/vision.rs
+--- a/crates/dluth-model/src/nemochonk/vision.rs
++++ b/crates/dluth-model/src/nemochonk/vision.rs
+@@ -403,9 +403,9 @@ impl NemoChonkVisionEncoder for CpuNemoChonkVision<'_> {
+         for by in 0..mh {
+             for bx in 0..mw {
+                 let mut idx = 0usize;
+-                for c in 0..dv {
+-                    for dy in 0..s {
+-                        for dx in 0..s {
++                for dy in 0..s {
++                    for dx in 0..s {
++                        for c in 0..dv {
+                             let tok_i = (by * s + dy) * grid_w + (bx * s + dx);
+                             patch_block[idx] = normed[tok_i * dv + c];
+                             idx += 1;

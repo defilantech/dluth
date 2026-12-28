@@ -383,6 +383,53 @@ pub trait NemoChonkOps {
         self.step_token_inner(last, want_last_logits)
     }
 
+    /// Advances the model by one precomputed `[dim]` FP32 embedding (e.g. a merged vision token),
+    /// returning FP32 `[vocab_size]` logits when `want_logits` is true.
+    fn step_embed_inner(&mut self, _embed: &[f32], _want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        Err(ModelError::Unsupported("multimodal embedding injection is not supported by this backend".into()))
+    }
+
+    /// Prefills a non-empty prompt slice whose `image_token_id` positions are replaced sequentially
+    /// by `[dim]` FP32 vision embeddings from `image_embeds` (`image_embeds.len() == n_img * dim`).
+    fn prefill_mixed(
+        &mut self,
+        tokens: &[u32],
+        image_token_id: u32,
+        image_embeds: &[f32],
+        want_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("prefill_mixed requires at least one token".into()));
+        }
+        if image_embeds.is_empty() {
+            return self.prefill_batch(tokens, want_last_logits);
+        }
+        let d = self.cfg().dim;
+        let n_img = tokens.iter().filter(|&&t| t == image_token_id).count();
+        if image_embeds.len() != n_img * d {
+            return Err(ModelError::Format(format!(
+                "prefill_mixed: {} image tokens require {} floats, got {}",
+                n_img,
+                n_img * d,
+                image_embeds.len()
+            )));
+        }
+        let mut img_cursor = 0usize;
+        let last_idx = tokens.len() - 1;
+        let mut out = None;
+        for (i, &tok) in tokens.iter().enumerate() {
+            let want = want_last_logits && i == last_idx;
+            if tok == image_token_id {
+                let emb = &image_embeds[img_cursor * d..(img_cursor + 1) * d];
+                img_cursor += 1;
+                out = self.step_embed_inner(emb, want)?;
+            } else {
+                out = self.step_token_inner(tok, want)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether the loaded checkpoint includes a built-in MTP speculative draft head.
     fn has_mtp(&self) -> bool {
         self.cfg().mtp.is_some()
@@ -538,6 +585,17 @@ impl<'a> CpuNemoChonkOps<'a> {
         prev_h: &[f32],
         want_logits: bool,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
+        let emb = self.embed_row(token)?;
+        self.run_mtp_step_embed_at(mtp_pos, &emb, prev_h, want_logits)
+    }
+
+    fn run_mtp_step_embed_at(
+        &mut self,
+        mtp_pos: usize,
+        emb: &[f32],
+        prev_h: &[f32],
+        want_logits: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         let mtp_cfg = self.cfg.mtp.ok_or_else(|| ModelError::Format("checkpoint has no MTP head".into()))?;
         if mtp_pos >= self.max_seq {
             return Err(ModelError::Capacity(format!(
@@ -546,7 +604,6 @@ impl<'a> CpuNemoChonkOps<'a> {
                 self.max_seq
             )));
         }
-        let emb = self.embed_row(token)?;
         let d = self.cfg.dim;
         let eps = self.cfg.norm_eps;
         let clamp = self.cfg.squared_relu_tanh_clamp_scale;
@@ -560,7 +617,7 @@ impl<'a> CpuNemoChonkOps<'a> {
 
         let mtp = self.mtp.as_mut().expect("mtp weights present");
         let mut concat = vec![0.0f32; 2 * d];
-        cpu::rmsnorm(&emb, &mtp.norm_e, eps, &mut concat[..d]);
+        cpu::rmsnorm(emb, &mtp.norm_e, eps, &mut concat[..d]);
         cpu::rmsnorm(prev_h, &mtp.norm_h, eps, &mut concat[d..]);
         let mut residual = vec![0.0f32; d];
         cpu::matvec_bf16(mtp.linear, d, 2 * d, &concat, &mut residual);
@@ -820,14 +877,22 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
     }
 
     fn step_token_inner(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        let emb = self.embed_row(token)?;
+        self.step_embed_inner(&emb, want_logits)
+    }
+
+    fn step_embed_inner(&mut self, embed: &[f32], want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+        if embed.len() != self.cfg.dim {
+            return Err(ModelError::Format(format!("embed length {} != dim {}", embed.len(), self.cfg.dim)));
+        }
         self.pending_verify = None;
         if self.mtp.is_some() && self.pos > 0 {
             let mtp_pos = self.mtp.as_ref().expect("mtp").pos;
             let prev_h = self.last_target_hidden.clone();
-            let _ = self.run_mtp_step_at(mtp_pos, token, &prev_h, false)?;
+            let _ = self.run_mtp_step_embed_at(mtp_pos, embed, &prev_h, false)?;
             self.mtp.as_mut().expect("mtp").pos = mtp_pos + 1;
         }
-        let (final_h, logits) = self.step_target_only(token, want_logits)?;
+        let (final_h, logits) = self.step_target_embed(embed, want_logits)?;
         self.last_target_hidden = final_h;
         Ok(logits)
     }
@@ -941,10 +1006,15 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
 
 impl<'a> CpuNemoChonkOps<'a> {
     fn step_target_only(&mut self, token: u32, want_logits: bool) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
-        let tid = token as usize;
-        if tid >= self.cfg.vocab_size {
-            return Err(ModelError::Format(format!("token id {token} out of range 0..{}", self.cfg.vocab_size)));
-        }
+        let emb = self.embed_row(token)?;
+        self.step_target_embed(&emb, want_logits)
+    }
+
+    fn step_target_embed(
+        &mut self,
+        embed: &[f32],
+        want_logits: bool,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), ModelError> {
         if self.pos >= self.max_seq {
             return Err(ModelError::Capacity(format!(
                 "sequence length {} exceeds the cache of {}",
@@ -957,14 +1027,10 @@ impl<'a> CpuNemoChonkOps<'a> {
         let num_streams = self.cfg.wide_residual.num_residuals;
         let max_forget = self.cfg.wide_residual.retention_max_forget;
 
-        // Read BF16 embedding row and broadcast across all wide-residual streams.
-        let row_bytes = &self.tok_embeddings[tid * d * 2..(tid + 1) * d * 2];
+        // Broadcast `[dim]` embedding across all wide-residual streams.
         let mut streams = vec![0.0f32; num_streams * d];
-        for (i, chunk) in row_bytes.as_chunks::<2>().0.iter().enumerate() {
-            let val = bf16_to_f32(u16::from_le_bytes(*chunk));
-            for s in 0..num_streams {
-                streams[s * d + i] = val;
-            }
+        for s in 0..num_streams {
+            streams[s * d..(s + 1) * d].copy_from_slice(embed);
         }
 
         let mut tmp = vec![0.0f32; d];
@@ -1272,6 +1338,31 @@ impl<O: NemoChonkOps> NemoChonk<O> {
     /// Prefills a non-empty prompt slice without computing unembedding logits.
     pub fn step_batch_no_logits(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         let _ = self.ops.prefill_batch(tokens, false)?;
+        Ok(())
+    }
+
+    /// Prefills a multimodal prompt slice whose `image_token_id` entries are substituted with
+    /// sequential `[dim]` vision embeddings from `image_embeds`, returning final logits.
+    pub fn step_mixed_batch(
+        &mut self,
+        tokens: &[u32],
+        image_token_id: u32,
+        image_embeds: &[f32],
+    ) -> Result<Vec<f32>, ModelError> {
+        Ok(self
+            .ops
+            .prefill_mixed(tokens, image_token_id, image_embeds, true)?
+            .expect("want_last_logits=true must return logits"))
+    }
+
+    /// Prefills a multimodal prompt slice without computing unembedding logits.
+    pub fn step_mixed_batch_no_logits(
+        &mut self,
+        tokens: &[u32],
+        image_token_id: u32,
+        image_embeds: &[f32],
+    ) -> Result<(), ModelError> {
+        let _ = self.ops.prefill_mixed(tokens, image_token_id, image_embeds, false)?;
         Ok(())
     }
 

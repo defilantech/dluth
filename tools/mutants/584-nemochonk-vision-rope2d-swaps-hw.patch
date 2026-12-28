@@ -1,0 +1,19 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_vision_and_multimodal_match_reference
+# Bug: Pixtral 2D RoPE swaps height and width coordinates when computing frequencies.
+diff --git a/crates/dluth-model/src/nemochonk/vision.rs b/crates/dluth-model/src/nemochonk/vision.rs
+--- a/crates/dluth-model/src/nemochonk/vision.rs
++++ b/crates/dluth-model/src/nemochonk/vision.rs
+@@ -228,11 +228,11 @@ pub fn precompute_rope_2d(grid_h: usize, grid_w: usize, head_dim: usize, theta:
+     for py in 0..grid_h {
+         for px in 0..grid_w {
+             for &fh in &freqs_h {
+-                let a = py as f32 * fh;
++                let a = px as f32 * fh;
+                 out.push((a.cos(), a.sin()));
+             }
+             for &fw in &freqs_w {
+-                let a = px as f32 * fw;
++                let a = py as f32 * fw;
+                 out.push((a.cos(), a.sin()));
+             }
+         }

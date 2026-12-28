@@ -7,7 +7,8 @@
 
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::nemochonk::{
-    load_config, validate_weights, NemoChonkCpu, NemoChonkOps, NemoChonkWeightFormat, TekkenTokenizer,
+    load_config, validate_vision_weights, validate_weights, CpuNemoChonkVision, NemoChonkCpu, NemoChonkOps,
+    NemoChonkVisionEncoder, NemoChonkWeightFormat, TekkenTokenizer,
 };
 use dluth_model::weights::Weights;
 use serde_json::Value;
@@ -259,5 +260,56 @@ fn tiny_nemochonk_cpu_speculative_matches_greedy_and_rolls_back_gdp() {
         let (test_d, test_dl) = test_m.ops_mut().draft_mtp(77, 2, true).unwrap();
         assert_eq!(test_d, ref_d, "rollback(accept={accept}): MTP draft tokens diverged");
         assert_eq!(test_dl, ref_dl, "rollback(accept={accept}): MTP draft logits diverged");
+    }
+}
+
+#[test]
+fn tiny_nemochonk_cpu_vision_and_multimodal_match_reference() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    validate_vision_weights(&weights, &cfg).unwrap();
+
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let vis = &golden["vision"];
+    let grid_h = vis["grid_h"].as_u64().unwrap() as usize;
+    let grid_w = vis["grid_w"].as_u64().unwrap() as usize;
+    let patches: Vec<f32> = vis["patches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32))
+        .collect();
+    let want_embeds: Vec<f32> = vis["embeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32))
+        .collect();
+
+    let vision = CpuNemoChonkVision::load(&cfg, &weights).unwrap();
+    let got_embeds = vision.encode(&patches, grid_h, grid_w).unwrap();
+    assert_eq!(got_embeds.len(), want_embeds.len());
+    let max_emb_diff = got_embeds.iter().zip(&want_embeds).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_emb_diff < 1e-4, "CPU vision encoder max embed diff {max_emb_diff} exceeds 1e-4");
+
+    let mm_tokens: Vec<u32> = vis["mm_tokens"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let mm_step = &vis["mm_step"];
+    let image_token_id = cfg.vision.unwrap().image_token_id;
+
+    let mut model = NemoChonkCpu::new(cfg, &weights, 64).unwrap();
+    let logits = model.step_mixed_batch(&mm_tokens, image_token_id, &got_embeds).unwrap();
+    let lp = log_softmax(&logits);
+    let want_tok = mm_step["token"].as_u64().unwrap() as u32;
+    let got_tok = lp.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+    assert_eq!(got_tok, want_tok, "multimodal step top token mismatch");
+
+    let top_ids: Vec<usize> =
+        mm_step["top_ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+    let top_lps: Vec<f32> =
+        mm_step["top_logprobs"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    for (&id, &want_lp) in top_ids.iter().zip(&top_lps) {
+        let diff = (lp[id] - want_lp).abs();
+        assert!(diff <= 1e-4, "multimodal token {id}: logprob {} vs reference {want_lp} (diff {diff})", lp[id]);
     }
 }

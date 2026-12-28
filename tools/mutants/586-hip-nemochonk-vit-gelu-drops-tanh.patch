@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle
+# Bug: nemochonk_vit_gelu_tanh skips the tanh activation in the VisionLanguageAdapter.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1793,7 +1793,7 @@ extern "C" __global__ void nemochonk_vit_gelu_tanh(
+     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     float v = x[i];
+-    x[i] = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
++    x[i] = v;
+ }
+ 
+ // 34. Pixtral PatchMerger spatial unfold permutation: channel-outer, (dy, dx)-inner.

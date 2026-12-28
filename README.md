@@ -63,18 +63,20 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   vision encoder at `--context 262144`, it holds `20.4 GB` on the GB10 after `21 s`, reads 8K prompts at
   `241.2` tokens/s, and decodes at `33.4` median generated tokens/s (`34.9` peak, `5.45` tokens/sweep,
   matching `--guesses 0` token for token) and `18.4` tokens/s at 8K context.
-- **NemoChonk-Nano-95B-A7B-Preview** (`params.json` / Tekken v15, text backbone): a 40-layer hybrid
+- **NemoChonk-Nano-95B-A7B-Preview** (`params.json` / Tekken v15, text + Pixtral vision): a 40-layer hybrid
   mixture-of-experts model combining 3-stream Wide Residuals, 32 Gated DeltaProduct (Householder-3 linear
   attention) layers, 8 NoPE DeepSeek Sparse Attention (DSA, `topk = 2048`) MQA layers, shortcut MoE with
   512 MXFP4 routed experts (`top_k = 10`, normalized-sigmoid score-space bias routing) plus BF16 shared
-  experts and clamped squared-ReLU activations, `[THINK]`/`[/THINK]` reasoning, and `[TOOL_CALLS]`/`[ARGS]`
-  tool calling. Runs on the CPU reference oracle (`dluth generate` and `dluth serve`, verified against a
-  seeded tiny fixture and the real 95.2B checkpoint) and on an AMD Strix Halo (`gfx1151`) via
-  `dluth-hip serve` and `dluth-hip generate` with ahead-of-time Wave32 HIP kernels, batched prompt prefill,
-  and built-in 3-token Shortcut-MoE MTP speculative decoding, reading prompts at `87.7` to `93.2` tokens/s
-  (`0.38 s` TTFT on a 33-token prompt, `2.68 s` on 250 tokens) and decoding the real 95.2B checkpoint at
-  `18.04` tokens/s plain and `25.45` tokens/s with `--guesses 3` (`1.41x`, `2.51` tokens/sweep, `128/128`
-  exact parity with `--guesses 0` and the CPU oracle).
+  experts and clamped squared-ReLU activations, a 30-layer Pixtral vision encoder with 2D complex RoPE,
+  spatial `PatchMerger`, and `VisionLanguageAdapter` (`--image` and OpenAI `image_url`), `[THINK]`/`[/THINK]`
+  reasoning, and `[TOOL_CALLS]`/`[ARGS]` tool calling. Runs on the CPU reference oracle (`dluth generate` and
+  `dluth serve`, verified against a seeded tiny fixture and the real 95.2B checkpoint) and on an AMD Strix
+  Halo (`gfx1151`) via `dluth-hip serve` and `dluth-hip generate` with ahead-of-time Wave32 HIP kernels,
+  batched prompt prefill, 16 MiB staged weight upload, and built-in 3-token Shortcut-MoE MTP speculative
+  decoding, encoding `20x20` patch (`100` merged token) images in `581.6 ms`, reading prompts at `87.7` to
+  `93.2` tokens/s (`0.38 s` TTFT on a 33-token prompt, `2.68 s` on 250 tokens), and decoding the real 95.2B
+  checkpoint at `18.04` tokens/s plain and `25.45` tokens/s with `--guesses 3` (`1.41x`, `2.51`
+  tokens/sweep, `128/128` exact parity with `--guesses 0` and the CPU oracle).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -159,7 +161,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4 and DeepSeek-V4.1 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
-| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, and Muse-Glimmer-1.5 models | 4194304 |
+| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, and NemoChonk models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 and Muse-Glimmer-1.5 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
 | `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |

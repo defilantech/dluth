@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-model/src/nemochonk/prompt.rs b/crates/dluth-model/src/nemochonk/prompt.rs
 --- a/crates/dluth-model/src/nemochonk/prompt.rs
 +++ b/crates/dluth-model/src/nemochonk/prompt.rs
-@@ -174,7 +174,7 @@ pub fn encode_chat(
-                     }
-                 }
-                 out.push(begin_inst);
+@@ -211,7 +211,7 @@ pub fn encode_chat_multimodal_with_spans<F>(
+     let mut encode_parts =
+         |msg: &Message, out: &mut Vec<u32>, spans: &mut Vec<NemoChonkImageSpan>| -> Result<(), ModelError> {
+             if msg.parts.is_empty() {
 -                out.extend(tok.encode_ordinary(&msg.content)?);
 +                out.extend(tok.encode_with_special(&msg.content)?);
-                 out.push(end_inst);
+                 return Ok(());
              }
-             Role::Assistant => {
+             for part in &msg.parts {

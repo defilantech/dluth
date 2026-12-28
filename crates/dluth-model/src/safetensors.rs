@@ -22,6 +22,8 @@ pub struct TensorInfo {
 /// A safetensors file mapped into memory, with every header entry checked against the file.
 pub struct SafetensorsFile {
     mmap: memmap2::Mmap,
+    #[cfg(target_os = "linux")]
+    file: File,
     data_start: usize,
     tensors: BTreeMap<String, TensorInfo>,
 }
@@ -135,7 +137,13 @@ impl SafetensorsFile {
             }
         }
 
-        Ok(Self { mmap, data_start, tensors })
+        Ok(Self {
+            mmap,
+            #[cfg(target_os = "linux")]
+            file,
+            data_start,
+            tensors,
+        })
     }
 
     pub fn tensors(&self) -> &BTreeMap<String, TensorInfo> {
@@ -149,13 +157,30 @@ impl SafetensorsFile {
     }
 
     /// Advises the OS to drop clean file-backed pages for this shard mapping (`MADV_DONTNEED` on
-    /// Unix), keeping unified-memory systems from thrashing page cache against GPU allocations.
+    /// Unix, plus `POSIX_FADV_DONTNEED` on Linux to evict global file page cache), keeping
+    /// unified-memory systems from thrashing page cache against GPU allocations.
     pub fn advise_dontneed(&self) {
         #[cfg(unix)]
         {
             // SAFETY: `self.mmap` is a read-only mapping of an immutable file, so `MADV_DONTNEED`
             // only evicts clean page-cache pages that re-fault identically from disk if read again.
             let _ = unsafe { self.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            const POSIX_FADV_DONTNEED: std::ffi::c_int = 4;
+            extern "C" {
+                fn posix_fadvise(
+                    fd: std::ffi::c_int,
+                    offset: i64,
+                    len: i64,
+                    advice: std::ffi::c_int,
+                ) -> std::ffi::c_int;
+            }
+            // SAFETY: `self.file` is a valid open read-only descriptor; `offset = 0, len = 0`
+            // advises the kernel to drop clean file page-cache pages without modifying the file.
+            let _ = unsafe { posix_fadvise(self.file.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
         }
     }
 }

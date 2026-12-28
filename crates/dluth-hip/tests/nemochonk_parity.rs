@@ -8,9 +8,10 @@
 //!    checkpoint from `DLUTH_NEMOCHONK_95B` onto `gfx1151`, checks coherent reasoning/output,
 //!    and prints measured prefill and decode throughput.
 
-use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, Module};
+use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module};
 use dluth_model::nemochonk::{
-    encode_single_turn, load_config, NemoChonkCpu, NemoChonkEffort, NemoChonkOps, SpecialTokenPolicy, TekkenTokenizer,
+    encode_single_turn, load_config, CpuNemoChonkVision, NemoChonkCpu, NemoChonkEffort, NemoChonkOps,
+    NemoChonkVisionEncoder, SpecialTokenPolicy, TekkenTokenizer,
 };
 use dluth_model::weights::Weights;
 use serde_json::Value;
@@ -165,6 +166,58 @@ fn tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle() {
 }
 
 #[test]
+fn tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle() {
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let dir = tiny_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let vis = &golden["vision"];
+    let grid_h = vis["grid_h"].as_u64().unwrap() as usize;
+    let grid_w = vis["grid_w"].as_u64().unwrap() as usize;
+    let patches: Vec<f32> = vis["patches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32))
+        .collect();
+
+    let cpu_vis = CpuNemoChonkVision::load(&cfg, &weights).unwrap();
+    let gpu_vis = HipNemoChonkVision::load(&dev, &module, &cfg, &weights).unwrap();
+    let cpu_embeds = cpu_vis.encode(&patches, grid_h, grid_w).unwrap();
+    let gpu_embeds = gpu_vis.encode(&patches, grid_h, grid_w).unwrap();
+    assert_eq!(gpu_embeds.len(), cpu_embeds.len());
+    let emb_diff = cpu_embeds.iter().zip(&gpu_embeds).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(emb_diff < 1e-4, "GPU vs CPU vision embeddings max diff {emb_diff}");
+
+    let mm_tokens: Vec<u32> = vis["mm_tokens"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let want_tok = vis["mm_step"]["token"].as_u64().unwrap() as u32;
+    let image_token_id = cfg.vision.unwrap().image_token_id;
+
+    let mut cpu = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+    let gpu_ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, 64).unwrap();
+    let mut gpu = HipNemoChonk::from_ops(gpu_ops);
+
+    let cpu_logits = cpu.step_mixed_batch(&mm_tokens, image_token_id, &cpu_embeds).unwrap();
+    let gpu_logits = gpu.step_mixed_batch(&mm_tokens, image_token_id, &gpu_embeds).unwrap();
+    let ldiff = cpu_logits.iter().zip(&gpu_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(ldiff < 1e-4, "GPU vs CPU multimodal prefill logits max diff {ldiff}");
+    let got_tok = gpu_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+    assert_eq!(got_tok, want_tok, "GPU multimodal step top token mismatch");
+
+    // Verify MTP drafting right after multimodal prefill matches CPU oracle within 1e-4.
+    let (cd, cdl) = cpu.ops_mut().draft_mtp(want_tok, 2, true).unwrap();
+    let (gd, gdl) = gpu.ops_mut().draft_mtp(want_tok, 2, true).unwrap();
+    assert_eq!(gd, cd, "post-multimodal MTP draft tokens diverged");
+    for d in 0..2 {
+        let mdiff = cdl[d].iter().zip(&gdl[d]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(mdiff < 1e-4, "post-multimodal MTP depth {d} GPU vs CPU diff {mdiff}");
+    }
+}
+
+#[test]
 #[ignore = "requires DLUTH_NEMOCHONK_95B real checkpoint and a Strix Halo (gfx1151) GPU"]
 fn real_nemochonk_gpu_generates_and_measures_throughput() {
     let Ok(dir) = std::env::var("DLUTH_NEMOCHONK_95B") else {
@@ -277,4 +330,105 @@ fn real_nemochonk_gpu_generates_and_measures_throughput() {
 
     let rendered = tok.decode(&plain_ids, SpecialTokenPolicy::Keep).unwrap();
     eprintln!("sample output:\n{rendered}");
+}
+
+#[test]
+#[ignore = "requires DLUTH_NEMOCHONK_95B real checkpoint and a Strix Halo (gfx1151) GPU"]
+fn real_nemochonk_gpu_vision_understands_synthetic_image() {
+    use dluth_model::inkling::prompt::{ContentPart, Message, Role};
+    use dluth_model::nemochonk::{encode_chat_multimodal, preprocess_image_bytes, DEFAULT_MAX_IMAGE_PIXELS};
+
+    let Ok(dir) = std::env::var("DLUTH_NEMOCHONK_95B") else {
+        eprintln!("skip: DLUTH_NEMOCHONK_95B not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let cfg = load_config(&dir).unwrap();
+    let vcfg = cfg.vision.expect("real NemoChonk checkpoint must include vision_encoder");
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+    let eos = tok.eos_id().unwrap();
+
+    // Build a 256x256 BMP with a bright red square centered on a solid blue background.
+    let (w, h) = (256u32, 256u32);
+    let row_bytes = (w * 3).next_multiple_of(4);
+    let file_size = 54 + row_bytes * h;
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&w.to_le_bytes());
+    bmp.extend_from_slice(&h.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 24]);
+    for y in 0..h {
+        for x in 0..w {
+            let in_square = (80..176).contains(&x) && (80..176).contains(&y);
+            if in_square {
+                bmp.extend_from_slice(&[10, 10, 240]); // BGR red
+            } else {
+                bmp.extend_from_slice(&[240, 20, 10]); // BGR blue
+            }
+        }
+    }
+
+    let t_vload = Instant::now();
+    let vision = HipNemoChonkVision::load(&dev, &module, &cfg, &weights).unwrap();
+    let vload_s = t_vload.elapsed().as_secs_f64();
+
+    let prep = preprocess_image_bytes(&bmp, &vcfg, DEFAULT_MAX_IMAGE_PIXELS).unwrap();
+    let t_enc = Instant::now();
+    let embeds = vision.encode(&prep.patches, prep.grid_h, prep.grid_w).unwrap();
+    let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "real vision: loaded in {:.2}s, encoded {}x{} patches ({} merged tokens) in {:.1} ms",
+        vload_s,
+        prep.grid_h,
+        prep.grid_w,
+        prep.num_merged_tokens(),
+        enc_ms
+    );
+
+    let msg = Message::with_parts(
+        Role::User,
+        vec![
+            ContentPart::Image { bytes: bmp, sha256: [0; 32] },
+            ContentPart::Text("Describe the exact shape and colors in this image in one short sentence.".into()),
+        ],
+    );
+    let prompt_ids = encode_chat_multimodal(&tok, Some(&vcfg), &[msg], &[], Some(NemoChonkEffort::Low), |_, _| {
+        Ok((prep.merged_h, prep.merged_w))
+    })
+    .unwrap();
+
+    let gpu_ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, 2048).unwrap();
+    let mut gpu = HipNemoChonk::from_ops(gpu_ops);
+    let mut out_ids = Vec::new();
+    let t_gen = Instant::now();
+    let stats = gpu
+        .ops_mut()
+        .generate_greedy_speculative_mixed(&prompt_ids, Some((vcfg.image_token_id, &embeds)), 96, eos, 3, &mut |tid| {
+            out_ids.push(tid);
+        })
+        .unwrap();
+    let total_s = t_gen.elapsed().as_secs_f64();
+    let rendered = tok.decode(&out_ids, SpecialTokenPolicy::Keep).unwrap();
+    eprintln!(
+        "real vision reply ({} prompt toks, {} gen toks, accepted {}/{}, {:.2}s):\n{rendered}",
+        prompt_ids.len(),
+        stats.produced,
+        stats.accepted,
+        stats.drafted,
+        total_s
+    );
+    let lower = rendered.to_lowercase();
+    assert!(lower.contains("red"), "expected model to mention red in: {rendered}");
+    assert!(lower.contains("blue"), "expected model to mention blue in: {rendered}");
+    assert!(lower.contains("square") || lower.contains("rectangle"), "expected shape in: {rendered}");
 }

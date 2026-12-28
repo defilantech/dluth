@@ -17,7 +17,8 @@
 //! ordinary bytes and never forge control markers.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
+use crate::inkling::prompt::{ContentPart, Effort, Message, Role, Tool, ToolCall};
+use crate::nemochonk::config::NemoChonkVisionConfig;
 use crate::nemochonk::tekken::{SpecialTokenPolicy, TekkenTokenizer};
 use serde_json::Value;
 
@@ -135,6 +136,57 @@ pub fn encode_chat(
     tools: &[Tool],
     effort: Option<NemoChonkEffort>,
 ) -> Result<Vec<u32>, ModelError> {
+    encode_chat_multimodal(tok, None, messages, tools, effort, |_, _| {
+        Err(ModelError::Unsupported("this NemoChonk model has no vision encoder".into()))
+    })
+}
+
+/// Token range occupied by one encoded image (including its `[IMG]`, `[IMG_BREAK]`, and `[IMG_END]` tokens).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NemoChonkImageSpan {
+    pub start: usize,
+    pub end: usize,
+    pub sha256: [u8; 32],
+}
+
+/// Tokenized multimodal NemoChonk prompt alongside the exact token span of each image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedNemoChonkPrompt {
+    pub tokens: Vec<u32>,
+    pub image_spans: Vec<NemoChonkImageSpan>,
+}
+
+/// Encodes a multi-turn conversation with optional inline images into NemoChonk Tekken v15
+/// token IDs. For each `ContentPart::Image`, calls `on_image(bytes, sha256)` to obtain the
+/// merged `(merged_h, merged_w)` grid dimensions and emits `merged_h` rows of `merged_w`
+/// `[IMG]` tokens separated by `[IMG_BREAK]` and terminated by `[IMG_END]`.
+pub fn encode_chat_multimodal<F>(
+    tok: &TekkenTokenizer,
+    vision: Option<&NemoChonkVisionConfig>,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Option<NemoChonkEffort>,
+    on_image: F,
+) -> Result<Vec<u32>, ModelError>
+where
+    F: FnMut(&[u8], [u8; 32]) -> Result<(usize, usize), ModelError>,
+{
+    Ok(encode_chat_multimodal_with_spans(tok, vision, messages, tools, effort, on_image)?.tokens)
+}
+
+/// Same as [`encode_chat_multimodal`], also returning the exact `(start, end, sha256)` token
+/// span of every encoded image for media-aware prefix reuse and mixed-embedding prefill.
+pub fn encode_chat_multimodal_with_spans<F>(
+    tok: &TekkenTokenizer,
+    vision: Option<&NemoChonkVisionConfig>,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Option<NemoChonkEffort>,
+    mut on_image: F,
+) -> Result<EncodedNemoChonkPrompt, ModelError>
+where
+    F: FnMut(&[u8], [u8; 32]) -> Result<(usize, usize), ModelError>,
+{
     let bos = tok.bos_id()?;
     let eos = tok.eos_id()?;
     let begin_inst = tok.require_special_token("[INST]")?;
@@ -153,14 +205,54 @@ pub fn encode_chat(
     let end_tool_results = tok.require_special_token("[/TOOL_RESULTS]")?;
 
     let mut out = vec![bos];
+    let mut image_spans = Vec::new();
     let mut first_user = true;
 
+    let mut encode_parts =
+        |msg: &Message, out: &mut Vec<u32>, spans: &mut Vec<NemoChonkImageSpan>| -> Result<(), ModelError> {
+            if msg.parts.is_empty() {
+                out.extend(tok.encode_ordinary(&msg.content)?);
+                return Ok(());
+            }
+            for part in &msg.parts {
+                match part {
+                    ContentPart::Text(s) => out.extend(tok.encode_ordinary(s)?),
+                    ContentPart::Image { bytes, sha256 } => {
+                        let vcfg = vision.ok_or_else(|| {
+                            ModelError::Unsupported("this NemoChonk model has no vision encoder".into())
+                        })?;
+                        let (mh, mw) = on_image(bytes, *sha256)?;
+                        if mh == 0 || mw == 0 {
+                            return Err(ModelError::Format("encoded image grid has zero rows or columns".into()));
+                        }
+                        let start = out.len();
+                        for r in 0..mh {
+                            for _ in 0..mw {
+                                out.push(vcfg.image_token_id);
+                            }
+                            if r + 1 < mh {
+                                out.push(vcfg.image_break_token_id);
+                            } else {
+                                out.push(vcfg.image_end_token_id);
+                            }
+                        }
+                        let end = out.len();
+                        spans.push(NemoChonkImageSpan { start, end, sha256: *sha256 });
+                    }
+                    ContentPart::Video { .. } => {
+                        return Err(ModelError::Unsupported("NemoChonk does not support video inputs yet".into()));
+                    }
+                }
+            }
+            Ok(())
+        };
+
     for msg in messages {
-        if msg.has_media() {
-            return Err(ModelError::Unsupported("NemoChonk multimodal message encoding is not implemented yet".into()));
-        }
         match msg.role {
             Role::System => {
+                if msg.has_media() {
+                    return Err(ModelError::Unsupported("system messages cannot contain media".into()));
+                }
                 out.push(begin_sys);
                 out.extend(tok.encode_ordinary(&msg.content)?);
                 out.push(end_sys);
@@ -180,10 +272,13 @@ pub fn encode_chat(
                     }
                 }
                 out.push(begin_inst);
-                out.extend(tok.encode_ordinary(&msg.content)?);
+                encode_parts(msg, &mut out, &mut image_spans)?;
                 out.push(end_inst);
             }
             Role::Assistant => {
+                if msg.has_media() {
+                    return Err(ModelError::Unsupported("assistant messages cannot contain media".into()));
+                }
                 if let Some(reasoning) = msg.reasoning.as_deref().filter(|r| !r.is_empty()) {
                     out.push(begin_think);
                     out.extend(tok.encode_ordinary(reasoning)?);
@@ -211,12 +306,12 @@ pub fn encode_chat(
             }
             Role::Tool => {
                 out.push(begin_tool_results);
-                out.extend(tok.encode_ordinary(&msg.content)?);
+                encode_parts(msg, &mut out, &mut image_spans)?;
                 out.push(end_tool_results);
             }
         }
     }
-    Ok(out)
+    Ok(EncodedNemoChonkPrompt { tokens: out, image_spans })
 }
 
 /// Parses generated NemoChonk token IDs into reasoning, visible text, and structured tool calls.

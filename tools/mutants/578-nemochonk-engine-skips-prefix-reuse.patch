@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -4157,7 +4157,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
-         // Exact-prefix reuse: GDP linear attention is recurrent, so we can continue only when
-         // the new prompt strictly extends the exact live token sequence already in state.
+@@ -4200,7 +4200,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+         // the new prompt strictly extends the exact live token sequence AND every media span
+         // inside the prefix has an identical range and SHA-256 digest.
          let reused = if !self.live_tokens.is_empty()
 -            && self.live_tokens.len() < prompt_tokens.len()
 +            && false
              && prompt_tokens.starts_with(&self.live_tokens)
+             && media_prefix_matches(self.live_tokens.len(), &self.live_media, &prompt_media)
              && self.model.cached() == self.live_tokens.len()
-         {
