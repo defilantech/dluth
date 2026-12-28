@@ -1,0 +1,63 @@
+# The GPU serving program for one AMD GPU architecture: the kernels are compiled ahead of
+# time for the architecture named in crates/dluth-hip/build.rs (gfx1151, AMD Strix Halo).
+# Build it on an x86_64 machine, from the repository root:
+#
+#     docker build -f deploy/Dockerfile.strix-halo -t <registry>/dluth-hip-strix-halo:<tag> .
+#
+# Building needs no GPU. Running needs an AMD Strix Halo (gfx1151) node exposing `/dev/kfd`
+# and `/dev/dri` (via the AMD GPU device plugin or DRI render device plugin); unlike NVIDIA's
+# container runtime, ROCm userspace runtime libraries ship inside the container and talk
+# directly to the host kernel's amdgpu/kfd driver.
+
+FROM rocm/dev-ubuntu-24.04:7.2.4 AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl build-essential libclang-dev \
+    && rm -rf /var/lib/apt/lists/*
+# rustup reads rust-toolchain.toml and installs the pinned toolchain on first use.
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain none
+ARG DLUTH_GIT_SHA=unknown
+ENV PATH=/root/.cargo/bin:$PATH \
+    ROCM_PATH=/opt/rocm \
+    DLUTH_GIT_SHA=$DLUTH_GIT_SHA
+WORKDIR /src
+COPY . .
+RUN cargo build --release --locked -p dluth-hip --bin dluth-hip \
+    && pkg_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p}' Cargo.toml | head -1) \
+    && got=$(/src/target/release/dluth-hip --version) \
+    && echo "${got}" \
+    && test "${got}" = "dluth-hip ${pkg_version} (${DLUTH_GIT_SHA})"
+
+# Stage only the minimal ROCm runtime shared libraries needed by `dluth-hip` (plus `comgr`
+# and `aqlprofile`, which `libamdhip64` opens dynamically when loading HSACO code objects).
+RUN mkdir -p /opt/rocm-min/lib \
+    && cp -a \
+        /opt/rocm/lib/libamdhip64.so* \
+        /opt/rocm/lib/libhsa-runtime64.so* \
+        /opt/rocm/lib/librocprofiler-register.so* \
+        /opt/rocm/lib/libamd_comgr.so* \
+        /opt/rocm/lib/libhsa-amd-aqlprofile64.so* \
+        /opt/rocm-min/lib/
+
+# The server makes no outgoing connections, so the image has no certificates. `ffmpeg`
+# supplies `ffmpeg` and `ffprobe` for bounded `.mp4`/`.webm`/`.mov`/`.mkv` video container
+# decoding; images and video frame arrays decode in pure Rust. It sets no user: which user
+# can read `/dev/kfd`, `/dev/dri`, and the staged model is the cluster's choice (the pod's
+# security context).
+FROM ubuntu:24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        libdrm2 \
+        libdrm-amdgpu1 \
+        libdrm-common \
+        libelf1t64 \
+        libnuma1 \
+        libstdc++6 \
+        libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/rocm-min/lib/ /opt/rocm/lib/
+RUN echo "/opt/rocm/lib" > /etc/ld.so.conf.d/rocm.conf && ldconfig
+COPY --from=build /src/target/release/dluth-hip /usr/local/bin/dluth-hip
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/dluth-hip"]

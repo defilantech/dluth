@@ -87,9 +87,11 @@ the deployment guide.
 | Regenerate fixtures | `tools/golden/.venv/bin/python -I tools/golden/make_golden.py <command> ...` |
 | Generate | `cargo run --release -- generate --model <dir> --prompt "..."` |
 | Serve on the CPU | `cargo run --release -- serve --model <dir>` |
-| Serve on the GPU | `cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <dir>` |
+| Serve on the GPU (GB10) | `cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <dir>` |
+| Serve on the GPU (Strix Halo) | `cargo run --release -p dluth-hip --bin dluth-hip -- serve --model <dir>` |
 | Measure a server | `cargo run --release -- measure --url <url> --model <name> --prompt "..."` |
 | Build the GB10 image | `docker build -f deploy/Dockerfile.gb10 -t <registry>/dluth-cuda-gb10:<tag> .` |
+| Build the Strix Halo image | `docker build -f deploy/Dockerfile.strix-halo -t <registry>/dluth-hip-strix-halo:<tag> .` |
 | Check this file | `cargo test -p dluth --test agents_md` |
 
 `cargo build --release` and `cargo test` skip `dluth-cuda` and `dluth-hip`
@@ -216,7 +218,7 @@ because they are not default members. The GPU commands name them explicitly.
 | `tools/mutants/` | The mutation patches |
 | `tools/golden/` | The scripts that record the reference fixtures |
 | `tests/fixtures/` | Committed tiny models and recordings |
-| `deploy/` | The GB10 image and the LLMKube sample |
+| `deploy/` | The GB10 and Strix Halo images and LLMKube samples |
 | `.github/` | CI, DCO, image, release and Release Please workflows, CODEOWNERS and the ruleset |
 
 ## Architecture invariants
