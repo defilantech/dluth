@@ -23,24 +23,52 @@ pub enum ModelKind {
     DeepseekV41,
     /// Muse-Glimmer-1.5 dense multimodal checkpoint (`model_type = "muse_glimmer"` or `"muse_glimmer_text"`).
     MuseGlimmer,
+    /// Mistral 5 Nano / NemoChonk hybrid GDP + DSA + Shortcut MoE checkpoint (`params.json`).
+    NemoChonk,
 }
 
 /// Reads only the model type, so the caller can pick the right loader.
 pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
-    #[derive(Deserialize)]
-    struct Kind {
-        model_type: String,
-    }
-    let kind: Kind = serde_json::from_slice(&read_config(dir)?).map_err(format_error)?;
-    match kind.model_type.as_str() {
-        "qwen3" => Ok(ModelKind::Qwen3),
-        "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
-        "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
-        "deepseek_v41" => Ok(ModelKind::DeepseekV41),
-        "muse_glimmer" | "muse_glimmer_text" => Ok(ModelKind::MuseGlimmer),
-        other => Err(ModelError::Unsupported(format!(
-            "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\", \"deepseek_v41\" and \"muse_glimmer\""
-        ))),
+    let config_path = dir.join("config.json");
+    match std::fs::read(&config_path) {
+        Ok(bytes) => {
+            #[derive(Deserialize)]
+            struct Kind {
+                model_type: String,
+            }
+            let kind: Kind = serde_json::from_slice(&bytes).map_err(format_error)?;
+            match kind.model_type.as_str() {
+                "qwen3" => Ok(ModelKind::Qwen3),
+                "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
+                "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
+                "deepseek_v41" => Ok(ModelKind::DeepseekV41),
+                "muse_glimmer" | "muse_glimmer_text" => Ok(ModelKind::MuseGlimmer),
+                other => Err(ModelError::Unsupported(format!(
+                    "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\", \"deepseek_v41\" and \"muse_glimmer\""
+                ))),
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let params_path = dir.join("params.json");
+            if !params_path.exists() {
+                return Err(ModelError::io(&config_path, e));
+            }
+            let bytes = std::fs::read(&params_path).map_err(|pe| ModelError::io(&params_path, pe))?;
+            let raw: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|pe| ModelError::Format(format!("params.json: {pe}")))?;
+            let is_nemochonk = raw.get("hybrid_layer_pattern").and_then(serde_json::Value::as_str).is_some()
+                && raw.get("gdp").and_then(serde_json::Value::as_object).is_some()
+                && raw.get("dsa").and_then(serde_json::Value::as_object).is_some();
+            if is_nemochonk {
+                Ok(ModelKind::NemoChonk)
+            } else {
+                Err(ModelError::Unsupported(
+                    "params.json: only NemoChonk hybrid checkpoints (with hybrid_layer_pattern, gdp and dsa) are supported"
+                        .into(),
+                ))
+            }
+        }
+        Err(e) => Err(ModelError::io(&config_path, e)),
     }
 }
 

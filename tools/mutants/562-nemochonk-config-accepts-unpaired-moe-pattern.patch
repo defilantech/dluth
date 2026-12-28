@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-model nemochonk::config::tests::rejects_unsupported_params_fields
+# Bug: parse_hybrid_pattern accepts an unpaired 'E' sublayer instead of rejecting it.
+diff --git a/crates/dluth-model/src/nemochonk/config.rs b/crates/dluth-model/src/nemochonk/config.rs
+--- a/crates/dluth-model/src/nemochonk/config.rs
++++ b/crates/dluth-model/src/nemochonk/config.rs
+@@ -429,9 +429,7 @@ fn parse_hybrid_pattern(pattern: &str, n_layers: usize) -> Result<Vec<NemoChonkB
+                 i += 1;
+             }
+             b'E' => {
+-                return Err(unsupported(format!(
+-                    "hybrid_layer_pattern has unpaired 'E' at index {i}; shortcut MoE must follow 'M' or '*'"
+-                )));
++                i += 1;
+             }
+             other => {
+                 return Err(unsupported(format!(

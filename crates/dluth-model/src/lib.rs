@@ -6,6 +6,7 @@ pub mod deepseek_v41;
 pub mod error;
 pub mod inkling;
 pub mod muse_glimmer;
+pub mod nemochonk;
 pub mod qwen3;
 pub mod qwen4;
 pub mod safetensors;
