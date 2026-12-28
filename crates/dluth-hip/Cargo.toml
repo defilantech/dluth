@@ -1,0 +1,25 @@
+[package]
+name = "dluth-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The Backend trait this crate implements for an AMD HIP device, and its buffer and error types.
+dluth-core = { version = "0.1.11", path = "../dluth-core" }
+
+[dev-dependencies]
+# The CPU reference every GPU kernel is compared with in tests.
+dluth-kernels = { version = "0.1.11", path = "../dluth-kernels" }
+
+[build-dependencies]
+# Generates Rust declarations for the HIP runtime API from AMD's own header at build time,
+# so the bindings are ours and always match the installed ROCm toolkit.
+bindgen = "0.72"
