@@ -729,6 +729,36 @@ total device footprint, boot `24 s`, adaptive `7..=15` DFlash-2 guesses, `--prom
   capture and replay match `verify_batch_logits` and `Sampler::pick` bit-for-bit and preserve KV continuity across
   advancing `start_pos` (`0.00589` max logprob diff vs CPU).
 
+## NemoChonk-Nano-95B-A7B-Preview baseline on AMD Strix Halo (gfx1151), 2026-12-28 (UTC)
+
+Measured on an AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, `225 GB/s`
+measured STREAM ceiling from `docs/learning/31-strix-halo-backend-and-machine.md`, ROCm `7.2.4`) against
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (`63.33 GB` across 4 consolidated safetensors shards; `60.5 GB` text
+backbone uploaded directly into `hipMalloc` with periodic `MADV_DONTNEED` page release so resident memory stays
+around `60 GiB` with `60 GiB` available).
+
+- **Implementation:** 16 ahead-of-time Wave32 HIP kernels (`crates/dluth-hip/kernels/nemochonk.hip`) wired into
+  `HipNemoChonkOps` and `dluth-hip serve` / `dluth-hip generate`: 3-stream Wide Residuals with fused `extra_update`
+  writes, coalesced 16-byte `uint4` BF16 GEMV with fused clamped squared-ReLU, fused GDP Householder-3 recurrent
+  update + Mamba2 post-gate per-head RMSNorm, LayerNorm + per-128 UE8M0 FP8 round-trip, DSA indexer + exact top-k
+  selection + sparse MQA, device-side normalized-sigmoid score-space bias routing, batched `grid.y = top_k` MXFP4
+  and BF16 routed MoE GEMVs with zero host synchronization, and GPU argmax.
+- **Accuracy:** `tiny_nemochonk_gpu_matches_cpu_oracle_and_golden` matches `NemoChonkCpu` within `1e-4` max
+  logit difference across all golden steps and picks identical top tokens. On the real 95.2B checkpoint,
+  `real_nemochonk_gpu_generates_and_measures_throughput` matches the CPU oracle token for token on `"What is the
+  capital of France?"` (`effort: low`, greedy), completing the full `[THINK]...[/THINK]` trace and answering
+  `"The capital of France is **Paris**."` followed by `</s>`.
+
+| Path | Hardware | Prompt (16 tokens) TTFT | Decode throughput | Effective bandwidth (`9.08 GB/tok` active) |
+|---|---|---|---|---|
+| CPU oracle (`NemoChonkCpu`) | x86_64 host | `~35 s` | `0.40 tok/s` | `~3.6 GB/s` |
+| Strix Halo baseline (`HipNemoChonkOps`) | AMD Strix Halo (`gfx1151`) | `1.07 s` | `18.10 tok/s` (41 tokens) | `~164.4 GB/s` (`73%` of `225 GB/s` ceiling, `45x` CPU) |
+
+- **Remaining headroom:** BF16 dense, GDP, attention, shared-expert, and `lm_head` projections account for
+  `8.14 GB/tok` of the `9.08 GB/tok` active footprint (`0.94 GB/tok` is the 10 active MXFP4 routed experts).
+  Follow-up work covers HIP Graph decode capture, chunked prefill GEMMs, MXFP8 quantization of BF16 linear
+  projections with `qscale_weight`, and the checkpoint's built-in 3-token MoE MTP draft head (#207).
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

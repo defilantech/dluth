@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve nemochonk_engine_answers_tiny_chat_and_reuses_exact_prefix
+# Bug: NemoChonkEngine skips exact-prefix reuse and always resets the live model state.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4157,7 +4157,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+         // Exact-prefix reuse: GDP linear attention is recurrent, so we can continue only when
+         // the new prompt strictly extends the exact live token sequence already in state.
+         let reused = if !self.live_tokens.is_empty()
+-            && self.live_tokens.len() < prompt_tokens.len()
++            && false
+             && prompt_tokens.starts_with(&self.live_tokens)
+             && self.model.cached() == self.live_tokens.len()
+         {

@@ -1007,7 +1007,24 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
-        ModelKind::NemoChonk => Err(Failure::Refused("NemoChonk serving is not implemented yet".into())),
+        ModelKind::NemoChonk => {
+            if args.max_batch > 1 {
+                return Err(Failure::Refused("--max-batch > 1 is not yet supported for NemoChonk models".into()));
+            }
+            let cfg = nemochonk::load_config(&args.model).map_err(refused)?;
+            let context = if args.context_given {
+                args.context
+            } else {
+                cfg.max_position_embeddings.min(dluth_serve::cli::NEMOCHONK_DEFAULT_CONTEXT)
+            };
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(refused)?;
+            let model = NemoChonkCpu::new(cfg, &weights, context).map_err(refused)?;
+            let mut engine =
+                dluth_serve::engine::NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(refused)?;
+            let summary = format!("context {context} tokens");
+            dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
+        }
     }
 }
 

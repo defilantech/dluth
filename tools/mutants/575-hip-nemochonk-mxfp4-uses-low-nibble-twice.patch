@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_matches_cpu_oracle_and_golden
+# Bug: nemochonk_moe_mxfp4_matvec reads the low nibble twice instead of unpacking the high nibble for odd columns.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -823,7 +823,7 @@ extern "C" __global__ void nemochonk_moe_mxfp4_matvec(
+             float4 xa = x_v4[b * 8u + w * 2u];
+             float4 xb = x_v4[b * 8u + w * 2u + 1u];
+             partial += e2m1_to_f32(u & 0xFu) * xa.x;
+-            partial += e2m1_to_f32((u >> 4) & 0xFu) * xa.y;
++            partial += e2m1_to_f32(u & 0xFu) * xa.y;
+             partial += e2m1_to_f32((u >> 8) & 0xFu) * xa.z;
+             partial += e2m1_to_f32((u >> 12) & 0xFu) * xa.w;
+             partial += e2m1_to_f32((u >> 16) & 0xFu) * xb.x;

@@ -6,6 +6,7 @@
 //! other kind is dropped.
 
 use dluth_model::inkling::prompt::{Tool, ToolCall};
+use dluth_model::nemochonk::{SpecialTokenPolicy, TekkenTokenizer};
 use dluth_model::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -1049,6 +1050,163 @@ impl<'t> MuseGlimmerReplyReader<'t> {
     }
 }
 
+/// Special token IDs structuring a Mistral 5 / NemoChonk (`InstructTokenizerV15`) reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NemoChonkMarkers {
+    pub eos: Option<u32>,
+    pub begin_think: Option<u32>,
+    pub end_think: Option<u32>,
+    pub tool_calls: Option<u32>,
+    pub args: Option<u32>,
+}
+
+impl NemoChonkMarkers {
+    pub fn of(tok: &TekkenTokenizer) -> Self {
+        Self {
+            eos: tok.special_token_id("</s>"),
+            begin_think: tok.special_token_id("[THINK]"),
+            end_think: tok.special_token_id("[/THINK]"),
+            tool_calls: tok.special_token_id("[TOOL_CALLS]"),
+            args: tok.special_token_id("[ARGS]"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NemoChonkChannel {
+    Content,
+    Thinking,
+    ToolName,
+    ToolArgs,
+}
+
+/// Streams a NemoChonk token sequence into reasoning, visible content, and structured tool calls.
+pub struct NemoChonkReplyReader<'t> {
+    tok: &'t TekkenTokenizer,
+    markers: NemoChonkMarkers,
+    channel: NemoChonkChannel,
+    pending: Vec<u32>,
+    tool_name_ids: Vec<u32>,
+    tool_args_ids: Vec<u32>,
+    call_prefix: String,
+    call_count: usize,
+    reasoning_tokens: usize,
+}
+
+impl<'t> NemoChonkReplyReader<'t> {
+    pub fn new(tok: &'t TekkenTokenizer, markers: NemoChonkMarkers, call_prefix: impl Into<String>) -> Self {
+        Self {
+            tok,
+            markers,
+            channel: NemoChonkChannel::Content,
+            pending: Vec::new(),
+            tool_name_ids: Vec::new(),
+            tool_args_ids: Vec::new(),
+            call_prefix: call_prefix.into(),
+            call_count: 0,
+            reasoning_tokens: 0,
+        }
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.call_count > 0
+    }
+
+    fn flush_text(&mut self, out: &mut Vec<Delta>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let text = self.tok.decode(&self.pending, SpecialTokenPolicy::Ignore).unwrap_or_default();
+        self.pending.clear();
+        if text.is_empty() {
+            return;
+        }
+        match self.channel {
+            NemoChonkChannel::Thinking => out.push(Delta::Reasoning(text)),
+            NemoChonkChannel::Content => out.push(Delta::Content(text)),
+            NemoChonkChannel::ToolName | NemoChonkChannel::ToolArgs => {}
+        }
+    }
+
+    fn flush_tool_call(&mut self, out: &mut Vec<Delta>) {
+        if self.tool_name_ids.is_empty() && self.tool_args_ids.is_empty() {
+            return;
+        }
+        let name = self.tok.decode(&self.tool_name_ids, SpecialTokenPolicy::Ignore).unwrap_or_default();
+        let arguments = self.tok.decode(&self.tool_args_ids, SpecialTokenPolicy::Ignore).unwrap_or_default();
+        self.tool_name_ids.clear();
+        self.tool_args_ids.clear();
+        let name = name.trim().to_string();
+        let arguments = arguments.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let index = self.call_count;
+        self.call_count += 1;
+        let id = format!("{}_{}", self.call_prefix, index + 1);
+        out.push(Delta::ToolCall { index, call: ToolCall { id, name, arguments } });
+    }
+
+    pub fn push(&mut self, token: u32, out: &mut Vec<Delta>) {
+        if self.markers.eos == Some(token) {
+            return;
+        }
+        if self.markers.begin_think == Some(token)
+            && !matches!(self.channel, NemoChonkChannel::ToolName | NemoChonkChannel::ToolArgs)
+        {
+            self.flush_text(out);
+            self.channel = NemoChonkChannel::Thinking;
+            return;
+        }
+        if self.markers.end_think == Some(token) && self.channel == NemoChonkChannel::Thinking {
+            self.flush_text(out);
+            self.channel = NemoChonkChannel::Content;
+            return;
+        }
+        if self.markers.tool_calls == Some(token) {
+            if matches!(self.channel, NemoChonkChannel::ToolName | NemoChonkChannel::ToolArgs) {
+                self.flush_tool_call(out);
+            } else {
+                self.flush_text(out);
+            }
+            self.channel = NemoChonkChannel::ToolName;
+            return;
+        }
+        if self.markers.args == Some(token) && self.channel == NemoChonkChannel::ToolName {
+            self.channel = NemoChonkChannel::ToolArgs;
+            return;
+        }
+
+        match self.channel {
+            NemoChonkChannel::ToolName => self.tool_name_ids.push(token),
+            NemoChonkChannel::ToolArgs => self.tool_args_ids.push(token),
+            NemoChonkChannel::Thinking | NemoChonkChannel::Content => {
+                if self.channel == NemoChonkChannel::Thinking {
+                    self.reasoning_tokens += 1;
+                }
+                self.pending.push(token);
+                let text = self.tok.decode(&self.pending, SpecialTokenPolicy::Ignore).unwrap_or_default();
+                if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+                    return;
+                }
+                self.flush_text(out);
+            }
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<Delta>) {
+        if matches!(self.channel, NemoChonkChannel::ToolName | NemoChonkChannel::ToolArgs) {
+            self.flush_tool_call(out);
+        } else {
+            self.flush_text(out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1640,5 +1798,59 @@ mod tests {
         assert_eq!(calls[1].name, "glob");
         let glob_args: Value = serde_json::from_str(&calls[1].arguments).unwrap();
         assert_eq!(glob_args["pattern"], Value::String("**/*.rs".into()));
+    }
+
+    #[test]
+    fn nemochonk_reply_reader_streams_reasoning_content_and_tool_calls() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-nemochonk");
+        let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+        let markers = NemoChonkMarkers::of(&tok);
+        let mut ids = Vec::new();
+        ids.push(tok.require_special_token("[THINK]").unwrap());
+        ids.extend(tok.encode_ordinary("plan").unwrap());
+        ids.push(tok.require_special_token("[/THINK]").unwrap());
+        ids.extend(tok.encode_ordinary("answer").unwrap());
+        ids.push(tok.require_special_token("[TOOL_CALLS]").unwrap());
+        ids.extend(tok.encode_ordinary("get_weather").unwrap());
+        ids.push(tok.require_special_token("[ARGS]").unwrap());
+        ids.extend(tok.encode_ordinary("{\"city\": \"Paris\"}").unwrap());
+        ids.push(tok.eos_id().unwrap());
+
+        let mut reader = NemoChonkReplyReader::new(&tok, markers, "nc");
+        let mut deltas = Vec::new();
+        for id in ids {
+            reader.push(id, &mut deltas);
+        }
+        reader.finish(&mut deltas);
+
+        let reasoning: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let calls: Vec<&ToolCall> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "answer");
+        assert_eq!(reader.reasoning_tokens(), 4);
+        assert!(reader.has_tool_calls());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "nc_1");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, "{\"city\": \"Paris\"}");
     }
 }

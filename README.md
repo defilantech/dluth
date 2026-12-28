@@ -15,9 +15,9 @@ GB10 and B200. The engine contains no Python and does no just-in-time compilatio
 of time.
 
 Status: early, and usable for one model on one machine. Inkling 2 Mini, Qwen4-35B-A3B, DeepSeek-V4.1-Flash,
-and Muse-Glimmer-1.5-30B run on an NVIDIA GB10 with every value of the forward pass on the GPU, and can be
-served in the chat-completions format. All supported models run on the CPU, slowly, as the reference each
-faster path is checked against.
+and Muse-Glimmer-1.5-30B run on an NVIDIA GB10, and NemoChonk-Nano-95B-A7B-Preview runs on an AMD Strix Halo
+(`gfx1151`), with every value of the forward pass on the GPU, and can be served in the chat-completions format.
+All supported models run on the CPU, slowly, as the reference each faster path is checked against.
 
 - **Qwen3-8B** (dense), CPU only. Its output matches the reference implementation token for token.
 - **Inkling 2 Mini** (text input only, no images): a looped mixture-of-experts model with 4-bit and 8-bit
@@ -63,6 +63,16 @@ faster path is checked against.
   vision encoder at `--context 262144`, it holds `20.4 GB` on the GB10 after `21 s`, reads 8K prompts at
   `241.2` tokens/s, and decodes at `33.4` median generated tokens/s (`34.9` peak, `5.45` tokens/sweep,
   matching `--guesses 0` token for token) and `18.4` tokens/s at 8K context.
+- **NemoChonk-Nano-95B-A7B-Preview** (`params.json` / Tekken v15, text backbone): a 40-layer hybrid
+  mixture-of-experts model combining 3-stream Wide Residuals, 32 Gated DeltaProduct (Householder-3 linear
+  attention) layers, 8 NoPE DeepSeek Sparse Attention (DSA, `topk = 2048`) MQA layers, shortcut MoE with
+  512 MXFP4 routed experts (`top_k = 10`, normalized-sigmoid score-space bias routing) plus BF16 shared
+  experts and clamped squared-ReLU activations, `[THINK]`/`[/THINK]` reasoning, and `[TOOL_CALLS]`/`[ARGS]`
+  tool calling. Runs on the CPU reference oracle (`dluth generate` and `dluth serve`, verified against a
+  seeded tiny fixture and the real 95.2B checkpoint) and on an AMD Strix Halo (`gfx1151`) via
+  `dluth-hip serve` and `dluth-hip generate` with ahead-of-time Wave32 HIP kernels, decoding the real 95.2B
+  checkpoint at `18.10` generated tokens/s (`1.07 s` TTFT on a 16-token prompt, `~73%` of Strix Halo's
+  `225 GB/s` unified-memory ceiling) while matching the CPU oracle token for token.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -111,23 +121,26 @@ Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
 
-The program reads the model type from the directory's `config.json`. `--effort` sets the reasoning effort:
-`none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling, `off`, `low`, `high`, `xhigh` for Qwen4,
-`off`, `low`, `high`, `max`, or an integer `1..=100` for DeepSeek-V4.1, and `low`, `medium`, `high`, `xhigh`
-for Muse-Glimmer-1.5 (the default is `high`).
+The program reads the model type from the directory's `config.json` (or `params.json` for NemoChonk).
+`--effort` sets the reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` for Inkling,
+`off`, `low`, `high`, `xhigh` for Qwen4, `off`, `low`, `high`, `max`, or an integer `1..=100` for
+DeepSeek-V4.1, `low`, `medium`, `high`, `xhigh` for Muse-Glimmer-1.5, and `low`, `high`, `max` for
+NemoChonk (the default is `high`).
 
 ## Serve
 
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
+    cargo run --release -p dluth-hip --bin dluth-hip -- serve --model <model directory>
 
-serves an Inkling 2, Qwen4, DeepSeek-V4.1, or Muse-Glimmer-1.5 model from the GPU at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on
-the CPU, which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or
-whole, `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
+serves an Inkling 2, Qwen4, DeepSeek-V4.1, or Muse-Glimmer-1.5 model on an NVIDIA GB10, or a NemoChonk model on
+an AMD Strix Halo (`gfx1151`), at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on the CPU, which is
+only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or whole,
+`GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5, NemoChonk) |
 | `--name <name>` | the name the model is listed under | the directory's name |
 | `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
@@ -238,6 +251,13 @@ toolkit (found through `CUDA_HOME`, default `/usr/local/cuda`) and libclang:
 
 Its kernels are compiled for one GPU architecture, currently `sm_121a` (the GB10). Loading the built-in
 kernels checks the device first and refuses any other architecture.
+
+The AMD HIP backend is a separate crate, `dluth-hip`, also skipped by default builds. It needs an AMD
+Strix Halo (`gfx1151`) GPU, the ROCm toolkit (found through `ROCM_PATH`, default `/opt/rocm`), and libclang:
+
+    cargo test --release -p dluth-hip
+
+Its kernels are compiled ahead of time for `gfx1151` and checked at load time against the device's architecture.
 
 Design notes written for readers new to inference engines are in `docs/learning/`.
 
