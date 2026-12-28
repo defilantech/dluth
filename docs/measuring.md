@@ -847,6 +847,47 @@ Q8_0 (strictly verified against the exact BF16 target).
 | Cold 8K prefill + MTP decode (`8,101` prompt tok, `128` gen, `>2K` sparse DSA) | - | **`9.25 s`** (`875.8` prompt / **`27.7`** gen tok/s) | `O(seq_len)` radix top-k |
 | Pixtral vision encode (`20x20` patches, `100` tokens) | `581.6 ms` (PR #216) | **`183.5 ms`** (`2.18 s` end-to-end vs `3.81 s`) | `3.17x` (`1.75x` e2e) |
 
+## NemoChonk-Nano-95B-A7B-Preview long-context packed FP8 DSA, WMMA indexer, and >2K HIP Graphs on AMD Strix Halo (gfx1151), 2026-12-28 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at full **`--context 1048576` (1M tokens)**,
+`--guesses 3`, and `--prompt-batch 1024`. Changes over PR #217:
+
+- **Native packed FP8-E4M3 + UE8M0 DSA cache (`nemochonk_dsa_cache_write_fp8_128`, `nemochonk_dsa_sparse_mqa_dpos_fp8`,
+  `nemochonk_dsa_mqa_shared_fp8`):** stores `k`, `v`, and `idx_k` natively as 1-byte E4M3 codes plus per-128
+  UE8M0 scales whenever `fp8_kv_cache` / `fp8_indexer` is enabled (bit-exact with the previous FP8
+  round-trip). Cuts the 1M-context DSA cache footprint by ~`17 GB` (`73 GiB` total unified memory used,
+  `47 GiB` available at `--context 1048576`) and fits `2,048` sparse KV rows (`1.08 MB`) inside the 4 MB L2
+  cache.
+- **RDNA 3.5 BF16 WMMA tiled DSA indexer (`nemochonk_dsa_indexer_scores_wmma`, `91` VGPRs, `0` spill):**
+  groups `4` consecutive tokens x `4` indexer heads (`n_heads == 4, head_dim == 128`) into one `16x128`
+  coalesced LDS query tile, reads each `64`-key packed FP8 tile once into LDS (`E4M3 * UE8M0` is lossless
+  in BF16), and computes `4` tokens x `16` keys per wave in `8` WMMA instructions with zero cross-wave
+  reduction. Supports both prefill (`64` tokens/block) and persistent grid-strided `d_pos` HIP Graph mode
+  (`160` blocks, `128` threads).
+- **Zero-contention vectorized radix top-k + 2-stage 8-way `d_pos` selection (`nemochonk_dsa_select_topk_dpos_s1`
+  + `nemochonk_dsa_select_topk_dpos`, `38` VGPRs, `0` spill):** per-wave `sh_hist[8][256]` histograms with a
+  uniform-wave fast path, vectorized `float4` loads, zero-barrier Pass 5 when no threshold ties occur
+  (retaining exact lowest-index tie-breaking when ties exist), and 8-way Stage-1/Stage-2 parallel reduction
+  across 32 CUs for `b = 4` verify.
+- **Full `>2K` HIP Graph capture (`graph_decode_sparse`, `graph_verify_sparse`, `graph_draft_sparse`):**
+  eliminates the `>2,048` host-launch cliff for target decode, `1 + K` verification, and MTP drafting across
+  all context lengths up to 1M.
+- **250K kernel micro-benchmark (`bench_dsa_long_context_kernels_250k`, 9 DSA layers combined):**
+  - `b = 4` verify sweep DSA at `250K`: **`5.75 ms`** total (`1.66 ms` WMMA indexer + `2.08 ms` 2-stage
+    radix top-k + `2.01 ms` packed FP8 sparse MQA).
+  - `1,024`-token prefill DSA at `250K`: **`529.8 ms`** total (`135.7 ms` WMMA indexer + `205.5 ms` radix
+    top-k + `188.5 ms` shared-KV FP8 MQA).
+
+| Case (`--context 1048576`, `--guesses 3`, `--prompt-batch 1024`) | Before (PR #217, FP32 DSA cache) | After (packed FP8 + WMMA indexer + >2K HIP Graphs) | Speedup |
+|---|---|---|---|
+| Cold 8K prefill (`8,097` tok, exact `LONG_CTX_OK`) | `9.06 s` (`894.4 tok/s`) | **`8.76 s`** (`924.7 tok/s`) | `1.03x` |
+| Cold 136K prefill (`135,829` tok, `0` cached) | `324.59 s` (`418.5 tok/s`) | **`165.49 s`** (`820.8 tok/s`) | **`1.96x`** |
+| Decode at 136K context (`128` tok, `85/124` accepted) | `20.4 tok/s` (`~110 ms/sweep`) | **`31.4 tok/s`** (`94.8 ms/sweep`) | **`1.54x`** |
+| Cold 256K prefill (`255,855` tok, `0` cached, exact `NEEDLE_250K_OK`) | `~153 tok/s` incremental at 246K | **`336.00 s`** (**`761.5 tok/s`** avg across 256K) | **`~4-5x` at 250K** |
+| Decode at 256K context (`70` tok, `44/75` accepted) | `17.5 tok/s` (`126.1 ms/sweep`) | **`27.7 tok/s`** (`97.1 ms/sweep`) | **`1.58x`** |
+| Unified memory footprint (`1M` context loaded) | `~87 GiB` (`~34 GiB` free) | **`73 GiB`** (`47 GiB` free) | **`~14-17 GiB` saved** |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

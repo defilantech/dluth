@@ -1,0 +1,13 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -4388,7 +4388,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_dsa_indexer_score
+                     float d0 = acc[qt * 2u];
+                     float d1 = acc[qt * 2u + 1u];
+                     if (d0 > 0.0f) s += d0 * (iw[half] * w_scale);
+-                    if (d1 > 0.0f) s += d1 * (iw[2u + half] * w_scale);
+                     s += __shfl_xor(s, 16, WARP);
+                     uint32_t sl_b = start_pos + b + 1u;
+                     if (half == 0u && sl_b > topk && t < sl_b) {

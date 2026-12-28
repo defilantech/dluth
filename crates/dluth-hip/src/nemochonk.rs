@@ -69,6 +69,12 @@ fn alloc_zero_f32(dev: &HipDevice, elems: usize) -> Result<Buffer, ModelError> {
     Ok(buf)
 }
 
+fn alloc_zero_bytes(dev: &HipDevice, bytes: usize) -> Result<Buffer, ModelError> {
+    let buf = dev.alloc(bytes.max(1)).map_err(core_err)?;
+    dev.zero_async(&buf).map_err(core_err)?;
+    Ok(buf)
+}
+
 /// Uploads multiple row-major BF16 weight matrices concatenated into a single contiguous device
 /// buffer (zero extra VRAM, zero extra host RAM via 16 MiB staged upload).
 fn upload_bf16_concat(dev: &HipDevice, w: &Weights, names: &[&str]) -> Result<Buffer, ModelError> {
@@ -475,7 +481,7 @@ impl MtpDev {
         let mut caches = Vec::with_capacity(mtp.n_layers);
         for i in 0..mtp.n_layers {
             layers.push(MtpLayerDev::upload(dev, w, &format!("mtp_layers.{i}"), cfg)?);
-            caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), mtp.dsa.head_dim)?);
+            caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &mtp.dsa)?);
         }
         let mut gdp_snapshots = Vec::with_capacity(mtp.depth);
         for _ in 0..mtp.depth {
@@ -531,25 +537,60 @@ struct PendingVerifyDev {
     tokens: Vec<u32>,
 }
 
+enum DevDsaBuf {
+    Fp32(Buffer),
+    Fp8 { q: Buffer, sc: Buffer },
+}
+
+impl DevDsaBuf {
+    fn new(dev: &HipDevice, max_seq: usize, dim: usize, packed_fp8: bool) -> Result<Self, ModelError> {
+        if packed_fp8 {
+            let groups = dim / FP8_CACHE_GROUP;
+            Ok(Self::Fp8 { q: alloc_zero_bytes(dev, max_seq * dim)?, sc: alloc_zero_f32(dev, max_seq * groups)? })
+        } else {
+            Ok(Self::Fp32(alloc_zero_f32(dev, max_seq * dim)?))
+        }
+    }
+
+    fn reset(&self, dev: &HipDevice) -> Result<(), ModelError> {
+        match self {
+            Self::Fp32(b) => dev.zero_async(b).map_err(core_err)?,
+            Self::Fp8 { q, sc } => {
+                dev.zero_async(q).map_err(core_err)?;
+                dev.zero_async(sc).map_err(core_err)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct DevDsaCache {
-    k: Buffer,
-    v: Buffer,
-    idx_k: Buffer,
+    k: DevDsaBuf,
+    v: DevDsaBuf,
+    idx_k: DevDsaBuf,
 }
 
 impl DevDsaCache {
-    fn new(dev: &HipDevice, max_seq: usize, kv_dim: usize, idx_dim: usize) -> Result<Self, ModelError> {
+    fn new(
+        dev: &HipDevice,
+        max_seq: usize,
+        kv_dim: usize,
+        n_kv_heads: usize,
+        dcfg: &dluth_model::nemochonk::NemoChonkDsaConfig,
+    ) -> Result<Self, ModelError> {
+        let packed_kv = dcfg.fp8_kv_cache && n_kv_heads == 1 && kv_dim == 256;
+        let packed_idx = dcfg.fp8_indexer && dcfg.head_dim == 128 && dcfg.n_heads == 4;
         Ok(Self {
-            k: alloc_zero_f32(dev, max_seq * kv_dim)?,
-            v: alloc_zero_f32(dev, max_seq * kv_dim)?,
-            idx_k: alloc_zero_f32(dev, max_seq * idx_dim)?,
+            k: DevDsaBuf::new(dev, max_seq, kv_dim, packed_kv)?,
+            v: DevDsaBuf::new(dev, max_seq, kv_dim, packed_kv)?,
+            idx_k: DevDsaBuf::new(dev, max_seq, dcfg.head_dim, packed_idx)?,
         })
     }
 
     fn reset(&self, dev: &HipDevice) -> Result<(), ModelError> {
-        dev.zero_async(&self.k).map_err(core_err)?;
-        dev.zero_async(&self.v).map_err(core_err)?;
-        dev.zero_async(&self.idx_k).map_err(core_err)?;
+        self.k.reset(dev)?;
+        self.v.reset(dev)?;
+        self.idx_k.reset(dev)?;
         Ok(())
     }
 }
@@ -592,6 +633,8 @@ struct Scratch {
     dsa_scores: Buffer,
     dsa_scores_cap: usize,
     dsa_selected: Buffer,
+    dsa_topk_s1_scores: Buffer,
+    dsa_topk_s1_indices: Buffer,
     // FFN / MoE scratch (batched to MAX_GPU_BATCH)
     dense_mid: Buffer,
     shared_mid: Buffer,
@@ -635,9 +678,9 @@ impl Scratch {
         let idx_hd = cfg.dsa.head_dim.max(cfg.mtp.map_or(0, |mt| mt.dsa.head_dim));
         let idx_nh = cfg.dsa.n_heads.max(cfg.mtp.map_or(0, |mt| mt.dsa.n_heads));
         let topk_cap = cfg.dsa.topk.max(cfg.mtp.map_or(0, |mt| mt.dsa.topk)).min(max_seq).max(1);
-        // Up to 32 MiB (8M f32s) of batched indexer scores so >topk prefill processes up to 64
-        // tokens simultaneously across all 40 CUs without scaling scratch linearly with max_seq.
-        let dsa_scores_cap = max_seq.max((64 * max_seq).min(8 * 1024 * 1024));
+        // Up to 64 MiB (16M f32s) of batched indexer scores so >topk prefill processes up to 64
+        // tokens simultaneously even at 256K context and >topk verify HIP Graphs always fit.
+        let dsa_scores_cap = (max_verify * max_seq).max((64 * max_seq).min(16 * 1024 * 1024));
         let fused_rows = (g.q_dim() + g.k_dim() + g.v_dim() + g.o_dim() + g.n_v_heads + g.beta_dim())
             .max(cfg.attn_q_dim() + 2 * cfg.attn_kv_dim() + idx_hd)
             .max(m.num_experts + m.expert_latent_dim);
@@ -647,6 +690,7 @@ impl Scratch {
             .max(2 * d)
             .max(cfg.hidden_dim)
             .max(cfg.attn_q_dim())
+            .max(idx_q_dim)
             .max(g.o_dim())
             .max(m.expert_hidden_dim)
             .max(m.expert_latent_dim);
@@ -686,6 +730,8 @@ impl Scratch {
             dsa_scores: alloc_zero_f32(dev, dsa_scores_cap)?,
             dsa_scores_cap,
             dsa_selected: alloc_zero_f32(dev, 64 * topk_cap)?,
+            dsa_topk_s1_scores: alloc_zero_f32(dev, max_verify * 8 * topk_cap)?,
+            dsa_topk_s1_indices: alloc_zero_f32(dev, max_verify * 8 * topk_cap)?,
             dense_mid: alloc_zero_f32(dev, b * cfg.hidden_dim)?,
             shared_mid: alloc_zero_f32(dev, b * m.expert_hidden_dim)?,
             router_logits: alloc_zero_f32(dev, b * m.num_experts)?,
@@ -769,6 +815,12 @@ struct Kernels<'m> {
     dsa_indexer_scores_batch: Kernel<'m>,
     dsa_select_topk_batch: Kernel<'m>,
     dsa_mqa_selected_batch: Kernel<'m>,
+    dsa_cache_write_fp8_128: Kernel<'m>,
+    dsa_indexer_scores_wmma: Kernel<'m>,
+    dsa_select_topk_dpos_s1: Kernel<'m>,
+    dsa_select_topk_dpos: Kernel<'m>,
+    dsa_sparse_mqa_dpos_fp8: Kernel<'m>,
+    dsa_mqa_shared_fp8: Kernel<'m>,
     f32_to_bf16: Kernel<'m>,
 }
 
@@ -826,6 +878,12 @@ impl<'m> Kernels<'m> {
             dsa_indexer_scores_batch: module.kernel("nemochonk_dsa_indexer_scores_batch").map_err(hip_err)?,
             dsa_select_topk_batch: module.kernel("nemochonk_dsa_select_topk_batch").map_err(hip_err)?,
             dsa_mqa_selected_batch: module.kernel("nemochonk_dsa_mqa_selected_batch").map_err(hip_err)?,
+            dsa_cache_write_fp8_128: module.kernel("nemochonk_dsa_cache_write_fp8_128").map_err(hip_err)?,
+            dsa_indexer_scores_wmma: module.kernel("nemochonk_dsa_indexer_scores_wmma").map_err(hip_err)?,
+            dsa_select_topk_dpos_s1: module.kernel("nemochonk_dsa_select_topk_dpos_s1").map_err(hip_err)?,
+            dsa_select_topk_dpos: module.kernel("nemochonk_dsa_select_topk_dpos").map_err(hip_err)?,
+            dsa_sparse_mqa_dpos_fp8: module.kernel("nemochonk_dsa_sparse_mqa_dpos_fp8").map_err(hip_err)?,
+            dsa_mqa_shared_fp8: module.kernel("nemochonk_dsa_mqa_shared_fp8").map_err(hip_err)?,
             f32_to_bf16: module.kernel("nemochonk_f32_to_bf16").map_err(hip_err)?,
         })
     }
@@ -851,8 +909,11 @@ pub struct HipNemoChonkOps<'d, 'm> {
     mtp_slot0_synced: Option<(usize, u32)>,
     pending_verify: Option<PendingVerifyDev>,
     graph_decode: Option<HipGraphExec>,
+    graph_decode_sparse: Option<HipGraphExec>,
     graph_verify: Option<(usize, HipGraphExec)>,
+    graph_verify_sparse: Option<(usize, HipGraphExec)>,
     graph_draft: Option<(usize, HipGraphExec)>,
+    graph_draft_sparse: Option<(usize, HipGraphExec)>,
 }
 
 impl Drop for HipNemoChonkOps<'_, '_> {
@@ -860,10 +921,19 @@ impl Drop for HipNemoChonkOps<'_, '_> {
         if let Some(g) = self.graph_decode.take() {
             let _ = self.dev.destroy_graph(g);
         }
+        if let Some(g) = self.graph_decode_sparse.take() {
+            let _ = self.dev.destroy_graph(g);
+        }
         if let Some((_, g)) = self.graph_verify.take() {
             let _ = self.dev.destroy_graph(g);
         }
+        if let Some((_, g)) = self.graph_verify_sparse.take() {
+            let _ = self.dev.destroy_graph(g);
+        }
         if let Some((_, g)) = self.graph_draft.take() {
+            let _ = self.dev.destroy_graph(g);
+        }
+        if let Some((_, g)) = self.graph_draft_sparse.take() {
             let _ = self.dev.destroy_graph(g);
         }
     }
@@ -929,7 +999,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 }
                 NemoChonkBlockKind::DsaOnly => {
                     let dsa_slot = dsa_caches.len();
-                    dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.dsa.head_dim)?);
+                    dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &cfg.dsa)?);
                     DevBlock::DsaOnly { dsa: DsaDevWeights::upload(dev, weights, &p)?, dsa_slot }
                 }
                 NemoChonkBlockKind::DenseFfn => {
@@ -946,7 +1016,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 }
                 NemoChonkBlockKind::DsaMoe => {
                     let dsa_slot = dsa_caches.len();
-                    dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.dsa.head_dim)?);
+                    dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &cfg.dsa)?);
                     DevBlock::DsaMoe {
                         dsa: DsaDevWeights::upload(dev, weights, &p)?,
                         dsa_slot,
@@ -987,8 +1057,11 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             mtp_slot0_synced: None,
             pending_verify: None,
             graph_decode: None,
+            graph_decode_sparse: None,
             graph_verify: None,
+            graph_verify_sparse: None,
             graph_draft: None,
+            graph_draft_sparse: None,
         })
     }
 
@@ -1259,19 +1332,9 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let v_ptr = k_ptr + (kv_dim * 4) as u64;
         let idx_k_raw_ptr = v_ptr + (kv_dim * 4) as u64;
 
-        // Write K and V into cache at `pos` (with optional per-128 FP8 round-trip).
-        let kv_byte_off = pos * kv_dim * 4;
-        if dcfg.fp8_kv_cache && kv_dim.is_multiple_of(FP8_CACHE_GROUP) {
-            self.launch_fp8_roundtrip_128(k_ptr, cache.k.handle + kv_byte_off as u64, kv_dim, 0.0)?;
-            self.launch_fp8_roundtrip_128(v_ptr, cache.v.handle + kv_byte_off as u64, kv_dim, 0.0)?;
-        } else {
-            self.dev
-                .copy_dto_d(&cache.k, kv_byte_off, &self.scratch.fused_out, q_dim * 4, kv_dim * 4)
-                .map_err(core_err)?;
-            self.dev
-                .copy_dto_d(&cache.v, kv_byte_off, &self.scratch.fused_out, (q_dim + kv_dim) * 4, kv_dim * 4)
-                .map_err(core_err)?;
-        }
+        // Write K and V into cache at `pos` (packed FP8 or FP32).
+        self.launch_dsa_buf_write(k_ptr, &cache.k, 0, pos as u32, 1, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
+        self.launch_dsa_buf_write(v_ptr, &cache.v, 0, pos as u32, 1, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
 
         // Indexer K LayerNorm + cache write (always needed for future positions).
         self.launch_layernorm_batch(
@@ -1283,19 +1346,16 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             dcfg.head_dim,
             dcfg.norm_eps,
         )?;
-        let idx_byte_off = pos * dcfg.head_dim * 4;
-        if dcfg.fp8_indexer && dcfg.head_dim.is_multiple_of(FP8_CACHE_GROUP) {
-            self.launch_fp8_roundtrip_128(
-                self.scratch.dsa_idx_k.handle,
-                cache.idx_k.handle + idx_byte_off as u64,
-                dcfg.head_dim,
-                INDEXER_AMAX_FLOOR,
-            )?;
-        } else {
-            self.dev
-                .copy_dto_d(&cache.idx_k, idx_byte_off, &self.scratch.dsa_idx_k, 0, dcfg.head_dim * 4)
-                .map_err(core_err)?;
-        }
+        self.launch_dsa_buf_write(
+            self.scratch.dsa_idx_k.handle,
+            &cache.idx_k,
+            0,
+            pos as u32,
+            1,
+            dcfg.head_dim,
+            dcfg.fp8_indexer,
+            INDEXER_AMAX_FLOOR,
+        )?;
 
         let seq_len = pos + 1;
         let n_sel = seq_len.min(dcfg.topk);
@@ -1333,27 +1393,42 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 false,
             )?;
 
-            let mut iq = self.scratch.dsa_idx_q.handle;
-            let mut iw = self.scratch.dsa_idx_w.handle;
-            let mut ikc = cache.idx_k.handle;
-            let mut sc = self.scratch.dsa_scores.handle;
-            let mut sl = seq_len as u32;
-            let mut nh = dcfg.n_heads as u32;
-            let mut hd = dcfg.head_dim as u32;
-            let mut w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
-            let mut args = [
-                ptr_arg(&mut iq),
-                ptr_arg(&mut iw),
-                ptr_arg(&mut ikc),
-                ptr_arg(&mut sc),
-                u32_arg(&mut sl),
-                u32_arg(&mut nh),
-                u32_arg(&mut hd),
-                f32_arg(&mut w_scale),
-            ];
-            let grid_x = sl.div_ceil(4);
-            // SAFETY: `idx_k_cache` has `max_seq >= seq_len` rows of `head_dim`, and `scores` has `max_seq` f32s.
-            unsafe { self.k.dsa_indexer_scores.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)?;
+            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
+            if dcfg.n_heads == 4 && dcfg.head_dim == 128 {
+                self.launch_dsa_indexer_wmma(
+                    self.scratch.dsa_idx_q.handle,
+                    self.scratch.dsa_idx_w.handle,
+                    &cache.idx_k,
+                    0,
+                    pos as u32,
+                    1,
+                    seq_len,
+                    dcfg.topk,
+                    w_scale,
+                )?;
+            } else if let DevDsaBuf::Fp32(ref ik_buf) = cache.idx_k {
+                let mut iq = self.scratch.dsa_idx_q.handle;
+                let mut iw = self.scratch.dsa_idx_w.handle;
+                let mut ikc = ik_buf.handle;
+                let mut sc = self.scratch.dsa_scores.handle;
+                let mut sl = seq_len as u32;
+                let mut nh = dcfg.n_heads as u32;
+                let mut hd = dcfg.head_dim as u32;
+                let mut ws = w_scale;
+                let mut args = [
+                    ptr_arg(&mut iq),
+                    ptr_arg(&mut iw),
+                    ptr_arg(&mut ikc),
+                    ptr_arg(&mut sc),
+                    u32_arg(&mut sl),
+                    u32_arg(&mut nh),
+                    u32_arg(&mut hd),
+                    f32_arg(&mut ws),
+                ];
+                let grid_x = sl.div_ceil(4);
+                // SAFETY: `idx_k_cache` has `max_seq >= seq_len` rows of `head_dim`, and `scores` has `max_seq` f32s.
+                unsafe { self.k.dsa_indexer_scores.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)?;
+            }
         }
 
         // Select `0..seq_len` or top-`topk` indices into `dsa_selected`.
@@ -1368,10 +1443,13 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         }
 
         // Sparse MQA attention over `dsa_selected[0..n_sel]`.
-        {
+        if matches!(cache.k, DevDsaBuf::Fp8 { .. }) {
+            let sel_ptr = if seq_len > dcfg.topk { self.scratch.dsa_selected.handle } else { 0 };
+            self.launch_dsa_mqa_dpos(q_ptr, cache, sel_ptr, 0, pos as u32, 1, dcfg.topk)?;
+        } else if let (DevDsaBuf::Fp32(ref kc_buf), DevDsaBuf::Fp32(ref vc_buf)) = (&cache.k, &cache.v) {
             let mut q = q_ptr;
-            let mut kc = cache.k.handle;
-            let mut vc = cache.v.handle;
+            let mut kc = kc_buf.handle;
+            let mut vc = vc_buf.handle;
             let mut sel = self.scratch.dsa_selected.handle;
             let mut out = self.scratch.dsa_ctx.handle;
             let mut ns = n_sel as u32;
@@ -2208,6 +2286,263 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_dsa_buf_write(
+        &self,
+        src_ptr: u64,
+        dst: &DevDsaBuf,
+        pos_ptr: u64,
+        pos_offset: u32,
+        batch: usize,
+        dim: usize,
+        fp8_roundtrip: bool,
+        amax_floor: f32,
+    ) -> Result<(), ModelError> {
+        let nb = batch as u32;
+        let d_u32 = dim as u32;
+        match dst {
+            DevDsaBuf::Fp8 { q, sc } => {
+                let mut s = src_ptr;
+                let mut cq = q.handle;
+                let mut csc = sc.handle;
+                let mut pp = pos_ptr;
+                let mut po = pos_offset;
+                let mut b = nb;
+                let mut dm = d_u32;
+                let mut fl = amax_floor;
+                let mut args = [
+                    ptr_arg(&mut s),
+                    ptr_arg(&mut cq),
+                    ptr_arg(&mut csc),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    u32_arg(&mut b),
+                    u32_arg(&mut dm),
+                    f32_arg(&mut fl),
+                ];
+                let grid_x = nb * (d_u32 / FP8_CACHE_GROUP as u32);
+                // SAFETY: `dim % 128 == 0`, `cache_q[max_seq, dim]` u8 and `cache_sc[max_seq, dim/128]` f32 fit `pos + batch`.
+                unsafe { self.k.dsa_cache_write_fp8_128.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }
+                    .map_err(hip_err)
+            }
+            DevDsaBuf::Fp32(buf) => {
+                let mut s = src_ptr;
+                let mut c = buf.handle;
+                let mut pp = pos_ptr;
+                let mut po = pos_offset;
+                let mut b = nb;
+                let mut dm = d_u32;
+                let mut fp8 = u32::from(fp8_roundtrip && dim.is_multiple_of(FP8_CACHE_GROUP));
+                let mut fl = amax_floor;
+                let mut args = [
+                    ptr_arg(&mut s),
+                    ptr_arg(&mut c),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    u32_arg(&mut b),
+                    u32_arg(&mut dm),
+                    u32_arg(&mut fp8),
+                    f32_arg(&mut fl),
+                ];
+                let grid_x = (nb * d_u32).div_ceil(128);
+                // SAFETY: `buf[max_seq, dim]` f32 fits `pos + batch`; `pos_ptr == 0` uses `pos_offset` directly.
+                unsafe { self.k.dsa_cache_write_dpos.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dsa_indexer_wmma(
+        &self,
+        idx_q_ptr: u64,
+        idx_w_ptr: u64,
+        idx_k: &DevDsaBuf,
+        pos_ptr: u64,
+        pos_offset: u32,
+        batch: usize,
+        score_stride: usize,
+        topk: usize,
+        w_scale: f32,
+    ) -> Result<(), ModelError> {
+        self.launch_f32_to_bf16(idx_q_ptr, self.scratch.x_bf16.handle, batch * 4 * 128)?;
+        let (mut ik_q, mut ik_sc, mut ik_f32) = match idx_k {
+            DevDsaBuf::Fp8 { q, sc } => (q.handle, sc.handle, 0u64),
+            DevDsaBuf::Fp32(buf) => (0u64, 0u64, buf.handle),
+        };
+        let mut iq_bf16 = self.scratch.x_bf16.handle;
+        let mut iw = idx_w_ptr;
+        let mut sc = self.scratch.dsa_scores.handle;
+        let mut pp = pos_ptr;
+        let mut po = pos_offset;
+        let mut sb = batch as u32;
+        let mut ss = score_stride as u32;
+        let mut tk = topk as u32;
+        let mut ws = w_scale;
+        let mut args = [
+            ptr_arg(&mut iq_bf16),
+            ptr_arg(&mut iw),
+            ptr_arg(&mut ik_q),
+            ptr_arg(&mut ik_sc),
+            ptr_arg(&mut ik_f32),
+            ptr_arg(&mut sc),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+            f32_arg(&mut ws),
+        ];
+        let (grid, block) = if pos_ptr != 0 {
+            ((160u32, 1u32, 1u32), (128u32, 1u32, 1u32))
+        } else {
+            let max_sl = pos_offset + sb;
+            ((max_sl.div_ceil(64), sb.div_ceil(64), 1u32), (256u32, 1u32, 1u32))
+        };
+        // SAFETY: `n_heads == 4`, `head_dim == 128`, `x_bf16` holds `batch * 4 * 128` u16s, and
+        // `dsa_scores` holds `batch * score_stride` f32s.
+        unsafe { self.k.dsa_indexer_scores_wmma.launch(grid, block, &mut args) }.map_err(hip_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dsa_mqa_dpos(
+        &self,
+        q_ptr: u64,
+        cache: &DevDsaCache,
+        selected_ptr: u64,
+        pos_ptr: u64,
+        pos_offset: u32,
+        batch: usize,
+        topk: usize,
+    ) -> Result<(), ModelError> {
+        let mut q = q_ptr;
+        let mut sel = selected_ptr;
+        let mut pp = pos_ptr;
+        let mut po = pos_offset;
+        let mut out = self.scratch.dsa_ctx.handle;
+        let mut b = batch as u32;
+        let mut tk = topk as u32;
+        let mut nh = self.cfg.n_heads as u32;
+        match (&cache.k, &cache.v) {
+            (DevDsaBuf::Fp8 { q: kq, sc: ksc }, DevDsaBuf::Fp8 { q: vq, sc: vsc }) => {
+                let mut kq_p = kq.handle;
+                let mut ksc_p = ksc.handle;
+                let mut vq_p = vq.handle;
+                let mut vsc_p = vsc.handle;
+                let mut args = [
+                    ptr_arg(&mut q),
+                    ptr_arg(&mut kq_p),
+                    ptr_arg(&mut ksc_p),
+                    ptr_arg(&mut vq_p),
+                    ptr_arg(&mut vsc_p),
+                    ptr_arg(&mut sel),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    ptr_arg(&mut out),
+                    u32_arg(&mut b),
+                    u32_arg(&mut tk),
+                    u32_arg(&mut nh),
+                ];
+                // SAFETY: packed FP8 KV is only constructed for `n_kv_heads == 1, head_dim == 256`;
+                // `selected_ptr` holds `batch * topk` u32s whenever `seq_len > topk`.
+                unsafe { self.k.dsa_sparse_mqa_dpos_fp8.launch((nh, b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
+            }
+            (DevDsaBuf::Fp32(kc_buf), DevDsaBuf::Fp32(vc_buf)) => {
+                let mut kc = kc_buf.handle;
+                let mut vc = vc_buf.handle;
+                let mut nkv = self.cfg.n_kv_heads as u32;
+                let mut hd = self.cfg.head_dim as u32;
+                let mut args = [
+                    ptr_arg(&mut q),
+                    ptr_arg(&mut kc),
+                    ptr_arg(&mut vc),
+                    ptr_arg(&mut sel),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    ptr_arg(&mut out),
+                    u32_arg(&mut b),
+                    u32_arg(&mut tk),
+                    u32_arg(&mut nh),
+                    u32_arg(&mut nkv),
+                    u32_arg(&mut hd),
+                ];
+                // SAFETY: `head_dim <= 256`, cache covers `seq_len <= max_seq`, and `selected_ptr` holds `batch * topk` when non-null.
+                unsafe { self.k.dsa_sparse_mqa_dpos.launch((nh, b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
+            }
+            _ => Err(ModelError::Format("inconsistent DSA K/V cache storage formats".into())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_dsa_mqa_shared(
+        &self,
+        q_ptr: u64,
+        cache: &DevDsaCache,
+        selected_ptr: u64,
+        out_ptr: u64,
+        start_pos: usize,
+        sub: usize,
+        topk: usize,
+    ) -> Result<(), ModelError> {
+        let mut q = q_ptr;
+        let mut sel = selected_ptr;
+        let mut out = out_ptr;
+        let mut sp = start_pos as u32;
+        let mut sb = sub as u32;
+        let mut tk = topk as u32;
+        match (&cache.k, &cache.v) {
+            (DevDsaBuf::Fp8 { q: kq, sc: ksc }, DevDsaBuf::Fp8 { q: vq, sc: vsc }) => {
+                let mut kq_p = kq.handle;
+                let mut ksc_p = ksc.handle;
+                let mut vq_p = vq.handle;
+                let mut vsc_p = vsc.handle;
+                let mut args = [
+                    ptr_arg(&mut q),
+                    ptr_arg(&mut kq_p),
+                    ptr_arg(&mut ksc_p),
+                    ptr_arg(&mut vq_p),
+                    ptr_arg(&mut vsc_p),
+                    ptr_arg(&mut sel),
+                    ptr_arg(&mut out),
+                    u32_arg(&mut sp),
+                    u32_arg(&mut sb),
+                    u32_arg(&mut tk),
+                ];
+                // SAFETY: `n_heads == 16`, `n_kv_heads == 1`, `head_dim == 256`, `selected_ptr` holds `sub * topk` when non-null.
+                unsafe { self.k.dsa_mqa_shared_fp8.launch((sb, 1, 1), (512, 1, 1), &mut args) }.map_err(hip_err)
+            }
+            (DevDsaBuf::Fp32(kc_buf), DevDsaBuf::Fp32(vc_buf)) => {
+                let mut kc = kc_buf.handle;
+                let mut vc = vc_buf.handle;
+                if selected_ptr == 0 {
+                    let mut args = [
+                        ptr_arg(&mut q),
+                        ptr_arg(&mut kc),
+                        ptr_arg(&mut vc),
+                        ptr_arg(&mut out),
+                        u32_arg(&mut sp),
+                        u32_arg(&mut sb),
+                    ];
+                    // SAFETY: `n_heads == 16`, `n_kv_heads == 1`, `head_dim == 256`, `start_pos + sub <= topk <= max_seq`.
+                    unsafe { self.k.dsa_mqa_prefill.launch((sb, 1, 1), (512, 1, 1), &mut args) }.map_err(hip_err)
+                } else {
+                    let mut args = [
+                        ptr_arg(&mut q),
+                        ptr_arg(&mut kc),
+                        ptr_arg(&mut vc),
+                        ptr_arg(&mut sel),
+                        ptr_arg(&mut out),
+                        u32_arg(&mut sp),
+                        u32_arg(&mut sb),
+                        u32_arg(&mut tk),
+                    ];
+                    // SAFETY: `n_heads == 16`, `n_kv_heads == 1`, `head_dim == 256`, `dsa_selected` holds `sub * topk`.
+                    unsafe { self.k.dsa_mqa_selected_batch.launch((sb, 1, 1), (512, 1, 1), &mut args) }.map_err(hip_err)
+                }
+            }
+            _ => Err(ModelError::Format("inconsistent DSA K/V cache storage formats".into())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_dsa_core_batch(
         &self,
         attn_in_ptr: u64,
@@ -2259,21 +2594,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             )
         };
 
-        let kv_byte_off = start_pos * kv_dim * 4;
-        if dcfg.fp8_kv_cache && kv_dim.is_multiple_of(FP8_CACHE_GROUP) {
-            self.launch_fp8_roundtrip_128(k_ptr, cache.k.handle + kv_byte_off as u64, batch * kv_dim, 0.0)?;
-            self.launch_fp8_roundtrip_128(v_ptr, cache.v.handle + kv_byte_off as u64, batch * kv_dim, 0.0)?;
-        } else if batch == 1 {
-            self.dev
-                .copy_dto_d(&cache.k, kv_byte_off, &self.scratch.fused_out, q_dim * 4, kv_dim * 4)
-                .map_err(core_err)?;
-            self.dev
-                .copy_dto_d(&cache.v, kv_byte_off, &self.scratch.fused_out, (q_dim + kv_dim) * 4, kv_dim * 4)
-                .map_err(core_err)?;
-        } else {
-            self.dev.copy_dto_d(&cache.k, kv_byte_off, &self.scratch.dsa_k, 0, batch * kv_dim * 4).map_err(core_err)?;
-            self.dev.copy_dto_d(&cache.v, kv_byte_off, &self.scratch.dsa_v, 0, batch * kv_dim * 4).map_err(core_err)?;
-        }
+        self.launch_dsa_buf_write(k_ptr, &cache.k, 0, start_pos as u32, batch, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
+        self.launch_dsa_buf_write(v_ptr, &cache.v, 0, start_pos as u32, batch, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
 
         // Indexer K LayerNorm + cache write for all `batch` tokens.
         self.launch_layernorm_batch(
@@ -2285,19 +2607,16 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             dcfg.head_dim,
             dcfg.norm_eps,
         )?;
-        let idx_byte_off = start_pos * dcfg.head_dim * 4;
-        if dcfg.fp8_indexer && dcfg.head_dim.is_multiple_of(FP8_CACHE_GROUP) {
-            self.launch_fp8_roundtrip_128(
-                self.scratch.dsa_idx_k.handle,
-                cache.idx_k.handle + idx_byte_off as u64,
-                batch * dcfg.head_dim,
-                INDEXER_AMAX_FLOOR,
-            )?;
-        } else {
-            self.dev
-                .copy_dto_d(&cache.idx_k, idx_byte_off, &self.scratch.dsa_idx_k, 0, batch * dcfg.head_dim * 4)
-                .map_err(core_err)?;
-        }
+        self.launch_dsa_buf_write(
+            self.scratch.dsa_idx_k.handle,
+            &cache.idx_k,
+            0,
+            start_pos as u32,
+            batch,
+            dcfg.head_dim,
+            dcfg.fp8_indexer,
+            INDEXER_AMAX_FLOOR,
+        )?;
 
         // Only compute indexer Q + weights if at least one position in the batch exceeds `topk`.
         let max_seq_len = start_pos + batch;
@@ -2342,58 +2661,16 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         if max_seq_len <= dcfg.topk {
             if batch >= 32 && self.cfg.n_heads == 16 && self.cfg.n_kv_heads == 1 && self.cfg.head_dim == 256 {
                 // 16-wave shared-KV FlashAttention MQA: reads K/V once across all 16 query heads!
-                let mut q = q_ptr;
-                let mut kc = cache.k.handle;
-                let mut vc = cache.v.handle;
-                let mut out = self.scratch.dsa_ctx.handle;
-                let mut sp = start_pos as u32;
-                let mut b = batch as u32;
-                let mut args = [
-                    ptr_arg(&mut q),
-                    ptr_arg(&mut kc),
-                    ptr_arg(&mut vc),
-                    ptr_arg(&mut out),
-                    u32_arg(&mut sp),
-                    u32_arg(&mut b),
-                ];
-                // SAFETY: `n_heads == 16`, `n_kv_heads == 1`, `head_dim == 256`, `start_pos + batch <= topk <= max_seq`.
-                unsafe { self.k.dsa_mqa_prefill.launch((b, 1, 1), (512, 1, 1), &mut args) }.map_err(hip_err)?;
+                self.launch_dsa_mqa_shared(q_ptr, cache, 0, self.scratch.dsa_ctx.handle, start_pos, batch, dcfg.topk)?;
             } else {
                 // All positions in this batch attend causally to `0..=pos` without top-k selection:
                 // launch the batched MQA kernel once across `(n_heads, batch)` instead of `2 * batch` launches.
-                let mut q = q_ptr;
-                let mut kc = cache.k.handle;
-                let mut vc = cache.v.handle;
-                let mut sel = 0u64;
-                let mut pp = 0u64;
-                let mut po = start_pos as u32;
-                let mut out = self.scratch.dsa_ctx.handle;
-                let mut b = batch as u32;
-                let mut tk = dcfg.topk as u32;
-                let mut nh = self.cfg.n_heads as u32;
-                let mut nkv = self.cfg.n_kv_heads as u32;
-                let mut hd = self.cfg.head_dim as u32;
-                let mut args = [
-                    ptr_arg(&mut q),
-                    ptr_arg(&mut kc),
-                    ptr_arg(&mut vc),
-                    ptr_arg(&mut sel),
-                    ptr_arg(&mut pp),
-                    u32_arg(&mut po),
-                    ptr_arg(&mut out),
-                    u32_arg(&mut b),
-                    u32_arg(&mut tk),
-                    u32_arg(&mut nh),
-                    u32_arg(&mut nkv),
-                    u32_arg(&mut hd),
-                ];
-                // SAFETY: `start_pos + batch <= topk <= max_seq` and `head_dim <= 256`; `pos_ptr == null`
-                // uses `pos_offset = start_pos` directly.
-                unsafe { self.k.dsa_sparse_mqa_dpos.launch((nh, b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
+                self.launch_dsa_mqa_dpos(q_ptr, cache, 0, 0, start_pos as u32, batch, dcfg.topk)?;
             }
         } else if self.cfg.n_heads == 16 && self.cfg.n_kv_heads == 1 && self.cfg.head_dim == 256 {
-            // Batched >topk sparse prefill: score, radix top-k select, and 16-wave shared-KV MQA
-            // across up to 64 tokens per launch on all 40 CUs!
+            // Batched >topk sparse prefill: WMMA tiled indexer (32 tokens sharing 1 packed-FP8 K tile),
+            // vectorized O(seq_len) radix top-k, and 16-wave shared-KV MQA across up to 64 tokens per launch!
+            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
             let mut b0 = 0usize;
             while b0 < batch {
                 let rem = batch - b0;
@@ -2402,10 +2679,24 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 let sub_start = start_pos + b0;
                 let max_sl = sub_start + sub;
                 let score_stride = max_sl;
-                {
-                    let mut iq = self.scratch.dsa_idx_q.handle + (b0 * dcfg.q_dim() * 4) as u64;
-                    let mut iw = self.scratch.dsa_idx_w.handle + (b0 * dcfg.n_heads * 4) as u64;
-                    let mut ikc = cache.idx_k.handle;
+                let iq_ptr = self.scratch.dsa_idx_q.handle + (b0 * dcfg.q_dim() * 4) as u64;
+                let iw_ptr = self.scratch.dsa_idx_w.handle + (b0 * dcfg.n_heads * 4) as u64;
+                if dcfg.n_heads == 4 && dcfg.head_dim == 128 {
+                    self.launch_dsa_indexer_wmma(
+                        iq_ptr,
+                        iw_ptr,
+                        &cache.idx_k,
+                        0,
+                        sub_start as u32,
+                        sub,
+                        score_stride,
+                        dcfg.topk,
+                        w_scale,
+                    )?;
+                } else if let DevDsaBuf::Fp32(ref ik_buf) = cache.idx_k {
+                    let mut iq = iq_ptr;
+                    let mut iw = iw_ptr;
+                    let mut ikc = ik_buf.handle;
                     let mut sc = self.scratch.dsa_scores.handle;
                     let mut sp = sub_start as u32;
                     let mut sb = sub as u32;
@@ -2413,7 +2704,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     let mut tk = dcfg.topk as u32;
                     let mut nh = dcfg.n_heads as u32;
                     let mut hd = dcfg.head_dim as u32;
-                    let mut w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
+                    let mut ws = w_scale;
                     let mut args = [
                         ptr_arg(&mut iq),
                         ptr_arg(&mut iw),
@@ -2425,7 +2716,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         u32_arg(&mut tk),
                         u32_arg(&mut nh),
                         u32_arg(&mut hd),
-                        f32_arg(&mut w_scale),
+                        f32_arg(&mut ws),
                     ];
                     // SAFETY: `sub * score_stride <= dsa_scores_cap` and `max_sl <= max_seq`.
                     unsafe {
@@ -2456,57 +2747,60 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     unsafe { self.k.dsa_select_topk_batch.launch((sb, 1, 1), (256, 1, 1), &mut args) }
                         .map_err(hip_err)?;
                 }
-                {
-                    let mut q = q_ptr + (b0 * q_dim * 4) as u64;
-                    let mut kc = cache.k.handle;
-                    let mut vc = cache.v.handle;
-                    let mut sel = self.scratch.dsa_selected.handle;
-                    let mut out = self.scratch.dsa_ctx.handle + (b0 * q_dim * 4) as u64;
-                    let mut sp = sub_start as u32;
-                    let mut sb = sub as u32;
-                    let mut tk = dcfg.topk as u32;
-                    let mut args = [
-                        ptr_arg(&mut q),
-                        ptr_arg(&mut kc),
-                        ptr_arg(&mut vc),
-                        ptr_arg(&mut sel),
-                        ptr_arg(&mut out),
-                        u32_arg(&mut sp),
-                        u32_arg(&mut sb),
-                        u32_arg(&mut tk),
-                    ];
-                    // SAFETY: `n_heads == 16`, `n_kv_heads == 1`, `head_dim == 256`, `dsa_selected` holds `sub * topk`.
-                    unsafe { self.k.dsa_mqa_selected_batch.launch((sb, 1, 1), (512, 1, 1), &mut args) }
-                        .map_err(hip_err)?;
-                }
+                self.launch_dsa_mqa_shared(
+                    q_ptr + (b0 * q_dim * 4) as u64,
+                    cache,
+                    self.scratch.dsa_selected.handle,
+                    self.scratch.dsa_ctx.handle + (b0 * q_dim * 4) as u64,
+                    sub_start,
+                    sub,
+                    dcfg.topk,
+                )?;
                 b0 += sub;
             }
         } else {
+            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
             for b in 0..batch {
                 let seq_len = start_pos + b + 1;
                 let n_sel = seq_len.min(dcfg.topk);
                 if seq_len > dcfg.topk {
-                    let mut iq = self.scratch.dsa_idx_q.handle + (b * dcfg.q_dim() * 4) as u64;
-                    let mut iw = self.scratch.dsa_idx_w.handle + (b * dcfg.n_heads * 4) as u64;
-                    let mut ikc = cache.idx_k.handle;
-                    let mut sc = self.scratch.dsa_scores.handle;
-                    let mut sl = seq_len as u32;
-                    let mut nh = dcfg.n_heads as u32;
-                    let mut hd = dcfg.head_dim as u32;
-                    let mut w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
-                    let mut args = [
-                        ptr_arg(&mut iq),
-                        ptr_arg(&mut iw),
-                        ptr_arg(&mut ikc),
-                        ptr_arg(&mut sc),
-                        u32_arg(&mut sl),
-                        u32_arg(&mut nh),
-                        u32_arg(&mut hd),
-                        f32_arg(&mut w_scale),
-                    ];
-                    // SAFETY: per-token indexer slices lie inside `[MAX_GPU_BATCH, ...]` scratch buffers.
-                    unsafe { self.k.dsa_indexer_scores.launch((sl.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
-                        .map_err(hip_err)?;
+                    let iq_ptr = self.scratch.dsa_idx_q.handle + (b * dcfg.q_dim() * 4) as u64;
+                    let iw_ptr = self.scratch.dsa_idx_w.handle + (b * dcfg.n_heads * 4) as u64;
+                    if dcfg.n_heads == 4 && dcfg.head_dim == 128 {
+                        self.launch_dsa_indexer_wmma(
+                            iq_ptr,
+                            iw_ptr,
+                            &cache.idx_k,
+                            0,
+                            (start_pos + b) as u32,
+                            1,
+                            seq_len,
+                            dcfg.topk,
+                            w_scale,
+                        )?;
+                    } else if let DevDsaBuf::Fp32(ref ik_buf) = cache.idx_k {
+                        let mut iq = iq_ptr;
+                        let mut iw = iw_ptr;
+                        let mut ikc = ik_buf.handle;
+                        let mut sc = self.scratch.dsa_scores.handle;
+                        let mut sl = seq_len as u32;
+                        let mut nh = dcfg.n_heads as u32;
+                        let mut hd = dcfg.head_dim as u32;
+                        let mut ws = w_scale;
+                        let mut args = [
+                            ptr_arg(&mut iq),
+                            ptr_arg(&mut iw),
+                            ptr_arg(&mut ikc),
+                            ptr_arg(&mut sc),
+                            u32_arg(&mut sl),
+                            u32_arg(&mut nh),
+                            u32_arg(&mut hd),
+                            f32_arg(&mut ws),
+                        ];
+                        // SAFETY: per-token indexer slices lie inside `[MAX_GPU_BATCH, ...]` scratch buffers.
+                        unsafe { self.k.dsa_indexer_scores.launch((sl.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
+                            .map_err(hip_err)?;
+                    }
                 }
                 {
                     let mut sc = self.scratch.dsa_scores.handle;
@@ -2517,10 +2811,44 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     // SAFETY: `dsa_selected` holds at least `min(seq_len, topk)` u32s.
                     unsafe { self.k.dsa_select_topk.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
                 }
-                {
+                if matches!(cache.k, DevDsaBuf::Fp8 { .. }) {
+                    let sel_ptr = if seq_len > dcfg.topk { self.scratch.dsa_selected.handle } else { 0 };
                     let mut q = q_ptr + (b * q_dim * 4) as u64;
-                    let mut kc = cache.k.handle;
-                    let mut vc = cache.v.handle;
+                    let mut out = self.scratch.dsa_ctx.handle + (b * q_dim * 4) as u64;
+                    let mut sel = sel_ptr;
+                    let mut pp = 0u64;
+                    let mut po = (start_pos + b) as u32;
+                    let mut one = 1u32;
+                    let mut tk = dcfg.topk as u32;
+                    let mut nh = self.cfg.n_heads as u32;
+                    if let (DevDsaBuf::Fp8 { q: kq, sc: ksc }, DevDsaBuf::Fp8 { q: vq, sc: vsc }) = (&cache.k, &cache.v)
+                    {
+                        let mut kq_p = kq.handle;
+                        let mut ksc_p = ksc.handle;
+                        let mut vq_p = vq.handle;
+                        let mut vsc_p = vsc.handle;
+                        let mut args = [
+                            ptr_arg(&mut q),
+                            ptr_arg(&mut kq_p),
+                            ptr_arg(&mut ksc_p),
+                            ptr_arg(&mut vq_p),
+                            ptr_arg(&mut vsc_p),
+                            ptr_arg(&mut sel),
+                            ptr_arg(&mut pp),
+                            u32_arg(&mut po),
+                            ptr_arg(&mut out),
+                            u32_arg(&mut one),
+                            u32_arg(&mut tk),
+                            u32_arg(&mut nh),
+                        ];
+                        // SAFETY: packed FP8 KV has `n_kv_heads == 1, head_dim == 256`; `out` slice lies inside `dsa_ctx`.
+                        unsafe { self.k.dsa_sparse_mqa_dpos_fp8.launch((nh, 1, 1), (256, 1, 1), &mut args) }
+                            .map_err(hip_err)?;
+                    }
+                } else if let (DevDsaBuf::Fp32(ref kc_buf), DevDsaBuf::Fp32(ref vc_buf)) = (&cache.k, &cache.v) {
+                    let mut q = q_ptr + (b * q_dim * 4) as u64;
+                    let mut kc = kc_buf.handle;
+                    let mut vc = vc_buf.handle;
                     let mut sel = self.scratch.dsa_selected.handle;
                     let mut out = self.scratch.dsa_ctx.handle + (b * q_dim * 4) as u64;
                     let mut ns = n_sel as u32;
@@ -2553,13 +2881,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         attn_in_ptr: u64,
         w_qkvk: &DevLinear,
         wo: &DevLinear,
+        q_input_norm_w: &Buffer,
+        q_input_norm_b: &Buffer,
         k_norm_w: &Buffer,
         k_norm_b: &Buffer,
+        idx_wq_b: &DevLinear,
+        idx_weights_proj: &DevLinear,
         dcfg: &dluth_model::nemochonk::NemoChonkDsaConfig,
         cache: &DevDsaCache,
         pos_ptr: u64,
         pos_offset: u32,
         batch: usize,
+        sparse_gt_topk: bool,
         out_ptr: u64,
     ) -> Result<(), ModelError> {
         let d = self.cfg.dim;
@@ -2597,30 +2930,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             )
         };
 
-        let kv_fp8 = u32::from(dcfg.fp8_kv_cache && kv_dim.is_multiple_of(FP8_CACHE_GROUP));
-        for (src, dst) in [(k_ptr, cache.k.handle), (v_ptr, cache.v.handle)] {
-            let mut s = src;
-            let mut c = dst;
-            let mut pp = pos_ptr;
-            let mut po = pos_offset;
-            let mut b = nb;
-            let mut dim = kv_dim as u32;
-            let mut fp8 = kv_fp8;
-            let mut fl = 0.0f32;
-            let mut args = [
-                ptr_arg(&mut s),
-                ptr_arg(&mut c),
-                ptr_arg(&mut pp),
-                u32_arg(&mut po),
-                u32_arg(&mut b),
-                u32_arg(&mut dim),
-                u32_arg(&mut fp8),
-                f32_arg(&mut fl),
-            ];
-            let grid_x = (b * dim).div_ceil(128);
-            // SAFETY: `*pos_ptr + pos_offset + batch <= max_seq` guaranteed by caller before graph launch.
-            unsafe { self.k.dsa_cache_write_dpos.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)?;
-        }
+        self.launch_dsa_buf_write(k_ptr, &cache.k, pos_ptr, pos_offset, batch, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
+        self.launch_dsa_buf_write(v_ptr, &cache.v, pos_ptr, pos_offset, batch, kv_dim, dcfg.fp8_kv_cache, 0.0)?;
 
         self.launch_layernorm_batch(
             idx_k_raw_ptr,
@@ -2631,62 +2942,106 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             dcfg.head_dim,
             dcfg.norm_eps,
         )?;
-        {
-            let mut s = self.scratch.dsa_idx_k.handle;
-            let mut c = cache.idx_k.handle;
-            let mut pp = pos_ptr;
-            let mut po = pos_offset;
-            let mut b = nb;
-            let mut dim = dcfg.head_dim as u32;
-            let mut fp8 = u32::from(dcfg.fp8_indexer && dcfg.head_dim.is_multiple_of(FP8_CACHE_GROUP));
-            let mut fl = INDEXER_AMAX_FLOOR;
-            let mut args = [
-                ptr_arg(&mut s),
-                ptr_arg(&mut c),
-                ptr_arg(&mut pp),
-                u32_arg(&mut po),
-                u32_arg(&mut b),
-                u32_arg(&mut dim),
-                u32_arg(&mut fp8),
-                f32_arg(&mut fl),
-            ];
-            let grid_x = (b * dim).div_ceil(128);
-            // SAFETY: `*pos_ptr + pos_offset + batch <= max_seq` guaranteed by caller.
-            unsafe { self.k.dsa_cache_write_dpos.launch((grid_x, 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)?;
-        }
+        self.launch_dsa_buf_write(
+            self.scratch.dsa_idx_k.handle,
+            &cache.idx_k,
+            pos_ptr,
+            pos_offset,
+            batch,
+            dcfg.head_dim,
+            dcfg.fp8_indexer,
+            INDEXER_AMAX_FLOOR,
+        )?;
 
-        // Batched device-pos MQA across all `batch` tokens in ONE launch (only called when seq_len <= topk).
-        {
-            let mut q = q_ptr;
-            let mut kc = cache.k.handle;
-            let mut vc = cache.v.handle;
-            let mut sel = 0u64;
-            let mut pp = pos_ptr;
-            let mut po = pos_offset;
-            let mut out = self.scratch.dsa_ctx.handle;
-            let mut b = nb;
-            let mut tk = dcfg.topk as u32;
-            let mut nh = self.cfg.n_heads as u32;
-            let mut nkv = self.cfg.n_kv_heads as u32;
-            let mut hd = self.cfg.head_dim as u32;
-            let mut args = [
-                ptr_arg(&mut q),
-                ptr_arg(&mut kc),
-                ptr_arg(&mut vc),
-                ptr_arg(&mut sel),
-                ptr_arg(&mut pp),
-                u32_arg(&mut po),
-                ptr_arg(&mut out),
-                u32_arg(&mut b),
-                u32_arg(&mut tk),
-                u32_arg(&mut nh),
-                u32_arg(&mut nkv),
-                u32_arg(&mut hd),
-            ];
-            // SAFETY: `*pos_ptr + pos_offset + batch <= topk <= max_seq`, `head_dim <= 256`.
-            unsafe { self.k.dsa_sparse_mqa_dpos.launch((nh, b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
-        }
+        let sel_ptr = if sparse_gt_topk {
+            self.launch_layernorm_batch(
+                attn_in_ptr,
+                q_input_norm_w,
+                q_input_norm_b,
+                self.scratch.dsa_q_in_ln.handle,
+                batch,
+                d,
+                dcfg.norm_eps,
+            )?;
+            self.launch_matmul_bf16_ptr(
+                idx_wq_b,
+                self.scratch.dsa_q_in_ln.handle,
+                self.scratch.dsa_idx_q.handle,
+                dcfg.q_dim(),
+                d,
+                batch,
+                false,
+            )?;
+            if dcfg.fp8_indexer && dcfg.head_dim.is_multiple_of(FP8_CACHE_GROUP) {
+                self.launch_fp8_roundtrip_128(
+                    self.scratch.dsa_idx_q.handle,
+                    self.scratch.dsa_idx_q.handle,
+                    batch * dcfg.q_dim(),
+                    INDEXER_AMAX_FLOOR,
+                )?;
+            }
+            self.launch_matmul_bf16_ptr(
+                idx_weights_proj,
+                attn_in_ptr,
+                self.scratch.dsa_idx_w.handle,
+                dcfg.n_heads,
+                d,
+                batch,
+                false,
+            )?;
+            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
+            self.launch_dsa_indexer_wmma(
+                self.scratch.dsa_idx_q.handle,
+                self.scratch.dsa_idx_w.handle,
+                &cache.idx_k,
+                pos_ptr,
+                pos_offset,
+                batch,
+                self.max_seq,
+                dcfg.topk,
+                w_scale,
+            )?;
+            {
+                let mut sc = self.scratch.dsa_scores.handle;
+                let mut s1_sc = self.scratch.dsa_topk_s1_scores.handle;
+                let mut s1_idx = self.scratch.dsa_topk_s1_indices.handle;
+                let mut sel = self.scratch.dsa_selected.handle;
+                let mut pp = pos_ptr;
+                let mut po = pos_offset;
+                let mut b = nb;
+                let mut ss = self.max_seq as u32;
+                let mut tk = dcfg.topk as u32;
+                let mut a1 = [
+                    ptr_arg(&mut sc),
+                    ptr_arg(&mut s1_sc),
+                    ptr_arg(&mut s1_idx),
+                    ptr_arg(&mut sel),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    u32_arg(&mut b),
+                    u32_arg(&mut ss),
+                    u32_arg(&mut tk),
+                ];
+                // SAFETY: `dsa_scores` holds `batch * max_seq` f32s; stage-1 scratch holds `batch * 8 * topk`.
+                unsafe { self.k.dsa_select_topk_dpos_s1.launch((8, nb, 1), (256, 1, 1), &mut a1) }.map_err(hip_err)?;
+                let mut a2 = [
+                    ptr_arg(&mut s1_sc),
+                    ptr_arg(&mut s1_idx),
+                    ptr_arg(&mut sel),
+                    ptr_arg(&mut pp),
+                    u32_arg(&mut po),
+                    u32_arg(&mut b),
+                    u32_arg(&mut tk),
+                ];
+                // SAFETY: stage-1 scratch holds `batch * 8 * topk` candidates; `dsa_selected` holds `64 * topk`.
+                unsafe { self.k.dsa_select_topk_dpos.launch((nb, 1, 1), (256, 1, 1), &mut a2) }.map_err(hip_err)?;
+            }
+            self.scratch.dsa_selected.handle
+        } else {
+            0
+        };
 
+        self.launch_dsa_mqa_dpos(q_ptr, cache, sel_ptr, pos_ptr, pos_offset, batch, dcfg.topk)?;
         self.launch_matmul_bf16_ptr(wo, self.scratch.dsa_ctx.handle, out_ptr, d, q_dim, batch, false)
     }
 
@@ -2696,19 +3051,25 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         dsa_slot: usize,
         pos_ptr: u64,
         batch: usize,
+        sparse_gt_topk: bool,
     ) -> Result<(), ModelError> {
         self.launch_wide_read_norm_batch(&dsa.conn.read_logit, &dsa.norm, &self.scratch.attn_in, batch)?;
         self.run_dsa_core_dpos(
             self.scratch.attn_in.handle,
             &dsa.w_qkvk,
             &dsa.wo,
+            &dsa.q_input_norm_w,
+            &dsa.q_input_norm_b,
             &dsa.k_norm_w,
             &dsa.k_norm_b,
+            &dsa.idx_wq_b,
+            &dsa.idx_weights_proj,
             &self.cfg.dsa,
             &self.dsa_caches[dsa_slot],
             pos_ptr,
             0,
             batch,
+            sparse_gt_topk,
             self.scratch.update.handle,
         )?;
         self.launch_wide_write_batch(&self.scratch.update, None, &dsa.conn, batch)
@@ -3278,7 +3639,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         &self,
         mtp: &MtpDev,
         mtp_start_pos: usize,
-        dpos: Option<(u64, u32)>,
+        dpos: Option<(u64, u32, bool)>,
         tokens_ptr: u64,
         prev_h_ptr: u64,
         batch: usize,
@@ -3403,7 +3764,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         &self,
         mtp: &MtpDev,
         mtp_start_pos: usize,
-        dpos: Option<(u64, u32)>,
+        dpos: Option<(u64, u32, bool)>,
         batch: usize,
         out_h_ptr: u64,
         want_last_logits: bool,
@@ -3432,18 +3793,23 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 eps,
             )?;
 
-            if let Some((pos_ptr, pos_offset)) = dpos {
+            if let Some((pos_ptr, pos_offset, sparse_gt_topk)) = dpos {
                 self.run_dsa_core_dpos(
                     self.scratch.attn_in.handle,
                     &layer.w_qkvk,
                     &layer.wo,
+                    &layer.q_input_norm_w,
+                    &layer.q_input_norm_b,
                     &layer.k_norm_w,
                     &layer.k_norm_b,
+                    &layer.idx_wq_b,
+                    &layer.idx_weights_proj,
                     &mtp_cfg.dsa,
                     &mtp.caches[l_idx],
                     pos_ptr,
                     pos_offset,
                     batch,
+                    sparse_gt_topk,
                     self.scratch.update.handle,
                 )?;
             } else {
@@ -3644,7 +4010,12 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         Ok(())
     }
 
-    fn enqueue_target_graph_body(&self, batch: usize, save_gdp_snapshots: bool) -> Result<(), ModelError> {
+    fn enqueue_target_graph_body(
+        &self,
+        batch: usize,
+        save_gdp_snapshots: bool,
+        sparse_gt_topk: bool,
+    ) -> Result<(), ModelError> {
         let d = self.cfg.dim;
         let nb = batch as u32;
         if save_gdp_snapshots {
@@ -3681,7 +4052,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     self.run_gdp_batch(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
                 }
                 DevBlock::DsaOnly { dsa, dsa_slot } => {
-                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch)?;
+                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch, sparse_gt_topk)?;
                 }
                 DevBlock::DenseFfn { ffn } => {
                     self.run_dense_ffn_batch(ffn, batch)?;
@@ -3703,7 +4074,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         &self.scratch.shortcut_in,
                         batch,
                     )?;
-                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch)?;
+                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch, sparse_gt_topk)?;
                     self.run_moe_batch(moe, batch)?;
                 }
             }
@@ -3757,18 +4128,32 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 self.max_seq
             )));
         }
-        // Use captured HIP Graph when within DSA topk and not profiling individual kernels.
-        if !self.dev.timing() && self.pos < self.cfg.dsa.topk {
+        // Use captured HIP Graph across all context lengths (dense <= topk, or sparse > topk with WMMA indexer).
+        let sparse_gt_topk = self.pos >= self.cfg.dsa.topk;
+        let can_graph =
+            !self.dev.timing() && (!sparse_gt_topk || (self.cfg.dsa.n_heads == 4 && self.cfg.dsa.head_dim == 128));
+        if can_graph {
             self.upload_u32s(&self.scratch.token_ids, &[token])?;
             self.upload_u32s(&self.scratch.d_pos, &[self.pos as u32])?;
-            if self.graph_decode.is_none() {
+            let need_capture =
+                if sparse_gt_topk { self.graph_decode_sparse.is_none() } else { self.graph_decode.is_none() };
+            if need_capture {
                 self.dev.begin_capture().map_err(hip_err)?;
-                let body = self.enqueue_target_graph_body(1, false);
+                let body = self.enqueue_target_graph_body(1, false, sparse_gt_topk);
                 let captured = self.dev.end_capture().map_err(hip_err);
                 body?;
-                self.graph_decode = Some(captured?);
+                if sparse_gt_topk {
+                    self.graph_decode_sparse = Some(captured?);
+                } else {
+                    self.graph_decode = Some(captured?);
+                }
             }
-            self.dev.launch_graph(self.graph_decode.as_ref().expect("captured above")).map_err(hip_err)?;
+            let graph = if sparse_gt_topk {
+                self.graph_decode_sparse.as_ref().expect("captured above")
+            } else {
+                self.graph_decode.as_ref().expect("captured above")
+            };
+            self.dev.launch_graph(graph).map_err(hip_err)?;
             self.pos += 1;
             let mut bytes = [0u8; 4];
             self.dev.download(&self.scratch.argmax_tok, &mut bytes).map_err(core_err)?;
@@ -3832,21 +4217,41 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             )));
         }
         let start_pos = self.pos;
-        if !self.dev.timing() && start_pos + tokens.len() <= self.cfg.dsa.topk {
+        let sparse_gt_topk = start_pos + tokens.len() > self.cfg.dsa.topk;
+        let can_graph = !self.dev.timing()
+            && (!sparse_gt_topk
+                || (self.cfg.dsa.n_heads == 4
+                    && self.cfg.dsa.head_dim == 128
+                    && tokens.len() * self.max_seq <= self.scratch.dsa_scores_cap));
+        if can_graph {
             self.upload_u32s(&self.scratch.token_ids, tokens)?;
             self.upload_u32s(&self.scratch.d_pos, &[start_pos as u32])?;
-            let need_capture = self.graph_verify.as_ref().is_none_or(|(b, _)| *b != tokens.len());
+            let need_capture = if sparse_gt_topk {
+                self.graph_verify_sparse.as_ref().is_none_or(|(b, _)| *b != tokens.len())
+            } else {
+                self.graph_verify.as_ref().is_none_or(|(b, _)| *b != tokens.len())
+            };
             if need_capture {
-                if let Some((_, old)) = self.graph_verify.take() {
-                    let _ = self.dev.destroy_graph(old);
+                let old = if sparse_gt_topk { self.graph_verify_sparse.take() } else { self.graph_verify.take() };
+                if let Some((_, g)) = old {
+                    let _ = self.dev.destroy_graph(g);
                 }
                 self.dev.begin_capture().map_err(hip_err)?;
-                let body = self.enqueue_target_graph_body(tokens.len(), true);
+                let body = self.enqueue_target_graph_body(tokens.len(), true, sparse_gt_topk);
                 let captured = self.dev.end_capture().map_err(hip_err);
                 body?;
-                self.graph_verify = Some((tokens.len(), captured?));
+                if sparse_gt_topk {
+                    self.graph_verify_sparse = Some((tokens.len(), captured?));
+                } else {
+                    self.graph_verify = Some((tokens.len(), captured?));
+                }
             }
-            self.dev.launch_graph(&self.graph_verify.as_ref().expect("captured above").1).map_err(hip_err)?;
+            let graph = if sparse_gt_topk {
+                &self.graph_verify_sparse.as_ref().expect("captured above").1
+            } else {
+                &self.graph_verify.as_ref().expect("captured above").1
+            };
+            self.dev.launch_graph(graph).map_err(hip_err)?;
             self.pos += tokens.len();
             self.pending_verify = Some(PendingVerifyDev { start_pos, tokens: tokens.to_vec() });
             let mut bytes = vec![0u8; tokens.len() * 4];
@@ -4373,13 +4778,22 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         // writes its argmax into `draft_toks[d + 1]` with zero host sync between steps!
         self.upload_u32s(&mtp.draft_toks, &[anchor_token])?;
 
-        // Fast HIP Graph replay for multi-step drafting when logits are not requested and within topk.
-        if !return_logits && !self.dev.timing() && base_mtp_pos + steps <= mtp_cfg.dsa.topk {
+        // Fast HIP Graph replay for multi-step drafting across all context lengths (dense <= topk or sparse > topk).
+        let sparse_gt_topk = base_mtp_pos + steps > mtp_cfg.dsa.topk;
+        let can_graph = !return_logits
+            && !self.dev.timing()
+            && (!sparse_gt_topk || (mtp_cfg.dsa.n_heads == 4 && mtp_cfg.dsa.head_dim == 128));
+        if can_graph {
             self.upload_u32s(&self.scratch.d_mtp_pos, &[base_mtp_pos as u32])?;
-            let need_capture = self.graph_draft.as_ref().is_none_or(|(s, _)| *s != steps);
+            let need_capture = if sparse_gt_topk {
+                self.graph_draft_sparse.as_ref().is_none_or(|(s, _)| *s != steps)
+            } else {
+                self.graph_draft.as_ref().is_none_or(|(s, _)| *s != steps)
+            };
             if need_capture {
-                if let Some((_, old)) = self.graph_draft.take() {
-                    let _ = self.dev.destroy_graph(old);
+                let old = if sparse_gt_topk { self.graph_draft_sparse.take() } else { self.graph_draft.take() };
+                if let Some((_, g)) = old {
+                    let _ = self.dev.destroy_graph(g);
                 }
                 let mtp_ref = self.mtp.as_ref().expect("mtp checked above");
                 let d_mtp_pos_ptr = self.scratch.d_mtp_pos.handle;
@@ -4398,7 +4812,7 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
                     cap_res = self.enqueue_mtp_batch_inner(
                         mtp_ref,
                         0,
-                        Some((d_mtp_pos_ptr, d as u32)),
+                        Some((d_mtp_pos_ptr, d as u32, sparse_gt_topk)),
                         in_tok_ptr,
                         in_h_ptr,
                         1,
@@ -4416,9 +4830,18 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
                 }
                 let captured = self.dev.end_capture().map_err(hip_err);
                 cap_res?;
-                self.graph_draft = Some((steps, captured?));
+                if sparse_gt_topk {
+                    self.graph_draft_sparse = Some((steps, captured?));
+                } else {
+                    self.graph_draft = Some((steps, captured?));
+                }
             }
-            self.dev.launch_graph(&self.graph_draft.as_ref().expect("captured above").1).map_err(hip_err)?;
+            let graph = if sparse_gt_topk {
+                &self.graph_draft_sparse.as_ref().expect("captured above").1
+            } else {
+                &self.graph_draft.as_ref().expect("captured above").1
+            };
+            self.dev.launch_graph(graph).map_err(hip_err)?;
             let mtp_ref = self.mtp.as_ref().expect("mtp checked above");
             let mut raw_toks = vec![0u8; (steps + 1) * 4];
             self.dev.download(&mtp_ref.draft_toks, &mut raw_toks).map_err(core_err)?;

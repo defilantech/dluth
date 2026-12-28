@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -4522,7 +4522,7 @@ extern "C" __global__ void nemochonk_dsa_sparse_mqa_dpos_fp8(
+     for (uint32_t i = wave; i < n_sel; i += NWAVES) {
+         uint32_t t = use_sel ? sel_b[i] : i;
+         uint64_t row_off = static_cast<uint64_t>(t) * 256u + d_base;
+-        float ks = k_sc[static_cast<uint64_t>(t) * 2u + g_idx];
++        float ks = 1.0f;
+         uint2 kpack = *reinterpret_cast<const uint2*>(k_q + row_off);
+         float dot = q0.x * (e4m3_code_to_f32(static_cast<uint8_t>(kpack.x & 0xFFu)) * ks)
+                   + q0.y * (e4m3_code_to_f32(static_cast<uint8_t>((kpack.x >> 8) & 0xFFu)) * ks)
