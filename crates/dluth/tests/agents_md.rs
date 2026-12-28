@@ -56,6 +56,7 @@ fn is_generated(token: &str) -> bool {
         || token.starts_with(".venv/")
         || token.contains("/.venv")
         || token.ends_with(".cubin")
+        || token.ends_with(".hsaco")
 }
 
 fn strip_line_suffix(token: &str) -> &str {

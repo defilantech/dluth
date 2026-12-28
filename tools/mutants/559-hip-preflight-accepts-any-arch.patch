@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test vecadd preflight_refuses_other_architectures
+# needs: hip
+# Bug: HipDevice::preflight accepts any architecture without comparing against built_for.
+diff --git a/crates/dluth-hip/src/device.rs b/crates/dluth-hip/src/device.rs
+--- a/crates/dluth-hip/src/device.rs
++++ b/crates/dluth-hip/src/device.rs
+@@ -297,7 +297,7 @@ impl HipDevice {
+     /// Refuses to go on if kernels built for `built_for` would run on a different architecture.
+     /// An HSACO holds machine code for one AMD target, so this is checked before any kernel loads.
+     pub fn preflight(&self, built_for: &'static str) -> Result<(), HipError> {
+-        if self.gcn_arch == built_for {
++        if !built_for.is_empty() {
+             Ok(())
+         } else {
+             Err(HipError::ArchMismatch { device: self.gcn_arch.clone(), built_for })

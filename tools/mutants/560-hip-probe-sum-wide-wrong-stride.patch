@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test vecadd probe_fill_and_sum_match_cpu_pattern_sum
+# needs: hip
+# Bug: probe_sum_u32_wide advances by blockDim.x instead of 4 * blockDim.x, double-counting elements.
+diff --git a/crates/dluth-hip/kernels/probe.hip b/crates/dluth-hip/kernels/probe.hip
+--- a/crates/dluth-hip/kernels/probe.hip
++++ b/crates/dluth-hip/kernels/probe.hip
+@@ -33,7 +33,7 @@ extern "C" __global__ void probe_sum_u32_wide(const unsigned int* data, unsigned
+     unsigned long long end = begin + per_block;
+     if (end > n) end = n;
+     unsigned long long local = 0;
+-    for (unsigned long long i = begin + 4ull * threadIdx.x; i < end; i += 4ull * blockDim.x) {
++    for (unsigned long long i = begin + 4ull * threadIdx.x; i < end; i += (unsigned long long)blockDim.x) {
+         uint4 v = *reinterpret_cast<const uint4*>(data + i);
+         local += (unsigned long long)v.x + v.y + v.z + v.w;
+     }

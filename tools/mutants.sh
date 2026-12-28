@@ -7,6 +7,7 @@
 #   # weights-env: NAME             the exported variable that points that test at the model
 #                                   directory (default DLUTH_QWEN3_8B)
 #   # needs: gpu                    the patch only makes sense on a machine with the CUDA toolkit
+#   # needs: hip                    the patch only makes sense on a machine with the ROCm toolkit
 #
 # Usage: tools/mutants.sh [cpu|all]
 #   cpu (default)  skip gpu patches and weights tests; this is what CI runs
@@ -44,6 +45,12 @@ export CARGO_TARGET_DIR="$root/target/mutants"
 have_nvcc() {
     local home="${CUDA_HOME:-/usr/local/cuda}"
     [ -x "$home/bin/nvcc" ] && [ -f "$home/include/cuda.h" ]
+}
+
+# The ROCm toolkit, found the same way the dluth-hip build script finds it.
+have_hipcc() {
+    local home="${ROCM_PATH:-/opt/rocm}"
+    [ -x "$home/bin/hipcc" ] && [ -f "$home/include/hip/hip_runtime_api.h" ]
 }
 
 header() { sed -n "s/^# $2: *//p" "$1" | head -1; }
@@ -85,6 +92,9 @@ for patch in "$root"/tools/mutants/*.patch; do
 
     if [ "$needs" = "gpu" ] && { [ "$mode" != all ] || ! have_nvcc; }; then
         printf '%-34s SKIPPED (needs gpu)\n' "$name"; skipped=$((skipped + 1)); continue
+    fi
+    if [ "$needs" = "hip" ] && { [ "$mode" != all ] || ! have_hipcc; }; then
+        printf '%-34s SKIPPED (needs hip)\n' "$name"; skipped=$((skipped + 1)); continue
     fi
     if [ -z "$test_cmd" ]; then
         printf '%-34s BROKEN (no "# test:" line)\n' "$name"; bad=$((bad + 1)); continue

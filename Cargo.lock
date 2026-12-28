@@ -168,6 +168,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dluth-hip"
+version = "0.1.11"
+dependencies = [
+ "bindgen",
+ "dluth-core",
+ "dluth-kernels",
+]
+
+[[package]]
 name = "dluth-kernels"
 version = "0.1.11"
 dependencies = [

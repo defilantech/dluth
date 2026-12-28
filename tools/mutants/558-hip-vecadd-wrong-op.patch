@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-hip --test vecadd vecadd_round_trip_matches_cpu
+# needs: hip
+# Bug: vecadd_f32 subtracts b[i] instead of adding it.
+diff --git a/crates/dluth-hip/kernels/vecadd.hip b/crates/dluth-hip/kernels/vecadd.hip
+--- a/crates/dluth-hip/kernels/vecadd.hip
++++ b/crates/dluth-hip/kernels/vecadd.hip
+@@ -3,5 +3,5 @@
+ // CPU reference: dluth_kernels::cpu::vecadd.
+ extern "C" __global__ void vecadd_f32(const float* a, const float* b, float* c, int n) {
+     int i = blockIdx.x * blockDim.x + threadIdx.x;
+-    if (i < n) c[i] = a[i] + b[i];
++    if (i < n) c[i] = a[i] - b[i];
+ }
