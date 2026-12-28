@@ -1,0 +1,21 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: gdp_step applies the token's decay on every Householder update instead of once on step 0.
+diff --git a/crates/dluth-kernels/src/nemochonk.rs b/crates/dluth-kernels/src/nemochonk.rs
+--- a/crates/dluth-kernels/src/nemochonk.rs
++++ b/crates/dluth-kernels/src/nemochonk.rs
+@@ -276,12 +276,10 @@ pub fn gdp_step(
+         let s_base = hv * d.v_dim * d.qk_dim;
+         let s_slice = &mut state.recurrent[s_base..s_base + d.v_dim * d.qk_dim];
+ 
+-        // Decay applies once per token (Householder update 0); subsequent updates use g = 0.
+-        for val in s_slice.iter_mut() {
+-            *val *= decay;
+-        }
+-
+         for u in 0..d.num_householder {
++            for val in s_slice.iter_mut() {
++                *val *= decay;
++            }
+             let k_off = (hk * d.num_householder + u) * d.qk_dim;
+             let v_off = (hv * d.num_householder + u) * d.v_dim;
+             let beta = sigmoid(beta_raw[hv * d.num_householder + u]);

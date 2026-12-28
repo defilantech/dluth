@@ -10,6 +10,7 @@ pub mod dflash2;
 pub mod gdn;
 pub mod hyperconn;
 pub mod moe;
+pub mod nemochonk;
 pub mod ple;
 pub mod qsa;
 pub mod router;

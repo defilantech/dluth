@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: Shortcut MoE feeds post-attention ffn_in instead of pre-attention shortcut_in to routed experts.
+diff --git a/crates/dluth-model/src/nemochonk/model.rs b/crates/dluth-model/src/nemochonk/model.rs
+--- a/crates/dluth-model/src/nemochonk/model.rs
++++ b/crates/dluth-model/src/nemochonk/model.rs
+@@ -701,7 +701,7 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
+                 }
+                 BlockWeights::GdpMoe { moe, .. } | BlockWeights::DsaMoe { moe, .. } => {
+                     self.read_norm(&streams, &moe.ffn_conn.read_logit, &moe.ffn_norm, &mut tmp, &mut ffn_in);
+-                    self.run_moe(moe, &ffn_in, &shortcut_in, &mut update);
++                    self.run_moe(moe, &ffn_in, &ffn_in, &mut update);
+                     wide_residual_write(
+                         &mut streams,
+                         &update,

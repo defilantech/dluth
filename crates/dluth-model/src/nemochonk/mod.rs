@@ -3,6 +3,7 @@
 //! formatting.
 
 pub mod config;
+pub mod model;
 pub mod prompt;
 pub mod tekken;
 
@@ -11,5 +12,6 @@ pub use config::{
     NemoChonkConfig, NemoChonkDsaConfig, NemoChonkGdpConfig, NemoChonkMoeConfig, NemoChonkMtpConfig,
     NemoChonkQuantConfig, NemoChonkVisionConfig, NemoChonkWeightFormat, NemoChonkWideResidualConfig,
 };
+pub use model::{CpuNemoChonkOps, NemoChonk, NemoChonkCpu, NemoChonkOps};
 pub use prompt::{encode_chat, encode_single_turn, parse_completion, NemoChonkEffort, ParsedNemoChonkCompletion};
 pub use tekken::{SpecialTokenInfo, SpecialTokenPolicy, TekkenImageConfig, TekkenModelSettings, TekkenTokenizer};

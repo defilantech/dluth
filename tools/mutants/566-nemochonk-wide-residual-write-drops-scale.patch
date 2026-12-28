@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_nemochonk_golden tiny_nemochonk_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: wide_residual_write drops the factor of 2 on sigmoid(write_logit).
+diff --git a/crates/dluth-kernels/src/nemochonk.rs b/crates/dluth-kernels/src/nemochonk.rs
+--- a/crates/dluth-kernels/src/nemochonk.rs
++++ b/crates/dluth-kernels/src/nemochonk.rs
+@@ -71,7 +71,7 @@ pub fn wide_residual_write(
+         retention_logit.len()
+     );
+     for s in 0..num_streams {
+-        let write = 2.0 * sigmoid(write_logit[s]);
++        let write = sigmoid(write_logit[s]);
+         let retention = 1.0 - max_forget * sigmoid(-retention_logit[s]);
+         let stream = &mut streams[s * dim..(s + 1) * dim];
+         for (dst, &u) in stream.iter_mut().zip(update) {
