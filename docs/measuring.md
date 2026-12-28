@@ -805,6 +805,48 @@ against `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`real_nemochonk_gpu_vision_u
   tokens of 3-token MTP speculative decode (`39/69` accepted, `3.81 s` total) accurately identifying `"A red
   square centered on a solid blue background."`.
 
+## NemoChonk-Nano-95B-A7B-Preview WMMA prefill and HIP Graph decode on AMD Strix Halo (gfx1151), 2026-12-28 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, `225 GB/s`
+STREAM ceiling, ROCm `7.2.4`) against `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`128` greedy tokens on the
+same 33-token coding prompt, `effort: low`, after a 4-token warm-up, plus `250`-token and `991`-token cold
+prefill prompts). Target weights remain exact BF16 and MXFP4; only the MTP drafter's `lm_head` is quantized to
+Q8_0 (strictly verified against the exact BF16 target).
+
+- **Decode optimizations:** HIP Graph capture and device-position (`d_pos`) replay for `B = 1` decode, MTP
+  drafting, and `1 + K` verification; fused `w_qkvgdb` (GDP), `w_qkvk` (DSA), and `w_gate_down` (MoE)
+  projections; 2x K-unrolled `nemochonk_matvec_bf16`; compacted active-expert `nemochonk_moe_mxfp4_grouped`
+  (`BT = 4`); batched `nemochonk_dsa_sparse_mqa_dpos`; 2-stage parallel `argmax`; and Q8_0 MTP draft `lm_head`.
+- **Prefill optimizations (`--prompt-batch 1024`):** vectorized FP32-to-BF16 activation pre-casting
+  (`nemochonk_f32_to_bf16`); software-pipelined RDNA 3.5 BF16 WMMA (`nemochonk_matmul_bf16_wmma`, `BM = 128`,
+  `BN = 64`, `BK = 64`, 109 VGPRs, 0 spill, L2-friendly `(batch/128, rows/64)` grid); load-balanced
+  software-pipelined MXFP4 grouped MoE WMMA (`nemochonk_moe_mxfp4_grouped_wmma`, `BM = 32`, `BN = 128`,
+  `BK = 64`, 73 VGPRs, 0 spill, 1 thread per 32-weight MXFP4 block with `uint4` loads, BF16 `exp_mid`
+  intermediate); `float4`-vectorized split-row GDP prefill (`nemochonk_gdp_prep_prefill` +
+  `nemochonk_gdp_prefill_split` + `nemochonk_gdp_post_norm_batch`) and register sliding-window
+  `nemochonk_gdp_conv1d_silu_prefill`; 16-wave shared-KV `nemochonk_dsa_mqa_prefill`; `O(seq_len)` 4-pass
+  radix top-k (`dsa_select_topk_radix_256`) with exact lowest-index tie-breaking plus batched `>2K` sparse
+  DSA prefill (`nemochonk_dsa_indexer_scores_batch`, `nemochonk_dsa_select_topk_batch`,
+  `nemochonk_dsa_mqa_selected_batch`); and 1-pass register `wide_read_rmsnorm_batch` + shared-weight
+  `wide_write_batch`.
+- **Exact parity:** `tiny_nemochonk_gpu_matches_cpu_oracle_and_golden`,
+  `tiny_nemochonk_gpu_mtp_and_speculative_match_cpu_oracle`,
+  `tiny_nemochonk_gpu_vision_and_multimodal_match_cpu_oracle`, and
+  `nemochonk_gpu_prefill_fast_paths_match_cpu_oracle` all pass against the CPU oracle, and on the real 95.2B
+  model `guesses = 1, 2, 3` match `guesses = 0` on all `128/128` generated tokens.
+
+| Case | Baseline (PR #215) | Optimized (`gfx1151` WMMA + HIP Graphs) | Speedup |
+|---|---|---|---|
+| Plain decode (`guesses = 0`, 128 tok) | `18.04 tok/s` (`55.4 ms/sweep`) | **`19.47 tok/s`** (`51.4 ms/sweep`) | `1.08x` |
+| MTP `guesses = 1` (128 tok, `55/72`, `76.4%`) | `24.96 tok/s` (`69.7 ms/sweep`) | **`27.50 tok/s`** (`64.2 ms/sweep`) | `1.10x` (`1.41x` vs plain) |
+| MTP `guesses = 2` (128 tok, `69/115`, `60.0%`) | `24.28 tok/s` (`87.2 ms/sweep`) | **`29.27 tok/s`** (`74.8 ms/sweep`) | `1.21x` (`1.50x` vs plain) |
+| MTP `guesses = 3` (128 tok, `78/145`, `53.8%`) | `25.45 tok/s` (`99.8 ms/sweep`) | **`30.67 tok/s`** (`84.5 ms/sweep`) | `1.21x` (`1.58x` vs plain) |
+| TTFT (33-token prompt) | `0.38 s` (`87.7 tok/s`) | **`0.19 s`** (`171.5 tok/s`) | `2.00x` |
+| Batched prefill (`250` tokens) | `2.68 s` (`93.2 tok/s`) | **`0.38 s`** (`658.3 tok/s`) | `7.06x` |
+| Batched prefill (`991` tokens, `--prompt-batch 1024`) | - | **`0.88 s`** (`1,125.4 tok/s`) | `12.08x` vs `93.2` |
+| Cold 8K prefill + MTP decode (`8,101` prompt tok, `128` gen, `>2K` sparse DSA) | - | **`9.25 s`** (`875.8` prompt / **`27.7`** gen tok/s) | `O(seq_len)` radix top-k |
+| Pixtral vision encode (`20x20` patches, `100` tokens) | `581.6 ms` (PR #216) | **`183.5 ms`** (`2.18 s` end-to-end vs `3.81 s`) | `3.17x` (`1.75x` e2e) |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

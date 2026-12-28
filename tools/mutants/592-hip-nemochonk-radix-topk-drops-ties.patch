@@ -1,0 +1,18 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+# Bug: dsa_select_topk_radix_256 skips emitting threshold-equal ties, corrupting sparse top-k selection when scores tie at 0.0.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -509,11 +509,6 @@ __device__ __forceinline__ void dsa_select_topk_radix_256(
+         if (is_gt) {
+             uint32_t pos = gt_written + sh_gt_off[wave] + __popc(w_gt & lane_mask);
+             selected[pos] = t;
+-        } else if (is_eq) {
+-            uint32_t rank = eq_written + sh_eq_off[wave] + __popc(w_eq & lane_mask);
+-            if (rank < rem) {
+-                selected[gt_total + rank] = t;
+-            }
+         }
+         gt_written += sh_gt_chunk;
+         eq_written += sh_eq_chunk;

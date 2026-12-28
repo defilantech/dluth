@@ -4,12 +4,12 @@
 diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
 --- a/crates/dluth-hip/kernels/nemochonk.hip
 +++ b/crates/dluth-hip/kernels/nemochonk.hip
-@@ -1138,7 +1138,7 @@ extern "C" __global__ void nemochonk_matmul_bf16(
-         } else if (nb == 4u) {
-             for (uint32_t k = lane; k < nvec; k += WARP) {
-                 LOAD_W8();
--                DOT_J(0); DOT_J(1); DOT_J(2); DOT_J(3);
-+                DOT_J(0); DOT_J(0); DOT_J(2); DOT_J(3);
-             }
-         } else if (nb == 3u) {
-             for (uint32_t k = lane; k < nvec; k += WARP) {
+@@ -1053,7 +1053,7 @@ extern "C" __global__ void nemochonk_matmul_bf16(
+             float w6 = bf16_to_f32((pack_v).w & 0xFFFFu); \
+             float w7 = bf16_to_f32((pack_v).w >> 16); \
+             { float4 xa = x0[(k2_v)], xb = x0[(k2_v) + 1u]; a0 += w0*xa.x + w1*xa.y + w2*xa.z + w3*xa.w + w4v*xb.x + w5*xb.y + w6*xb.z + w7*xb.w; } \
+-            { float4 xa = x1[(k2_v)], xb = x1[(k2_v) + 1u]; a1 += w0*xa.x + w1*xa.y + w2*xa.z + w3*xa.w + w4v*xb.x + w5*xb.y + w6*xb.z + w7*xb.w; } \
++            { float4 xa = x0[(k2_v)], xb = x0[(k2_v) + 1u]; a1 += w0*xa.x + w1*xa.y + w2*xa.z + w3*xa.w + w4v*xb.x + w5*xb.y + w6*xb.z + w7*xb.w; } \
+             { float4 xa = x2[(k2_v)], xb = x2[(k2_v) + 1u]; a2 += w0*xa.x + w1*xa.y + w2*xa.z + w3*xa.w + w4v*xb.x + w5*xb.y + w6*xb.z + w7*xb.w; } \
+             { float4 xa = x3[(k2_v)], xb = x3[(k2_v) + 1u]; a3 += w0*xa.x + w1*xa.y + w2*xa.z + w3*xa.w + w4v*xb.x + w5*xb.y + w6*xb.z + w7*xb.w; } \
+         } while (0)
