@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+# Bug: nemochonk_dsa_mqa_prefill drops causal masking by attending to start_pos + batch instead of start_pos + b + 1.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -3676,7 +3676,7 @@ extern "C" __global__ void nemochonk_dsa_mqa_prefill(
+     uint32_t tid = threadIdx.x;
+     uint32_t hq = tid >> 5;   // 0..15 (1 wave per query head!)
+     uint32_t lane = tid & 31u;
+-    uint32_t seq_len = start_pos + b + 1u;
++    uint32_t seq_len = start_pos + batch;
+     float scale = rsqrtf(256.0f);
+ 
+     __shared__ float sh_k[16][256];

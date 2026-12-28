@@ -1,24 +1,19 @@
 # needs: hip
 # test: cargo test --release -p dluth-hip --test nemochonk_parity tiny_nemochonk_gpu_matches_cpu_oracle_and_golden
-# Bug: nemochonk_gdp_recurrent_norm applies decay on every Householder update instead of once on step 0.
+# Bug: nemochonk_gdp_recurrent_norm_batch applies decay on every Householder update instead of once before step 0.
 diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
 --- a/crates/dluth-hip/kernels/nemochonk.hip
 +++ b/crates/dluth-hip/kernels/nemochonk.hip
-@@ -312,13 +312,13 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm(
-     // Decay state ONCE before Householder update 0.
-     float decay = sh_decay;
-     uint32_t s_elems = v_dim * qk_dim;
--    for (uint32_t idx = tid; idx < s_elems; idx += blockDim.x) {
--        S[idx] *= decay;
--    }
--    __syncthreads();
+@@ -2561,10 +2561,10 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
+         if (tid == 0u) sh_decay = expf(a_val * softplus_f32(decay_raw[hv] + dt_b));
+         __syncthreads();
+         float decay = sh_decay;
+-        for (uint32_t idx = tid; idx < s_elems; idx += blockDim.x) S[idx] *= decay;
+-        __syncthreads();
  
-     for (uint32_t u = 0; u < num_householder; ++u) {
-+        for (uint32_t idx = tid; idx < s_elems; idx += blockDim.x) {
-+            S[idx] *= decay;
-+        }
-+        __syncthreads();
-         uint32_t k_off = (hk * num_householder + u) * qk_dim;
-         uint32_t v_off = (hv * num_householder + u) * v_dim;
- 
-         // L2-normalize k[hk, u] into sh_vec (eps = 1e-6).
+         for (uint32_t u = 0; u < num_householder; ++u) {
++            for (uint32_t idx = tid; idx < s_elems; idx += blockDim.x) S[idx] *= decay;
++            __syncthreads();
+             uint32_t k_off = (hk * num_householder + u) * qk_dim;
+             uint32_t v_off = (hv * num_householder + u) * v_dim;
+             float k_ss = 0.0f;

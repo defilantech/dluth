@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+# Bug: nemochonk_moe_mxfp4_grouped_wmma skips dequantizing the prefetched next K-tile into LDS.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -3044,7 +3044,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_moe_mxfp4_grouped
+ 
+         if (k0 + 64u < cols) {
+             __syncthreads();
+-            dequant_store_lds();
+             __syncthreads();
+         }
+     }

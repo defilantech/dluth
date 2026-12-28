@@ -72,11 +72,13 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   reasoning, and `[TOOL_CALLS]`/`[ARGS]` tool calling. Runs on the CPU reference oracle (`dluth generate` and
   `dluth serve`, verified against a seeded tiny fixture and the real 95.2B checkpoint) and on an AMD Strix
   Halo (`gfx1151`) via `dluth-hip serve` and `dluth-hip generate` with ahead-of-time Wave32 HIP kernels,
-  batched prompt prefill, 16 MiB staged weight upload, and built-in 3-token Shortcut-MoE MTP speculative
-  decoding, encoding `20x20` patch (`100` merged token) images in `581.6 ms`, reading prompts at `87.7` to
-  `93.2` tokens/s (`0.38 s` TTFT on a 33-token prompt, `2.68 s` on 250 tokens), and decoding the real 95.2B
-  checkpoint at `18.04` tokens/s plain and `25.45` tokens/s with `--guesses 3` (`1.41x`, `2.51`
-  tokens/sweep, `128/128` exact parity with `--guesses 0` and the CPU oracle).
+  software-pipelined RDNA 3.5 BF16 WMMA and grouped MXFP4 MoE WMMA prefill, split-row GDP and shared-KV DSA
+  prefill, HIP Graph decode replay, 16 MiB staged weight upload, and built-in 3-token Shortcut-MoE MTP
+  speculative decoding with a Q8_0 draft `lm_head` (target model stays exact BF16 + MXFP4). It encodes
+  `20x20` patch (`100` merged token) images in `183.5 ms`, prefills prompts at `658.3` tokens/s on 250 tokens
+  (`0.38 s`) and `1,125.4` tokens/s on 991 tokens (`0.88 s`, `0.19 s` TTFT on a 33-token prompt), and decodes
+  the real 95.2B checkpoint at `19.47` tokens/s plain (`51.4 ms/sweep`) and `30.67` tokens/s with
+  `--guesses 3` (`84.5 ms/sweep`, `1.58x`, `128/128` exact parity with `--guesses 0` and the CPU oracle).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -151,7 +153,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1 on the GPU | 16; 32 (NemoChonk HIP), 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4/NemoChonk HIP or 4,096 on DeepSeek-V4.1 on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), 1024 (NemoChonk HIP), or 4096 (DeepSeek-V4.1) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |

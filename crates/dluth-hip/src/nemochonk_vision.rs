@@ -103,6 +103,8 @@ struct VisionLayerDev<'d> {
 
 struct VisionKernels<'m> {
     matmul_bf16: Kernel<'m>,
+    matmul_bf16_wmma: Kernel<'m>,
+    f32_to_bf16: Kernel<'m>,
     rmsnorm_batch: Kernel<'m>,
     add_inplace: Kernel<'m>,
     rope_2d: Kernel<'m>,
@@ -116,6 +118,8 @@ impl<'m> VisionKernels<'m> {
     fn load(module: &'m Module<'_>) -> Result<Self, ModelError> {
         Ok(Self {
             matmul_bf16: module.kernel("nemochonk_matmul_bf16").map_err(hip_err)?,
+            matmul_bf16_wmma: module.kernel("nemochonk_matmul_bf16_wmma").map_err(hip_err)?,
+            f32_to_bf16: module.kernel("nemochonk_f32_to_bf16").map_err(hip_err)?,
             rmsnorm_batch: module.kernel("nemochonk_rmsnorm_batch").map_err(hip_err)?,
             add_inplace: module.kernel("nemochonk_add_inplace").map_err(hip_err)?,
             rope_2d: module.kernel("nemochonk_vit_rope_2d").map_err(hip_err)?,
@@ -200,10 +204,12 @@ impl<'d, 'm> HipNemoChonkVision<'d, 'm> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_matmul(
         &self,
         weight: &OwnedBuf<'d>,
         x: &OwnedBuf<'d>,
+        x_bf16: &OwnedBuf<'d>,
         out: &OwnedBuf<'d>,
         rows: usize,
         cols: usize,
@@ -217,19 +223,42 @@ impl<'d, 'm> HipNemoChonkVision<'d, 'm> {
         let mut b = batch as u32;
         let mut apply = 0u32;
         let mut clamp = 1.0f32;
-        let mut args = [
-            ptr_arg(&mut w_p),
-            ptr_arg(&mut x_p),
-            ptr_arg(&mut o_p),
-            u32_arg(&mut r),
-            u32_arg(&mut c),
-            u32_arg(&mut b),
-            u32_arg(&mut apply),
-            f32_arg(&mut clamp),
-        ];
-        // SAFETY: `weight[rows, cols]` BF16, `x[batch, cols]` f32, `out[batch, rows]` f32.
-        unsafe { self.k.matmul_bf16.launch((r.div_ceil(4), b.div_ceil(16), 1), (128, 1, 1), &mut args) }
-            .map_err(hip_err)
+        if batch >= 32 && cols.is_multiple_of(64) {
+            let mut xb_p = x_bf16.handle();
+            let mut n = (batch * cols) as u32;
+            let units = if n.is_multiple_of(8) { n / 8 } else { n };
+            let mut c_args = [ptr_arg(&mut x_p), ptr_arg(&mut xb_p), u32_arg(&mut n)];
+            // SAFETY: `x` holds `batch * cols` f32s and `x_bf16` holds at least `batch * cols` u16s.
+            unsafe { self.k.f32_to_bf16.launch((units.div_ceil(256), 1, 1), (256, 1, 1), &mut c_args) }
+                .map_err(hip_err)?;
+            let mut args = [
+                ptr_arg(&mut w_p),
+                ptr_arg(&mut xb_p),
+                ptr_arg(&mut o_p),
+                u32_arg(&mut r),
+                u32_arg(&mut c),
+                u32_arg(&mut b),
+                u32_arg(&mut apply),
+                f32_arg(&mut clamp),
+            ];
+            // SAFETY: `cols % 64 == 0`, `weight[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out[batch, rows]` f32.
+            unsafe { self.k.matmul_bf16_wmma.launch((b.div_ceil(128), r.div_ceil(64), 1), (256, 1, 1), &mut args) }
+                .map_err(hip_err)
+        } else {
+            let mut args = [
+                ptr_arg(&mut w_p),
+                ptr_arg(&mut x_p),
+                ptr_arg(&mut o_p),
+                u32_arg(&mut r),
+                u32_arg(&mut c),
+                u32_arg(&mut b),
+                u32_arg(&mut apply),
+                f32_arg(&mut clamp),
+            ];
+            // SAFETY: `weight[rows, cols]` BF16, `x[batch, cols]` f32, `out[batch, rows]` f32.
+            unsafe { self.k.matmul_bf16.launch((r.div_ceil(4), b.div_ceil(4), 1), (128, 1, 1), &mut args) }
+                .map_err(hip_err)
+        }
     }
 
     fn launch_rmsnorm(
@@ -323,17 +352,19 @@ impl NemoChonkVisionEncoder for HipNemoChonkVision<'_, '_> {
         let ctx = OwnedBuf::alloc(self.dev, n_tok * dv * 4)?;
         let gate = OwnedBuf::alloc(self.dev, n_tok * inter * 4)?;
         let up = OwnedBuf::alloc(self.dev, n_tok * inter * 4)?;
+        let x_bf16 =
+            OwnedBuf::alloc(self.dev, n_tok * dv.max(inter).max(patch_flat).max(merged_dim).max(self.text_dim) * 2)?;
 
         // 1. patch_conv + ln_pre
-        self.launch_matmul(&self.patch_conv, &patches_dev, &normed, dv, patch_flat, n_tok)?;
+        self.launch_matmul(&self.patch_conv, &patches_dev, &x_bf16, &normed, dv, patch_flat, n_tok)?;
         self.launch_rmsnorm(&normed, &self.ln_pre, &x, n_tok, dv, VISION_NORM_EPS)?;
 
         // 2. 30 ViT layers
         for layer in &self.layers {
             self.launch_rmsnorm(&x, &layer.attn_norm, &normed, n_tok, dv, VISION_NORM_EPS)?;
-            self.launch_matmul(&layer.wq, &normed, &q, dv, dv, n_tok)?;
-            self.launch_matmul(&layer.wk, &normed, &k, dv, dv, n_tok)?;
-            self.launch_matmul(&layer.wv, &normed, &vv, dv, dv, n_tok)?;
+            self.launch_matmul(&layer.wq, &normed, &x_bf16, &q, dv, dv, n_tok)?;
+            self.launch_matmul(&layer.wk, &normed, &x_bf16, &k, dv, dv, n_tok)?;
+            self.launch_matmul(&layer.wv, &normed, &x_bf16, &vv, dv, dv, n_tok)?;
 
             // 2D RoPE on Q and K
             {
@@ -377,13 +408,13 @@ impl NemoChonkVisionEncoder for HipNemoChonkVision<'_, '_> {
                 unsafe { self.k.attn.launch((nt, nh, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
             }
 
-            self.launch_matmul(&layer.wo, &ctx, &normed, dv, dv, n_tok)?;
+            self.launch_matmul(&layer.wo, &ctx, &x_bf16, &normed, dv, dv, n_tok)?;
             self.launch_add_inplace(&x, &normed, n_tok * dv)?;
 
             // SwiGLU FFN
             self.launch_rmsnorm(&x, &layer.ffn_norm, &normed, n_tok, dv, VISION_NORM_EPS)?;
-            self.launch_matmul(&layer.w1, &normed, &gate, inter, dv, n_tok)?;
-            self.launch_matmul(&layer.w3, &normed, &up, inter, dv, n_tok)?;
+            self.launch_matmul(&layer.w1, &normed, &x_bf16, &gate, inter, dv, n_tok)?;
+            self.launch_matmul(&layer.w3, &normed, &x_bf16, &up, inter, dv, n_tok)?;
             {
                 let mut gp = gate.handle();
                 let mut up_p = up.handle();
@@ -394,7 +425,7 @@ impl NemoChonkVisionEncoder for HipNemoChonkVision<'_, '_> {
                 unsafe { self.k.swiglu_mul.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
                     .map_err(hip_err)?;
             }
-            self.launch_matmul(&layer.w2, &gate, &normed, dv, inter, n_tok)?;
+            self.launch_matmul(&layer.w2, &gate, &x_bf16, &normed, dv, inter, n_tok)?;
             self.launch_add_inplace(&x, &normed, n_tok * dv)?;
         }
 
@@ -422,11 +453,11 @@ impl NemoChonkVisionEncoder for HipNemoChonkVision<'_, '_> {
             unsafe { self.k.patch_merge.launch((merged_n as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
         }
         let merged = OwnedBuf::alloc(self.dev, merged_n * dv * 4)?;
-        self.launch_matmul(&self.merging_layer, &merged_in, &merged, dv, merged_dim, merged_n)?;
+        self.launch_matmul(&self.merging_layer, &merged_in, &x_bf16, &merged, dv, merged_dim, merged_n)?;
 
         // 5. VisionLanguageAdapter (w_in -> gelu_tanh -> w_out)
         let adapter_mid = OwnedBuf::alloc(self.dev, merged_n * self.text_dim * 4)?;
-        self.launch_matmul(&self.adapter_w_in, &merged, &adapter_mid, self.text_dim, dv, merged_n)?;
+        self.launch_matmul(&self.adapter_w_in, &merged, &x_bf16, &adapter_mid, self.text_dim, dv, merged_n)?;
         {
             let mut xp = adapter_mid.handle();
             let mut n = (merged_n * self.text_dim) as u32;
@@ -435,7 +466,15 @@ impl NemoChonkVisionEncoder for HipNemoChonkVision<'_, '_> {
             unsafe { self.k.gelu_tanh.launch((n.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
         }
         let out_dev = OwnedBuf::alloc(self.dev, merged_n * self.text_dim * 4)?;
-        self.launch_matmul(&self.adapter_w_out, &adapter_mid, &out_dev, self.text_dim, self.text_dim, merged_n)?;
+        self.launch_matmul(
+            &self.adapter_w_out,
+            &adapter_mid,
+            &x_bf16,
+            &out_dev,
+            self.text_dim,
+            self.text_dim,
+            merged_n,
+        )?;
 
         let mut bytes = vec![0u8; merged_n * self.text_dim * 4];
         self.dev.download(out_dev.buf(), &mut bytes).map_err(core_err)?;

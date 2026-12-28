@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_prefill_fast_paths_match_cpu_oracle
+# Bug: nemochonk_matmul_bf16_wmma skips storing the prefetched next K-tile into LDS.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -2156,7 +2156,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_matmul_bf16_wmma(
+ 
+         if (k0 + 64u < cols) {
+             __syncthreads();
+-            store_tile_lds();
+             __syncthreads();
+         }
+     }
