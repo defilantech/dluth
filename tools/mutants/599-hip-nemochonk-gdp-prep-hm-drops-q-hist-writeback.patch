@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_and_fused_wide_match_cpu_oracle
+# Bug: nemochonk_gdp_conv1d_prep_hm drops the final Q conv history tap writeback.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -5108,7 +5108,7 @@ extern "C" __global__ void nemochonk_gdp_conv1d_prep_hm(
+             #pragma unroll
+             for (uint32_t j = 0; j < 4u; ++j) {
+                 float* ho = q_hist_out + static_cast<uint64_t>(ch0 + j) * 3u;
+-                ho[0] = h0[j]; ho[1] = h1[j]; ho[2] = h2[j];
++                ho[0] = h0[j]; ho[1] = h1[j];
+             }
+         }
+     } else {

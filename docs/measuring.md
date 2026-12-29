@@ -929,6 +929,44 @@ Changes over PR #218:
 | Decode at 144K context (`128` tok, `82/134` accepted) | `31.4 tok/s` (`94.8 ms/sweep` at 136K) | **`29.9 tok/s`** (`93.0 ms/sweep`) | `1.02x` sweep |
 | Unified memory footprint (`1M` context loaded) | `73 GiB` (`47 GiB` free) | **`75 GiB`** (`45 GiB` free) | `+2 GiB` for 4x batch |
 
+## NemoChonk-Nano-95B-A7B-Preview chunked WY GDP, zero-copy prep, and fused wide-residual passes on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576` (1M tokens),
+`--guesses 3`, and default `--prompt-batch 4096` (target weights remain exact BF16 and MXFP4). Changes
+over PR #219:
+
+- **Zero-copy strided GDP conv1d+SiLU + L2-norm + decay/beta prep (`nemochonk_gdp_conv1d_prep_hm`, `82`
+  VGPRs, `0` spill):** reads `q`, `k`, `v`, `decay`, and `beta` directly from `fused_out` into head-major
+  BF16 (`q_hm`, `k_hm`, `v_hm`) and FP32 (`ld_hm`, `bt_hm`) while updating `q_conv`/`k_conv`/`v_conv` in
+  one pass. Eliminates `deinterleave_6` on all 32 GDP layers, 3x `gdp_conv1d_silu_prefill`, and
+  `gdp_prep_prefill`, and shrinks GDP scratch buffers by ~`435 MB` (`46 GiB` available at 1M context).
+- **Single-kernel all-in-LDS WMMA Chunked WY GDP (`nemochonk_gdp_wy_all_in_one_c16`, `237` VGPRs, `0`
+  spill):** runs `C = 16` tokens (`N = 48` Householder-3 steps) per chunk with all WY factors (`A`, `T`,
+  `W`, `U`, `Attn`, `Vnew`, `Kdec`) inside 64 KB LDS (zero extra scratch DRAM), fusing strided
+  `silu(gate)`, per-head `o_norm` RMSNorm, and optional direct BF16 output into `x_bf16`. Cuts 32-layer
+  GDP prefill from ~`506 ms` to `232.7 ms` per 4K tokens (`2.17x`).
+- **Fused wide-residual write + read + dual-read + direct BF16 cast (`nemochonk_wide_write_read_rmsnorm_batch`,
+  `46` VGPRs, `0` spill):** fuses each sublayer's `wide_write` with the next block's entry `wide_read`
+  (and `shortcut_in` dual-read for `GdpMoe`/`DsaMoe`) plus direct BF16 output in both batched prefill and
+  HIP Graph decode/verify, eliminating ~`100` separate `streams` read passes and ~`72` `f32_to_bf16` calls.
+- **Fused BF16 epilogues on `nemochonk_matmul_bf16_wmma_128` (`169` VGPRs, `0` spill) and
+  `nemochonk_moe_reduce_rmsnorm_batch` (`19` VGPRs, `0` spill):** keeps `dense_mid`, `shared_mid`, and
+  `routed_latent -> up_proj` in BF16 without intermediate `f32_to_bf16` passes.
+- **Exact parity:** `nemochonk_gpu_gdp_wy_and_fused_wide_match_cpu_oracle` and the extended
+  `nemochonk_gpu_batch4096_wmma_and_moe_decode_match_cpu_oracle` verify all new and updated kernels
+  against the CPU oracle, and HIP mutants `573`, `588`, `589`, `590`, `595`, `596`, `597`, `598`, `599`,
+  and `600` are all caught.
+
+| Case (`--context 1048576`, `--guesses 3`, `--prompt-batch 4096`) | Before (PR #219) | After (WY GDP + fused wide-residual + BF16 epilogues) | Speedup |
+|---|---|---|---|
+| Short MTP decode (`guesses = 3`, 128 tok, server) | `31.2 tok/s` (`79.0 ms/sweep`) | **`30.5 tok/s`** (`80.2 ms/sweep`, `75/151` acc) | parity |
+| Cold 4K prefill (`4,062` tok, `0` cached, server) | `2.98 s` (`1,348.7 tok/s` at 4,019 tok) | **`2.62 s`** (**`1,547.9 tok/s`**) | **`1.15x`** |
+| Cold 8K prefill (`7,601` tok, `0` cached, exact `LONG_CTX_OK`) | `6.36 s` (`1,274.1 tok/s` at 8,103 tok) | **`5.21 s`** (**`1,460.2 tok/s`**) | **`1.15x`** |
+| Cold 134K prefill (`133,676` tok, `0` cached, server) | `129.77 s` (`1,110.1 tok/s` at 144K) | **`106.16 s`** (**`1,259.2 tok/s`**) | **`1.13x`** |
+| Decode at 134K context (`64` tok, `41/63` accepted) | `29.9 tok/s` (`93.0 ms/sweep` at 144K) | **`30.6 tok/s`** (`93.5 ms/sweep`) | parity |
+| Unified memory footprint (`1M` context loaded) | `75 GiB` (`45 GiB` free) | **`75 GiB`** (`46 GiB` free) | ~`435 MB` saved |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:
