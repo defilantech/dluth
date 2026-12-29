@@ -981,6 +981,603 @@ fn nemochonk_gpu_prefill_fast_paths_match_cpu_oracle() {
             dev.free(b).unwrap();
         }
     }
+
+    // 7. Native packed FP8-E4M3+UE8M0 DSA cache + BF16 WMMA tiled indexer (`n_heads == 4`, prefill +
+    //    persistent d_pos) + 2-stage 8-way d_pos radix top-k (including forced ties) + packed FP8 sparse
+    //    MQA (`dpos_fp8` & `shared_fp8`) vs CPU oracle.
+    {
+        use dluth_kernels::nemochonk::{dsa_indexer_select, quantize_dequant_fp8_ue8m0};
+        // `start_pos = 420 > 8 * topk (384)` exercises 2-stage 8-way d_pos top-k; `sub = 67` exercises
+        // `blockIdx.y > 0` (>64 tokens) AND partial 4-token quad (`67 % 4 == 3`).
+        let (sub, start_pos, topk, n_heads, head_dim) = (67usize, 420usize, 48usize, 16usize, 256usize);
+        let (idx_nh, idx_hd) = (4usize, 128usize);
+        let max_sl = start_pos + sub;
+        let q: Vec<f32> = (0..sub * n_heads * head_dim).map(|_| next_f32(0.5)).collect();
+        // Use wide scale range (0.2..8.0) across rows so UE8M0 scale errors cannot hide.
+        let kc_raw: Vec<f32> =
+            (0..max_sl * head_dim).map(|i| next_f32(if (i / 128) % 2 == 0 { 8.0 } else { 0.25 })).collect();
+        let vc_raw: Vec<f32> =
+            (0..max_sl * head_dim).map(|i| next_f32(if (i / 128) % 2 == 0 { 6.0 } else { 0.2 })).collect();
+        let idx_q_raw: Vec<f32> = (0..sub * idx_nh * idx_hd).map(|_| next_f32(1.5)).collect();
+        let idx_w: Vec<f32> = (0..sub * idx_nh).map(|_| next_f32(1.0)).collect();
+        let mut idx_k_raw: Vec<f32> =
+            (0..max_sl * idx_hd).map(|i| next_f32(if (i / 128) % 3 == 0 { 10.0 } else { 0.4 })).collect();
+        // Force a zero block spanning Stage-1 slices so 2-stage tie-breaking is also exercised.
+        for v in &mut idx_k_raw[120 * idx_hd..240 * idx_hd] {
+            *v = 0.0;
+        }
+
+        // CPU oracle: per-128 UE8M0 FP8 round-trip of K, V, idx_k, and idx_q.
+        let mut kc_ref = vec![0.0f32; kc_raw.len()];
+        let mut vc_ref = vec![0.0f32; vc_raw.len()];
+        let mut idx_k_ref = vec![0.0f32; idx_k_raw.len()];
+        let mut idx_q_ref = vec![0.0f32; idx_q_raw.len()];
+        quantize_dequant_fp8_ue8m0(&kc_raw, 128, 0.0, &mut kc_ref);
+        quantize_dequant_fp8_ue8m0(&vc_raw, 128, 0.0, &mut vc_ref);
+        quantize_dequant_fp8_ue8m0(&idx_k_raw, 128, 1e-4, &mut idx_k_ref);
+        quantize_dequant_fp8_ue8m0(&idx_q_raw, 128, 1e-4, &mut idx_q_ref);
+
+        let d_q = upload_f32(&q);
+        let d_kc_raw = upload_f32(&kc_raw);
+        let d_vc_raw = upload_f32(&vc_raw);
+        let d_ik_raw = upload_f32(&idx_k_raw);
+        let d_iq = upload_f32(&idx_q_ref);
+        let d_iw = upload_f32(&idx_w);
+        let d_iq_bf16 = dev.alloc(sub * idx_nh * idx_hd * 2).unwrap();
+        let d_kq = dev.alloc(max_sl * head_dim).unwrap();
+        let d_ksc = dev.alloc(max_sl * (head_dim / 128) * 4).unwrap();
+        let d_vq = dev.alloc(max_sl * head_dim).unwrap();
+        let d_vsc = dev.alloc(max_sl * (head_dim / 128) * 4).unwrap();
+        let d_ikq = dev.alloc(max_sl * idx_hd).unwrap();
+        let d_iksc = dev.alloc(max_sl * 4).unwrap();
+        let d_sc = dev.alloc(sub * max_sl * 4).unwrap();
+        let d_sel = dev.alloc(sub * topk * 4).unwrap();
+        let d_s1_sc = dev.alloc(4 * 8 * topk * 4).unwrap();
+        let d_s1_idx = dev.alloc(4 * 8 * topk * 4).unwrap();
+        let d_out_shared = dev.alloc(sub * n_heads * head_dim * 4).unwrap();
+        let d_out_dpos = dev.alloc(4 * n_heads * head_dim * 4).unwrap();
+        let d_pos = dev.alloc(4).unwrap();
+
+        let k_write = module.kernel("nemochonk_dsa_cache_write_fp8_128").unwrap();
+        let k_cast = module.kernel("nemochonk_f32_to_bf16").unwrap();
+        let k_wmma = module.kernel("nemochonk_dsa_indexer_scores_wmma").unwrap();
+        let k_sel_b = module.kernel("nemochonk_dsa_select_topk_batch").unwrap();
+        let k_sel_d1 = module.kernel("nemochonk_dsa_select_topk_dpos_s1").unwrap();
+        let k_sel_d2 = module.kernel("nemochonk_dsa_select_topk_dpos").unwrap();
+        let k_mqa_sh = module.kernel("nemochonk_dsa_mqa_shared_fp8").unwrap();
+        let k_mqa_dp = module.kernel("nemochonk_dsa_sparse_mqa_dpos_fp8").unwrap();
+
+        // Write K, V, and idx_k into native packed FP8 caches.
+        for (src_h, dst_q, dst_sc, dim, fl) in [
+            (d_kc_raw.handle, d_kq.handle, d_ksc.handle, head_dim as u32, 0.0f32),
+            (d_vc_raw.handle, d_vq.handle, d_vsc.handle, head_dim as u32, 0.0f32),
+            (d_ik_raw.handle, d_ikq.handle, d_iksc.handle, idx_hd as u32, 1e-4f32),
+        ] {
+            let mut s = src_h;
+            let mut qh = dst_q;
+            let mut sch = dst_sc;
+            let mut pp = 0u64;
+            let mut po = 0u32;
+            let mut nb = max_sl as u32;
+            let mut dm = dim;
+            let mut af = fl;
+            let mut args = [
+                ptr_arg(&mut s),
+                ptr_arg(&mut qh),
+                ptr_arg(&mut sch),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut nb),
+                u32_arg(&mut dm),
+                f32_arg(&mut af),
+            ];
+            let gx = nb * (dm / 128);
+            // SAFETY: buffers hold `max_sl * dim` packed FP8 bytes and `max_sl * (dim / 128)` scales.
+            unsafe { k_write.launch((gx, 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+
+        // Cast `idx_q_ref` -> BF16 (exact because E4M3*UE8M0 has <= 3 mantissa bits).
+        {
+            let mut s = d_iq.handle;
+            let mut dst = d_iq_bf16.handle;
+            let mut n = (sub * idx_nh * idx_hd) as u32;
+            let mut args = [ptr_arg(&mut s), ptr_arg(&mut dst), u32_arg(&mut n)];
+            // SAFETY: `n` is a multiple of 8 and buffers fit `n` elements.
+            unsafe { k_cast.launch(((n / 8).div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+
+        // Prefill mode (`pos_ptr == null`): 35 tokens (> 32 so 2 blocks in Y + odd tail) x 165 keys (> 64).
+        let w_scale = (idx_hd as f32).powf(-0.5) * (idx_nh as f32).powf(-0.5);
+        {
+            let mut iq = d_iq_bf16.handle;
+            let mut iw = d_iw.handle;
+            let mut ikq = d_ikq.handle;
+            let mut iksc = d_iksc.handle;
+            let mut ikf = 0u64;
+            let mut sc = d_sc.handle;
+            let mut pp = 0u64;
+            let mut po = start_pos as u32;
+            let mut sb = sub as u32;
+            let mut ss = max_sl as u32;
+            let mut tk = topk as u32;
+            let mut ws = w_scale;
+            let mut args = [
+                ptr_arg(&mut iq),
+                ptr_arg(&mut iw),
+                ptr_arg(&mut ikq),
+                ptr_arg(&mut iksc),
+                ptr_arg(&mut ikf),
+                ptr_arg(&mut sc),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut sb),
+                u32_arg(&mut ss),
+                u32_arg(&mut tk),
+                f32_arg(&mut ws),
+            ];
+            // SAFETY: `d_sc` holds `sub * max_sl` f32s; `d_iq_bf16` holds `sub * 4 * 128` u16s.
+            unsafe { k_wmma.launch((ss.div_ceil(64), sb.div_ceil(64), 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut sc = d_sc.handle;
+            let mut sel = d_sel.handle;
+            let mut sp = start_pos as u32;
+            let mut sb = sub as u32;
+            let mut ss = max_sl as u32;
+            let mut tk = topk as u32;
+            let mut args = [
+                ptr_arg(&mut sc),
+                ptr_arg(&mut sel),
+                u32_arg(&mut sp),
+                u32_arg(&mut sb),
+                u32_arg(&mut ss),
+                u32_arg(&mut tk),
+            ];
+            // SAFETY: `d_sel` holds `sub * topk` u32s.
+            unsafe { k_sel_b.launch((sb, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut qp = d_q.handle;
+            let mut kq = d_kq.handle;
+            let mut ksc = d_ksc.handle;
+            let mut vq = d_vq.handle;
+            let mut vsc = d_vsc.handle;
+            let mut sel = d_sel.handle;
+            let mut out = d_out_shared.handle;
+            let mut sp = start_pos as u32;
+            let mut sb = sub as u32;
+            let mut tk = topk as u32;
+            let mut args = [
+                ptr_arg(&mut qp),
+                ptr_arg(&mut kq),
+                ptr_arg(&mut ksc),
+                ptr_arg(&mut vq),
+                ptr_arg(&mut vsc),
+                ptr_arg(&mut sel),
+                ptr_arg(&mut out),
+                u32_arg(&mut sp),
+                u32_arg(&mut sb),
+                u32_arg(&mut tk),
+            ];
+            // SAFETY: `n_heads == 16`, `head_dim == 256`, packed FP8 KV covers `max_sl`.
+            unsafe { k_mqa_sh.launch((sb, 1, 1), (512, 1, 1), &mut args) }.unwrap();
+        }
+
+        let got_sel = download_u32(&d_sel, sub * topk);
+        let got_shared = download_f32(&d_out_shared, sub * n_heads * head_dim);
+
+        // Persistent `d_pos` HIP-Graph mode on the first 4 tokens (`batch = 4`).
+        dev.upload(&d_pos, &(start_pos as u32).to_le_bytes()).unwrap();
+        dev.zero_async(&d_sc).unwrap();
+        dev.zero_async(&d_sel).unwrap();
+        {
+            let mut iq = d_iq_bf16.handle;
+            let mut iw = d_iw.handle;
+            let mut ikq = d_ikq.handle;
+            let mut iksc = d_iksc.handle;
+            let mut ikf = 0u64;
+            let mut sc = d_sc.handle;
+            let mut pp = d_pos.handle;
+            let mut po = 0u32;
+            let mut sb = 4u32;
+            let mut ss = max_sl as u32;
+            let mut tk = topk as u32;
+            let mut ws = w_scale;
+            let mut args = [
+                ptr_arg(&mut iq),
+                ptr_arg(&mut iw),
+                ptr_arg(&mut ikq),
+                ptr_arg(&mut iksc),
+                ptr_arg(&mut ikf),
+                ptr_arg(&mut sc),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut sb),
+                u32_arg(&mut ss),
+                u32_arg(&mut tk),
+                f32_arg(&mut ws),
+            ];
+            // SAFETY: persistent grid `(160, 1, 1)`, block `(128, 1, 1)` scores `4` tokens into `d_sc[4, max_sl]`.
+            unsafe { k_wmma.launch((160, 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut sc = d_sc.handle;
+            let mut s1_sc = d_s1_sc.handle;
+            let mut s1_idx = d_s1_idx.handle;
+            let mut sel = d_sel.handle;
+            let mut pp = d_pos.handle;
+            let mut po = 0u32;
+            let mut sb = 4u32;
+            let mut ss = max_sl as u32;
+            let mut tk = topk as u32;
+            let mut a1 = [
+                ptr_arg(&mut sc),
+                ptr_arg(&mut s1_sc),
+                ptr_arg(&mut s1_idx),
+                ptr_arg(&mut sel),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut sb),
+                u32_arg(&mut ss),
+                u32_arg(&mut tk),
+            ];
+            // SAFETY: `d_s1_sc`/`d_s1_idx` hold `4 * 8 * topk` candidates.
+            unsafe { k_sel_d1.launch((8, 4, 1), (256, 1, 1), &mut a1) }.unwrap();
+            let mut a2 = [
+                ptr_arg(&mut s1_sc),
+                ptr_arg(&mut s1_idx),
+                ptr_arg(&mut sel),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut sb),
+                u32_arg(&mut tk),
+            ];
+            // SAFETY: `d_sel` holds `4 * topk` u32s.
+            unsafe { k_sel_d2.launch((4, 1, 1), (256, 1, 1), &mut a2) }.unwrap();
+        }
+        {
+            let mut qp = d_q.handle;
+            let mut kq = d_kq.handle;
+            let mut ksc = d_ksc.handle;
+            let mut vq = d_vq.handle;
+            let mut vsc = d_vsc.handle;
+            let mut sel = d_sel.handle;
+            let mut pp = d_pos.handle;
+            let mut po = 0u32;
+            let mut out = d_out_dpos.handle;
+            let mut sb = 4u32;
+            let mut tk = topk as u32;
+            let mut nh = n_heads as u32;
+            let mut args = [
+                ptr_arg(&mut qp),
+                ptr_arg(&mut kq),
+                ptr_arg(&mut ksc),
+                ptr_arg(&mut vq),
+                ptr_arg(&mut vsc),
+                ptr_arg(&mut sel),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                ptr_arg(&mut out),
+                u32_arg(&mut sb),
+                u32_arg(&mut tk),
+                u32_arg(&mut nh),
+            ];
+            // SAFETY: `n_heads == 16`, `head_dim == 256`, `d_out_dpos` holds `4 * n_heads * 256` f32s.
+            unsafe { k_mqa_dp.launch((nh, 4, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+
+        let got_sel_dpos = download_u32(&d_sel, 4 * topk);
+        let got_dpos = download_f32(&d_out_dpos, 4 * n_heads * head_dim);
+
+        let mut max_shared_diff = 0.0f32;
+        let mut max_dpos_diff = 0.0f32;
+        let mut ref_o = vec![0.0f32; n_heads * head_dim];
+        let mut cpu_sel = Vec::new();
+        for b in 0..sub {
+            let sl = start_pos + b + 1;
+            dsa_indexer_select(
+                &idx_q_ref[b * idx_nh * idx_hd..(b + 1) * idx_nh * idx_hd],
+                &idx_w[b * idx_nh..(b + 1) * idx_nh],
+                &idx_k_ref,
+                sl,
+                idx_nh,
+                idx_hd,
+                topk,
+                &mut cpu_sel,
+            );
+            let mut gpu_sorted: Vec<usize> = got_sel[b * topk..(b + 1) * topk].iter().map(|&x| x as usize).collect();
+            let mut cpu_sorted = cpu_sel.clone();
+            gpu_sorted.sort_unstable();
+            cpu_sorted.sort_unstable();
+            assert_eq!(gpu_sorted, cpu_sorted, "WMMA FP8 indexer top-k mismatch on slot {b}");
+
+            sparse_mqa_step(
+                &q[b * n_heads * head_dim..(b + 1) * n_heads * head_dim],
+                &kc_ref,
+                &vc_ref,
+                &cpu_sel,
+                n_heads,
+                1,
+                head_dim,
+                &mut ref_o,
+            );
+            for i in 0..n_heads * head_dim {
+                max_shared_diff = max_shared_diff.max((got_shared[b * n_heads * head_dim + i] - ref_o[i]).abs());
+            }
+            if b < 4 {
+                let mut dpos_sorted: Vec<usize> =
+                    got_sel_dpos[b * topk..(b + 1) * topk].iter().map(|&x| x as usize).collect();
+                dpos_sorted.sort_unstable();
+                assert_eq!(dpos_sorted, cpu_sorted, "persistent d_pos WMMA top-k mismatch on slot {b}");
+                for i in 0..n_heads * head_dim {
+                    max_dpos_diff = max_dpos_diff.max((got_dpos[b * n_heads * head_dim + i] - ref_o[i]).abs());
+                }
+            }
+        }
+        assert!(max_shared_diff < 1e-4, "dsa_mqa_shared_fp8 max diff {max_shared_diff}");
+        assert!(max_dpos_diff < 1e-4, "dsa_sparse_mqa_dpos_fp8 max diff {max_dpos_diff}");
+        for b in [
+            d_q,
+            d_kc_raw,
+            d_vc_raw,
+            d_ik_raw,
+            d_iq,
+            d_iw,
+            d_iq_bf16,
+            d_kq,
+            d_ksc,
+            d_vq,
+            d_vsc,
+            d_ikq,
+            d_iksc,
+            d_sc,
+            d_sel,
+            d_s1_sc,
+            d_s1_idx,
+            d_out_shared,
+            d_out_dpos,
+            d_pos,
+        ] {
+            dev.free(b).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "micro-benchmarks 250K-context DSA kernels on Strix Halo (gfx1151)"]
+fn bench_dsa_long_context_kernels_250k() {
+    use dluth_core::Backend;
+    use std::ffi::c_void;
+    let ptr_arg = |v: &mut u64| v as *mut u64 as *mut c_void;
+    let u32_arg = |v: &mut u32| v as *mut u32 as *mut c_void;
+    let f32_arg = |v: &mut f32| v as *mut f32 as *mut c_void;
+
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let (seq_len, sub, topk, n_heads, head_dim) = (250_000usize, 64usize, 2048usize, 16usize, 256usize);
+    let (idx_nh, idx_hd) = (4usize, 128usize);
+    let max_sl = seq_len + sub;
+
+    let mut rng: u64 = 0x1234_5678_9abc_def0;
+    let mut next_u32 = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 32) as u32
+    };
+    let d_q = dev.alloc(sub * n_heads * head_dim * 4).unwrap();
+    let d_iq_bf16 = dev.alloc(sub * idx_nh * idx_hd * 2).unwrap();
+    let d_iw = dev.alloc(sub * idx_nh * 4).unwrap();
+    let d_kq = dev.alloc(max_sl * head_dim).unwrap();
+    let d_ksc = dev.alloc(max_sl * 2 * 4).unwrap();
+    let d_vq = dev.alloc(max_sl * head_dim).unwrap();
+    let d_vsc = dev.alloc(max_sl * 2 * 4).unwrap();
+    let d_ikq = dev.alloc(max_sl * idx_hd).unwrap();
+    let d_iksc = dev.alloc(max_sl * 4).unwrap();
+    let d_sc = dev.alloc(sub * max_sl * 4).unwrap();
+    let d_sel = dev.alloc(sub * topk * 4).unwrap();
+    let d_s1_sc = dev.alloc(4 * 8 * topk * 4).unwrap();
+    let d_s1_idx = dev.alloc(4 * 8 * topk * 4).unwrap();
+    let d_out = dev.alloc(sub * n_heads * head_dim * 4).unwrap();
+    let d_pos = dev.alloc(4).unwrap();
+
+    let mut rand_bytes = vec![0u8; max_sl * idx_hd];
+    for chunk in rand_bytes.as_chunks_mut::<4>().0 {
+        *chunk = (next_u32() & 0x7E7E_7E7E).to_le_bytes();
+    }
+    dev.upload(&d_ikq, &rand_bytes).unwrap();
+    let scales = vec![1.0f32; max_sl];
+    // SAFETY: `scales` is a valid contiguous `f32` slice of `max_sl` elements.
+    dev.upload(&d_iksc, unsafe { std::slice::from_raw_parts(scales.as_ptr() as *const u8, scales.len() * 4) }).unwrap();
+    let kv_scales = vec![1.0f32; max_sl * 2];
+    // SAFETY: `kv_scales` is a valid contiguous `f32` slice of `max_sl * 2` elements.
+    let kv_scale_bytes = unsafe { std::slice::from_raw_parts(kv_scales.as_ptr() as *const u8, kv_scales.len() * 4) };
+    dev.upload(&d_ksc, kv_scale_bytes).unwrap();
+    dev.upload(&d_vsc, kv_scale_bytes).unwrap();
+    let iq_bytes: Vec<u8> =
+        (0..sub * idx_nh * idx_hd).flat_map(|_| (0x3F80u16 ^ ((next_u32() & 0x807F) as u16)).to_le_bytes()).collect();
+    dev.upload(&d_iq_bf16, &iq_bytes).unwrap();
+    let iw_vals: Vec<f32> = (0..sub * idx_nh).map(|_| ((next_u32() & 0xFF) as f32) / 255.0).collect();
+    // SAFETY: `iw_vals` is a valid contiguous `f32` slice.
+    dev.upload(&d_iw, unsafe { std::slice::from_raw_parts(iw_vals.as_ptr() as *const u8, iw_vals.len() * 4) }).unwrap();
+    dev.upload(&d_pos, &(seq_len as u32).to_le_bytes()).unwrap();
+    dev.zero_async(&d_q).unwrap();
+    dev.zero_async(&d_kq).unwrap();
+    dev.zero_async(&d_vq).unwrap();
+    dev.synchronize().unwrap();
+
+    let k_wmma = module.kernel("nemochonk_dsa_indexer_scores_wmma").unwrap();
+    let k_sel_b = module.kernel("nemochonk_dsa_select_topk_batch").unwrap();
+    let k_sel_d1 = module.kernel("nemochonk_dsa_select_topk_dpos_s1").unwrap();
+    let k_sel_d2 = module.kernel("nemochonk_dsa_select_topk_dpos").unwrap();
+    let k_mqa_sh = module.kernel("nemochonk_dsa_mqa_shared_fp8").unwrap();
+    let k_mqa_dp = module.kernel("nemochonk_dsa_sparse_mqa_dpos_fp8").unwrap();
+    let w_scale = (idx_hd as f32).powf(-0.5) * (idx_nh as f32).powf(-0.5);
+
+    let time_it = |label: &str, iters: usize, f: &mut dyn FnMut()| {
+        f();
+        dev.synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        dev.synchronize().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        eprintln!("{label}: {ms:.3} ms/call");
+        ms
+    };
+
+    let ms_idx_64 = time_it("wmma_indexer_h4 (prefill sub=64, 250K)", 5, &mut || {
+        let (mut iq, mut iw, mut ikq, mut iksc, mut ikf, mut sc, mut pp) =
+            (d_iq_bf16.handle, d_iw.handle, d_ikq.handle, d_iksc.handle, 0u64, d_sc.handle, 0u64);
+        let (mut po, mut sb, mut ss, mut tk, mut ws) =
+            (seq_len as u32, sub as u32, max_sl as u32, topk as u32, w_scale);
+        let mut args = [
+            ptr_arg(&mut iq),
+            ptr_arg(&mut iw),
+            ptr_arg(&mut ikq),
+            ptr_arg(&mut iksc),
+            ptr_arg(&mut ikf),
+            ptr_arg(&mut sc),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+            f32_arg(&mut ws),
+        ];
+        // SAFETY: benchmark buffers sized for `sub * max_sl`.
+        unsafe { k_wmma.launch((ss.div_ceil(64), sb.div_ceil(64), 1), (256, 1, 1), &mut args) }.unwrap();
+    });
+    let ms_sel_64 = time_it("select_topk_batch (prefill sub=64, 250K)", 5, &mut || {
+        let (mut sc, mut sel) = (d_sc.handle, d_sel.handle);
+        let (mut sp, mut sb, mut ss, mut tk) = (seq_len as u32, sub as u32, max_sl as u32, topk as u32);
+        let mut args = [
+            ptr_arg(&mut sc),
+            ptr_arg(&mut sel),
+            u32_arg(&mut sp),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: benchmark buffers sized for `sub * topk`.
+        unsafe { k_sel_b.launch((sb, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+    });
+    let ms_mqa_64 = time_it("mqa_shared_fp8 (prefill sub=64, topk=2048)", 5, &mut || {
+        let (mut qp, mut kq, mut ksc, mut vq, mut vsc, mut sel, mut out) =
+            (d_q.handle, d_kq.handle, d_ksc.handle, d_vq.handle, d_vsc.handle, d_sel.handle, d_out.handle);
+        let (mut sp, mut sb, mut tk) = (seq_len as u32, sub as u32, topk as u32);
+        let mut args = [
+            ptr_arg(&mut qp),
+            ptr_arg(&mut kq),
+            ptr_arg(&mut ksc),
+            ptr_arg(&mut vq),
+            ptr_arg(&mut vsc),
+            ptr_arg(&mut sel),
+            ptr_arg(&mut out),
+            u32_arg(&mut sp),
+            u32_arg(&mut sb),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: benchmark buffers sized for `sub * 16 * 256`.
+        unsafe { k_mqa_sh.launch((sb, 1, 1), (512, 1, 1), &mut args) }.unwrap();
+    });
+    let ms_idx_4 = time_it("wmma_indexer_h4_dpos (verify b=4, 250K)", 10, &mut || {
+        let (mut iq, mut iw, mut ikq, mut iksc, mut ikf, mut sc, mut pp) =
+            (d_iq_bf16.handle, d_iw.handle, d_ikq.handle, d_iksc.handle, 0u64, d_sc.handle, d_pos.handle);
+        let (mut po, mut sb, mut ss, mut tk, mut ws) = (0u32, 4u32, max_sl as u32, topk as u32, w_scale);
+        let mut args = [
+            ptr_arg(&mut iq),
+            ptr_arg(&mut iw),
+            ptr_arg(&mut ikq),
+            ptr_arg(&mut iksc),
+            ptr_arg(&mut ikf),
+            ptr_arg(&mut sc),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+            f32_arg(&mut ws),
+        ];
+        // SAFETY: persistent grid `(160, 1, 1)`, block `(128, 1, 1)` scores `4` tokens.
+        unsafe { k_wmma.launch((160, 1, 1), (128, 1, 1), &mut args) }.unwrap();
+    });
+    let ms_sel_4 = time_it("select_topk_dpos_2stage (verify b=4, 250K)", 10, &mut || {
+        let (mut sc, mut s1_sc, mut s1_idx, mut sel, mut pp) =
+            (d_sc.handle, d_s1_sc.handle, d_s1_idx.handle, d_sel.handle, d_pos.handle);
+        let (mut po, mut sb, mut ss, mut tk) = (0u32, 4u32, max_sl as u32, topk as u32);
+        let mut a1 = [
+            ptr_arg(&mut sc),
+            ptr_arg(&mut s1_sc),
+            ptr_arg(&mut s1_idx),
+            ptr_arg(&mut sel),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            u32_arg(&mut sb),
+            u32_arg(&mut ss),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: benchmark buffers sized for `4 * 8 * topk`.
+        unsafe { k_sel_d1.launch((8, 4, 1), (256, 1, 1), &mut a1) }.unwrap();
+        let mut a2 = [
+            ptr_arg(&mut s1_sc),
+            ptr_arg(&mut s1_idx),
+            ptr_arg(&mut sel),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            u32_arg(&mut sb),
+            u32_arg(&mut tk),
+        ];
+        // SAFETY: benchmark buffers sized for `4 * topk`.
+        unsafe { k_sel_d2.launch((4, 1, 1), (256, 1, 1), &mut a2) }.unwrap();
+    });
+    let ms_mqa_4 = time_it("sparse_mqa_dpos_fp8 (verify b=4, topk=2048)", 10, &mut || {
+        let (mut qp, mut kq, mut ksc, mut vq, mut vsc, mut sel, mut pp, mut out) = (
+            d_q.handle,
+            d_kq.handle,
+            d_ksc.handle,
+            d_vq.handle,
+            d_vsc.handle,
+            d_sel.handle,
+            d_pos.handle,
+            d_out.handle,
+        );
+        let (mut po, mut sb, mut tk, mut nh) = (0u32, 4u32, topk as u32, n_heads as u32);
+        let mut args = [
+            ptr_arg(&mut qp),
+            ptr_arg(&mut kq),
+            ptr_arg(&mut ksc),
+            ptr_arg(&mut vq),
+            ptr_arg(&mut vsc),
+            ptr_arg(&mut sel),
+            ptr_arg(&mut pp),
+            u32_arg(&mut po),
+            ptr_arg(&mut out),
+            u32_arg(&mut sb),
+            u32_arg(&mut tk),
+            u32_arg(&mut nh),
+        ];
+        // SAFETY: benchmark buffers sized for `4 * 16 * 256`.
+        unsafe { k_mqa_dp.launch((nh, 4, 1), (256, 1, 1), &mut args) }.unwrap();
+    });
+
+    eprintln!(
+        "=== 9-LAYER TOTALS AT 250K ===\n  1024-tok prefill DSA: idx={:.1} ms + topk={:.1} ms + mqa={:.1} ms = {:.1} ms\n  b=4 verify sweep DSA: idx={:.2} ms + topk={:.2} ms + mqa={:.2} ms = {:.2} ms",
+        ms_idx_64 * 16.0 * 9.0,
+        ms_sel_64 * 16.0 * 9.0,
+        ms_mqa_64 * 16.0 * 9.0,
+        (ms_idx_64 + ms_sel_64 + ms_mqa_64) * 16.0 * 9.0,
+        ms_idx_4 * 9.0,
+        ms_sel_4 * 9.0,
+        ms_mqa_4 * 9.0,
+        (ms_idx_4 + ms_sel_4 + ms_mqa_4) * 9.0,
+    );
+
+    for b in
+        [d_q, d_iq_bf16, d_iw, d_kq, d_ksc, d_vq, d_vsc, d_ikq, d_iksc, d_sc, d_sel, d_s1_sc, d_s1_idx, d_out, d_pos]
+    {
+        dev.free(b).unwrap();
+    }
 }
 
 #[test]
