@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_and_fused_wide_match_cpu_oracle
+# Bug: nemochonk_wide_write_read_rmsnorm_batch drops extra_update on the float4 fast path.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1768,7 +1768,6 @@ extern "C" __global__ void nemochonk_wide_write_read_rmsnorm_batch(
+                     uv = u4[i];
+                     if (e4 != nullptr) {
+                         float4 ev = e4[i];
+-                        uv.x += ev.x; uv.y += ev.y; uv.z += ev.z; uv.w += ev.w;
+                     }
+                 }
+                 float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);

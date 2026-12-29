@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_and_fused_wide_match_cpu_oracle
+# Bug: nemochonk_gdp_wy_all_in_one_c16 drops the intra-chunk WMMA attention accumulation into vv1.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -5521,7 +5521,6 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_wy_all_in_one
+             if (wm == 1u) {
+                 v16bf16 vat = load_v16bf16_lds(&sh_at[rl][ks0]);
+                 v16bf16 vvn = load_v16bf16_lds(&u.p3.vn[v_n0 + rl][ks0]);
+-                vv1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(vat, vvn, vv1);
+             }
+         }
+         __syncthreads();

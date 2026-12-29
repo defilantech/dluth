@@ -685,7 +685,23 @@ impl Scratch {
         let fused_rows = (g.q_dim() + g.k_dim() + g.v_dim() + g.o_dim() + g.n_v_heads + g.beta_dim())
             .max(cfg.attn_q_dim() + 2 * cfg.attn_kv_dim() + idx_hd)
             .max(m.num_experts + m.expert_latent_dim);
-        let max_conv_hist = g.q_dim().max(g.k_dim()).max(g.v_dim()) * (g.conv_kernel_size - 1).max(1);
+        let gdp_wy_capable = g.n_qk_heads == g.n_v_heads
+            && g.v_head_dim == 64
+            && g.qk_head_dim == 128
+            && g.num_householder == 3
+            && g.conv_kernel_size == 4;
+        // When the zero-copy chunked WY prefill path is available (`batch >= 32`), `gdp_*_raw` and
+        // `gdp_gate` are only needed for small batches (`< 32`) / MTP verify, and `gdp_{q,k,v}`
+        // store head-major BF16 (2 B/elem), saving ~435 MB of unified memory at `MAX_GPU_BATCH=4096`.
+        let gdp_raw_b = if gdp_wy_capable { max_verify.max(32).min(b) } else { b };
+        let gdp_qkv_elems = |dim: usize| {
+            if gdp_wy_capable {
+                (b * dim).div_ceil(2).max(gdp_raw_b * dim)
+            } else {
+                b * dim
+            }
+        };
+        let conv_hist_tmp_elems = (g.q_dim() + g.k_dim() + g.v_dim()) * (g.conv_kernel_size - 1).max(1);
         let max_moe_tiles = (b * top_k).min(m.num_experts) + (b * top_k) / 32 + 1;
         // MXFP4 prefill (`batch >= 48`) writes `exp_mid` in BF16 (2 B/elem), halving scratch from
         // 671 MB to 335 MB at `MAX_GPU_BATCH = 4096`, while small-batch (`< 48`) and BF16 models
@@ -720,17 +736,17 @@ impl Scratch {
             ffn_in: alloc_zero_f32(dev, b * d)?,
             update: alloc_zero_f32(dev, b * d)?,
             extra_update: alloc_zero_f32(dev, b * d)?,
-            gdp_q_raw: alloc_zero_f32(dev, b * g.q_dim())?,
-            gdp_k_raw: alloc_zero_f32(dev, b * g.k_dim())?,
-            gdp_v_raw: alloc_zero_f32(dev, b * g.v_dim())?,
-            gdp_q: alloc_zero_f32(dev, b * g.q_dim())?,
-            gdp_k: alloc_zero_f32(dev, b * g.k_dim())?,
-            gdp_v: alloc_zero_f32(dev, b * g.v_dim())?,
-            gdp_gate: alloc_zero_f32(dev, b * g.o_dim())?,
+            gdp_q_raw: alloc_zero_f32(dev, gdp_raw_b * g.q_dim())?,
+            gdp_k_raw: alloc_zero_f32(dev, gdp_raw_b * g.k_dim())?,
+            gdp_v_raw: alloc_zero_f32(dev, gdp_raw_b * g.v_dim())?,
+            gdp_q: alloc_zero_f32(dev, gdp_qkv_elems(g.q_dim()))?,
+            gdp_k: alloc_zero_f32(dev, gdp_qkv_elems(g.k_dim()))?,
+            gdp_v: alloc_zero_f32(dev, gdp_qkv_elems(g.v_dim()))?,
+            gdp_gate: alloc_zero_f32(dev, gdp_raw_b * g.o_dim())?,
             gdp_decay: alloc_zero_f32(dev, b * g.n_v_heads)?,
             gdp_beta: alloc_zero_f32(dev, b * g.beta_dim())?,
             gdp_normed: alloc_zero_f32(dev, b * g.o_dim())?,
-            gdp_conv_hist_tmp: alloc_zero_f32(dev, max_conv_hist)?,
+            gdp_conv_hist_tmp: alloc_zero_f32(dev, conv_hist_tmp_elems)?,
             dsa_q: alloc_zero_f32(dev, b * cfg.attn_q_dim())?,
             dsa_k: alloc_zero_f32(dev, b * cfg.attn_kv_dim())?,
             dsa_v: alloc_zero_f32(dev, b * cfg.attn_kv_dim())?,
@@ -791,8 +807,7 @@ struct Kernels<'m> {
     moe_reduce_rmsnorm: Kernel<'m>,
     // Batched & MTP kernels
     embed_broadcast_batch: Kernel<'m>,
-    wide_read_rmsnorm_batch: Kernel<'m>,
-    wide_write_batch: Kernel<'m>,
+    wide_write_read_rmsnorm_batch: Kernel<'m>,
     matmul_bf16: Kernel<'m>,
     layernorm_batch: Kernel<'m>,
     sigmoid_route_batch: Kernel<'m>,
@@ -825,6 +840,8 @@ struct Kernels<'m> {
     argmax_part: Kernel<'m>,
     argmax_reduce: Kernel<'m>,
     gdp_conv1d_silu_prefill: Kernel<'m>,
+    gdp_conv1d_prep_hm: Kernel<'m>,
+    gdp_wy_all_in_one_c16: Kernel<'m>,
     gdp_prep_prefill: Kernel<'m>,
     gdp_prefill_split: Kernel<'m>,
     gdp_post_norm_batch: Kernel<'m>,
@@ -859,8 +876,7 @@ impl<'m> Kernels<'m> {
             moe_bf16_matvec: module.kernel("nemochonk_moe_bf16_matvec").map_err(hip_err)?,
             moe_reduce_rmsnorm: module.kernel("nemochonk_moe_reduce_rmsnorm").map_err(hip_err)?,
             embed_broadcast_batch: module.kernel("nemochonk_embed_broadcast_bf16_batch").map_err(hip_err)?,
-            wide_read_rmsnorm_batch: module.kernel("nemochonk_wide_read_rmsnorm_batch").map_err(hip_err)?,
-            wide_write_batch: module.kernel("nemochonk_wide_write_batch").map_err(hip_err)?,
+            wide_write_read_rmsnorm_batch: module.kernel("nemochonk_wide_write_read_rmsnorm_batch").map_err(hip_err)?,
             matmul_bf16: module.kernel("nemochonk_matmul_bf16").map_err(hip_err)?,
             layernorm_batch: module.kernel("nemochonk_layernorm_batch").map_err(hip_err)?,
             sigmoid_route_batch: module.kernel("nemochonk_sigmoid_score_bias_route_batch").map_err(hip_err)?,
@@ -892,6 +908,8 @@ impl<'m> Kernels<'m> {
             argmax_part: module.kernel("nemochonk_argmax_part").map_err(hip_err)?,
             argmax_reduce: module.kernel("nemochonk_argmax_reduce").map_err(hip_err)?,
             gdp_conv1d_silu_prefill: module.kernel("nemochonk_gdp_conv1d_silu_prefill").map_err(hip_err)?,
+            gdp_conv1d_prep_hm: module.kernel("nemochonk_gdp_conv1d_prep_hm").map_err(hip_err)?,
+            gdp_wy_all_in_one_c16: module.kernel("nemochonk_gdp_wy_all_in_one_c16").map_err(hip_err)?,
             gdp_prep_prefill: module.kernel("nemochonk_gdp_prep_prefill").map_err(hip_err)?,
             gdp_prefill_split: module.kernel("nemochonk_gdp_prefill_split").map_err(hip_err)?,
             gdp_post_norm_batch: module.kernel("nemochonk_gdp_post_norm_batch").map_err(hip_err)?,
@@ -908,6 +926,19 @@ impl<'m> Kernels<'m> {
             f32_to_bf16: module.kernel("nemochonk_f32_to_bf16").map_err(hip_err)?,
         })
     }
+}
+
+struct WideWriteSpec<'a> {
+    update: &'a Buffer,
+    extra: Option<&'a Buffer>,
+    conn: &'a WideConnDev,
+}
+
+struct WideReadSpec<'a> {
+    read_logit: &'a Buffer,
+    norm_w: &'a Buffer,
+    out_f32: u64,
+    out_bf16: u64,
 }
 
 /// GPU implementation of `NemoChonkOps` for AMD Strix Halo (`gfx1151`).
@@ -995,6 +1026,11 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         if cfg.gdp.qk_head_dim > 256 || cfg.gdp.v_head_dim > 256 || cfg.head_dim > 256 {
             return Err(ModelError::Unsupported(
                 "HIP NemoChonk kernels require gdp.qk_head_dim, gdp.v_head_dim, and head_dim <= 256".into(),
+            ));
+        }
+        if cfg.wide_residual.num_residuals > 16 {
+            return Err(ModelError::Unsupported(
+                "HIP NemoChonk kernels require wide_residual.num_residuals <= 16".into(),
             ));
         }
         validate_weights(weights, &cfg)?;
@@ -1809,51 +1845,44 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         self.dev.upload(buf, &bytes).map_err(core_err)
     }
 
-    fn launch_wide_read_norm_batch(
+    fn uses_wmma_bf16(&self, weight: &DevLinear, cols: usize, batch: usize) -> bool {
+        matches!(weight, DevLinear::Bf16(_)) && batch >= 16 && cols.is_multiple_of(64)
+    }
+
+    fn uses_wmma_bf16_128(&self, weight: &DevLinear, rows: usize, cols: usize, batch: usize) -> bool {
+        self.uses_wmma_bf16(weight, cols, batch) && batch >= 1536 && rows >= 1024
+    }
+
+    fn launch_wide_write_read_batch(
         &self,
-        read_logit: &Buffer,
-        norm_w: &Buffer,
-        out: &Buffer,
+        write: Option<WideWriteSpec<'_>>,
+        read1: Option<WideReadSpec<'_>>,
+        read2: Option<WideReadSpec<'_>>,
         batch: usize,
     ) -> Result<(), ModelError> {
         let mut streams = self.scratch.streams.handle;
-        let mut rl = read_logit.handle;
-        let mut nw = norm_w.handle;
-        let mut out_p = out.handle;
+        let (mut upd, mut ext, mut wl, mut rl) = match write {
+            Some(w) => (
+                w.update.handle,
+                w.extra.map_or(0u64, |b| b.handle),
+                w.conn.write_logit.handle,
+                w.conn.retention_logit.handle,
+            ),
+            None => (0u64, 0u64, 0u64, 0u64),
+        };
+        let mut max_f = self.cfg.wide_residual.retention_max_forget;
+        let (mut rl1, mut nw1, mut o1f, mut o1b) = match read1 {
+            Some(r) => (r.read_logit.handle, r.norm_w.handle, r.out_f32, r.out_bf16),
+            None => (0u64, 0u64, 0u64, 0u64),
+        };
+        let (mut rl2, mut nw2, mut o2f, mut o2b) = match read2 {
+            Some(r) => (r.read_logit.handle, r.norm_w.handle, r.out_f32, r.out_bf16),
+            None => (0u64, 0u64, 0u64, 0u64),
+        };
         let mut b = batch as u32;
         let mut ns = self.cfg.wide_residual.num_residuals as u32;
         let mut dim = self.cfg.dim as u32;
         let mut eps = self.cfg.norm_eps;
-        let mut args = [
-            ptr_arg(&mut streams),
-            ptr_arg(&mut rl),
-            ptr_arg(&mut nw),
-            ptr_arg(&mut out_p),
-            u32_arg(&mut b),
-            u32_arg(&mut ns),
-            u32_arg(&mut dim),
-            f32_arg(&mut eps),
-        ];
-        // SAFETY: `streams[b, ns, dim]` and `out[b, dim]` were allocated for `MAX_GPU_BATCH >= batch`.
-        unsafe { self.k.wide_read_rmsnorm_batch.launch((b, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
-    }
-
-    fn launch_wide_write_batch(
-        &self,
-        update: &Buffer,
-        extra: Option<&Buffer>,
-        conn: &WideConnDev,
-        batch: usize,
-    ) -> Result<(), ModelError> {
-        let mut streams = self.scratch.streams.handle;
-        let mut upd = update.handle;
-        let mut ext = extra.map_or(0u64, |b| b.handle);
-        let mut wl = conn.write_logit.handle;
-        let mut rl = conn.retention_logit.handle;
-        let mut max_f = self.cfg.wide_residual.retention_max_forget;
-        let mut b = batch as u32;
-        let mut ns = self.cfg.wide_residual.num_residuals as u32;
-        let mut dim = self.cfg.dim as u32;
         let mut args = [
             ptr_arg(&mut streams),
             ptr_arg(&mut upd),
@@ -1861,13 +1890,103 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             ptr_arg(&mut wl),
             ptr_arg(&mut rl),
             f32_arg(&mut max_f),
+            ptr_arg(&mut rl1),
+            ptr_arg(&mut nw1),
+            ptr_arg(&mut o1f),
+            ptr_arg(&mut o1b),
+            ptr_arg(&mut rl2),
+            ptr_arg(&mut nw2),
+            ptr_arg(&mut o2f),
+            ptr_arg(&mut o2b),
             u32_arg(&mut b),
             u32_arg(&mut ns),
             u32_arg(&mut dim),
+            f32_arg(&mut eps),
         ];
-        let units = if dim.is_multiple_of(4) { dim >> 2 } else { dim };
-        // SAFETY: `streams[b, ns, dim]`, `update[b, dim]`, and optional `extra[b, dim]` fit `batch <= MAX_GPU_BATCH`.
-        unsafe { self.k.wide_write_batch.launch((units.div_ceil(256), b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
+        // SAFETY: `num_residuals <= 16` was verified in `load`; all non-null buffers cover `batch <= MAX_GPU_BATCH`.
+        unsafe { self.k.wide_write_read_rmsnorm_batch.launch((b, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
+    }
+
+    fn block_entry_reads<'a>(
+        &'a self,
+        blk: &'a DevBlock,
+        batch: usize,
+    ) -> (WideReadSpec<'a>, Option<WideReadSpec<'a>>) {
+        let d = self.cfg.dim;
+        match blk {
+            DevBlock::GdpOnly { gdp, .. } => {
+                let wmma = self.uses_wmma_bf16(&gdp.w_qkvgdb, d, batch);
+                (
+                    WideReadSpec {
+                        read_logit: &gdp.conn.read_logit,
+                        norm_w: &gdp.norm,
+                        out_f32: if wmma { 0 } else { self.scratch.attn_in.handle },
+                        out_bf16: if wmma { self.scratch.x_bf16.handle } else { 0 },
+                    },
+                    None,
+                )
+            }
+            DevBlock::DsaOnly { dsa, .. } => {
+                let wmma = self.uses_wmma_bf16(&dsa.w_qkvk, d, batch);
+                (
+                    WideReadSpec {
+                        read_logit: &dsa.conn.read_logit,
+                        norm_w: &dsa.norm,
+                        out_f32: self.scratch.attn_in.handle,
+                        out_bf16: if wmma { self.scratch.x_bf16.handle } else { 0 },
+                    },
+                    None,
+                )
+            }
+            DevBlock::DenseFfn { ffn } => {
+                let wmma = self.uses_wmma_bf16(&ffn.w1, d, batch);
+                (
+                    WideReadSpec {
+                        read_logit: &ffn.conn.read_logit,
+                        norm_w: &ffn.norm,
+                        out_f32: if wmma { 0 } else { self.scratch.ffn_in.handle },
+                        out_bf16: if wmma { self.scratch.x_bf16.handle } else { 0 },
+                    },
+                    None,
+                )
+            }
+            DevBlock::GdpMoe { gdp, moe, .. } => {
+                let wmma_gdp = self.uses_wmma_bf16(&gdp.w_qkvgdb, d, batch);
+                let wmma_sc = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                (
+                    WideReadSpec {
+                        read_logit: &gdp.conn.read_logit,
+                        norm_w: &gdp.norm,
+                        out_f32: if wmma_gdp { 0 } else { self.scratch.attn_in.handle },
+                        out_bf16: if wmma_gdp { self.scratch.x_bf16.handle } else { 0 },
+                    },
+                    Some(WideReadSpec {
+                        read_logit: &moe.shortcut_read_logit,
+                        norm_w: &moe.shortcut_norm,
+                        out_f32: if wmma_sc { 0 } else { self.scratch.shortcut_in.handle },
+                        out_bf16: if wmma_sc { self.scratch.shortcut_in.handle } else { 0 },
+                    }),
+                )
+            }
+            DevBlock::DsaMoe { dsa, moe, .. } => {
+                let wmma_dsa = self.uses_wmma_bf16(&dsa.w_qkvk, d, batch);
+                let wmma_sc = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                (
+                    WideReadSpec {
+                        read_logit: &dsa.conn.read_logit,
+                        norm_w: &dsa.norm,
+                        out_f32: self.scratch.attn_in.handle,
+                        out_bf16: if wmma_dsa { self.scratch.x_bf16.handle } else { 0 },
+                    },
+                    Some(WideReadSpec {
+                        read_logit: &moe.shortcut_read_logit,
+                        norm_w: &moe.shortcut_norm,
+                        out_f32: if wmma_sc { 0 } else { self.scratch.shortcut_in.handle },
+                        out_bf16: if wmma_sc { self.scratch.shortcut_in.handle } else { 0 },
+                    }),
+                )
+            }
+        }
     }
 
     fn launch_f32_to_bf16(&self, src_ptr: u64, dst_ptr: u64, elems: usize) -> Result<(), ModelError> {
@@ -1891,6 +2010,22 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         batch: usize,
         relu2: bool,
     ) -> Result<(), ModelError> {
+        self.launch_matmul_bf16_ex(weight, x_ptr, false, out_ptr, false, rows, cols, batch, relu2)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_matmul_bf16_ex(
+        &self,
+        weight: &DevLinear,
+        x_ptr: u64,
+        x_is_bf16: bool,
+        out_ptr: u64,
+        out_is_bf16: bool,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        relu2: bool,
+    ) -> Result<(), ModelError> {
         let mut x_p = x_ptr;
         let mut o_p = out_ptr;
         let mut r = rows as u32;
@@ -1902,6 +2037,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             DevLinear::Bf16(buf) => {
                 let mut w_p = buf.handle;
                 if batch == 1 {
+                    debug_assert!(!x_is_bf16 && !out_is_bf16);
                     let mut args = [
                         ptr_arg(&mut w_p),
                         ptr_arg(&mut x_p),
@@ -1916,20 +2052,26 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         .map_err(hip_err);
                 }
                 if batch >= 16 && cols.is_multiple_of(64) {
-                    self.launch_f32_to_bf16(x_ptr, self.scratch.x_bf16.handle, batch * cols)?;
-                    let mut xb_p = self.scratch.x_bf16.handle;
-                    let mut args = [
-                        ptr_arg(&mut w_p),
-                        ptr_arg(&mut xb_p),
-                        ptr_arg(&mut o_p),
-                        u32_arg(&mut r),
-                        u32_arg(&mut c),
-                        u32_arg(&mut b),
-                        u32_arg(&mut apply),
-                        f32_arg(&mut clamp),
-                    ];
+                    let mut xb_p = if x_is_bf16 {
+                        x_ptr
+                    } else {
+                        self.launch_f32_to_bf16(x_ptr, self.scratch.x_bf16.handle, batch * cols)?;
+                        self.scratch.x_bf16.handle
+                    };
                     if batch >= 1536 && rows >= 1024 {
-                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                        let mut ob = u32::from(out_is_bf16);
+                        let mut args = [
+                            ptr_arg(&mut w_p),
+                            ptr_arg(&mut xb_p),
+                            ptr_arg(&mut o_p),
+                            u32_arg(&mut r),
+                            u32_arg(&mut c),
+                            u32_arg(&mut b),
+                            u32_arg(&mut apply),
+                            f32_arg(&mut clamp),
+                            u32_arg(&mut ob),
+                        ];
+                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `xb_p[batch, cols]` BF16, `out_ptr[batch, rows]` f32/bf16.
                         unsafe {
                             self.k.matmul_bf16_wmma_128.launch(
                                 (b.div_ceil(128), r.div_ceil(128), 1),
@@ -1939,13 +2081,25 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         }
                         .map_err(hip_err)
                     } else {
-                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                        debug_assert!(!out_is_bf16);
+                        let mut args = [
+                            ptr_arg(&mut w_p),
+                            ptr_arg(&mut xb_p),
+                            ptr_arg(&mut o_p),
+                            u32_arg(&mut r),
+                            u32_arg(&mut c),
+                            u32_arg(&mut b),
+                            u32_arg(&mut apply),
+                            f32_arg(&mut clamp),
+                        ];
+                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `xb_p[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
                         unsafe {
                             self.k.matmul_bf16_wmma.launch((b.div_ceil(128), r.div_ceil(64), 1), (256, 1, 1), &mut args)
                         }
                         .map_err(hip_err)
                     }
                 } else {
+                    debug_assert!(!x_is_bf16 && !out_is_bf16);
                     let mut args = [
                         ptr_arg(&mut w_p),
                         ptr_arg(&mut x_p),
@@ -2071,7 +2225,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         unsafe { self.k.add_inplace.launch((len.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)
     }
 
-    fn run_gdp_batch(
+    fn run_gdp_batch_body(
         &self,
         gdp: &GdpDevWeights,
         gdp_slot: usize,
@@ -2083,16 +2237,131 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let st = &self.gdp_states[gdp_slot];
         let total_rows = g.q_dim() + g.k_dim() + g.v_dim() + g.o_dim() + g.n_v_heads + g.beta_dim();
 
-        self.launch_wide_read_norm_batch(&gdp.conn.read_logit, &gdp.norm, &self.scratch.attn_in, batch)?;
-        self.launch_matmul_bf16_ptr(
+        let in_bf16 = self.uses_wmma_bf16(&gdp.w_qkvgdb, d, batch);
+        let in_ptr = if in_bf16 { self.scratch.x_bf16.handle } else { self.scratch.attn_in.handle };
+        self.launch_matmul_bf16_ex(
             &gdp.w_qkvgdb,
-            self.scratch.attn_in.handle,
+            in_ptr,
+            in_bf16,
             self.scratch.fused_out.handle,
+            false,
             total_rows,
             d,
             batch,
             false,
         )?;
+
+        let use_parallel_prefill = batch >= 32 && !save_snapshots;
+        if use_parallel_prefill
+            && g.n_qk_heads == g.n_v_heads
+            && g.v_head_dim == 64
+            && g.qk_head_dim == 128
+            && g.num_householder == 3
+            && g.conv_kernel_size == 4
+        {
+            // Zero-copy strided conv1d+SiLU + L2-norm + decay/beta prep directly from `fused_out`
+            // into head-major BF16 (`gdp_{q,k,v}`) + FP32 (`gdp_{decay,beta}`), followed by the
+            // all-in-LDS WMMA Chunked WY kernel with fused strided `silu(gate)` + `o_norm`.
+            let q_off = 0usize;
+            let k_off = st.q_conv.bytes;
+            let v_off = k_off + st.k_conv.bytes;
+            self.dev
+                .copy_dto_d(&self.scratch.gdp_conv_hist_tmp, q_off, &st.q_conv, 0, st.q_conv.bytes)
+                .map_err(core_err)?;
+            self.dev
+                .copy_dto_d(&self.scratch.gdp_conv_hist_tmp, k_off, &st.k_conv, 0, st.k_conv.bytes)
+                .map_err(core_err)?;
+            self.dev
+                .copy_dto_d(&self.scratch.gdp_conv_hist_tmp, v_off, &st.v_conv, 0, st.v_conv.bytes)
+                .map_err(core_err)?;
+
+            let mut fused = self.scratch.fused_out.handle;
+            let mut qhi = self.scratch.gdp_conv_hist_tmp.handle + q_off as u64;
+            let mut khi = self.scratch.gdp_conv_hist_tmp.handle + k_off as u64;
+            let mut vhi = self.scratch.gdp_conv_hist_tmp.handle + v_off as u64;
+            let mut qcw = gdp.q_conv.handle;
+            let mut kcw = gdp.k_conv.handle;
+            let mut vcw = gdp.v_conv.handle;
+            let mut alog = gdp.a_log.handle;
+            let mut dtb = gdp.dt_bias.handle;
+            let mut qho = st.q_conv.handle;
+            let mut kho = st.k_conv.handle;
+            let mut vho = st.v_conv.handle;
+            let mut qhm = self.scratch.gdp_q.handle;
+            let mut khm = self.scratch.gdp_k.handle;
+            let mut vhm = self.scratch.gdp_v.handle;
+            let mut ldhm = self.scratch.gdp_decay.handle;
+            let mut bthm = self.scratch.gdp_beta.handle;
+            let mut hv = g.n_v_heads as u32;
+            let mut nb = batch as u32;
+            let mut fstride = total_rows as u32;
+            let mut args_p = [
+                ptr_arg(&mut fused),
+                ptr_arg(&mut qhi),
+                ptr_arg(&mut khi),
+                ptr_arg(&mut vhi),
+                ptr_arg(&mut qcw),
+                ptr_arg(&mut kcw),
+                ptr_arg(&mut vcw),
+                ptr_arg(&mut alog),
+                ptr_arg(&mut dtb),
+                ptr_arg(&mut qho),
+                ptr_arg(&mut kho),
+                ptr_arg(&mut vho),
+                ptr_arg(&mut qhm),
+                ptr_arg(&mut khm),
+                ptr_arg(&mut vhm),
+                ptr_arg(&mut ldhm),
+                ptr_arg(&mut bthm),
+                u32_arg(&mut hv),
+                u32_arg(&mut nb),
+                u32_arg(&mut fstride),
+            ];
+            // SAFETY: `n_qk_heads == n_v_heads`, `qk_head_dim == 128`, `v_head_dim == 64`, `num_householder == 3`,
+            // `conv_kernel_size == 4`, `gdp_conv_hist_tmp` holds all 3 frozen histories, and `gdp_{q,k,v}` hold BF16 head-major outputs.
+            unsafe { self.k.gdp_conv1d_prep_hm.launch((hv, nb.div_ceil(16), 1), (128, 1, 1), &mut args_p) }
+                .map_err(hip_err)?;
+
+            let wo_bf16 = self.uses_wmma_bf16(&gdp.wo, g.o_dim(), batch);
+            let wo_in_ptr = if wo_bf16 { self.scratch.x_bf16.handle } else { self.scratch.gdp_normed.handle };
+            let mut rec = st.recurrent.handle;
+            let mut onw = gdp.o_norm.handle;
+            let mut out_p = wo_in_ptr;
+            let mut goff = (g.q_dim() + g.k_dim() + g.v_dim()) as u32;
+            let mut eps = self.cfg.norm_eps;
+            let mut ob16 = u32::from(wo_bf16);
+            let mut args_w = [
+                ptr_arg(&mut rec),
+                ptr_arg(&mut qhm),
+                ptr_arg(&mut khm),
+                ptr_arg(&mut vhm),
+                ptr_arg(&mut fused),
+                ptr_arg(&mut ldhm),
+                ptr_arg(&mut bthm),
+                ptr_arg(&mut onw),
+                ptr_arg(&mut out_p),
+                u32_arg(&mut hv),
+                u32_arg(&mut nb),
+                u32_arg(&mut fstride),
+                u32_arg(&mut goff),
+                f32_arg(&mut eps),
+                u32_arg(&mut ob16),
+            ];
+            // SAFETY: `st.recurrent` holds `[heads_v, 64, 128]` f32s; `out_p` holds `batch * heads_v * 64` BF16 or FP32 elements.
+            unsafe { self.k.gdp_wy_all_in_one_c16.launch((hv, 1, 1), (256, 1, 1), &mut args_w) }.map_err(hip_err)?;
+
+            return self.launch_matmul_bf16_ex(
+                &gdp.wo,
+                wo_in_ptr,
+                wo_bf16,
+                self.scratch.update.handle,
+                false,
+                d,
+                g.o_dim(),
+                batch,
+                false,
+            );
+        }
 
         let (q_raw_ptr, k_raw_ptr, v_raw_ptr, gate_ptr, decay_ptr, beta_ptr) = if batch == 1 {
             let base = self.scratch.fused_out.handle;
@@ -2141,7 +2410,6 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             }
         };
 
-        let use_parallel_prefill = batch >= 32 && !save_snapshots;
         for (hist, x_ptr, stride, w_conv, out_buf, (mut s0, mut s1, mut s2)) in [
             (&st.q_conv, q_raw_ptr, g.q_dim(), &gdp.q_conv, &self.scratch.gdp_q, snap_handles(|s| s.q_conv.handle)),
             (&st.k_conv, k_raw_ptr, g.k_dim(), &gdp.k_conv, &self.scratch.gdp_k, snap_handles(|s| s.k_conv.handle)),
@@ -2202,10 +2470,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             }
         }
 
-        // Register-resident recurrent update across `0..batch` tokens:
-        // for prefill (`batch >= 32 && !save_snapshots` on 64x128 Householder-3), pre-normalize
-        // `q`/`k`/`decay`/`beta` once in parallel, then run `(heads_v, 16)` zero-transcendental
-        // barrier-free waves + 1-wave/head post-norm epilogue!
+        // Register-resident recurrent update across `0..batch` tokens (fallback for non-WY configs
+        // or small batches / MTP verification).
         if use_parallel_prefill
             && g.n_qk_heads == g.n_v_heads
             && g.v_head_dim == 64
@@ -2314,8 +2580,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             g.o_dim(),
             batch,
             false,
-        )?;
-        self.launch_wide_write_batch(&self.scratch.update, None, &gdp.conn, batch)
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2579,6 +2844,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     fn run_dsa_core_batch(
         &self,
         attn_in_ptr: u64,
+        attn_in_bf16_ptr: u64,
         w_qkvk: &DevLinear,
         wo: &DevLinear,
         q_input_norm_w: &Buffer,
@@ -2598,7 +2864,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let kv_dim = self.cfg.attn_kv_dim();
         let total_rows = q_dim + 2 * kv_dim + dcfg.head_dim;
 
-        self.launch_matmul_bf16_ptr(w_qkvk, attn_in_ptr, self.scratch.fused_out.handle, total_rows, d, batch, false)?;
+        let (qkvk_in, qkvk_bf16) = if attn_in_bf16_ptr != 0 { (attn_in_bf16_ptr, true) } else { (attn_in_ptr, false) };
+        self.launch_matmul_bf16_ex(
+            w_qkvk,
+            qkvk_in,
+            qkvk_bf16,
+            self.scratch.fused_out.handle,
+            false,
+            total_rows,
+            d,
+            batch,
+            false,
+        )?;
 
         let (q_ptr, k_ptr, v_ptr, idx_k_raw_ptr) = if batch == 1 {
             let base = self.scratch.fused_out.handle;
@@ -2930,6 +3207,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     fn run_dsa_core_dpos(
         &self,
         attn_in_ptr: u64,
+        attn_in_bf16_ptr: u64,
         w_qkvk: &DevLinear,
         wo: &DevLinear,
         q_input_norm_w: &Buffer,
@@ -2952,7 +3230,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let nb = batch as u32;
         let total_rows = q_dim + 2 * kv_dim + dcfg.head_dim;
 
-        self.launch_matmul_bf16_ptr(w_qkvk, attn_in_ptr, self.scratch.fused_out.handle, total_rows, d, batch, false)?;
+        let (qkvk_in, qkvk_bf16) = if attn_in_bf16_ptr != 0 { (attn_in_bf16_ptr, true) } else { (attn_in_ptr, false) };
+        self.launch_matmul_bf16_ex(
+            w_qkvk,
+            qkvk_in,
+            qkvk_bf16,
+            self.scratch.fused_out.handle,
+            false,
+            total_rows,
+            d,
+            batch,
+            false,
+        )?;
 
         let (q_ptr, k_ptr, v_ptr, idx_k_raw_ptr) = if batch == 1 {
             let base = self.scratch.fused_out.handle;
@@ -3096,93 +3385,43 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         self.launch_matmul_bf16_ptr(wo, self.scratch.dsa_ctx.handle, out_ptr, d, q_dim, batch, false)
     }
 
-    fn run_dsa_batch_dpos(
-        &self,
-        dsa: &DsaDevWeights,
-        dsa_slot: usize,
-        pos_ptr: u64,
-        batch: usize,
-        sparse_gt_topk: bool,
-    ) -> Result<(), ModelError> {
-        self.launch_wide_read_norm_batch(&dsa.conn.read_logit, &dsa.norm, &self.scratch.attn_in, batch)?;
-        self.run_dsa_core_dpos(
-            self.scratch.attn_in.handle,
-            &dsa.w_qkvk,
-            &dsa.wo,
-            &dsa.q_input_norm_w,
-            &dsa.q_input_norm_b,
-            &dsa.k_norm_w,
-            &dsa.k_norm_b,
-            &dsa.idx_wq_b,
-            &dsa.idx_weights_proj,
-            &self.cfg.dsa,
-            &self.dsa_caches[dsa_slot],
-            pos_ptr,
-            0,
-            batch,
-            sparse_gt_topk,
-            self.scratch.update.handle,
-        )?;
-        self.launch_wide_write_batch(&self.scratch.update, None, &dsa.conn, batch)
-    }
-
-    fn run_dsa_batch(
-        &self,
-        dsa: &DsaDevWeights,
-        dsa_slot: usize,
-        start_pos: usize,
-        batch: usize,
-    ) -> Result<(), ModelError> {
-        self.launch_wide_read_norm_batch(&dsa.conn.read_logit, &dsa.norm, &self.scratch.attn_in, batch)?;
-        self.run_dsa_core_batch(
-            self.scratch.attn_in.handle,
-            &dsa.w_qkvk,
-            &dsa.wo,
-            &dsa.q_input_norm_w,
-            &dsa.q_input_norm_b,
-            &dsa.k_norm_w,
-            &dsa.k_norm_b,
-            &dsa.idx_wq_b,
-            &dsa.idx_weights_proj,
-            &self.cfg.dsa,
-            &self.dsa_caches[dsa_slot],
-            start_pos,
-            batch,
-            self.scratch.update.handle,
-        )?;
-        self.launch_wide_write_batch(&self.scratch.update, None, &dsa.conn, batch)
-    }
-
-    fn run_dense_ffn_batch(&self, ffn: &DenseFfnDevWeights, batch: usize) -> Result<(), ModelError> {
+    fn run_dense_ffn_batch_body(&self, ffn: &DenseFfnDevWeights, batch: usize) -> Result<(), ModelError> {
         let d = self.cfg.dim;
         let h = self.cfg.hidden_dim;
-        self.launch_wide_read_norm_batch(&ffn.conn.read_logit, &ffn.norm, &self.scratch.ffn_in, batch)?;
-        self.launch_matmul_bf16_ptr(
+        let in_bf16 = self.uses_wmma_bf16(&ffn.w1, d, batch);
+        let in_ptr = if in_bf16 { self.scratch.x_bf16.handle } else { self.scratch.ffn_in.handle };
+        let mid_bf16 = self.uses_wmma_bf16_128(&ffn.w1, h, d, batch) && self.uses_wmma_bf16(&ffn.w2, h, batch);
+        self.launch_matmul_bf16_ex(
             &ffn.w1,
-            self.scratch.ffn_in.handle,
+            in_ptr,
+            in_bf16,
             self.scratch.dense_mid.handle,
+            mid_bf16,
             h,
             d,
             batch,
             true,
         )?;
-        self.launch_matmul_bf16_ptr(
+        self.launch_matmul_bf16_ex(
             &ffn.w2,
             self.scratch.dense_mid.handle,
+            mid_bf16,
             self.scratch.update.handle,
+            false,
             d,
             h,
             batch,
             false,
-        )?;
-        self.launch_wide_write_batch(&self.scratch.update, None, &ffn.conn, batch)
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_moe_core_batch(
         &self,
         ffn_in_ptr: u64,
+        ffn_in_is_bf16: bool,
         shortcut_in_ptr: u64,
+        shortcut_in_is_bf16: bool,
         shared_w1: &DevLinear,
         shared_w2: &DevLinear,
         w_gate_down: &DevLinear,
@@ -3199,19 +3438,25 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let top_k = m.num_experts_per_tok as u32;
         let nb = batch as u32;
 
-        self.launch_matmul_bf16_ptr(
+        let shared_mid_bf16 = self.uses_wmma_bf16_128(shared_w1, m.expert_hidden_dim, d, batch)
+            && self.uses_wmma_bf16(shared_w2, m.expert_hidden_dim, batch);
+        self.launch_matmul_bf16_ex(
             shared_w1,
             ffn_in_ptr,
+            ffn_in_is_bf16,
             self.scratch.shared_mid.handle,
+            shared_mid_bf16,
             m.expert_hidden_dim,
             d,
             batch,
             true,
         )?;
-        self.launch_matmul_bf16_ptr(
+        self.launch_matmul_bf16_ex(
             shared_w2,
             self.scratch.shared_mid.handle,
+            shared_mid_bf16,
             shared_out_ptr,
+            false,
             d,
             m.expert_hidden_dim,
             batch,
@@ -3219,10 +3464,12 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         )?;
 
         let gd_rows = m.num_experts + m.expert_latent_dim;
-        self.launch_matmul_bf16_ptr(
+        self.launch_matmul_bf16_ex(
             w_gate_down,
             shortcut_in_ptr,
+            shortcut_in_is_bf16,
             self.scratch.fused_out.handle,
+            false,
             gd_rows,
             d,
             batch,
@@ -3668,11 +3915,13 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             }
         }
 
+        let up_bf16 = self.uses_wmma_bf16(up_proj, m.expert_latent_dim, batch);
         {
             let mut so = self.scratch.exp_out.handle;
             let mut ws = self.scratch.topk_weights.handle;
             let mut nw = latent_norm.handle;
-            let mut out = self.scratch.routed_latent.handle;
+            let mut out = if up_bf16 { 0u64 } else { self.scratch.routed_latent.handle };
+            let mut out_bf16 = if up_bf16 { self.scratch.x_bf16.handle } else { 0u64 };
             let mut b = nb;
             let mut tk = top_k;
             let mut ld = m.expert_latent_dim as u32;
@@ -3682,6 +3931,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 ptr_arg(&mut ws),
                 ptr_arg(&mut nw),
                 ptr_arg(&mut out),
+                ptr_arg(&mut out_bf16),
                 u32_arg(&mut b),
                 u32_arg(&mut tk),
                 u32_arg(&mut ld),
@@ -3691,34 +3941,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             unsafe { self.k.moe_reduce_rmsnorm_batch.launch((nb, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
         }
 
-        self.launch_matmul_bf16_ptr(
+        let up_in_ptr = if up_bf16 { self.scratch.x_bf16.handle } else { self.scratch.routed_latent.handle };
+        self.launch_matmul_bf16_ex(
             up_proj,
-            self.scratch.routed_latent.handle,
+            up_in_ptr,
+            up_bf16,
             routed_out_ptr,
+            false,
             d,
             m.expert_latent_dim,
             batch,
             false,
         )
-    }
-
-    fn run_moe_batch(&self, moe: &MoeDevWeights, batch: usize) -> Result<(), ModelError> {
-        self.launch_wide_read_norm_batch(&moe.ffn_conn.read_logit, &moe.ffn_norm, &self.scratch.ffn_in, batch)?;
-        self.run_moe_core_batch(
-            self.scratch.ffn_in.handle,
-            self.scratch.shortcut_in.handle,
-            &moe.shared_w1,
-            &moe.shared_w2,
-            &moe.w_gate_down,
-            &moe.router_biases,
-            &moe.latent_norm,
-            &moe.up_proj,
-            &moe.experts,
-            batch,
-            self.scratch.update.handle,
-            self.scratch.extra_update.handle,
-        )?;
-        self.launch_wide_write_batch(&self.scratch.update, Some(&self.scratch.extra_update), &moe.ffn_conn, batch)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3883,6 +4117,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             if let Some((pos_ptr, pos_offset, sparse_gt_topk)) = dpos {
                 self.run_dsa_core_dpos(
                     self.scratch.attn_in.handle,
+                    0,
                     &layer.w_qkvk,
                     &layer.wo,
                     &layer.q_input_norm_w,
@@ -3902,6 +4137,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             } else {
                 self.run_dsa_core_batch(
                     self.scratch.attn_in.handle,
+                    0,
                     &layer.w_qkvk,
                     &layer.wo,
                     &layer.q_input_norm_w,
@@ -3929,7 +4165,9 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             )?;
             self.run_moe_core_batch(
                 self.scratch.ffn_in.handle,
+                false,
                 self.scratch.shortcut_in.handle,
+                false,
                 &layer.shared_w1,
                 &layer.shared_w2,
                 &layer.w_gate_down,
@@ -4032,46 +4270,155 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         want_last_logits: bool,
     ) -> Result<(), ModelError> {
         let d = self.cfg.dim;
+        let need_final_h = want_all_logits || want_last_logits || self.mtp.is_some();
 
-        for blk in &self.blocks {
-            match blk {
-                DevBlock::GdpOnly { gdp, gdp_slot } => {
-                    self.run_gdp_batch(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+        {
+            let mut pending_write: Option<WideWriteSpec<'_>> = None;
+            for blk in &self.blocks {
+                let (read1, read2) = self.block_entry_reads(blk, batch);
+                self.launch_wide_write_read_batch(pending_write.take(), Some(read1), read2, batch)?;
+                match blk {
+                    DevBlock::GdpOnly { gdp, gdp_slot } => {
+                        self.run_gdp_batch_body(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+                        pending_write =
+                            Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &gdp.conn });
+                    }
+                    DevBlock::DsaOnly { dsa, dsa_slot } => {
+                        let bf16_in =
+                            if self.uses_wmma_bf16(&dsa.w_qkvk, d, batch) { self.scratch.x_bf16.handle } else { 0 };
+                        self.run_dsa_core_batch(
+                            self.scratch.attn_in.handle,
+                            bf16_in,
+                            &dsa.w_qkvk,
+                            &dsa.wo,
+                            &dsa.q_input_norm_w,
+                            &dsa.q_input_norm_b,
+                            &dsa.k_norm_w,
+                            &dsa.k_norm_b,
+                            &dsa.idx_wq_b,
+                            &dsa.idx_weights_proj,
+                            &self.cfg.dsa,
+                            &self.dsa_caches[*dsa_slot],
+                            start_pos,
+                            batch,
+                            self.scratch.update.handle,
+                        )?;
+                        pending_write =
+                            Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &dsa.conn });
+                    }
+                    DevBlock::DenseFfn { ffn } => {
+                        self.run_dense_ffn_batch_body(ffn, batch)?;
+                        pending_write =
+                            Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &ffn.conn });
+                    }
+                    DevBlock::GdpMoe { gdp, gdp_slot, moe } => {
+                        self.run_gdp_batch_body(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+                        let ffn_bf16 = self.uses_wmma_bf16(&moe.shared_w1, d, batch);
+                        let sc_bf16 = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                        self.launch_wide_write_read_batch(
+                            Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &gdp.conn }),
+                            Some(WideReadSpec {
+                                read_logit: &moe.ffn_conn.read_logit,
+                                norm_w: &moe.ffn_norm,
+                                out_f32: if ffn_bf16 { 0 } else { self.scratch.ffn_in.handle },
+                                out_bf16: if ffn_bf16 { self.scratch.x_bf16.handle } else { 0 },
+                            }),
+                            None,
+                            batch,
+                        )?;
+                        let ffn_ptr = if ffn_bf16 { self.scratch.x_bf16.handle } else { self.scratch.ffn_in.handle };
+                        self.run_moe_core_batch(
+                            ffn_ptr,
+                            ffn_bf16,
+                            self.scratch.shortcut_in.handle,
+                            sc_bf16,
+                            &moe.shared_w1,
+                            &moe.shared_w2,
+                            &moe.w_gate_down,
+                            &moe.router_biases,
+                            &moe.latent_norm,
+                            &moe.up_proj,
+                            &moe.experts,
+                            batch,
+                            self.scratch.update.handle,
+                            self.scratch.extra_update.handle,
+                        )?;
+                        pending_write = Some(WideWriteSpec {
+                            update: &self.scratch.update,
+                            extra: Some(&self.scratch.extra_update),
+                            conn: &moe.ffn_conn,
+                        });
+                    }
+                    DevBlock::DsaMoe { dsa, dsa_slot, moe } => {
+                        let bf16_in =
+                            if self.uses_wmma_bf16(&dsa.w_qkvk, d, batch) { self.scratch.x_bf16.handle } else { 0 };
+                        self.run_dsa_core_batch(
+                            self.scratch.attn_in.handle,
+                            bf16_in,
+                            &dsa.w_qkvk,
+                            &dsa.wo,
+                            &dsa.q_input_norm_w,
+                            &dsa.q_input_norm_b,
+                            &dsa.k_norm_w,
+                            &dsa.k_norm_b,
+                            &dsa.idx_wq_b,
+                            &dsa.idx_weights_proj,
+                            &self.cfg.dsa,
+                            &self.dsa_caches[*dsa_slot],
+                            start_pos,
+                            batch,
+                            self.scratch.update.handle,
+                        )?;
+                        let ffn_bf16 = self.uses_wmma_bf16(&moe.shared_w1, d, batch);
+                        let sc_bf16 = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                        self.launch_wide_write_read_batch(
+                            Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &dsa.conn }),
+                            Some(WideReadSpec {
+                                read_logit: &moe.ffn_conn.read_logit,
+                                norm_w: &moe.ffn_norm,
+                                out_f32: if ffn_bf16 { 0 } else { self.scratch.ffn_in.handle },
+                                out_bf16: if ffn_bf16 { self.scratch.x_bf16.handle } else { 0 },
+                            }),
+                            None,
+                            batch,
+                        )?;
+                        let ffn_ptr = if ffn_bf16 { self.scratch.x_bf16.handle } else { self.scratch.ffn_in.handle };
+                        self.run_moe_core_batch(
+                            ffn_ptr,
+                            ffn_bf16,
+                            self.scratch.shortcut_in.handle,
+                            sc_bf16,
+                            &moe.shared_w1,
+                            &moe.shared_w2,
+                            &moe.w_gate_down,
+                            &moe.router_biases,
+                            &moe.latent_norm,
+                            &moe.up_proj,
+                            &moe.experts,
+                            batch,
+                            self.scratch.update.handle,
+                            self.scratch.extra_update.handle,
+                        )?;
+                        pending_write = Some(WideWriteSpec {
+                            update: &self.scratch.update,
+                            extra: Some(&self.scratch.extra_update),
+                            conn: &moe.ffn_conn,
+                        });
+                    }
                 }
-                DevBlock::DsaOnly { dsa, dsa_slot } => {
-                    self.run_dsa_batch(dsa, *dsa_slot, start_pos, batch)?;
-                }
-                DevBlock::DenseFfn { ffn } => {
-                    self.run_dense_ffn_batch(ffn, batch)?;
-                }
-                DevBlock::GdpMoe { gdp, gdp_slot, moe } => {
-                    self.launch_wide_read_norm_batch(
-                        &moe.shortcut_read_logit,
-                        &moe.shortcut_norm,
-                        &self.scratch.shortcut_in,
-                        batch,
-                    )?;
-                    self.run_gdp_batch(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
-                    self.run_moe_batch(moe, batch)?;
-                }
-                DevBlock::DsaMoe { dsa, dsa_slot, moe } => {
-                    self.launch_wide_read_norm_batch(
-                        &moe.shortcut_read_logit,
-                        &moe.shortcut_norm,
-                        &self.scratch.shortcut_in,
-                        batch,
-                    )?;
-                    self.run_dsa_batch(dsa, *dsa_slot, start_pos, batch)?;
-                    self.run_moe_batch(moe, batch)?;
-                }
+            }
+            let final_read = need_final_h.then_some(WideReadSpec {
+                read_logit: &self.wide_readout,
+                norm_w: &self.final_norm,
+                out_f32: self.scratch.final_h.handle,
+                out_bf16: 0,
+            });
+            if pending_write.is_some() || final_read.is_some() {
+                self.launch_wide_write_read_batch(pending_write, final_read, None, batch)?;
             }
         }
 
         self.pos += batch;
-        let need_final_h = want_all_logits || want_last_logits || self.mtp.is_some();
-        if need_final_h {
-            self.launch_wide_read_norm_batch(&self.wide_readout, &self.final_norm, &self.scratch.final_h, batch)?;
-        }
         if want_all_logits {
             self.launch_matmul_bf16_ptr(
                 &self.output_weight,
@@ -4133,41 +4480,153 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         }
 
         let pos_ptr = self.scratch.d_pos.handle;
+        let mut pending_write: Option<WideWriteSpec<'_>> = None;
         for blk in &self.blocks {
+            let (read1, read2) = self.block_entry_reads(blk, batch);
+            self.launch_wide_write_read_batch(pending_write.take(), Some(read1), read2, batch)?;
             match blk {
                 DevBlock::GdpOnly { gdp, gdp_slot } => {
-                    self.run_gdp_batch(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+                    self.run_gdp_batch_body(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+                    pending_write = Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &gdp.conn });
                 }
                 DevBlock::DsaOnly { dsa, dsa_slot } => {
-                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch, sparse_gt_topk)?;
+                    let bf16_in =
+                        if self.uses_wmma_bf16(&dsa.w_qkvk, d, batch) { self.scratch.x_bf16.handle } else { 0 };
+                    self.run_dsa_core_dpos(
+                        self.scratch.attn_in.handle,
+                        bf16_in,
+                        &dsa.w_qkvk,
+                        &dsa.wo,
+                        &dsa.q_input_norm_w,
+                        &dsa.q_input_norm_b,
+                        &dsa.k_norm_w,
+                        &dsa.k_norm_b,
+                        &dsa.idx_wq_b,
+                        &dsa.idx_weights_proj,
+                        &self.cfg.dsa,
+                        &self.dsa_caches[*dsa_slot],
+                        pos_ptr,
+                        0,
+                        batch,
+                        sparse_gt_topk,
+                        self.scratch.update.handle,
+                    )?;
+                    pending_write = Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &dsa.conn });
                 }
                 DevBlock::DenseFfn { ffn } => {
-                    self.run_dense_ffn_batch(ffn, batch)?;
+                    self.run_dense_ffn_batch_body(ffn, batch)?;
+                    pending_write = Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &ffn.conn });
                 }
                 DevBlock::GdpMoe { gdp, gdp_slot, moe } => {
-                    self.launch_wide_read_norm_batch(
-                        &moe.shortcut_read_logit,
-                        &moe.shortcut_norm,
-                        &self.scratch.shortcut_in,
+                    self.run_gdp_batch_body(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
+                    let ffn_bf16 = self.uses_wmma_bf16(&moe.shared_w1, d, batch);
+                    let sc_bf16 = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                    self.launch_wide_write_read_batch(
+                        Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &gdp.conn }),
+                        Some(WideReadSpec {
+                            read_logit: &moe.ffn_conn.read_logit,
+                            norm_w: &moe.ffn_norm,
+                            out_f32: if ffn_bf16 { 0 } else { self.scratch.ffn_in.handle },
+                            out_bf16: if ffn_bf16 { self.scratch.x_bf16.handle } else { 0 },
+                        }),
+                        None,
                         batch,
                     )?;
-                    self.run_gdp_batch(gdp, *gdp_slot, batch, save_gdp_snapshots)?;
-                    self.run_moe_batch(moe, batch)?;
+                    let ffn_ptr = if ffn_bf16 { self.scratch.x_bf16.handle } else { self.scratch.ffn_in.handle };
+                    self.run_moe_core_batch(
+                        ffn_ptr,
+                        ffn_bf16,
+                        self.scratch.shortcut_in.handle,
+                        sc_bf16,
+                        &moe.shared_w1,
+                        &moe.shared_w2,
+                        &moe.w_gate_down,
+                        &moe.router_biases,
+                        &moe.latent_norm,
+                        &moe.up_proj,
+                        &moe.experts,
+                        batch,
+                        self.scratch.update.handle,
+                        self.scratch.extra_update.handle,
+                    )?;
+                    pending_write = Some(WideWriteSpec {
+                        update: &self.scratch.update,
+                        extra: Some(&self.scratch.extra_update),
+                        conn: &moe.ffn_conn,
+                    });
                 }
                 DevBlock::DsaMoe { dsa, dsa_slot, moe } => {
-                    self.launch_wide_read_norm_batch(
-                        &moe.shortcut_read_logit,
-                        &moe.shortcut_norm,
-                        &self.scratch.shortcut_in,
+                    let bf16_in =
+                        if self.uses_wmma_bf16(&dsa.w_qkvk, d, batch) { self.scratch.x_bf16.handle } else { 0 };
+                    self.run_dsa_core_dpos(
+                        self.scratch.attn_in.handle,
+                        bf16_in,
+                        &dsa.w_qkvk,
+                        &dsa.wo,
+                        &dsa.q_input_norm_w,
+                        &dsa.q_input_norm_b,
+                        &dsa.k_norm_w,
+                        &dsa.k_norm_b,
+                        &dsa.idx_wq_b,
+                        &dsa.idx_weights_proj,
+                        &self.cfg.dsa,
+                        &self.dsa_caches[*dsa_slot],
+                        pos_ptr,
+                        0,
+                        batch,
+                        sparse_gt_topk,
+                        self.scratch.update.handle,
+                    )?;
+                    let ffn_bf16 = self.uses_wmma_bf16(&moe.shared_w1, d, batch);
+                    let sc_bf16 = self.uses_wmma_bf16(&moe.w_gate_down, d, batch);
+                    self.launch_wide_write_read_batch(
+                        Some(WideWriteSpec { update: &self.scratch.update, extra: None, conn: &dsa.conn }),
+                        Some(WideReadSpec {
+                            read_logit: &moe.ffn_conn.read_logit,
+                            norm_w: &moe.ffn_norm,
+                            out_f32: if ffn_bf16 { 0 } else { self.scratch.ffn_in.handle },
+                            out_bf16: if ffn_bf16 { self.scratch.x_bf16.handle } else { 0 },
+                        }),
+                        None,
                         batch,
                     )?;
-                    self.run_dsa_batch_dpos(dsa, *dsa_slot, pos_ptr, batch, sparse_gt_topk)?;
-                    self.run_moe_batch(moe, batch)?;
+                    let ffn_ptr = if ffn_bf16 { self.scratch.x_bf16.handle } else { self.scratch.ffn_in.handle };
+                    self.run_moe_core_batch(
+                        ffn_ptr,
+                        ffn_bf16,
+                        self.scratch.shortcut_in.handle,
+                        sc_bf16,
+                        &moe.shared_w1,
+                        &moe.shared_w2,
+                        &moe.w_gate_down,
+                        &moe.router_biases,
+                        &moe.latent_norm,
+                        &moe.up_proj,
+                        &moe.experts,
+                        batch,
+                        self.scratch.update.handle,
+                        self.scratch.extra_update.handle,
+                    )?;
+                    pending_write = Some(WideWriteSpec {
+                        update: &self.scratch.update,
+                        extra: Some(&self.scratch.extra_update),
+                        conn: &moe.ffn_conn,
+                    });
                 }
             }
         }
 
-        self.launch_wide_read_norm_batch(&self.wide_readout, &self.final_norm, &self.scratch.final_h, batch)?;
+        self.launch_wide_write_read_batch(
+            pending_write,
+            Some(WideReadSpec {
+                read_logit: &self.wide_readout,
+                norm_w: &self.final_norm,
+                out_f32: self.scratch.final_h.handle,
+                out_bf16: 0,
+            }),
+            None,
+            batch,
+        )?;
         if save_gdp_snapshots {
             if let Some(mtp) = &self.mtp {
                 self.dev
