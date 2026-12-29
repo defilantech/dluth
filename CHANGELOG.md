@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.13](https://github.com/defilantech/dluth/compare/v0.1.12...v0.1.13) (2026-12-29)
+
+
+### Features
+
+* **hip:** add NemoChonk host prefix snapshot cache and served-turn replay ([#223](https://github.com/defilantech/dluth/issues/223)) ([c31d20a](https://github.com/defilantech/dluth/commit/c31d20ab79b29f130bfbd1dbf8a9c81bdd45d12a))
+* **hip:** add opt-in Q8_0 target linear quantization for NemoChonk ([#224](https://github.com/defilantech/dluth/issues/224)) ([8703ed3](https://github.com/defilantech/dluth/commit/8703ed360f8c7fdae41a0c803484a76ae22f98d0))
+
+
+### Performance Improvements
+
+* **hip:** add all-in-LDS chunked WY GDP and fused wide-residual passes for NemoChonk ([#221](https://github.com/defilantech/dluth/issues/221)) ([3ffebd3](https://github.com/defilantech/dluth/commit/3ffebd31ab1ee790c6ebc875b0965b1da20809d3))
+* **hip:** add HIP Graph verify, Q4 draft head, adaptive MTP, and n-gram lookup for NemoChonk ([#222](https://github.com/defilantech/dluth/issues/222)) ([c080a91](https://github.com/defilantech/dluth/commit/c080a91d6e7e3195abe2c38f855555eed86cf545))
+* **hip:** add v_dot2_f32_bf16 verify GEMMs, strided MoE, and GPU near-best candidate filter ([#228](https://github.com/defilantech/dluth/issues/228)) ([5848369](https://github.com/defilantech/dluth/commit/5848369fbb8fd399f4697918588767a65439b558))
+* **hip:** add WMMA FlashMQA and zero-byte row-K rotation for NemoChonk ([#225](https://github.com/defilantech/dluth/issues/225)) ([810955b](https://github.com/defilantech/dluth/commit/810955b19e30f33e8d41fe15216404590c29ead5))
+* **hip:** calibrate adaptive MTP confidence gate for Q8 target linear verify cost ([#229](https://github.com/defilantech/dluth/issues/229)) ([6648b51](https://github.com/defilantech/dluth/commit/6648b5114e7b1b45914f38f1bf9877956f491a49))
+* **hip:** fuse parallel GDP WY and widen MXFP4 MoE prefill/decode for NemoChonk ([#226](https://github.com/defilantech/dluth/issues/226)) ([a14c448](https://github.com/defilantech/dluth/commit/a14c44800d168779f64d9fb08f268fb0ac795af6))
+* **hip:** raise NemoChonk prefill batch to 4096 with L2-swizzled WMMA and 8-lane MoE decode ([#219](https://github.com/defilantech/dluth/issues/219)) ([b3bcccf](https://github.com/defilantech/dluth/commit/b3bcccf099c93f3b84f6a3253321665e90b62a4d))
+* **hip:** unify FP32/FP8 FlashMQA, add wide WMMA and fused decode GDP, and widen suffix verification ([#227](https://github.com/defilantech/dluth/issues/227)) ([b53f2db](https://github.com/defilantech/dluth/commit/b53f2db48995d5668569241077dc9479f33346d2))
+
 ## [0.1.12](https://github.com/defilantech/dluth/compare/v0.1.11...v0.1.12) (2026-12-29)
 
 
