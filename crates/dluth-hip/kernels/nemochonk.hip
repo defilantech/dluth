@@ -2504,9 +2504,10 @@ extern "C" __global__ void nemochonk_quantize_bf16_to_q8(
     dst_codes[idx] = static_cast<int8_t>(q);
 }
 
-// 38. Wave32 Q8_0 GEMV (4 waves = 4 rows/workgroup, 2x coalesced uint4 = 32 int8 weights/block).
-//     Grid: (ceil(rows / 4), 1, 1), Block: (128, 1, 1).
-extern "C" __global__ void nemochonk_matvec_q8(
+// 38. Wave32 Q8_0 GEMV (4 waves = 4 rows/workgroup, 2x prefetched contiguous uint4 = 16 int8
+//     weights per lane so all 32 lanes read 512 contiguous bytes with full cacheline utilization).
+//     Grid: (ceil(rows / 4), 1, 1), Block: (128, 1, 1). Requires `cols % 32 == 0`.
+extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_matvec_q8(
     const int8_t* __restrict__ codes,
     const float* __restrict__ scales,
     const float* __restrict__ x,
@@ -2522,46 +2523,44 @@ extern "C" __global__ void nemochonk_matvec_q8(
     if (row >= rows) return;
 
     uint32_t num_blocks = cols >> 5;
+    uint32_t nvec = cols >> 4;
     const uint4* q4 = reinterpret_cast<const uint4*>(codes + static_cast<uint64_t>(row) * cols);
     const float* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
     const float4* x4 = reinterpret_cast<const float4*>(x);
 
+    #define DOT_Q8_VEC16(pack_v, sc_v, k_idx) do { \
+        uint32_t xb = (k_idx) * 4u; \
+        float4 x0 = x4[xb + 0u]; \
+        float4 x1 = x4[xb + 1u]; \
+        float4 x2 = x4[xb + 2u]; \
+        float4 x3 = x4[xb + 3u]; \
+        float p = sbfe_i8_f32((pack_v).x, 0) * x0.x + sbfe_i8_f32((pack_v).x, 8) * x0.y \
+                + sbfe_i8_f32((pack_v).x, 16) * x0.z + sbfe_i8_f32((pack_v).x, 24) * x0.w \
+                + sbfe_i8_f32((pack_v).y, 0) * x1.x + sbfe_i8_f32((pack_v).y, 8) * x1.y \
+                + sbfe_i8_f32((pack_v).y, 16) * x1.z + sbfe_i8_f32((pack_v).y, 24) * x1.w \
+                + sbfe_i8_f32((pack_v).z, 0) * x2.x + sbfe_i8_f32((pack_v).z, 8) * x2.y \
+                + sbfe_i8_f32((pack_v).z, 16) * x2.z + sbfe_i8_f32((pack_v).z, 24) * x2.w \
+                + sbfe_i8_f32((pack_v).w, 0) * x3.x + sbfe_i8_f32((pack_v).w, 8) * x3.y \
+                + sbfe_i8_f32((pack_v).w, 16) * x3.z + sbfe_i8_f32((pack_v).w, 24) * x3.w; \
+        acc = fmaf(p, (sc_v), acc); \
+    } while (0)
+
     float acc = 0.0f;
-    for (uint32_t b = lane; b < num_blocks; b += WARP) {
-        float sc = sc_row[b];
-        uint4 p0 = q4[b * 2u];
-        uint4 p1 = q4[b * 2u + 1u];
-        uint32_t w0 = p0.x, w1 = p0.y, w2 = p0.z, w3 = p0.w;
-        uint32_t w4 = p1.x, w5 = p1.y, w6 = p1.z, w7 = p1.w;
-
-        uint32_t xb = b * 8u;
-        float4 x0 = x4[xb + 0u];
-        float4 x1 = x4[xb + 1u];
-        float4 x2 = x4[xb + 2u];
-        float4 x3 = x4[xb + 3u];
-        float4 x4v = x4[xb + 4u];
-        float4 x5 = x4[xb + 5u];
-        float4 x6 = x4[xb + 6u];
-        float4 x7 = x4[xb + 7u];
-
-        float p = sbfe_i8_f32(w0, 0) * x0.x + sbfe_i8_f32(w0, 8) * x0.y
-                + sbfe_i8_f32(w0, 16) * x0.z + sbfe_i8_f32(w0, 24) * x0.w
-                + sbfe_i8_f32(w1, 0) * x1.x + sbfe_i8_f32(w1, 8) * x1.y
-                + sbfe_i8_f32(w1, 16) * x1.z + sbfe_i8_f32(w1, 24) * x1.w
-                + sbfe_i8_f32(w2, 0) * x2.x + sbfe_i8_f32(w2, 8) * x2.y
-                + sbfe_i8_f32(w2, 16) * x2.z + sbfe_i8_f32(w2, 24) * x2.w
-                + sbfe_i8_f32(w3, 0) * x3.x + sbfe_i8_f32(w3, 8) * x3.y
-                + sbfe_i8_f32(w3, 16) * x3.z + sbfe_i8_f32(w3, 24) * x3.w
-                + sbfe_i8_f32(w4, 0) * x4v.x + sbfe_i8_f32(w4, 8) * x4v.y
-                + sbfe_i8_f32(w4, 16) * x4v.z + sbfe_i8_f32(w4, 24) * x4v.w
-                + sbfe_i8_f32(w5, 0) * x5.x + sbfe_i8_f32(w5, 8) * x5.y
-                + sbfe_i8_f32(w5, 16) * x5.z + sbfe_i8_f32(w5, 24) * x5.w
-                + sbfe_i8_f32(w6, 0) * x6.x + sbfe_i8_f32(w6, 8) * x6.y
-                + sbfe_i8_f32(w6, 16) * x6.z + sbfe_i8_f32(w6, 24) * x6.w
-                + sbfe_i8_f32(w7, 0) * x7.x + sbfe_i8_f32(w7, 8) * x7.y
-                + sbfe_i8_f32(w7, 16) * x7.z + sbfe_i8_f32(w7, 24) * x7.w;
-        acc += p * sc;
+    uint32_t k = lane;
+    for (; k + WARP < nvec; k += 2u * WARP) {
+        uint4 p0 = q4[k];
+        float sc0 = sc_row[k >> 1];
+        uint4 p1 = q4[k + WARP];
+        float sc1 = sc_row[(k + WARP) >> 1];
+        DOT_Q8_VEC16(p0, sc0, k);
+        DOT_Q8_VEC16(p1, sc1, k + WARP);
     }
+    if (k < nvec) {
+        uint4 p0 = q4[k];
+        float sc0 = sc_row[k >> 1];
+        DOT_Q8_VEC16(p0, sc0, k);
+    }
+    #undef DOT_Q8_VEC16
 
     acc = warp_sum(acc);
     if (lane == 0u) {
@@ -2569,6 +2568,113 @@ extern "C" __global__ void nemochonk_matvec_q8(
             acc = clamped_relu2_f32(acc, clamp_scale, 1.0f / clamp_scale);
         }
         out[row] = acc;
+    }
+}
+
+// 38a. Compile-time specialized single-weight-pass Q8_0 matmul for speculative verification batches
+//      (`2 <= batch <= 8` and fallback). Streams each Q8_0 row ONCE for up to 8 tokens with 2x
+//      prefetched contiguous uint2 loads (`8` int8 weights/lane = `256` bytes coalesced per wave,
+//      matching `matmul_bf16_b8`'s 8-element step and 32B `x` coalescing with zero VGPR spill).
+//      Grid: (ceil(rows / 4), ceil(batch / 8), 1), Block: (128, 1, 1). Requires `cols % 32 == 0`.
+template <uint32_t NB>
+__device__ __forceinline__ void matmul_q8_b8_specialized(
+    const uint2* __restrict__ q2,
+    const float* __restrict__ sc_row,
+    const float4* __restrict__ xbase,
+    uint64_t stride4,
+    uint32_t nvec,
+    uint32_t lane,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t row,
+    uint32_t b0,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    float a[NB];
+    #pragma unroll
+    for (uint32_t bi = 0u; bi < NB; ++bi) a[bi] = 0.0f;
+
+    #define DOT_Q8_B8_STEP(pack_v, sc_v, k2_off) do { \
+        float w0 = sbfe_i8_f32((pack_v).x, 0) * (sc_v); \
+        float w1 = sbfe_i8_f32((pack_v).x, 8) * (sc_v); \
+        float w2 = sbfe_i8_f32((pack_v).x, 16) * (sc_v); \
+        float w3 = sbfe_i8_f32((pack_v).x, 24) * (sc_v); \
+        float w4 = sbfe_i8_f32((pack_v).y, 0) * (sc_v); \
+        float w5 = sbfe_i8_f32((pack_v).y, 8) * (sc_v); \
+        float w6 = sbfe_i8_f32((pack_v).y, 16) * (sc_v); \
+        float w7 = sbfe_i8_f32((pack_v).y, 24) * (sc_v); \
+        _Pragma("unroll") \
+        for (uint32_t bi = 0u; bi < NB; ++bi) { \
+            const float4* xp = xbase + bi * stride4; \
+            float4 xa = xp[(k2_off)]; \
+            float4 xb = xp[(k2_off) + 1u]; \
+            a[bi] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w \
+                   + w4 * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w; \
+        } \
+    } while (0)
+
+    uint32_t k = lane;
+    for (; k + WARP < nvec; k += 2u * WARP) {
+        uint2 p0 = q2[k];
+        float sc0 = sc_row[k >> 2];
+        uint2 p1 = q2[k + WARP];
+        float sc1 = sc_row[(k + WARP) >> 2];
+        DOT_Q8_B8_STEP(p0, sc0, static_cast<uint64_t>(k) * 2u);
+        DOT_Q8_B8_STEP(p1, sc1, static_cast<uint64_t>(k + WARP) * 2u);
+    }
+    if (k < nvec) {
+        uint2 p0 = q2[k];
+        float sc0 = sc_row[k >> 2];
+        DOT_Q8_B8_STEP(p0, sc0, static_cast<uint64_t>(k) * 2u);
+    }
+    #undef DOT_Q8_B8_STEP
+
+    float inv_clamp = apply_clamped_relu2 ? (1.0f / clamp_scale) : 0.0f;
+    #pragma unroll
+    for (uint32_t bi = 0u; bi < NB; ++bi) {
+        float v = warp_sum(a[bi]);
+        if (lane == 0u) {
+            if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+            out[static_cast<uint64_t>(b0 + bi) * rows + row] = v;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_matmul_q8_b8(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    uint32_t b0 = blockIdx.y * 8u;
+    if (row >= rows || b0 >= batch) return;
+    uint32_t nb = (batch - b0 < 8u) ? (batch - b0) : 8u;
+
+    uint32_t num_blocks = cols >> 5;
+    uint32_t nvec = cols >> 3;
+    const uint2* q2 = reinterpret_cast<const uint2*>(codes + static_cast<uint64_t>(row) * cols);
+    const float* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
+    const float4* xbase = reinterpret_cast<const float4*>(x + static_cast<uint64_t>(b0) * cols);
+    uint64_t stride4 = cols >> 2;
+
+    switch (nb) {
+        case 1u: matmul_q8_b8_specialized<1u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 2u: matmul_q8_b8_specialized<2u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 3u: matmul_q8_b8_specialized<3u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 4u: matmul_q8_b8_specialized<4u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 5u: matmul_q8_b8_specialized<5u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 6u: matmul_q8_b8_specialized<6u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        case 7u: matmul_q8_b8_specialized<7u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
+        default: matmul_q8_b8_specialized<8u>(q2, sc_row, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); break;
     }
 }
 
@@ -3102,6 +3208,198 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_matmul_bf16_wmma_
             STORE_QUAD(m0 + 16u, vc10[i], vc11[i], vc12[i], vc13[i]);
         }
         #undef STORE_QUAD
+    }
+}
+
+// 40c. RDNA 3.5 (gfx1151) high-throughput WMMA Q8_0->BF16->FP32 tiled GEMM (`BM=128, BN=128, BK=64`,
+//      4x2 wave grid, 4-wide M-group L2/MALL swizzle):
+//      - Halves global weight traffic by reading `uint2` (8 int8 weights) + 1 shared block-32 scale
+//        per thread and dequantizing directly into BF16 LDS tiles for `v_wmma_f32_16x16x16_bf16`.
+//      - Supports fused BF16 epilogue (`out_is_bf16`) and clamped squared-ReLU activation.
+//      Grid: (ceil(batch / 128), ceil(rows / 128), 1), Block: (256, 1, 1). Requires `cols % 64 == 0`.
+extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_matmul_q8_wmma_128(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const uint16_t* __restrict__ x_bf16,
+    void* __restrict__ out_raw,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale,
+    uint32_t out_is_bf16
+) {
+    uint32_t num_m = (batch + 127u) >> 7;
+    uint32_t num_n = (rows + 127u) >> 7;
+    constexpr uint32_t GROUP_M = 4u;
+    uint32_t pid = blockIdx.y * gridDim.x + blockIdx.x;
+    uint32_t tiles_per_group = GROUP_M * num_n;
+    uint32_t grp = pid / tiles_per_group;
+    uint32_t first_m = grp * GROUP_M;
+    uint32_t cur_gm = (first_m + GROUP_M <= num_m) ? GROUP_M : (num_m - first_m);
+    uint32_t rem = pid - grp * tiles_per_group;
+    uint32_t b0 = (first_m + (rem % cur_gm)) * 128u;
+    uint32_t r0 = (rem / cur_gm) * 128u;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t wave_m = wave >> 1;
+    uint32_t wave_n = wave & 1u;
+    uint32_t lane = tid & 31u;
+    uint32_t r_lane = lane & 15u;
+    uint32_t half = lane >> 4;
+
+    __shared__ uint16_t sh_a[128][72];
+    __shared__ uint16_t sh_b[128][72];
+
+    v8f32 vc00 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc02 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc03 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc10 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc11 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc12 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc13 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint32_t a_m = tid >> 3;         // 0..31
+    uint32_t a_k = (tid & 7u) * 8u;  // 0, 8, ..., 56
+    uint32_t wm0 = wave_m * 32u;
+    uint32_t wn0 = wave_n * 64u;
+    uint32_t num_blocks = cols >> 5;
+
+    uint4 pa[4];
+    uint2 pb_q[4];
+    float pb_sc[4];
+    uint4 pb_bf16[4];
+    auto prefetch_tile = [&](uint32_t kb) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            uint32_t mm = i * 32u + a_m;
+            pa[i] = (b0 + mm < batch)
+                ? *reinterpret_cast<const uint4*>(x_bf16 + static_cast<uint64_t>(b0 + mm) * cols + kb + a_k)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        uint32_t blk = (kb + a_k) >> 5;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            uint32_t rn = i * 32u + a_m;
+            if (r0 + rn < rows) {
+                uint64_t row_idx = static_cast<uint64_t>(r0 + rn);
+                pb_q[i] = *reinterpret_cast<const uint2*>(codes + row_idx * cols + kb + a_k);
+                pb_sc[i] = scales[row_idx * num_blocks + blk];
+            } else {
+                pb_q[i] = make_uint2(0u, 0u);
+                pb_sc[i] = 0.0f;
+            }
+        }
+    };
+    auto dequant_pair = [](float f0, float f1) -> uint32_t {
+        uint32_t u0 = __float_as_uint(f0) + 0x7FFFu;
+        uint32_t u1 = __float_as_uint(f1) + 0x7FFFu;
+        return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+    };
+    auto dequant_tile = [&]() {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            float sc = pb_sc[i];
+            uint32_t u0 = pb_q[i].x;
+            uint32_t u1 = pb_q[i].y;
+            uint32_t b01 = dequant_pair(sbfe_i8_f32(u0, 0) * sc, sbfe_i8_f32(u0, 8) * sc);
+            uint32_t b23 = dequant_pair(sbfe_i8_f32(u0, 16) * sc, sbfe_i8_f32(u0, 24) * sc);
+            uint32_t b45 = dequant_pair(sbfe_i8_f32(u1, 0) * sc, sbfe_i8_f32(u1, 8) * sc);
+            uint32_t b67 = dequant_pair(sbfe_i8_f32(u1, 16) * sc, sbfe_i8_f32(u1, 24) * sc);
+            pb_bf16[i] = make_uint4(b01, b23, b45, b67);
+        }
+    };
+    auto store_tile_lds = [&]() {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            *reinterpret_cast<uint4*>(&sh_a[i * 32u + a_m][a_k]) = pa[i];
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            *reinterpret_cast<uint4*>(&sh_b[i * 32u + a_m][a_k]) = pb_bf16[i];
+        }
+    };
+
+    prefetch_tile(0u);
+    dequant_tile();
+    store_tile_lds();
+    __syncthreads();
+
+    for (uint32_t k0 = 0; k0 < cols; k0 += 64u) {
+        if (k0 + 64u < cols) {
+            prefetch_tile(k0 + 64u);
+        }
+
+        #pragma unroll 1
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            v16bf16 va0 = load_v16bf16_lds(&sh_a[wm0 + 0u + r_lane][ks]);
+            v16bf16 va1 = load_v16bf16_lds(&sh_a[wm0 + 16u + r_lane][ks]);
+            v16bf16 vb0 = load_v16bf16_lds(&sh_b[wn0 + 0u + r_lane][ks]);
+            vc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb0, vc00);
+            vc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb0, vc10);
+            v16bf16 vb1 = load_v16bf16_lds(&sh_b[wn0 + 16u + r_lane][ks]);
+            vc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb1, vc01);
+            vc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb1, vc11);
+            v16bf16 vb2 = load_v16bf16_lds(&sh_b[wn0 + 32u + r_lane][ks]);
+            vc02 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb2, vc02);
+            vc12 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb2, vc12);
+            v16bf16 vb3 = load_v16bf16_lds(&sh_b[wn0 + 48u + r_lane][ks]);
+            vc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb3, vc03);
+            vc13 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb3, vc13);
+        }
+
+        if (k0 + 64u < cols) {
+            dequant_tile();
+            __syncthreads();
+            store_tile_lds();
+            __syncthreads();
+        }
+    }
+
+    uint32_t out_r0 = r0 + wn0 + r_lane;
+    uint32_t bm0 = b0 + wm0;
+    float inv_clamp = apply_clamped_relu2 ? (1.0f / clamp_scale) : 0.0f;
+
+    if (out_is_bf16 != 0u) {
+        uint16_t* out_bf16 = reinterpret_cast<uint16_t*>(out_raw);
+        #define STORE_QUAD_Q8_BF16(m_idx, v0, v1, v2, v3) do { \
+            if ((m_idx) < batch) { \
+                uint64_t row_base = static_cast<uint64_t>(m_idx) * rows; \
+                if (out_r0 < rows) { float v = (v0); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out_bf16[row_base + out_r0] = f32_to_bf16_rne(v); } \
+                if (out_r0 + 16u < rows) { float v = (v1); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out_bf16[row_base + out_r0 + 16u] = f32_to_bf16_rne(v); } \
+                if (out_r0 + 32u < rows) { float v = (v2); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out_bf16[row_base + out_r0 + 32u] = f32_to_bf16_rne(v); } \
+                if (out_r0 + 48u < rows) { float v = (v3); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out_bf16[row_base + out_r0 + 48u] = f32_to_bf16_rne(v); } \
+            } \
+        } while (0)
+
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            STORE_QUAD_Q8_BF16(m0,       vc00[i], vc01[i], vc02[i], vc03[i]);
+            STORE_QUAD_Q8_BF16(m0 + 16u, vc10[i], vc11[i], vc12[i], vc13[i]);
+        }
+        #undef STORE_QUAD_Q8_BF16
+    } else {
+        float* out = reinterpret_cast<float*>(out_raw);
+        #define STORE_QUAD_Q8(m_idx, v0, v1, v2, v3) do { \
+            if ((m_idx) < batch) { \
+                uint64_t row_base = static_cast<uint64_t>(m_idx) * rows; \
+                if (out_r0 < rows) { float v = (v0); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out[row_base + out_r0] = v; } \
+                if (out_r0 + 16u < rows) { float v = (v1); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out[row_base + out_r0 + 16u] = v; } \
+                if (out_r0 + 32u < rows) { float v = (v2); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out[row_base + out_r0 + 32u] = v; } \
+                if (out_r0 + 48u < rows) { float v = (v3); if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp); out[row_base + out_r0 + 48u] = v; } \
+            } \
+        } while (0)
+
+        #pragma unroll
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            STORE_QUAD_Q8(m0,       vc00[i], vc01[i], vc02[i], vc03[i]);
+            STORE_QUAD_Q8(m0 + 16u, vc10[i], vc11[i], vc12[i], vc13[i]);
+        }
+        #undef STORE_QUAD_Q8
     }
 }
 

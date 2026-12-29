@@ -83,7 +83,11 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   (`0.24` to `0.26 s` TTFT), and decodes the real 95.2B checkpoint at `33.6` to `37.1` tokens/s on Rust coding
   (`72.7` to `75.5 ms/sweep`), `55.2` tokens/s on code edits/refactors (`76.1 ms/sweep`), `28.1` tokens/s
   sampled (`temperature=0.7`), and `31.5` tokens/s at 8K context (`80.6 ms/sweep`), matching `--guesses 0` and
-  the CPU oracle.
+  the CPU oracle. With opt-in `--linear-quant q8` (block-32 `Q8_0` on-load quantization of eligible BF16
+  projections, `71 GiB` unified memory at 1M context), decode rises to `37.1` to `42.6` tokens/s on Rust coding
+  (`50.1` to `53.4 ms/sweep`), `70.3` tokens/s on code edits (`65.4 ms/sweep`), `33.7` tokens/s sampled
+  (`52.2 ms/sweep`), and `38.0` to `41.1` tokens/s at 8K context (`56.7` to `63.7 ms/sweep`) with `1,354` to
+  `1,427` tokens/s cold prefill and exact 8K needle recall.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -157,6 +161,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
+| `--linear-quant bf16\|q8` | target linear weight precision for NemoChonk on Strix Halo HIP (`q8` quantizes eligible BF16 projections on-load to block-32 `Q8_0`, saving ~3.7 GB unified memory) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
 | `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1/NemoChonk HIP on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, NemoChonk HIP) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |

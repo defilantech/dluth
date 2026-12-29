@@ -26,7 +26,7 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] [--max-batch <requests>] \
-[--head on|off] [--draft <directory>] [--kv-cache bf16|fp4] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
+[--head on|off] [--draft <directory>] [--kv-cache bf16|fp4] [--linear-quant bf16|q8] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
 [--max-video-frames <frames>] [--rank <rank>] [--world-size <ranks>] [--master-addr <host:port>] \
 [--comm auto|rdma|tcp]";
 
@@ -35,6 +35,13 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 pub enum KvCacheKind {
     Bf16,
     Fp4,
+}
+
+/// Target linear-weight precision override (`--linear-quant`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinearQuantKind {
+    Bf16,
+    Q8,
 }
 
 /// Collective transport selection for multi-node serving (`--world-size > 1`).
@@ -88,6 +95,9 @@ pub struct ServeArgs {
     /// Global KV cache precision (`bf16` default, `fp4` for unit-scale NVFP4 on Muse-Glimmer global layers).
     pub kv_cache: KvCacheKind,
     pub kv_cache_given: bool,
+    /// Target linear-weight precision (`bf16` default, `q8` for on-load block-32 Q8_0 on NemoChonk HIP).
+    pub linear_quant: LinearQuantKind,
+    pub linear_quant_given: bool,
     /// Maximum decoded pixel area (`width * height`) allowed per input image.
     pub max_image_pixels: usize,
     /// Whether `--max-image-pixels` was explicitly passed on the command line.
@@ -130,6 +140,8 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         draft: None,
         kv_cache: KvCacheKind::Bf16,
         kv_cache_given: false,
+        linear_quant: LinearQuantKind::Bf16,
+        linear_quant_given: false,
         max_image_pixels: dluth_model::qwen4::DEFAULT_MAX_IMAGE_PIXELS,
         max_image_pixels_given: false,
         max_video_frames: dluth_model::qwen4::DEFAULT_MAX_VIDEO_FRAMES,
@@ -243,6 +255,14 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     other => return Err(format!("--kv-cache {other}: bf16 or fp4 is needed")),
                 };
                 out.kv_cache_given = true;
+            }
+            "--linear-quant" => {
+                out.linear_quant = match value.as_str() {
+                    "bf16" => LinearQuantKind::Bf16,
+                    "q8" => LinearQuantKind::Q8,
+                    other => return Err(format!("--linear-quant {other}: bf16 or q8 is needed")),
+                };
+                out.linear_quant_given = true;
             }
             "--comm" => {
                 out.comm = match value.as_str() {
@@ -448,6 +468,12 @@ mod tests {
         assert_eq!(custom_batch.max_batch, 4);
         assert!(custom_batch.max_batch_given);
 
+        assert_eq!(default_px.linear_quant, LinearQuantKind::Bf16);
+        assert!(!default_px.linear_quant_given);
+        let q8 = parse(&args("--model m --linear-quant q8")).unwrap();
+        assert_eq!(q8.linear_quant, LinearQuantKind::Q8);
+        assert!(q8.linear_quant_given);
+
         let ep =
             parse(&args("--model m --rank 1 --world-size 3 --master-addr 192.168.1.28:29500 --comm rdma")).unwrap();
         assert_eq!((ep.rank, ep.world_size, ep.comm), (1, 3, CommKind::Rdma));
@@ -480,6 +506,7 @@ mod tests {
             ("--model m --rank 2 --world-size 2 --master-addr 127.0.0.1:29500", "less than --world-size"),
             ("--model m --world-size 3", "--master-addr is needed"),
             ("--model m --comm nccl", "auto, rdma or tcp"),
+            ("--model m --linear-quant q4", "bf16 or q8"),
         ] {
             let e = parse(&args(text)).unwrap_err();
             assert!(e.contains(word), "{text}: {e}");

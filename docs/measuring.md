@@ -1045,6 +1045,48 @@ target weights remain 100% exact BF16 and MXFP4). Changes over PR #222:
 | Sparse FP8 2.7K multi-turn (`2,738` tok, `2,716` held, exact `FALCON-8841`) | `1.77 s` prompt (`1.94 s` TTFT) | **`0.15 s` prompt** (**`0.24 s` TTFT**, `31.6 tok/s`) | **`12x` prompt** (`8x` TTFT) |
 | Host RSS holding 8K + 32K + side snapshots (`1M` context loaded) | `74 GiB` used (`46 GiB` free) | **`75 GiB` used (`45 GiB` free)** (`726 MiB` `RssAnon`) | bounded by `--cache-mb` |
 
+## NemoChonk-Nano-95B-A7B-Preview opt-in Q8_0 target linear quantization on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+7 n-gram suffix), default `--cache-mb 2048`, and opt-in `--linear-quant q8`
+(default remains lossless `--linear-quant bf16`). Changes over PR #223:
+
+- **On-load block-32 `Q8_0` quantization for eligible (`cols % 32 == 0`) BF16 target linear projections
+  (`DevLinear::Q8`, `HipNemoChonkOps::load_with_quant`, `dluth-hip serve`/`generate --linear-quant q8`):**
+  quantizes the `8.54 GB` of active BF16 projections (GDP, DSA, dense FFN, MoE shared/gate/down/up, MTP, and
+  `output.weight` `lm_head`, after deriving the draft-only `Q4_0` `lm_head` from the original BF16 tensor) on
+  the GPU during load (`nemochonk_quantize_bf16_to_q8`, `11` VGPRs, `0` spill) into `int8` codes + FP32
+  block-32 scales (`9.0 bpw`, `4.81 GB`), freeing the temporary BF16 upload buffer immediately after each
+  tensor (`~3.7 GB` weight reduction; `71 GiB` used / `49 GiB` available at 1M context vs `74 GiB` BF16).
+  The checkpoint's `params.json` confirms these projections were trained with `1x32` block FP8-E4M3 (3-bit
+  mantissa), so symmetric block-32 `Q8_0` (7-bit mantissa) preserves near-BF16 accuracy.
+- **Coalesced 2x-prefetched Q8_0 decode kernels (`nemochonk_matvec_q8`, `73` VGPRs, `0` spill;
+  `nemochonk_matmul_q8_b8`, `175` VGPRs, `0` spill):** `nemochonk_matvec_q8` uses 2x-prefetched contiguous
+  `uint4` loads (`3.97 ms` = `228.1 GB/s` on `[262144, 3072]` `B = 1` vs `6.71 ms` BF16, `1.69x`), and
+  compile-time specialized `nemochonk_matmul_q8_b8` (`B <= 8`) uses 2x-prefetched contiguous `uint2` loads
+  matching `matmul_bf16_b8`'s 8-element step and 32B activation coalescing (`4.46 ms` = `203.1 GB/s` on
+  `[262144, 3072]` `B = 6` vs `6.84 ms` BF16, `1.53x`).
+- **L2-swizzled RDNA 3.5 Q8_0->BF16 WMMA prefill (`nemochonk_matmul_q8_wmma_128`, `174` VGPRs, `0` spill):**
+  `BM = 128, BN = 128, BK = 64` 4x2 wave grid with `v_perm_b32` symmetric BF16 packing ahead of
+  `__syncthreads()`, fused `out_is_bf16` and `clamped_relu2` epilogues, sustaining `38.5 TFLOPS` (`6.73 ms`
+  on `[10304, 3072]` `B = 4096` vs `6.17 ms` / `42.0 TFLOPS` BF16).
+- **CPU oracle, parity tests, and mutants:** added `quantize_bf16_to_q8` and `matvec_q8` in `dluth-kernels`
+  (`q8_quantize_and_matvec_agree_with_dequantized_reference`), CLI parsing tests in `dluth-serve` (CPU
+  `dluth serve` cleanly refuses `--linear-quant`), and `nemochonk_gpu_q8_linears_match_cpu_oracle` in
+  `dluth-hip` (`29/29` `dluth-hip` tests passing). Added mutants `609` (CPU), `610` (HIP), and `611` (HIP),
+  all verified killed.
+
+| Case (`--context 1048576`, `--prompt-batch 4096`, `--guesses 5`) | BF16 (`--linear-quant bf16`) | Q8_0 (`--linear-quant q8`) | Speedup / Notes |
+|---|---|---|---|
+| SPSC-128 exact-prompt parity (`39` tok, `128` gen, `temp = 0`) | `28.5 tok/s` (`68.1 ms/sw`, `62/165` acc) | **`39.8 tok/s`** (**`50.3 ms/sw`**, `64/164` acc) | **`1.40x`** (`1.35x` sweep; `241/540` exact prefix chars) |
+| Rust coding (`128` to `256` tok, `temp = 0`) | `33.6` to `37.1 tok/s` (`72.7` to `75.5 ms/sw`) | **`37.1` to `39.1 tok/s`** (**`51.4` to `53.3 ms/sw`**) | **`1.37x` to `1.47x` sweep** |
+| Code edit / refactor (`400` tok, `temp = 0`, n-gram + `B <= 8`) | `55.2 tok/s` (`76.1 ms/sw`, `4.20 tok/sw`) | **`70.3 tok/s`** (**`65.4 ms/sw`**, `4.60 tok/sw`, `313/446` acc) | **`1.27x`** |
+| Sampled decode (`160` tok, `temp = 0.7`, HIP Graph `verify_batch`) | `28.1 tok/s` (`71.6 ms/sw`) | **`33.7 tok/s`** (**`52.2 ms/sw`**) | **`1.20x`** (`1.37x` sweep) |
+| Cold 4K prefill (`3,823` tok, `0` cached) | `1,547.9 tok/s` (`4,062` tok) | **`1,427.4 tok/s`** (`2.68 s`) | `0.92x` |
+| Cold 8K diverse needle (`7,890` to `8,350` tok, exact `LONG_CTX_OK`) | `1,428.3 tok/s`, `31.5 tok/s` (`80.6 ms/sw`) | **`1,354` to `1,358 tok/s`**, **`38.0` to `41.1 tok/s`** (**`56.7` to `63.7 ms/sw`**) | **`1.21x` to `1.30x` decode**, exact recall |
+| Unified memory footprint (`1M` context loaded) | `74 GiB` used (`46 GiB` free) | **`71 GiB` used (`49 GiB` available)** | **`~3.7 GB` weights saved** |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

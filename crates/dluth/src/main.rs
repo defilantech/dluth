@@ -805,6 +805,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             "--world-size > 1 is only supported by dluth-cuda for DeepSeek-V4.1 models".into(),
         ));
     }
+    if args.linear_quant_given {
+        return Err(Failure::Refused("--linear-quant is only supported by dluth-hip for NemoChonk models".into()));
+    }
     let kind = inkling::model_kind(&args.model).map_err(refused)?;
     match kind {
         ModelKind::Inkling2Loop => {

@@ -433,6 +433,67 @@ pub fn matvec_mxfp4_quant_act(codes: &[u8], scales: &[u8], rows: usize, cols: us
     );
 }
 
+/// Quantizes row-major BF16 weights (`[rows, cols]`, `cols % 32 == 0`) into symmetric block-32
+/// `Q8_0`: signed `i8` codes in `[-127, 127]` (`[rows, cols]`) and per-block `f32` scales
+/// (`[rows, cols / 32]`). Uses IEEE round-ties-to-even to match GPU `rintf`.
+pub fn quantize_bf16_to_q8(src_bf16: &[u8], rows: usize, cols: usize) -> (Vec<i8>, Vec<f32>) {
+    assert!(cols.is_multiple_of(32), "quantize_bf16_to_q8: cols {cols} must be a multiple of 32");
+    assert_eq!(src_bf16.len(), rows * cols * 2, "quantize_bf16_to_q8: byte length mismatch");
+    let num_blocks = cols / 32;
+    let mut codes = vec![0i8; rows * cols];
+    let mut scales = vec![0.0f32; rows * num_blocks];
+    let chunks = src_bf16.as_chunks::<2>().0;
+
+    for r in 0..rows {
+        let row_off = r * cols;
+        for b in 0..num_blocks {
+            let base = row_off + b * 32;
+            let mut amax = 0.0f32;
+            let mut vals = [0.0f32; 32];
+            for i in 0..32 {
+                let v = dluth_core::bf16_to_f32(u16::from_le_bytes(chunks[base + i]));
+                vals[i] = v;
+                amax = amax.max(v.abs());
+            }
+            let scale = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+            let inv_scale = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            scales[r * num_blocks + b] = scale;
+            for i in 0..32 {
+                let q = (vals[i] * inv_scale).round_ties_even().clamp(-127.0, 127.0) as i32;
+                codes[base + i] = q as i8;
+            }
+        }
+    }
+    (codes, scales)
+}
+
+/// CPU reference matrix-vector multiply against block-32 symmetric `Q8_0` weights (`[rows, cols]`):
+/// `out[r] = sum_{b} scales[r, b] * sum_{i=0..32} codes[r, b*32 + i] * x[b*32 + i]`.
+pub fn matvec_q8(codes: &[i8], scales: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    assert!(cols.is_multiple_of(32), "matvec_q8: cols {cols} must be a multiple of 32");
+    let num_blocks = cols / 32;
+    assert_eq!(codes.len(), rows * cols);
+    assert_eq!(scales.len(), rows * num_blocks);
+    assert_eq!(x.len(), cols);
+    assert_eq!(out.len(), rows);
+
+    for (r, dst) in out.iter_mut().enumerate() {
+        let row_off = r * cols;
+        let sc_off = r * num_blocks;
+        let mut acc = 0.0f32;
+        for b in 0..num_blocks {
+            let base = row_off + b * 32;
+            let xb = b * 32;
+            let mut dot = 0.0f32;
+            for i in 0..32 {
+                dot += (codes[base + i] as f32) * x[xb + i];
+            }
+            acc += dot * scales[sc_off + b];
+        }
+        *dst = acc;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,5 +689,42 @@ mod tests {
         let mut b = orig.clone();
         act_quant_fp4_e4m3_inplace(&mut b);
         assert_eq!(b, orig);
+    }
+
+    #[test]
+    fn q8_quantize_and_matvec_agree_with_dequantized_reference() {
+        let (rows, cols) = (4usize, 64usize);
+        let mut w_bf16 = Vec::with_capacity(rows * cols * 2);
+        let mut w_f32 = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = if r == 3 && c < 32 { 0.0f32 } else { ((r * 37 + c * 13) as f32 * 0.17).sin() * 1.5 };
+                let bits = dluth_core::f32_to_bf16(v);
+                w_bf16.extend_from_slice(&bits.to_le_bytes());
+                w_f32.push(dluth_core::bf16_to_f32(bits));
+            }
+        }
+        let (codes, scales) = quantize_bf16_to_q8(&w_bf16, rows, cols);
+        assert_eq!(scales[3 * 2], 0.0, "all-zero block must produce zero scale");
+        assert!(codes[3 * cols..3 * cols + 32].iter().all(|&q| q == 0));
+
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.11).cos()).collect();
+        let mut out = vec![0.0f32; rows];
+        matvec_q8(&codes, &scales, rows, cols, &x, &mut out);
+        for r in 0..rows {
+            let mut want = 0.0f32;
+            for c in 0..cols {
+                want += (codes[r * cols + c] as f32) * scales[r * (cols / 32) + (c / 32)] * x[c];
+            }
+            assert!((out[r] - want).abs() <= 1e-4, "row {r}: got {} want {want}", out[r]);
+            let bf16_ref: f32 = w_f32[r * cols..(r + 1) * cols].iter().zip(&x).map(|(a, b)| a * b).sum();
+            let w_norm: f32 = w_f32[r * cols..(r + 1) * cols].iter().map(|v| v * v).sum::<f32>().sqrt();
+            let x_norm: f32 = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!(
+                (out[r] - bf16_ref).abs() <= 0.005 * w_norm * x_norm + 1e-5,
+                "row {r}: Q8 {} vs BF16 {bf16_ref}",
+                out[r]
+            );
+        }
     }
 }
