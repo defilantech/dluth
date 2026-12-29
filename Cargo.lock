@@ -144,7 +144,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "dluth"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dluth-model",
  "dluth-serve",
@@ -152,11 +152,11 @@ dependencies = [
 
 [[package]]
 name = "dluth-core"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "dluth-cuda"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bindgen",
  "dluth-core",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "dluth-hip"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bindgen",
  "dluth-core",
@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "dluth-kernels"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dluth-core",
  "rayon",
@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "dluth-model"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dluth-core",
  "dluth-kernels",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "dluth-serve"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "dluth-model",
  "libc",
