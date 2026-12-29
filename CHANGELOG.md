@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.1.12](https://github.com/defilantech/dluth/compare/v0.1.11...v0.1.12) (2026-12-29)
+
+
+### Features
+
+* **hip:** add AMD Strix Halo (gfx1151) HIP backend, vecadd, and probe ([#209](https://github.com/defilantech/dluth/issues/209)) ([2fc3927](https://github.com/defilantech/dluth/commit/2fc3927a8948b5de9f74cca9703c233120030d04))
+* **hip:** run and serve NemoChonk-Nano-95B-A7B on AMD Strix Halo (gfx1151) ([#213](https://github.com/defilantech/dluth/issues/213)) ([3c23a0d](https://github.com/defilantech/dluth/commit/3c23a0d3d4d89c0ba30b638c6f9d276108f570ec))
+* **nemochonk:** add 3-token MoE MTP speculation and batched gfx1151 prefill ([#215](https://github.com/defilantech/dluth/issues/215)) ([bc9f76a](https://github.com/defilantech/dluth/commit/bc9f76a9bbc9f43259dd1ce3ee6b26875332cf54)), closes [#207](https://github.com/defilantech/dluth/issues/207) [#204](https://github.com/defilantech/dluth/issues/204)
+* **nemochonk:** add 30-layer Pixtral vision encoder and staged HIP weight upload ([#216](https://github.com/defilantech/dluth/issues/216)) ([44bc4f3](https://github.com/defilantech/dluth/commit/44bc4f33b00c9059e14bb2f906f2af57938132d4))
+* **nemochonk:** add CPU reference forward pass, tiny fixture, and golden tests ([#212](https://github.com/defilantech/dluth/issues/212)) ([3823290](https://github.com/defilantech/dluth/commit/382329081c24680b10071e19c57d3f355dddf957))
+* **nemochonk:** add params.json config, weight validator, and Tekken v15 tokenizer ([#210](https://github.com/defilantech/dluth/issues/210)) ([bb4de84](https://github.com/defilantech/dluth/commit/bb4de848d99169166fbc32f308f6514c38bdb060))
+
+
+### Performance Improvements
+
+* **hip:** add software-pipelined WMMA prefill and HIP Graph decode for NemoChonk ([#217](https://github.com/defilantech/dluth/issues/217)) ([1545f76](https://github.com/defilantech/dluth/commit/1545f761325065a5e546f17db63cfdeb48c411be))
+* **hip:** pack FP8 DSA cache, add WMMA indexer, and capture &gt;2K HIP Graphs for NemoChonk ([#218](https://github.com/defilantech/dluth/issues/218)) ([b6b1333](https://github.com/defilantech/dluth/commit/b6b1333db9e4024d2a8612d6862a8105578f6b57))
+
 ## [0.1.11](https://github.com/defilantech/dluth/compare/v0.1.10...v0.1.11) (2026-12-24)
 
 
