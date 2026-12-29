@@ -1254,6 +1254,24 @@ lossless and compile with zero VGPR/SGPR spills:
 | Code edit/refactor greedy (`320` tok, `temp = 0`) | **`83.2 tok/s`** (`81.3 ms/sw`) | **`95.1 tok/s`** (`69.4 ms/sw`) | `+6.4%` BF16 / `+12.5%` Q8 vs PR #227 |
 | Code edit/refactor sampled (`320` tok, `temp = 0.7`) | **`80.8 tok/s`** (`81.8 ms/sw`) | **`80.3 tok/s`** (`69.3 ms/sw`) | bit-exact `filter_near_logits` + `dot2_b16` |
 
+## NemoChonk-Nano-95B-A7B-Preview Q8-calibrated adaptive MTP confidence gating on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` with `--linear-quant q8`, `--context 1048576`,
+`--prompt-batch 4096`, and `--guesses 5` (+15 n-gram suffix). Because block-32 `Q8_0` target linears roughly
+halve the fixed target sweep cost while each extra draft token still activates ~9.5 distinct routed MXFP4
+experts (`~920 MB` across 29 MoE layers, `+4.3 ms` verify plus `+2.4 ms` draft), tightening the Q8 adaptive
+MTP top1-minus-top2 logit margin ladder from `(0.6, 1.0, 1.8)` to `(1.8, 2.5, 3.2, 3.8)` (keeping BF16 at
+`(0.6, 1.0, 1.8)`) improves all four decode workloads losslessly (`+6.0%` four-workload average):
+
+| Case (`256` tok, `--linear-quant q8`) | Before (`0.6 / 1.0 / 1.8`) | After (`1.8 / 2.5 / 3.2 / 3.8`) | Delta |
+|---|---|---|---|
+| Rust coding greedy (`temp = 0`) | `44.4 tok/s` (`53.3 ms/sw`) | **`46.3 tok/s`** (`47.2 ms/sw`) | `+4.3%` (`-6.1 ms/sw`) |
+| Rust coding sampled (`temp = 0.7`) | `40.8 tok/s` (`51.0 ms/sw`) | **`42.9 tok/s`** (`45.5 ms/sw`) | `+5.1%` (`-5.5 ms/sw`) |
+| Technical prose greedy (`temp = 0`) | `36.7 tok/s` | **`37.2 tok/s`** | `+1.4%` |
+| Math proof greedy (`temp = 0`) | `38.1 tok/s` | **`43.3 tok/s`** | **`+13.6%`** |
+| 4-workload average | `40.0 tok/s` | **`42.4 tok/s`** | **`+6.0%`** |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

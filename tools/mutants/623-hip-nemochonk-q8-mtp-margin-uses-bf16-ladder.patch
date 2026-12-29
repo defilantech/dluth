@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --lib adaptive_mtp_min_margin_scales_for_q8_verify_cost
+# Bug: adaptive_mtp_min_margin ignores Q8 linear quantization and falls back to the BF16 ladder.
+diff --git a/crates/dluth-hip/src/nemochonk.rs b/crates/dluth-hip/src/nemochonk.rs
+--- a/crates/dluth-hip/src/nemochonk.rs
++++ b/crates/dluth-hip/src/nemochonk.rs
+@@ -6728,7 +6728,7 @@ fn adaptive_mtp_min_margin(step: usize, linear_quant: NemoChonkLinearQuant) -> f
+             _ => 1.8,
+         },
+         NemoChonkLinearQuant::Q8 => match step {
+-            0 => 1.8,
++            0 => 0.6,
+             1 => 2.5,
+             2 => 3.2,
+             _ => 3.8,

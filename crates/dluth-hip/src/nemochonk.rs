@@ -1338,6 +1338,7 @@ pub struct HipNemoChonkOps<'d, 'm> {
     dev: &'d HipDevice,
     k: Kernels<'m>,
     cfg: NemoChonkConfig,
+    linear_quant: NemoChonkLinearQuant,
     max_seq: usize,
     pos: usize,
     tok_embeddings: Buffer,
@@ -1551,6 +1552,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             dev,
             k,
             cfg,
+            linear_quant,
             max_seq,
             pos: 0,
             tok_embeddings,
@@ -6430,11 +6432,10 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
 
             // Confidence-gated early stop: stop drafting if top1 - top2 logit margin is too narrow
             // to justify another MTP step; push further (up to `steps`) when the draft is sharp.
-            let min_margin = match d {
-                0 => 0.6f32,
-                1 => 1.0f32,
-                _ => 1.8f32,
-            };
+            // Under Q8 target linears the base verify sweep is ~2x shorter, so the marginal cost of
+            // activating ~10 fresh MXFP4 experts per extra draft token is proportionally larger and
+            // a tighter margin ladder yields higher throughput across code, prose, and math.
+            let min_margin = adaptive_mtp_min_margin(d, self.linear_quant);
             if margin < min_margin {
                 break;
             }
@@ -6711,5 +6712,43 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         }
         self.pos = snap.pos;
         Ok(())
+    }
+}
+
+/// Minimum top1 - top2 logit margin required to continue adaptive MTP drafting after step `step`.
+///
+/// Under `Q8` target linears the base verification sweep is roughly half as long as `Bf16`, so
+/// activating ~10 additional routed MXFP4 experts per extra draft token carries a larger relative
+/// verify penalty and calls for a tighter confidence gate.
+fn adaptive_mtp_min_margin(step: usize, linear_quant: NemoChonkLinearQuant) -> f32 {
+    match linear_quant {
+        NemoChonkLinearQuant::Bf16 => match step {
+            0 => 0.6,
+            1 => 1.0,
+            _ => 1.8,
+        },
+        NemoChonkLinearQuant::Q8 => match step {
+            0 => 1.8,
+            1 => 2.5,
+            2 => 3.2,
+            _ => 3.8,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{adaptive_mtp_min_margin, NemoChonkLinearQuant};
+
+    #[test]
+    fn adaptive_mtp_min_margin_scales_for_q8_verify_cost() {
+        let bf16 = [0, 1, 2, 3].map(|s| adaptive_mtp_min_margin(s, NemoChonkLinearQuant::Bf16));
+        let q8 = [0, 1, 2, 3].map(|s| adaptive_mtp_min_margin(s, NemoChonkLinearQuant::Q8));
+        assert_eq!(bf16, [0.6, 1.0, 1.8, 1.8]);
+        assert_eq!(q8, [1.8, 2.5, 3.2, 3.8]);
+        for i in 0..4 {
+            assert!(q8[i] > bf16[i], "q8 margin at step {i} must exceed bf16");
+        }
+        assert!(q8.windows(2).all(|w| w[1] > w[0]));
     }
 }
