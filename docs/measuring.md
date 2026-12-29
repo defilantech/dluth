@@ -1129,6 +1129,44 @@ are mathematically exact and use zero extra device memory. Changes over PR #224:
 | Rust coding greedy (`200` tok, `temp = 0`) | `38.6 tok/s` (`73.9 ms/sw`) | **`41.4 tok/s`** (`55.5 ms/sw`) | zero extra VRAM |
 | Rust coding sampled (`200` tok, `temp = 0.7`) | n/a | **`46.2 tok/s`** (`58.5 ms/sw`) | HIP Graph `verify_batch` |
 
+## NemoChonk-Nano-95B-A7B-Preview parallel GDP WY split and wide MXFP4 MoE on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+7 n-gram suffix), and default `--cache-mb 2048` in both default lossless
+`--linear-quant bf16` (`74 GiB` used) and opt-in `--linear-quant q8` (`71 GiB` used). All three kernel
+changes are mathematically lossless and use zero extra device memory. Changes over PR #225:
+
+- **Fused conv1d + parallel Phase-1 / slim Phase-2 chunked WY GDP (`nemochonk_gdp_prep_wy_p1_c16`, `82`
+  VGPRs, `0` spill, `38,912 B` LDS; `nemochonk_gdp_wy_p2_c16`, `160` VGPRs, `0` spill, `47,168 B` LDS):**
+  moves `K@K^T`, `Q@K^T`, `48x48` lower-triangular inversion, `U_0`, `W`, and `K_d` out of the 24-workgroup
+  serial chunk loop into a 6,144-workgroup `(heads_v = 24, num_chunks = 256)` parallel kernel fused with
+  conv1d+SiLU+L2norm+decay/beta, reusing the idle `scratch.exp_mid` buffer (`320 MiB`) for temporary `W`
+  (`72 MiB`) and `at` (`9 MiB`) with zero extra VRAM (`231.4 ms` -> `219.0 ms` across 32 layers in
+  isolation, falling back to `gdp_conv1d_prep_hm` + `gdp_wy_all_in_one_c16` on small configs).
+- **512-thread `BM=128, BN=256, BK=64` MXFP4 MoE prefill WMMA (`nemochonk_moe_mxfp4_grouped_wmma_m128_n256`,
+  `148` VGPRs, `0` spill, `55,808 B` LDS):** doubles N-tile activation reuse of `sh_a`, halves `exp_mid`
+  reads on `w2`, uses zero-VMEM `v_perm_b32` E2M1 dequantization (`e2m1_x2_to_f32`), early-exits `x <= 0`
+  in `clamped_relu2_f32`, and supports rotated `w1 (out_is_bf16 = 2) -> w2 (x_is_per_slot = 7)` (`414.2 ->
+  339.3 ms` on `w1` and `386.5 -> 341.7 ms` on `w2` on skewed 512-expert `B = 4096` routing).
+- **Low-VGPR `count == 1` + `v_perm_b32` + staggered-weight decode MXFP4 MoE (`nemochonk_moe_mxfp4_grouped`
+  and `nemochonk_moe_mxfp4_grouped_8l`, both `127` VGPRs, `0` spill):** cuts VGPR usage from `227` to `127`,
+  adds a 2x-`uint4` prefetched `count == 1` fast path for single-slot experts (~89% of active experts on
+  512-expert `B = 6` decode), switches to `v_perm_b32` E2M1 dequantization, and keeps activation reads
+  contiguous while staggering rotated weight block indices (`33.12 -> 30.14 ms` across 50 active experts).
+- **Parity tests and mutants:** added `nemochonk_gpu_gdp_wy_split_and_moe_n256_match_cpu_oracle` (`31/31`
+  `dluth-hip` tests passing), refreshed HIP mutant `597`, and added HIP mutants `614` and `615` (all 3
+  verified killed on `gfx1151`).
+
+| Case (`--context 1048576`, `--prompt-batch 4096`, `--guesses 5`, `0` cached) | BF16 (`--linear-quant bf16`, `74 GiB`) | Q8_0 (`--linear-quant q8`, `71 GiB`) | Notes |
+|---|---|---|---|
+| Cold 4K prefill (`4,066` tok) | **`1,900.0 tok/s`** (`2.14 s` prompt, `1,787.9` HTTP TTFT) | **`1,873.7 tok/s`** (`2.17 s` prompt, `1,770.8` HTTP TTFT) | `+39.1` BF16 / `+37.8` Q8 vs PR #225 |
+| Cold 8K needle (`8,146` tok, exact `LONG_CTX_OK`) | **`1,810.2 tok/s`** (`4.50 s`), **`38.2 tok/s`** decode (8.7K) | **`1,763.2 tok/s`** (`4.62 s`), **`44.4 tok/s`** decode (8.7K) | `+14%` decode vs PR #225 |
+| Cold 32K (`34,700` tok) | **`1,736.7 tok/s`** (`19.98 s`), **`40.4 tok/s`** decode | **`1,702.6 tok/s`** (`20.38 s`), **`46.2 tok/s`** decode | `+31` to `+35 tok/s` prefill, `+15%` decode |
+| Cold 64K (`69,312` tok) | **`1,685.6 tok/s`** (`41.12 s`), **`38.7 tok/s`** decode | **`1,644.0 tok/s`** (`42.16 s`), **`49.6 tok/s`** decode | `89%` / `88%` retention, `+15%` decode |
+| Rust coding greedy (`200` tok, `temp = 0`) | `30.8 tok/s` (`69.0 ms/sw`) | **`39.1 tok/s`** (`53.3 ms/sw`) | `-4.9 ms/sw` BF16 / `-2.2 ms/sw` Q8 sweep |
+| Rust coding sampled (`200` tok, `temp = 0.6`) | `29.7 tok/s` (`70.1 ms/sw`) | **`36.9 tok/s`** (`55.3 ms/sw`) | HIP Graph `verify_batch` |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

@@ -1,14 +1,14 @@
 # needs: hip
-# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_batch4096_wmma_and_moe_decode_match_cpu_oracle
-# Bug: nemochonk_moe_mxfp4_grouped_8l drops the second prefetched MXFP4 block in nb==1.
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_split_and_moe_n256_match_cpu_oracle
+# Bug: moe_mxfp4_grouped_impl drops the second prefetched MXFP4 block in the count == 1 fast path.
 diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
 --- a/crates/dluth-hip/kernels/nemochonk.hip
 +++ b/crates/dluth-hip/kernels/nemochonk.hip
-@@ -3381,7 +3381,6 @@ extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_moe_mxfp4_grouped
-                     { UNPACK8L(pB.y); DOT8L(xp0 + xb + 2u, p0); }
-                     { UNPACK8L(pB.z); DOT8L(xp0 + xb + 4u, p0); }
-                     { UNPACK8L(pB.w); DOT8L(xp0 + xb + 6u, p0); }
--                    a0 += p0 * scB;
-                 }
-             }
-             if (b < num_blocks) {
+@@ -4120,7 +4120,6 @@ template <uint32_t LANES_PER_ROW>
+             uint4 pB = codes_v4[bw1];
+             float scB = e8m0_to_f32(row_scales[bw1]) * 0.5f;
+             DOT_MXFP4_BLK_1(pA, scA, xp0, b, a0);
+-            DOT_MXFP4_BLK_1(pB, scB, xp0, b + LANES_PER_ROW, a0);
+         }
+         if (b < num_blocks) {
+             uint32_t bw0 = (b_rot != 0u) ? rot_idx(b, b_rot, num_blocks) : b;

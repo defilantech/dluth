@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_split_and_moe_n256_match_cpu_oracle
+# Bug: nemochonk_gdp_wy_p2_c16 skips decaying the recurrent state by eg_last across chunks.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -8079,7 +8079,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_wy_p2_c16(
+ 
+         float eg_last = sh_expG[c_len - 1u];
+         for (uint32_t i = 0; i < 8u; ++i) {
+-            vs00[i] *= eg_last; vs01[i] *= eg_last; vs10[i] *= eg_last; vs11[i] *= eg_last;
++            vs00[i] *= 1.0f; vs01[i] *= 1.0f; vs10[i] *= 1.0f; vs11[i] *= 1.0f;
+         }
+         if (wm == 1u) {
+             for (uint32_t i = 0; i < 8u; ++i) vv1[i] *= sh_expG[i * 2u + half];
