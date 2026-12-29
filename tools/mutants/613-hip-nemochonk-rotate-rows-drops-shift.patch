@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_wmma_mqa_and_row_k_rotation_match_cpu_oracle
+# needs: hip
+# Bug: nemochonk_rotate_rows_in_place leaves rows unrotated by zeroing the per-row circular shift.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -7478,7 +7478,7 @@ extern "C" __global__ void nemochonk_rotate_rows_in_place(
+     uint32_t r = blockIdx.x;
+     if (r >= total_rows) return;
+     uint32_t local_r = r % rows_per_matrix;
+-    uint32_t shift = (local_r & 31u) * unit_bytes;
++    uint32_t shift = 0u;
+     if (shift == 0u || row_bytes > 24576u) return;
+ 
+     __shared__ alignas(4) uint8_t sh_row[24576];

@@ -1087,6 +1087,48 @@ adaptive `--guesses 5` (+7 n-gram suffix), default `--cache-mb 2048`, and opt-in
 | Cold 8K diverse needle (`7,890` to `8,350` tok, exact `LONG_CTX_OK`) | `1,428.3 tok/s`, `31.5 tok/s` (`80.6 ms/sw`) | **`1,354` to `1,358 tok/s`**, **`38.0` to `41.1 tok/s`** (**`56.7` to `63.7 ms/sw`**) | **`1.21x` to `1.30x` decode**, exact recall |
 | Unified memory footprint (`1M` context loaded) | `74 GiB` used (`46 GiB` free) | **`71 GiB` used (`49 GiB` available)** | **`~3.7 GB` weights saved** |
 
+## NemoChonk-Nano-95B-A7B-Preview WMMA FlashMQA and zero-byte row-K rotation on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+7 n-gram suffix), and default `--cache-mb 2048` in both default lossless
+`--linear-quant bf16` (`74 GiB` used) and opt-in `--linear-quant q8` (`71 GiB` used). Both optimizations
+are mathematically exact and use zero extra device memory. Changes over PR #224:
+
+- **RDNA 3.5 BF16 WMMA shared-KV FlashMQA (`nemochonk_dsa_mqa_shared_fp8_wmma`, `164` VGPRs, `0` spill,
+  `32,576 B` LDS):** replaces the scalar FP32 shared-KV MQA kernel on causal and sparse DSA prefill. Four
+  wave32 threads (`128` threads/WG) share one `[32, 256]` FP8-E4M3 K/V tile across all 16 query heads,
+  prefetch V into registers ahead of the `Q @ K^T` WMMA loop, unpack FP8-E4M3 * UE8M0 bit-exactly to BF16
+  via `v_perm_b32`, and run exact FP32 online softmax (`max_diff = 1.33e-5`, `cos = 0.99999993` vs FP32
+  oracle), cutting 8-layer DSA MQA from `492.9 ms` to `148.8 ms` (`3.31x`) at 4K and `672.8 ms` to `210.2 ms`
+  (`3.20x`) per 4K chunk at long context.
+- **Zero-byte per-row circular K-tile rotation (`nemochonk_rotate_rows_in_place`, `nemochonk_f32_to_bf16_rot`,
+  `DevLinear.k_rotated`, `DevExperts::Mxfp4.w2_k_rotated`):** on `gfx1151`, row strides that are multiples
+  of `4,096` columns (`MoE w2 [768, 4096]`, `Shared w2 [3072, 4096]`, `Dense w2 [3072, 12288]`, and
+  `DSA wo [3072, 4096]`) camp on the same L2/memory-channel banks across rows. Rotating each weight row `r`
+  in place during load by `(r & 31) * 64` columns (a multiple of 2 Q8_0/MXFP4 blocks, `0` extra VRAM) and
+  emitting matching rotated BF16 intermediates (`out_is_bf16 = 2`) from `w1` into `w2` (or via
+  `f32_to_bf16_rot` for `DSA wo`) lifts 36-layer MXFP4 `MoE w2` prefill from `539.0 ms` to `324.2 ms`
+  (`1.66x`) and `Shared/Dense w2` + `DSA wo` by `1.49x` to `2.01x` (`~47 TFLOPS` BF16 / `~42 TFLOPS` Q8).
+  Decode kernels (`matvec_bf16`, `matmul_bf16`, `matmul_bf16_b8`, `matvec_q8`, `matmul_q8_b8`,
+  `moe_mxfp4_matvec*`, `moe_mxfp4_grouped`) keep 100% contiguous weight reads and un-rotate the small
+  activation vector (with a wave-uniform `rot_v == 0` fast loop in `matmul_q8_b8` preserving `198.3 GB/s`
+  and `0` spill across all 17 modified/new kernels).
+- **Parity tests and mutants:** added `nemochonk_gpu_wmma_mqa_and_row_k_rotation_match_cpu_oracle` covering
+  causal and sparse WMMA FlashMQA, rotated BF16 and Q8 decode/WMMA/chained FFN, and rotated MXFP4 MoE across
+  all 6 MoE kernels (`30/30` `dluth-hip` tests passing). Refreshed HIP mutants `575` and `611` and added HIP
+  mutants `612` and `613`, all verified killed on `gfx1151`.
+
+| Case (`--context 1048576`, `--prompt-batch 4096`, `--guesses 5`, `0` cached) | BF16 (`--linear-quant bf16`, `74 GiB`) | Q8_0 (`--linear-quant q8`, `71 GiB`) | Notes |
+|---|---|---|---|
+| Cold 4K prefill (`4,094` tok) | **`1,860.9 tok/s`** (`2.20 s` prompt, `1,741.5` HTTP TTFT) | **`1,835.9 tok/s`** (`2.23 s` prompt, `1,745.1` HTTP TTFT) | `+20.2%` BF16 / `+28.6%` Q8 vs PR #224 |
+| Cold 8K needle (`8,146` tok, exact `LONG_CTX_OK`) | **`1,814.3 tok/s`** (`4.49 s`), `33.6 tok/s` decode | **`1,778.6 tok/s`** (`4.58 s`), **`39.1 tok/s`** (`60.0 ms/sw`) | `+24.2%` BF16 / `+31.4%` Q8 prefill |
+| Cold 16K needle (`14,806` tok, exact `LONG_CTX_OK`) | **`1,721.6 tok/s`** (`8.60 s`), `36.4 tok/s` decode | n/a | exact recall |
+| Cold 32K needle (`32,626` tok, exact `LONG_CTX_OK`) | **`1,705.5 tok/s`** (`19.13 s`), `35.6 tok/s` decode | **`1,668.0 tok/s`** (`19.56 s`), **`40.0 tok/s`** (`60.0 ms/sw`) | exact recall |
+| Cold 64K needle (`65,206` tok, exact `LONG_CTX_OK`) | **`1,656.2 tok/s`** (`39.37 s`), `34.1 tok/s` decode | **`1,617.2 tok/s`** (`40.32 s`), **`43.0 tok/s`** (`59.6 ms/sw`) | `89%` / `88%` prefill retention at 64K |
+| Rust coding greedy (`200` tok, `temp = 0`) | `38.6 tok/s` (`73.9 ms/sw`) | **`41.4 tok/s`** (`55.5 ms/sw`) | zero extra VRAM |
+| Rust coding sampled (`200` tok, `temp = 0.7`) | n/a | **`46.2 tok/s`** (`58.5 ms/sw`) | HIP Graph `verify_batch` |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:
