@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle
+# Bug: nemochonk_dsa_indexer_scores_wmma skips the upper 4-token quad (`nb_sub > 4`) in device-position mode.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -6690,7 +6690,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_dsa_indexer_score
+                 v16bf16 vb = load_v16bf16_lds(&sh_k[k_idx][ks]);
+                 v16bf16 va0 = load_v16bf16_lds(&sh_q[r_lane][ks]);
+                 acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb, acc0);
+-                if (nb_sub > 4u) {
++                if (false && nb_sub > 4u) {
+                     v16bf16 va1 = load_v16bf16_lds(&sh_q[16u + r_lane][ks]);
+                     acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb, acc1);
+                 }

@@ -77,20 +77,21 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   16 MiB staged weight upload, and built-in adaptive Shortcut-MoE MTP speculative decoding (Q4_0 draft `lm_head`)
   paired with prompt/output n-gram suffix lookup (target model stays exact BF16 + MXFP4). At `--context 1048576`
   (1M tokens in `74 GiB` unified memory), it encodes `20x20` patch (`100` merged token) images in `183.5 ms`,
-  prefills cold prompts at `1,900.0` tokens/s at 4K tokens (`1,787.9` HTTP TTFT), `1,810.2` tokens/s at 8K
-  tokens, `1,736.7` tokens/s at 32K tokens, and `1,685.6` tokens/s at 64K tokens (`89%` retention across 64K
-  context, using RDNA 3.5 BF16 WMMA FlashMQA, zero-byte per-row circular K-tile rotation, fused parallel
-  Phase-1/Phase-2 chunked WY GDP, and 512-thread `BM=128, BN=256` MXFP4 MoE prefill), restores cached 8K to
-  32K multi-turn and cross-session prefixes (including stripped `[THINK]` turns) from packed-FP8 host
-  snapshots (`--cache-mb 2048`) in `0.11` to `0.15 s` prompt time (`0.24` to `0.26 s` TTFT), and decodes the
-  real 95.2B checkpoint at `30.8` to `38.6` tokens/s on Rust coding (`69.0` to `75.5 ms/sweep`), `55.2`
-  tokens/s on code edits/refactors (`76.1 ms/sweep`), `28.1` to `29.7` tokens/s sampled (`temperature=0.6` to
-  `0.7`), and `38.2` to `40.4` tokens/s at 8K to 64K context, matching `--guesses 0` and the CPU oracle. With
-  opt-in `--linear-quant q8` (block-32 `Q8_0` on-load quantization of eligible BF16 projections, `71 GiB`
-  unified memory at 1M context), decode rises to `37.1` to `42.6` tokens/s on Rust coding (`50.1` to `53.3
-  ms/sweep`), `70.3` tokens/s on code edits (`65.4 ms/sweep`), `33.7` to `46.2` tokens/s sampled, and `44.4`
-  to `49.6` tokens/s at 8K to 64K context (`60.0` to `61.4 ms/sweep`) with `1,873.7` tokens/s cold 4K prefill,
-  `1,763.2` tokens/s at 8K, `1,702.6` tokens/s at 32K, and `1,644.0` tokens/s at 64K (exact needle recall).
+  prefills cold prompts at `2,018.5` tokens/s in the 4K kernel profile (`1,900.0` HTTP prompt tokens/s at 4K,
+  `1,772.1` HTTP TTFT tokens/s at 10.4K, `1,745.5` at 42.4K, and `1,676.1` at 85.1K with exact needle recall,
+  using unified 4-barrier FP8/FP32 RDNA 3.5 BF16 WMMA FlashMQA, zero-byte per-row circular K-tile rotation,
+  templated BF16-fused parallel Phase-1/Phase-2 chunked WY GDP, and 512-thread `BM=128, BN=256` target linear
+  and MXFP4 MoE prefill), restores cached 8K to 32K multi-turn and cross-session prefixes (including stripped
+  `[THINK]` turns) from packed-FP8 host snapshots (`--cache-mb 2048`) in `0.11` to `0.15 s` prompt time (`0.24`
+  to `0.26 s` TTFT), and decodes the real 95.2B checkpoint (with zero-deinterleave fused GDP conv1d/recurrence
+  and adaptive MTP + up to 15-token lossless n-gram suffix verification) at `29.3` to `38.6` tokens/s on Rust
+  coding (`69.0` to `75.5 ms/sweep`), `78.2` tokens/s on code edits/refactors, `28.1` to `29.7` tokens/s
+  sampled (`temperature=0.6` to `0.7`), and `33.4` to `42.4` tokens/s at 8K to 85K context, matching
+  `--guesses 0` and the CPU oracle. With opt-in `--linear-quant q8` (block-32 `Q8_0` on-load quantization of
+  eligible BF16 projections, `71 GiB` unified memory at 1M context), decode rises to `37.1` to `42.6` tokens/s
+  on Rust coding (`50.1` to `53.3 ms/sweep`), `84.5` tokens/s on code edits, `37.5` to `46.2` tokens/s sampled,
+  and `39.6` to `49.6` tokens/s at 8K to 85K context with `1,873.7` tokens/s cold 4K prefill, `1,808.5` HTTP
+  TTFT tokens/s at 8K, `1,697.9` at 42.4K, and `1,625.6` at 85.1K (exact needle recall).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -160,7 +161,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5, NemoChonk) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+7 n-gram suffix), 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |

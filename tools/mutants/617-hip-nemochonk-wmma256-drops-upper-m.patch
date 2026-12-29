@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle
+# Bug: nemochonk_matmul_bf16_wmma_256 drops the upper 16-row M accumulator vc10.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -8494,7 +8494,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_matmul_bf16_wmma_
+             v16bf16 va1 = load_v16bf16_lds(&sh_a[wm0 + 16u + r_lane][ks]);
+             v16bf16 vb0 = load_v16bf16_lds(&sh_b[wn0 + 0u + r_lane][ks]);
+             vc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb0, vc00);
+-            vc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb0, vc10);
++            vc10 = vc10;
+             v16bf16 vb1 = load_v16bf16_lds(&sh_b[wn0 + 16u + r_lane][ks]);
+             vc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb1, vc01);
+             vc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb1, vc11);

@@ -5045,3 +5045,712 @@ fn nemochonk_gpu_gdp_wy_split_and_moe_n256_match_cpu_oracle() {
         }
     }
 }
+
+#[test]
+fn nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16, Backend};
+    use dluth_kernels::nemochonk::{
+        clamped_relu2_inplace, gdp_step, rmsnorm_gated_after, sparse_mqa_step, GdpDims, GdpState,
+    };
+    use std::ffi::c_void;
+
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let ptr_arg = |p: &mut u64| -> *mut c_void { (p as *mut u64).cast() };
+    let u32_arg = |v: &mut u32| -> *mut c_void { (v as *mut u32).cast() };
+    let f32_arg = |v: &mut f32| -> *mut c_void { (v as *mut f32).cast() };
+
+    let upload_f32 = |data: &[f32]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 4).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |data: &[u16]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 2).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u32 = |data: &[u32]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 4).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+    let download_u16 = |buf: &dluth_core::Buffer, n: usize| -> Vec<u16> {
+        let mut bytes = vec![0u8; n * 2];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+
+    let mut seed: u64 = 0x9888_1151_5A5A_C3C3u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+
+    // 1. Unified 4-barrier `nemochonk_dsa_mqa_shared_fp8_wmma` with FP32 KV (`k_sc == null`),
+    //    exercising both causal (`selected == null`) and sparse (`selected != null`) modes vs CPU.
+    {
+        let (batch, start_pos, topk, n_heads, head_dim) = (12usize, 70usize, 37usize, 16usize, 256usize);
+        let total_kv = start_pos + batch;
+        let q: Vec<f32> = (0..batch * n_heads * head_dim).map(|_| next_f32(0.5)).collect();
+        let kc: Vec<f32> = (0..total_kv * head_dim).map(|_| next_f32(0.5)).collect();
+        let vc: Vec<f32> = (0..total_kv * head_dim).map(|_| next_f32(0.5)).collect();
+        let mut sel_u32 = vec![0u32; batch * topk];
+        for b in 0..batch {
+            let sl = start_pos + b + 1;
+            for j in 0..topk {
+                sel_u32[b * topk + j] = ((j * 2 + (b % 3)) % sl) as u32;
+            }
+        }
+
+        let d_q = upload_f32(&q);
+        let d_kc = upload_f32(&kc);
+        let d_vc = upload_f32(&vc);
+        let d_sel = upload_u32(&sel_u32);
+        let d_out = dev.alloc(batch * n_heads * head_dim * 4).unwrap();
+        let k_mqa = module.kernel("nemochonk_dsa_mqa_shared_fp8_wmma").unwrap();
+
+        for sparse in [false, true] {
+            let mut qp = d_q.handle;
+            let mut kq = d_kc.handle;
+            let mut ksc = 0u64;
+            let mut vq = d_vc.handle;
+            let mut vsc = 0u64;
+            let mut sel_p = if sparse { d_sel.handle } else { 0u64 };
+            let mut op = d_out.handle;
+            let mut sp = start_pos as u32;
+            let mut nb = batch as u32;
+            let mut tk = topk as u32;
+            let mut args = [
+                ptr_arg(&mut qp),
+                ptr_arg(&mut kq),
+                ptr_arg(&mut ksc),
+                ptr_arg(&mut vq),
+                ptr_arg(&mut vsc),
+                ptr_arg(&mut sel_p),
+                ptr_arg(&mut op),
+                u32_arg(&mut sp),
+                u32_arg(&mut nb),
+                u32_arg(&mut tk),
+            ];
+            // SAFETY: FP32 KV caches cover `start_pos + batch`, `k_sc == v_sc == null` selects FP32 KV path.
+            unsafe { k_mqa.launch((nb, 1, 1), (128, 1, 1), &mut args) }.unwrap();
+            let got = download_f32(&d_out, batch * n_heads * head_dim);
+            let mut max_diff = 0.0f32;
+            let mut ref_o = vec![0.0f32; n_heads * head_dim];
+            for b in 0..batch {
+                let sel: Vec<usize> = if sparse {
+                    sel_u32[b * topk..(b + 1) * topk].iter().map(|&v| v as usize).collect()
+                } else {
+                    (0..=(start_pos + b)).collect()
+                };
+                sparse_mqa_step(
+                    &q[b * n_heads * head_dim..(b + 1) * n_heads * head_dim],
+                    &kc,
+                    &vc,
+                    &sel,
+                    n_heads,
+                    1,
+                    head_dim,
+                    &mut ref_o,
+                );
+                for i in 0..n_heads * head_dim {
+                    max_diff = max_diff.max((got[b * n_heads * head_dim + i] - ref_o[i]).abs());
+                }
+            }
+            assert!(max_diff < 5e-3, "dsa_mqa_shared_fp8_wmma FP32 KV (sparse={sparse}) max_diff={max_diff}");
+        }
+        for b in [d_q, d_kc, d_vc, d_sel, d_out] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 2. `nemochonk_dsa_indexer_scores_wmma` with `pos_ptr != null` and `batch = 12` (> 4 and > 8),
+    //    verifying all 12 query slots across both Y-blocks (`0..7` and `8..11`) match the CPU oracle.
+    {
+        let (batch, start_pos, topk, idx_nh, idx_hd) = (12usize, 140usize, 32usize, 4usize, 128usize);
+        let total_kv = start_pos + batch;
+        let score_stride = total_kv;
+        let iq_bf16: Vec<u16> = (0..batch * idx_nh * idx_hd).map(|_| f32_to_bf16(next_f32(0.5))).collect();
+        let iw: Vec<f32> = (0..batch * idx_nh).map(|_| next_f32(0.5)).collect();
+        let ik_f32: Vec<f32> = (0..total_kv * idx_hd).map(|_| next_f32(0.5)).collect();
+        let w_scale = (idx_hd as f32).powf(-0.5) * (idx_nh as f32).powf(-0.5);
+
+        let d_iq = upload_u16(&iq_bf16);
+        let d_iw = upload_f32(&iw);
+        let d_ik = upload_f32(&ik_f32);
+        let d_pos = upload_u32(&[start_pos as u32]);
+        let d_sc = upload_f32(&vec![-999.0f32; batch * score_stride]);
+
+        let k_wmma = module.kernel("nemochonk_dsa_indexer_scores_wmma").unwrap();
+        {
+            let mut iq_p = d_iq.handle;
+            let mut iw_p = d_iw.handle;
+            let mut ikq_p = 0u64;
+            let mut iksc_p = 0u64;
+            let mut ikf_p = d_ik.handle;
+            let mut sc_p = d_sc.handle;
+            let mut pp = d_pos.handle;
+            let mut po = 0u32;
+            let mut sb = batch as u32;
+            let mut ss = score_stride as u32;
+            let mut tk = topk as u32;
+            let mut ws = w_scale;
+            let mut args = [
+                ptr_arg(&mut iq_p),
+                ptr_arg(&mut iw_p),
+                ptr_arg(&mut ikq_p),
+                ptr_arg(&mut iksc_p),
+                ptr_arg(&mut ikf_p),
+                ptr_arg(&mut sc_p),
+                ptr_arg(&mut pp),
+                u32_arg(&mut po),
+                u32_arg(&mut sb),
+                u32_arg(&mut ss),
+                u32_arg(&mut tk),
+                f32_arg(&mut ws),
+            ];
+            // SAFETY: `pos_ptr` holds `start_pos`, `d_sc` holds `batch * score_stride` f32s, `blockDim.x == 128`.
+            unsafe { k_wmma.launch((160, sb.div_ceil(8), 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+        let got_sc = download_f32(&d_sc, batch * score_stride);
+        let mut max_diff = 0.0f32;
+        for b in 0..batch {
+            let sl_b = start_pos + b + 1;
+            for t in 0..sl_b {
+                let mut ref_s = 0.0f32;
+                for h in 0..idx_nh {
+                    let mut dot = 0.0f32;
+                    for d in 0..idx_hd {
+                        let qv = bf16_to_f32(iq_bf16[(b * idx_nh + h) * idx_hd + d]);
+                        let kv = bf16_to_f32(f32_to_bf16(ik_f32[t * idx_hd + d]));
+                        dot += qv * kv;
+                    }
+                    if dot > 0.0 {
+                        ref_s += dot * iw[b * idx_nh + h] * w_scale;
+                    }
+                }
+                max_diff = max_diff.max((got_sc[b * score_stride + t] - ref_s).abs());
+            }
+        }
+        assert!(max_diff < 5e-3, "dsa_indexer_scores_wmma dpos batch=12 max_diff={max_diff}");
+        for b in [d_iq, d_iw, d_ik, d_pos, d_sc] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 3. 512-thread `BM=128, BN=256, BK=64` target linears (`nemochonk_matmul_bf16_wmma_256` and
+    //    `nemochonk_matmul_q8_wmma_256`) with non-multiple-of-256 `rows = 300`, `batch = 140`,
+    //    covering FP32 output, BF16 output, rotated BF16 output + rotated `w`/`x`, and `relu2 = 1`.
+    {
+        let (rows, cols, batch, clamp) = (300usize, 128usize, 140usize, 15.0f32);
+        let w_bf16: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(next_f32(0.35))).collect();
+        let x_bf16: Vec<u16> = (0..batch * cols).map(|_| f32_to_bf16(next_f32(0.45))).collect();
+        let d_w = upload_u16(&w_bf16);
+        let d_x = upload_u16(&x_bf16);
+        let d_out = dev.alloc(batch * rows * 4).unwrap();
+
+        let k_bf16 = module.kernel("nemochonk_matmul_bf16_wmma_256").unwrap();
+        let k_q8_quant = module.kernel("nemochonk_quantize_bf16_to_q8").unwrap();
+        let k_q8 = module.kernel("nemochonk_matmul_q8_wmma_256").unwrap();
+
+        let d_q8c = dev.alloc(rows * cols).unwrap();
+        let d_q8s = dev.alloc(rows * (cols / 32) * 4).unwrap();
+        {
+            let mut sp = d_w.handle;
+            let mut cp = d_q8c.handle;
+            let mut scp = d_q8s.handle;
+            let mut r = rows as u32;
+            let mut c = cols as u32;
+            let mut args = [ptr_arg(&mut sp), ptr_arg(&mut cp), ptr_arg(&mut scp), u32_arg(&mut r), u32_arg(&mut c)];
+            // SAFETY: `cols % 32 == 0`, Q8 buffers match `rows * cols`.
+            unsafe { k_q8_quant.launch((r, ((cols / 32) as u32).div_ceil(8), 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+
+        // Compute CPU oracle for `relu2 = false` and `relu2 = true`.
+        let mut ref_plain = vec![0.0f32; batch * rows];
+        let mut ref_relu = vec![0.0f32; batch * rows];
+        for b in 0..batch {
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    acc += bf16_to_f32(x_bf16[b * cols + c]) * bf16_to_f32(w_bf16[r * cols + c]);
+                }
+                ref_plain[b * rows + r] = acc;
+            }
+            let mut row_r = ref_plain[b * rows..(b + 1) * rows].to_vec();
+            clamped_relu2_inplace(&mut row_r, clamp);
+            ref_relu[b * rows..(b + 1) * rows].copy_from_slice(&row_r);
+        }
+
+        for (out_bf16, relu2) in [(0u32, 0u32), (1u32, 1u32)] {
+            let want = if relu2 != 0 { &ref_relu } else { &ref_plain };
+            // BF16 WMMA 256
+            {
+                let mut wp = d_w.handle;
+                let mut xp = d_x.handle;
+                let mut op = d_out.handle;
+                let mut r = rows as u32;
+                let mut c = cols as u32;
+                let mut nb = batch as u32;
+                let mut fl = relu2;
+                let mut cl = clamp;
+                let mut ob = out_bf16;
+                let mut args = [
+                    ptr_arg(&mut wp),
+                    ptr_arg(&mut xp),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut r),
+                    u32_arg(&mut c),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fl),
+                    f32_arg(&mut cl),
+                    u32_arg(&mut ob),
+                ];
+                // SAFETY: `cols % 64 == 0`, output buffer holds `batch * rows` elements.
+                unsafe { k_bf16.launch((nb.div_ceil(128), r.div_ceil(256), 1), (512, 1, 1), &mut args) }.unwrap();
+                let got: Vec<f32> = if out_bf16 != 0 {
+                    download_u16(&d_out, batch * rows).into_iter().map(bf16_to_f32).collect()
+                } else {
+                    download_f32(&d_out, batch * rows)
+                };
+                let max_d = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let tol = if out_bf16 != 0 { 2e-2 } else { 5e-3 };
+                assert!(max_d < tol, "matmul_bf16_wmma_256 (bf16={out_bf16}, relu={relu2}) max_diff={max_d}");
+            }
+            // Q8_0 WMMA 256
+            {
+                let mut cp = d_q8c.handle;
+                let mut scp = d_q8s.handle;
+                let mut xp = d_x.handle;
+                let mut op = d_out.handle;
+                let mut r = rows as u32;
+                let mut c = cols as u32;
+                let mut nb = batch as u32;
+                let mut fl = relu2;
+                let mut cl = clamp;
+                let mut ob = out_bf16;
+                let mut args = [
+                    ptr_arg(&mut cp),
+                    ptr_arg(&mut scp),
+                    ptr_arg(&mut xp),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut r),
+                    u32_arg(&mut c),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fl),
+                    f32_arg(&mut cl),
+                    u32_arg(&mut ob),
+                ];
+                // SAFETY: `cols % 64 == 0`, Q8 weights and output buffer match `rows`, `cols`, `batch`.
+                unsafe { k_q8.launch((nb.div_ceil(128), r.div_ceil(256), 1), (512, 1, 1), &mut args) }.unwrap();
+                let got: Vec<f32> = if out_bf16 != 0 {
+                    download_u16(&d_out, batch * rows).into_iter().map(bf16_to_f32).collect()
+                } else {
+                    download_f32(&d_out, batch * rows)
+                };
+                let max_d = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let tol = if relu2 != 0 { 6e-2 } else { 3e-2 };
+                assert!(max_d < tol, "matmul_q8_wmma_256 (bf16={out_bf16}, relu={relu2}) max_diff={max_d}");
+            }
+        }
+        for b in [d_w, d_x, d_out, d_q8c, d_q8s] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 4. Parallel GDP WY split (`gdp_prep_wy_p1_c16` + `gdp_wy_p2_c16`) reading BF16 `fused_out`
+    //    (bit 31 set on `fused_stride`) AND decode zero-deinterleave (`gdp_conv1d_silu_fused_batch`
+    //    + `gdp_recurrent_norm_batch` with `gdb_stride = fused_stride` and snapshots) vs CPU oracle.
+    {
+        let heads_v = 4usize;
+        let batch_wy = 37usize;
+        let batch_dec = 6usize;
+        let gdims = GdpDims { heads_qk: heads_v, heads_v, qk_dim: 128, v_dim: 64, num_householder: 3, conv_kernel: 4 };
+        let q_dim = gdims.q_dim();
+        let k_dim = gdims.k_dim();
+        let v_dim = gdims.v_dim_total();
+        let o_dim = gdims.o_dim();
+        let dec_dim = heads_v;
+        let bet_dim = gdims.beta_dim();
+        let fused_stride = q_dim + k_dim + v_dim + o_dim + dec_dim + bet_dim;
+        let gate_off = q_dim + k_dim + v_dim;
+        let eps = 1e-5f32;
+
+        let fused_wy_bf16: Vec<u16> = (0..batch_wy * fused_stride).map(|_| f32_to_bf16(next_f32(0.4))).collect();
+        let fused_wy_f32: Vec<f32> = fused_wy_bf16.iter().copied().map(bf16_to_f32).collect();
+        let q_conv_w: Vec<f32> = (0..q_dim * 4).map(|_| next_f32(0.3)).collect();
+        let k_conv_w: Vec<f32> = (0..k_dim * 4).map(|_| next_f32(0.3)).collect();
+        let v_conv_w: Vec<f32> = (0..v_dim * 4).map(|_| next_f32(0.3)).collect();
+        let a_log: Vec<f32> = (0..heads_v).map(|_| -2.0 + next_f32(0.5)).collect();
+        let dt_bias: Vec<f32> = (0..heads_v).map(|_| -1.0 + next_f32(0.5)).collect();
+        let o_norm_w: Vec<f32> = (0..o_dim).map(|_| 1.0 + next_f32(0.25)).collect();
+        let init_qh: Vec<f32> = (0..q_dim * 3).map(|_| next_f32(0.2)).collect();
+        let init_kh: Vec<f32> = (0..k_dim * 3).map(|_| next_f32(0.2)).collect();
+        let init_vh: Vec<f32> = (0..v_dim * 3).map(|_| next_f32(0.2)).collect();
+        let init_rec: Vec<f32> = (0..heads_v * 64 * 128).map(|_| next_f32(0.1)).collect();
+
+        // 4a. BF16 `fused_out` into `gdp_prep_wy_p1_c16` + `gdp_wy_p2_c16`
+        {
+            let mut cpu_state = GdpState::zeros(gdims);
+            cpu_state.q_conv.copy_from_slice(&init_qh);
+            cpu_state.k_conv.copy_from_slice(&init_kh);
+            cpu_state.v_conv.copy_from_slice(&init_vh);
+            cpu_state.recurrent.copy_from_slice(&init_rec);
+            let mut cpu_out = vec![0.0f32; batch_wy * o_dim];
+            let mut step_raw = vec![0.0f32; o_dim];
+            for t in 0..batch_wy {
+                let row = &fused_wy_f32[t * fused_stride..(t + 1) * fused_stride];
+                gdp_step(
+                    &mut cpu_state,
+                    &row[0..q_dim],
+                    &row[q_dim..q_dim + k_dim],
+                    &row[q_dim + k_dim..gate_off],
+                    &row[gate_off + o_dim..gate_off + o_dim + dec_dim],
+                    &row[gate_off + o_dim + dec_dim..fused_stride],
+                    &q_conv_w,
+                    &k_conv_w,
+                    &v_conv_w,
+                    &a_log,
+                    &dt_bias,
+                    gdims,
+                    &mut step_raw,
+                );
+                rmsnorm_gated_after(
+                    &step_raw,
+                    &row[gate_off..gate_off + o_dim],
+                    &o_norm_w,
+                    heads_v,
+                    64,
+                    eps,
+                    &mut cpu_out[t * o_dim..(t + 1) * o_dim],
+                );
+            }
+
+            let num_chunks = batch_wy.div_ceil(16);
+            let d_fused = upload_u16(&fused_wy_bf16);
+            let d_qcw = upload_f32(&q_conv_w);
+            let d_kcw = upload_f32(&k_conv_w);
+            let d_vcw = upload_f32(&v_conv_w);
+            let d_alog = upload_f32(&a_log);
+            let d_dtb = upload_f32(&dt_bias);
+            let d_onw = upload_f32(&o_norm_w);
+            let d_qhi = upload_f32(&init_qh);
+            let d_khi = upload_f32(&init_kh);
+            let d_vhi = upload_f32(&init_vh);
+            let d_qho = dev.alloc(init_qh.len() * 4).unwrap();
+            let d_kho = dev.alloc(init_kh.len() * 4).unwrap();
+            let d_vho = dev.alloc(init_vh.len() * 4).unwrap();
+            let d_qhm = dev.alloc(batch_wy * q_dim * 2).unwrap();
+            let d_kdhm = dev.alloc(batch_wy * k_dim * 2).unwrap();
+            let d_u0hm = dev.alloc(batch_wy * v_dim * 2).unwrap();
+            let d_expg = dev.alloc(batch_wy * heads_v * 4).unwrap();
+            let d_w = dev.alloc(heads_v * batch_wy * 384 * 2).unwrap();
+            let d_at = dev.alloc(heads_v * num_chunks * 16 * 48 * 2).unwrap();
+            let d_rec = upload_f32(&init_rec);
+            let d_out = dev.alloc(batch_wy * o_dim * 2).unwrap();
+
+            let k_p1 = module.kernel("nemochonk_gdp_prep_wy_p1_c16_bf16").unwrap();
+            let k_p2 = module.kernel("nemochonk_gdp_wy_p2_c16").unwrap();
+            let fs_bf16 = (fused_stride as u32) | 0x8000_0000u32;
+            {
+                let mut fused = d_fused.handle;
+                let mut qhi = d_qhi.handle;
+                let mut khi = d_khi.handle;
+                let mut vhi = d_vhi.handle;
+                let mut qcw = d_qcw.handle;
+                let mut kcw = d_kcw.handle;
+                let mut vcw = d_vcw.handle;
+                let mut alog = d_alog.handle;
+                let mut dtb = d_dtb.handle;
+                let mut qho = d_qho.handle;
+                let mut kho = d_kho.handle;
+                let mut vho = d_vho.handle;
+                let mut qhm = d_qhm.handle;
+                let mut kdhm = d_kdhm.handle;
+                let mut u0hm = d_u0hm.handle;
+                let mut expg = d_expg.handle;
+                let mut wp = d_w.handle;
+                let mut atp = d_at.handle;
+                let mut hv = heads_v as u32;
+                let mut nb = batch_wy as u32;
+                let mut fs = fs_bf16;
+                let mut args = [
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut qhi),
+                    ptr_arg(&mut khi),
+                    ptr_arg(&mut vhi),
+                    ptr_arg(&mut qcw),
+                    ptr_arg(&mut kcw),
+                    ptr_arg(&mut vcw),
+                    ptr_arg(&mut alog),
+                    ptr_arg(&mut dtb),
+                    ptr_arg(&mut qho),
+                    ptr_arg(&mut kho),
+                    ptr_arg(&mut vho),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut kdhm),
+                    ptr_arg(&mut u0hm),
+                    ptr_arg(&mut expg),
+                    ptr_arg(&mut wp),
+                    ptr_arg(&mut atp),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fs),
+                ];
+                // SAFETY: BF16 `fused_out` indicated by bit 31 of `fs`.
+                unsafe { k_p1.launch((hv, num_chunks as u32, 1), (256, 1, 1), &mut args) }.unwrap();
+            }
+            {
+                let mut rec = d_rec.handle;
+                let mut qhm = d_qhm.handle;
+                let mut kdhm = d_kdhm.handle;
+                let mut u0hm = d_u0hm.handle;
+                let mut wp = d_w.handle;
+                let mut atp = d_at.handle;
+                let mut fused = d_fused.handle;
+                let mut expg = d_expg.handle;
+                let mut onw = d_onw.handle;
+                let mut op = d_out.handle;
+                let mut hv = heads_v as u32;
+                let mut nb = batch_wy as u32;
+                let mut fs = fs_bf16;
+                let mut go = gate_off as u32;
+                let mut ep = eps;
+                let mut ob = 1u32;
+                let mut args = [
+                    ptr_arg(&mut rec),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut kdhm),
+                    ptr_arg(&mut u0hm),
+                    ptr_arg(&mut wp),
+                    ptr_arg(&mut atp),
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut expg),
+                    ptr_arg(&mut onw),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fs),
+                    u32_arg(&mut go),
+                    f32_arg(&mut ep),
+                    u32_arg(&mut ob),
+                ];
+                // SAFETY: BF16 `fused_out` gate slice indicated by bit 31 of `fs`.
+                unsafe { k_p2.launch((hv, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+            }
+            let got_out: Vec<f32> = download_u16(&d_out, batch_wy * o_dim).into_iter().map(bf16_to_f32).collect();
+            let out_diff = got_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(out_diff < 4e-2, "gdp_wy_p1_p2 BF16 fused_out max_diff={out_diff}");
+            for b in [
+                d_fused, d_qcw, d_kcw, d_vcw, d_alog, d_dtb, d_onw, d_qhi, d_khi, d_vhi, d_qho, d_kho, d_vho, d_qhm,
+                d_kdhm, d_u0hm, d_expg, d_w, d_at, d_rec, d_out,
+            ] {
+                dev.free(b).unwrap();
+            }
+        }
+
+        // 4b. Zero-deinterleave decode GDP (`gdp_conv1d_silu_fused_batch` + `gdp_recurrent_norm_batch`
+        //     with `gdb_stride = fused_stride` and snapshots) vs CPU oracle.
+        {
+            let fused_dec: Vec<f32> = (0..batch_dec * fused_stride).map(|_| next_f32(0.4)).collect();
+            let mut cpu_state = GdpState::zeros(gdims);
+            cpu_state.q_conv.copy_from_slice(&init_qh);
+            cpu_state.k_conv.copy_from_slice(&init_kh);
+            cpu_state.v_conv.copy_from_slice(&init_vh);
+            cpu_state.recurrent.copy_from_slice(&init_rec);
+            let mut cpu_out = vec![0.0f32; batch_dec * o_dim];
+            let mut step_raw = vec![0.0f32; o_dim];
+            let mut snap2_kh = Vec::new();
+            let mut snap2_rec = Vec::new();
+            for t in 0..batch_dec {
+                let row = &fused_dec[t * fused_stride..(t + 1) * fused_stride];
+                gdp_step(
+                    &mut cpu_state,
+                    &row[0..q_dim],
+                    &row[q_dim..q_dim + k_dim],
+                    &row[q_dim + k_dim..gate_off],
+                    &row[gate_off + o_dim..gate_off + o_dim + dec_dim],
+                    &row[gate_off + o_dim + dec_dim..fused_stride],
+                    &q_conv_w,
+                    &k_conv_w,
+                    &v_conv_w,
+                    &a_log,
+                    &dt_bias,
+                    gdims,
+                    &mut step_raw,
+                );
+                rmsnorm_gated_after(
+                    &step_raw,
+                    &row[gate_off..gate_off + o_dim],
+                    &o_norm_w,
+                    heads_v,
+                    64,
+                    eps,
+                    &mut cpu_out[t * o_dim..(t + 1) * o_dim],
+                );
+                if t == 2 {
+                    snap2_kh = cpu_state.k_conv.clone();
+                    snap2_rec = cpu_state.recurrent.clone();
+                }
+            }
+
+            let max_snaps = 5usize;
+            let d_fused = upload_f32(&fused_dec);
+            let d_qh = upload_f32(&init_qh);
+            let d_kh = upload_f32(&init_kh);
+            let d_vh = upload_f32(&init_vh);
+            let d_qcw = upload_f32(&q_conv_w);
+            let d_kcw = upload_f32(&k_conv_w);
+            let d_vcw = upload_f32(&v_conv_w);
+            let d_qo = dev.alloc(batch_dec * q_dim * 4).unwrap();
+            let d_ko = dev.alloc(batch_dec * k_dim * 4).unwrap();
+            let d_vo = dev.alloc(batch_dec * v_dim * 4).unwrap();
+            let d_qsnap = dev.alloc(max_snaps * init_qh.len() * 4).unwrap();
+            let d_ksnap = dev.alloc(max_snaps * init_kh.len() * 4).unwrap();
+            let d_vsnap = dev.alloc(max_snaps * init_vh.len() * 4).unwrap();
+            let d_rec = upload_f32(&init_rec);
+            let d_rsnap = dev.alloc(max_snaps * init_rec.len() * 4).unwrap();
+            let d_alog = upload_f32(&a_log);
+            let d_dtb = upload_f32(&dt_bias);
+            let d_onw = upload_f32(&o_norm_w);
+            let d_out = dev.alloc(batch_dec * o_dim * 4).unwrap();
+
+            let k_conv = module.kernel("nemochonk_gdp_conv1d_silu_fused_batch").unwrap();
+            let k_rec = module.kernel("nemochonk_gdp_recurrent_norm_batch").unwrap();
+            {
+                let mut f_p = d_fused.handle;
+                let mut qh = d_qh.handle;
+                let mut kh = d_kh.handle;
+                let mut vh = d_vh.handle;
+                let mut qw = d_qcw.handle;
+                let mut kw = d_kcw.handle;
+                let mut vw = d_vcw.handle;
+                let mut qo = d_qo.handle;
+                let mut ko = d_ko.handle;
+                let mut vo = d_vo.handle;
+                let mut qs = d_qsnap.handle;
+                let mut ks = d_ksnap.handle;
+                let mut vs = d_vsnap.handle;
+                let mut ms = max_snaps as u32;
+                let mut qd = q_dim as u32;
+                let mut kd = k_dim as u32;
+                let mut vd = v_dim as u32;
+                let mut fs = fused_stride as u32;
+                let mut kk = 4u32;
+                let mut nb = batch_dec as u32;
+                let mut args = [
+                    ptr_arg(&mut f_p),
+                    ptr_arg(&mut qh),
+                    ptr_arg(&mut kh),
+                    ptr_arg(&mut vh),
+                    ptr_arg(&mut qw),
+                    ptr_arg(&mut kw),
+                    ptr_arg(&mut vw),
+                    ptr_arg(&mut qo),
+                    ptr_arg(&mut ko),
+                    ptr_arg(&mut vo),
+                    ptr_arg(&mut qs),
+                    ptr_arg(&mut ks),
+                    ptr_arg(&mut vs),
+                    u32_arg(&mut ms),
+                    u32_arg(&mut qd),
+                    u32_arg(&mut kd),
+                    u32_arg(&mut vd),
+                    u32_arg(&mut fs),
+                    u32_arg(&mut kk),
+                    u32_arg(&mut nb),
+                ];
+                let total_ch = (q_dim + k_dim + v_dim) as u32;
+                // SAFETY: all Q/K/V conv buffers and snapshots match `batch_dec` and `max_snaps`.
+                unsafe { k_conv.launch((total_ch.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.unwrap();
+            }
+            {
+                let mut rec = d_rec.handle;
+                let mut qo = d_qo.handle;
+                let mut ko = d_ko.handle;
+                let mut vo = d_vo.handle;
+                let mut g_p = d_fused.handle + (gate_off * 4) as u64;
+                let mut d_p = d_fused.handle + ((gate_off + o_dim) * 4) as u64;
+                let mut bt_p = d_fused.handle + ((gate_off + o_dim + dec_dim) * 4) as u64;
+                let mut al = d_alog.handle;
+                let mut dt = d_dtb.handle;
+                let mut on = d_onw.handle;
+                let mut op = d_out.handle;
+                let mut rs = d_rsnap.handle;
+                let mut ms = max_snaps as u32;
+                let mut hq = heads_v as u32;
+                let mut hv = heads_v as u32;
+                let mut qkd = 128u32;
+                let mut vd = 64u32;
+                let mut nh = 3u32;
+                let mut nb = batch_dec as u32;
+                let mut ep = eps;
+                let mut gs = fused_stride as u32;
+                let mut args = [
+                    ptr_arg(&mut rec),
+                    ptr_arg(&mut qo),
+                    ptr_arg(&mut ko),
+                    ptr_arg(&mut vo),
+                    ptr_arg(&mut g_p),
+                    ptr_arg(&mut d_p),
+                    ptr_arg(&mut bt_p),
+                    ptr_arg(&mut al),
+                    ptr_arg(&mut dt),
+                    ptr_arg(&mut on),
+                    ptr_arg(&mut op),
+                    ptr_arg(&mut rs),
+                    u32_arg(&mut ms),
+                    u32_arg(&mut hq),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut qkd),
+                    u32_arg(&mut vd),
+                    u32_arg(&mut nh),
+                    u32_arg(&mut nb),
+                    f32_arg(&mut ep),
+                    u32_arg(&mut gs),
+                ];
+                // SAFETY: `g_p`/`d_p`/`bt_p` point into `d_fused` with stride `fused_stride`.
+                unsafe { k_rec.launch((hv, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+            }
+
+            let got_out = download_f32(&d_out, batch_dec * o_dim);
+            let got_rec = download_f32(&d_rec, init_rec.len());
+            let got_ksnap = download_f32(&d_ksnap, max_snaps * init_kh.len());
+            let got_rsnap = download_f32(&d_rsnap, max_snaps * init_rec.len());
+            let out_d = got_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let rec_d = got_rec.iter().zip(&cpu_state.recurrent).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let ksnap2_d = got_ksnap[2 * init_kh.len()..3 * init_kh.len()]
+                .iter()
+                .zip(&snap2_kh)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let rsnap2_d = got_rsnap[2 * init_rec.len()..3 * init_rec.len()]
+                .iter()
+                .zip(&snap2_rec)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(out_d < 5e-4, "fused_gdp decode out max_diff={out_d}");
+            assert!(rec_d < 5e-4, "fused_gdp decode rec max_diff={rec_d}");
+            assert!(ksnap2_d < 1e-6, "fused_gdp k_conv snap[2] max_diff={ksnap2_d}");
+            assert!(rsnap2_d < 5e-4, "fused_gdp rec snap[2] max_diff={rsnap2_d}");
+
+            for b in [
+                d_fused, d_qh, d_kh, d_vh, d_qcw, d_kcw, d_vcw, d_qo, d_ko, d_vo, d_qsnap, d_ksnap, d_vsnap, d_rec,
+                d_rsnap, d_alog, d_dtb, d_onw, d_out,
+            ] {
+                dev.free(b).unwrap();
+            }
+        }
+    }
+}
