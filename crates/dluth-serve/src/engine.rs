@@ -4745,6 +4745,30 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         if !accepted_hit_eos && bonus_opt.is_none() {
                             bonus_opt = Some(verified[accepted]);
                         }
+                    } else if let Some(near_rows) = match sampler.near_reach_delta() {
+                        Some(delta) => self
+                            .model
+                            .ops_mut()
+                            .verify_batch_near(&verify_tokens, delta)
+                            .map_err(|e| EngineError::Failed(e.to_string()))?,
+                        None => None,
+                    } {
+                        for (j, &d) in drafts.iter().enumerate() {
+                            let picked = sampler.pick_from_top(&near_rows[j]);
+                            if picked == d {
+                                accepted += 1;
+                                if picked == self.eos {
+                                    accepted_hit_eos = true;
+                                    break;
+                                }
+                            } else {
+                                bonus_opt = Some(picked);
+                                break;
+                            }
+                        }
+                        if !accepted_hit_eos && bonus_opt.is_none() {
+                            bonus_opt = Some(sampler.pick_from_top(&near_rows[accepted]));
+                        }
                     } else {
                         let verify_logits = self
                             .model

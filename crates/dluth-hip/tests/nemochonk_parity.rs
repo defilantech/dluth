@@ -5754,3 +5754,461 @@ fn nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle
         }
     }
 }
+
+#[test]
+fn nemochonk_gpu_pr9_dot2_strided_moe_and_near_logits_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16, Backend};
+    use dluth_kernels::blockfloat::matvec_mxfp4;
+    use dluth_kernels::nemochonk::{clamped_relu2_inplace, sigmoid_score_bias_route};
+    use dluth_model::inkling::sample::{Sampler, Sampling};
+    use std::ffi::c_void;
+
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let ptr_arg = |p: &mut u64| -> *mut c_void { (p as *mut u64).cast() };
+    let u32_arg = |v: &mut u32| -> *mut c_void { (v as *mut u32).cast() };
+    let f32_arg = |v: &mut f32| -> *mut c_void { (v as *mut f32).cast() };
+
+    let upload_f32 = |data: &[f32]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 4).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |data: &[u16]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 2).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u32 = |data: &[u32]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 4).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+    let download_u16 = |buf: &dluth_core::Buffer, n: usize| -> Vec<u16> {
+        let mut bytes = vec![0u8; n * 2];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+    let download_u32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<u32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    };
+
+    let mut seed: u64 = 0x9999_1151_ABCD_1234u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+
+    // 1. Hardware `v_dot2_f32_bf16` Q8 (`b8`, `b16`) and BF16 (`b16`) single-pass decode/verify
+    //    kernels (both unrotated and K-rotated weights, with and without `clamped_relu2`) vs CPU.
+    {
+        let (rows, cols, clamp) = (73usize, 4096usize, 15.0f32);
+        let w_bf16: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(next_f32(0.35))).collect();
+        let d_w = upload_u16(&w_bf16);
+        let d_w_rot = upload_u16(&w_bf16);
+        let d_q8c = dev.alloc(rows * cols).unwrap();
+        let d_q8s = dev.alloc(rows * (cols / 32) * 4).unwrap();
+        let d_q8c_rot = dev.alloc(rows * cols).unwrap();
+        let d_q8s_rot = dev.alloc(rows * (cols / 32) * 4).unwrap();
+
+        let k_q8_quant = module.kernel("nemochonk_quantize_bf16_to_q8").unwrap();
+        let k_rot = module.kernel("nemochonk_rotate_rows_in_place").unwrap();
+        let k_q8_d8 = module.kernel("nemochonk_matmul_q8_dot2_b8").unwrap();
+        let k_q8_d12 = module.kernel("nemochonk_matmul_q8_dot2_b12").unwrap();
+        let k_q8_d16 = module.kernel("nemochonk_matmul_q8_dot2_b16").unwrap();
+        let k_bf16_d12 = module.kernel("nemochonk_matmul_bf16_dot2_b12").unwrap();
+        let k_bf16_d16 = module.kernel("nemochonk_matmul_bf16_dot2_b16").unwrap();
+
+        {
+            let mut sp = d_w.handle;
+            let mut cp = d_q8c.handle;
+            let mut scp = d_q8s.handle;
+            let mut r = rows as u32;
+            let mut c = cols as u32;
+            let mut args = [ptr_arg(&mut sp), ptr_arg(&mut cp), ptr_arg(&mut scp), u32_arg(&mut r), u32_arg(&mut c)];
+            // SAFETY: Q8 buffers hold `rows * cols` codes and `rows * cols/32` scales.
+            unsafe { k_q8_quant.launch((r, ((cols / 32) as u32).div_ceil(8), 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        let mut q8_codes = vec![0u8; rows * cols];
+        dev.download(&d_q8c, &mut q8_codes).unwrap();
+        let q8_scales = download_f32(&d_q8s, rows * (cols / 32));
+        dev.copy_dto_d(&d_q8c_rot, 0, &d_q8c, 0, rows * cols).unwrap();
+        dev.copy_dto_d(&d_q8s_rot, 0, &d_q8s, 0, rows * (cols / 32) * 4).unwrap();
+        for (buf, rb, ub) in
+            [(&d_w_rot, cols * 2, 128usize), (&d_q8c_rot, cols, 64usize), (&d_q8s_rot, (cols / 32) * 4, 8usize)]
+        {
+            let mut ptr = buf.handle;
+            let mut tr = rows as u32;
+            let mut rpm = rows as u32;
+            let mut rb_u = rb as u32;
+            let mut ub_u = ub as u32;
+            let mut args =
+                [ptr_arg(&mut ptr), u32_arg(&mut tr), u32_arg(&mut rpm), u32_arg(&mut rb_u), u32_arg(&mut ub_u)];
+            // SAFETY: each row has `rb` bytes, multiple of `ub`.
+            unsafe { k_rot.launch((tr, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+
+        for (batch, w_rot, relu2) in [(6usize, false, false), (12, true, true), (16, false, true)] {
+            let x_bf16: Vec<u16> = (0..batch * cols).map(|_| f32_to_bf16(next_f32(0.4))).collect();
+            let d_x = upload_u16(&x_bf16);
+            let d_out = dev.alloc(batch * rows * 4).unwrap();
+            let mut ref_out = vec![0.0f32; batch * rows];
+            let mut ref_q8_out = vec![0.0f32; batch * rows];
+            for b in 0..batch {
+                let mut row_v = vec![0.0f32; rows];
+                let mut row_q8 = vec![0.0f32; rows];
+                for r in 0..rows {
+                    let mut sum = 0.0f32;
+                    let mut sum_q8 = 0.0f32;
+                    for c in 0..cols {
+                        let xv = bf16_to_f32(x_bf16[b * cols + c]);
+                        sum += xv * bf16_to_f32(w_bf16[r * cols + c]);
+                        let qv = (q8_codes[r * cols + c] as i8 as f32) * q8_scales[r * (cols / 32) + (c / 32)];
+                        sum_q8 += xv * bf16_to_f32(f32_to_bf16(qv));
+                    }
+                    row_v[r] = sum;
+                    row_q8[r] = sum_q8;
+                }
+                if relu2 {
+                    clamped_relu2_inplace(&mut row_v, clamp);
+                    clamped_relu2_inplace(&mut row_q8, clamp);
+                }
+                ref_out[b * rows..(b + 1) * rows].copy_from_slice(&row_v);
+                ref_q8_out[b * rows..(b + 1) * rows].copy_from_slice(&row_q8);
+            }
+
+            // Q8 dot2 (`b8` for 6, `b16` for 12 and 16)
+            {
+                let mut cp = if w_rot { d_q8c_rot.handle } else { d_q8c.handle };
+                let mut scp = if w_rot { d_q8s_rot.handle } else { d_q8s.handle };
+                let mut xp = d_x.handle;
+                let mut op = d_out.handle;
+                let mut r = rows as u32;
+                let mut c = cols as u32;
+                let mut nb = batch as u32;
+                let mut fl = u32::from(relu2) | (u32::from(w_rot) << 1);
+                let mut cl = clamp;
+                let mut args = [
+                    ptr_arg(&mut cp),
+                    ptr_arg(&mut scp),
+                    ptr_arg(&mut xp),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut r),
+                    u32_arg(&mut c),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fl),
+                    f32_arg(&mut cl),
+                ];
+                let kern = if batch <= 8 {
+                    &k_q8_d8
+                } else if batch <= 12 {
+                    &k_q8_d12
+                } else {
+                    &k_q8_d16
+                };
+                // SAFETY: `cols % 32 == 0`, Q8 weights and `d_x`/`d_out` match `rows`, `cols`, `batch`.
+                unsafe { kern.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+                let got = download_f32(&d_out, batch * rows);
+                let max_d = got.iter().zip(&ref_q8_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_d < 1e-2, "q8_dot2 (B={batch}, rot={w_rot}, relu={relu2}) max_diff={max_d}");
+            }
+
+            // BF16 dot2 (`b16` for 12 and 16)
+            if batch >= 9 {
+                let mut wp = if w_rot { d_w_rot.handle } else { d_w.handle };
+                let mut xp = d_x.handle;
+                let mut op = d_out.handle;
+                let mut r = rows as u32;
+                let mut c = cols as u32;
+                let mut nb = batch as u32;
+                let mut fl = u32::from(relu2) | (u32::from(w_rot) << 1);
+                let mut cl = clamp;
+                let mut args = [
+                    ptr_arg(&mut wp),
+                    ptr_arg(&mut xp),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut r),
+                    u32_arg(&mut c),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fl),
+                    f32_arg(&mut cl),
+                ];
+                let kern = if batch <= 12 { &k_bf16_d12 } else { &k_bf16_d16 };
+                // SAFETY: `cols % 32 == 0`, BF16 weights and `d_x`/`d_out` match `rows`, `cols`, `batch`.
+                unsafe { kern.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+                let got = download_f32(&d_out, batch * rows);
+                let max_d = got.iter().zip(&ref_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(max_d < 5e-3, "bf16_dot2_b16 (B={batch}, rot={w_rot}, relu={relu2}) max_diff={max_d}");
+            }
+            dev.free(d_x).unwrap();
+            dev.free(d_out).unwrap();
+        }
+        for b in [d_w, d_w_rot, d_q8c, d_q8s, d_q8c_rot, d_q8s_rot] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 2. Zero-deinterleave MoE: strided `nemochonk_sigmoid_score_bias_route_batch`,
+    //    `nemochonk_f32_to_bf16_strided`, and strided `nemochonk_moe_mxfp4_grouped_8l` reading directly
+    //    from fused `[router_logits (ne) | latent (lat)]` vs CPU oracle.
+    {
+        let (batch, ne, top_k, lat, hid, scale, clamp) = (5usize, 16usize, 4usize, 256usize, 64usize, 1.5f32, 16.0f32);
+        let gd_rows = ne + lat;
+        let fused: Vec<f32> = (0..batch * gd_rows).map(|_| next_f32(0.8)).collect();
+        let biases: Vec<f32> = (0..ne).map(|_| next_f32(0.2)).collect();
+        let w1_codes: Vec<u8> =
+            (0..ne * hid * (lat / 2)).map(|i| (((i * 23 + 5) & 0xF) | (((i * 11 + 9) & 0xF) << 4)) as u8).collect();
+        let w1_scales: Vec<u8> = (0..ne * hid * (lat / 32)).map(|i| 122u8 + (i % 4) as u8).collect();
+
+        let d_fused = upload_f32(&fused);
+        let d_bias = upload_f32(&biases);
+        let d_ids = dev.alloc(batch * top_k * 4).unwrap();
+        let d_ws = dev.alloc(batch * top_k * 4).unwrap();
+        let d_lat_bf16 = dev.alloc(batch * lat * 2).unwrap();
+        let d_w1c = dev.alloc(w1_codes.len()).unwrap();
+        dev.upload(&d_w1c, &w1_codes).unwrap();
+        let d_w1s = dev.alloc(w1_scales.len()).unwrap();
+        dev.upload(&d_w1s, &w1_scales).unwrap();
+        let d_off = dev.alloc((ne + 1) * 4).unwrap();
+        let d_ss = dev.alloc(batch * top_k * 4).unwrap();
+        let d_act = dev.alloc(ne * 4).unwrap();
+        let d_nact = dev.alloc(4).unwrap();
+        let d_teid = dev.alloc(batch * top_k * 4).unwrap();
+        let d_tstart = dev.alloc(batch * top_k * 4).unwrap();
+        let d_tcnt = dev.alloc(batch * top_k * 4).unwrap();
+        let d_nt = dev.alloc(4).unwrap();
+        let d_out = dev.alloc(batch * top_k * hid * 4).unwrap();
+
+        let k_route = module.kernel("nemochonk_sigmoid_score_bias_route_batch").unwrap();
+        let k_strided_bf16 = module.kernel("nemochonk_f32_to_bf16_strided").unwrap();
+        let k_grp = module.kernel("nemochonk_moe_group_slots").unwrap();
+        let k_8l = module.kernel("nemochonk_moe_mxfp4_grouped_8l").unwrap();
+
+        {
+            let mut rl = d_fused.handle;
+            let mut rb = d_bias.handle;
+            let mut ids = d_ids.handle;
+            let mut ws = d_ws.handle;
+            let mut b = batch as u32;
+            let mut ne_p = (ne as u32) | ((gd_rows as u32) << 16);
+            let mut tk = top_k as u32;
+            let mut rs = scale;
+            let mut args = [
+                ptr_arg(&mut rl),
+                ptr_arg(&mut rb),
+                ptr_arg(&mut ids),
+                ptr_arg(&mut ws),
+                u32_arg(&mut b),
+                u32_arg(&mut ne_p),
+                u32_arg(&mut tk),
+                f32_arg(&mut rs),
+            ];
+            // SAFETY: strided router logits read `ne` entries every `gd_rows` floats.
+            unsafe { k_route.launch((b, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut sp = d_fused.handle + (ne * 4) as u64;
+            let mut dp = d_lat_bf16.handle;
+            let mut nb = batch as u32;
+            let mut c = lat as u32;
+            let mut st = gd_rows as u32;
+            let mut args = [ptr_arg(&mut sp), ptr_arg(&mut dp), u32_arg(&mut nb), u32_arg(&mut c), u32_arg(&mut st)];
+            let total_v8 = (batch * (lat / 8)) as u32;
+            // SAFETY: `lat % 8 == 0`, source slice sits at offset `ne` inside `d_fused`.
+            unsafe { k_strided_bf16.launch((total_v8.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut ids = d_ids.handle;
+            let mut off = d_off.handle;
+            let mut ss = d_ss.handle;
+            let mut act = d_act.handle;
+            let mut nact = d_nact.handle;
+            let mut teid = d_teid.handle;
+            let mut tstart = d_tstart.handle;
+            let mut tcnt = d_tcnt.handle;
+            let mut nt = d_nt.handle;
+            let mut ts = (batch * top_k) as u32;
+            let mut ne_u = ne as u32;
+            let mut tm = 0u32;
+            let mut args = [
+                ptr_arg(&mut ids),
+                ptr_arg(&mut off),
+                ptr_arg(&mut ss),
+                ptr_arg(&mut act),
+                ptr_arg(&mut nact),
+                ptr_arg(&mut teid),
+                ptr_arg(&mut tstart),
+                ptr_arg(&mut tcnt),
+                ptr_arg(&mut nt),
+                u32_arg(&mut ts),
+                u32_arg(&mut ne_u),
+                u32_arg(&mut tm),
+            ];
+            // SAFETY: grouping scratch matches `ne` and `batch * top_k`.
+            unsafe { k_grp.launch((1, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut c = d_w1c.handle;
+            let mut s = d_w1s.handle;
+            let mut act = d_act.handle;
+            let mut nact = d_nact.handle;
+            let mut off = d_off.handle;
+            let mut ss = d_ss.handle;
+            let mut x = d_fused.handle + (ne * 4) as u64;
+            let mut out = d_out.handle;
+            let mut r = hid as u32;
+            let mut cl_u = lat as u32;
+            let mut tk = top_k as u32;
+            let mut ps = (gd_rows as u32) << 16;
+            let mut relu = 1u32;
+            let mut cl = clamp;
+            let mut args = [
+                ptr_arg(&mut c),
+                ptr_arg(&mut s),
+                ptr_arg(&mut act),
+                ptr_arg(&mut nact),
+                ptr_arg(&mut off),
+                ptr_arg(&mut ss),
+                ptr_arg(&mut x),
+                ptr_arg(&mut out),
+                u32_arg(&mut r),
+                u32_arg(&mut cl_u),
+                u32_arg(&mut tk),
+                u32_arg(&mut ps),
+                u32_arg(&mut relu),
+                f32_arg(&mut cl),
+            ];
+            // SAFETY: strided `x` reads `lat` floats per batch row with stride `gd_rows`.
+            unsafe { k_8l.launch((r.div_ceil(16), ne as u32, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+
+        let got_ids = download_u32(&d_ids, batch * top_k);
+        let got_ws = download_f32(&d_ws, batch * top_k);
+        let got_bf16 = download_u16(&d_lat_bf16, batch * lat);
+        let got_out = download_f32(&d_out, batch * top_k * hid);
+        let mut ref_hid = vec![0.0f32; hid];
+        for b in 0..batch {
+            let row = &fused[b * gd_rows..(b + 1) * gd_rows];
+            let routed = sigmoid_score_bias_route(&row[..ne], &biases, top_k, scale);
+            for (k, &(eid, rw)) in routed.iter().enumerate() {
+                assert_eq!(got_ids[b * top_k + k] as usize, eid, "strided route id mismatch b={b} k={k}");
+                assert!((got_ws[b * top_k + k] - rw).abs() < 1e-5, "strided route weight mismatch");
+                let wc = &w1_codes[eid * hid * (lat / 2)..(eid + 1) * hid * (lat / 2)];
+                let ws = &w1_scales[eid * hid * (lat / 32)..(eid + 1) * hid * (lat / 32)];
+                matvec_mxfp4(wc, ws, hid, lat, &row[ne..], &mut ref_hid);
+                clamped_relu2_inplace(&mut ref_hid, clamp);
+                let slot = b * top_k + k;
+                let d = got_out[slot * hid..(slot + 1) * hid]
+                    .iter()
+                    .zip(&ref_hid)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d < 1e-4, "strided moe_8l slot={slot} max_diff={d}");
+            }
+            for i in 0..lat {
+                assert_eq!(got_bf16[b * lat + i], f32_to_bf16(row[ne + i]), "f32_to_bf16_strided mismatch");
+            }
+        }
+        for b in [
+            d_fused, d_bias, d_ids, d_ws, d_lat_bf16, d_w1c, d_w1s, d_off, d_ss, d_act, d_nact, d_teid, d_tstart,
+            d_tcnt, d_nt, d_out,
+        ] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 3. Device-side near-best candidate filter (`nemochonk_filter_near_logits`) + `Sampler::pick_from_top`
+    //    matches full-vocabulary `Sampler::pick` bit-for-bit across `batch = 4`, `vocab = 4096`.
+    {
+        let (batch, vocab, num_parts, cap) = (4usize, 4096usize, 64usize, 2048usize);
+        let mut logits = vec![-25.0f32; batch * vocab];
+        for b in 0..batch {
+            for i in 0..vocab {
+                logits[b * vocab + i] = -30.0 + next_f32(6.0);
+            }
+            // Plant 15 high-probability candidates across the vocabulary including ties.
+            for j in 0..15 {
+                let id = (b * 97 + j * 251) % vocab;
+                logits[b * vocab + id] = 4.0 - (j as f32) * 0.4;
+            }
+        }
+        let d_logits = upload_f32(&logits);
+        let d_pv = dev.alloc(batch * num_parts * 4).unwrap();
+        let d_pi = dev.alloc(batch * num_parts * 4).unwrap();
+        let d_pairs = dev.alloc(batch * cap * 8).unwrap();
+        let d_counts = upload_u32(&vec![0u32; batch]);
+
+        let k_part = module.kernel("nemochonk_argmax_part").unwrap();
+        let k_filter = module.kernel("nemochonk_filter_near_logits").unwrap();
+
+        {
+            let mut lp = d_logits.handle;
+            let mut pv = d_pv.handle;
+            let mut pi = d_pi.handle;
+            let mut b = batch as u32;
+            let mut v = vocab as u32;
+            let mut args = [ptr_arg(&mut lp), ptr_arg(&mut pv), ptr_arg(&mut pi), u32_arg(&mut b), u32_arg(&mut v)];
+            // SAFETY: partial argmax buffers hold `batch * num_parts`.
+            unsafe { k_part.launch((num_parts as u32, b, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        let sampling = Sampling { temperature: 0.7, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 42 };
+        let mut s_full = Sampler::new(sampling);
+        let mut s_near = Sampler::new(sampling);
+        let delta = s_near.near_reach_delta().expect("temp > 0 and penalty == 0");
+        {
+            let mut lp = d_logits.handle;
+            let mut pv = d_pv.handle;
+            let mut op = d_pairs.handle;
+            let mut oc = d_counts.handle;
+            let mut b = batch as u32;
+            let mut v = vocab as u32;
+            let mut np = num_parts as u32;
+            let mut dl = delta;
+            let mut cp = cap as u32;
+            let mut args = [
+                ptr_arg(&mut lp),
+                ptr_arg(&mut pv),
+                ptr_arg(&mut op),
+                ptr_arg(&mut oc),
+                u32_arg(&mut b),
+                u32_arg(&mut v),
+                u32_arg(&mut np),
+                f32_arg(&mut dl),
+                u32_arg(&mut cp),
+            ];
+            // SAFETY: `d_pairs` holds `batch * cap` uint2s, `d_counts` holds `batch` u32s.
+            unsafe { k_filter.launch((64, b, 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        let counts = download_u32(&d_counts, batch);
+        for b in 0..batch {
+            let cnt = counts[b] as usize;
+            assert!(cnt >= 15 && cnt <= cap, "filter_near_logits row {b} unexpected count {cnt}");
+            let mut bytes = vec![0u8; cnt * 8];
+            dev.download_at(&d_pairs, b * cap * 8, &mut bytes).unwrap();
+            let pairs: Vec<(u32, f32)> = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])))
+                .collect();
+            let want = s_full.pick(&logits[b * vocab..(b + 1) * vocab]);
+            let got = s_near.pick_from_top(&pairs);
+            assert_eq!(got, want, "filter_near_logits + pick_from_top diverged from full pick on row {b}");
+        }
+        for b in [d_logits, d_pv, d_pi, d_pairs, d_counts] {
+            dev.free(b).unwrap();
+        }
+    }
+}

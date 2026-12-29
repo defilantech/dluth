@@ -564,6 +564,16 @@ pub trait NemoChonkOps {
             .collect())
     }
 
+    /// Sampled variant of `verify_batch`: returns `Ok(Some(rows))` where each row holds every
+    /// `(token_id, logit)` pair within `delta` of that row's maximum logit so `Sampler::pick_from_top`
+    /// matches `Sampler::pick` bit-for-bit without downloading `[1 + K, vocab_size]` logits.
+    /// Backends that do not implement device-side filtering return `Ok(None)` and callers fall back
+    /// to `verify_batch`.
+    #[allow(clippy::type_complexity)]
+    fn verify_batch_near(&mut self, _tokens: &[u32], _delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        Ok(None)
+    }
+
     /// Greedy variant of `step_token_inner(token, true)`: advances by one token and returns its
     /// argmax token ID without transferring `[vocab_size]` logits to the host.
     fn step_argmax(&mut self, token: u32) -> Result<u32, ModelError> {

@@ -1580,7 +1580,11 @@ extern "C" __global__ void nemochonk_sigmoid_score_bias_route_batch(
     uint32_t wave = tid >> 5;
     uint32_t lane = tid & 31u;
 
-    const float* lb = router_logits + static_cast<uint64_t>(b) * num_experts;
+    uint32_t src_stride = num_experts >> 16;
+    uint32_t ne = num_experts & 0xFFFFu;
+    uint32_t lb_stride = (src_stride != 0u) ? src_stride : ne;
+
+    const float* lb = router_logits + static_cast<uint64_t>(b) * lb_stride;
     uint32_t* id_out = topk_ids + static_cast<uint64_t>(b) * top_k;
     float* w_out = topk_weights + static_cast<uint64_t>(b) * top_k;
 
@@ -1590,7 +1594,7 @@ extern "C" __global__ void nemochonk_sigmoid_score_bias_route_batch(
     __shared__ uint32_t sh_bi[8];
     __shared__ float sh_picked_w[32];
 
-    for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
+    for (uint32_t e = tid; e < ne; e += blockDim.x) {
         float s = sigmoidf_f32(lb[e]);
         sh_raw[e] = s;
         sh_scores[e] = s + router_biases[e];
@@ -1600,7 +1604,7 @@ extern "C" __global__ void nemochonk_sigmoid_score_bias_route_batch(
     for (uint32_t k = 0; k < top_k; ++k) {
         float best_v = -INFINITY;
         uint32_t best_i = 0xFFFFFFFFu;
-        for (uint32_t e = tid; e < num_experts; e += blockDim.x) {
+        for (uint32_t e = tid; e < ne; e += blockDim.x) {
             float v = sh_scores[e];
             if (v > best_v || (v == best_v && e < best_i)) {
                 best_v = v;
@@ -4163,7 +4167,8 @@ __device__ __forceinline__ void moe_mxfp4_grouped_impl(
     uint32_t num_blocks = cols >> 5;
     uint32_t per_slot = x_is_per_slot & 1u;
     uint32_t b_rot = ((x_is_per_slot & 4u) != 0u) ? ((row & 31u) * 2u) : 0u;
-    uint64_t stride4 = static_cast<uint64_t>(cols >> 2);
+    uint32_t x_stride_override = x_is_per_slot >> 16;
+    uint64_t stride4 = static_cast<uint64_t>((x_stride_override != 0u ? x_stride_override : cols) >> 2);
     float inv_clamp = apply_clamped_relu2 ? (1.0f / clamp_scale) : 0.0f;
 
     auto reduce_sub = [](float v) {
@@ -8857,6 +8862,476 @@ extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_matmul_q8_wmma_25
                         if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
                         out[rb + oc] = v;
                     }
+                }
+            }
+        }
+    }
+}
+
+// 72. Strided FP32 -> BF16 row copy (`[batch, cols]` from `src` with row stride `src_stride` into
+//     packed `[batch, cols]` BF16 `dst`), replacing `deinterleave_6` + `f32_to_bf16` on MoE prefill.
+//     Grid: (ceil((batch * (cols / 8)) / 256), 1, 1), Block: (256, 1, 1). Requires `cols % 8 == 0`.
+extern "C" __global__ void nemochonk_f32_to_bf16_strided(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    uint32_t batch,
+    uint32_t cols,
+    uint32_t src_stride
+) {
+    uint32_t c8 = cols >> 3;
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t total = static_cast<uint64_t>(batch) * c8;
+    if (idx >= total) return;
+    uint32_t b = static_cast<uint32_t>(idx / c8);
+    uint32_t k8 = static_cast<uint32_t>(idx - static_cast<uint64_t>(b) * c8);
+    const float4* s4 = reinterpret_cast<const float4*>(src + static_cast<uint64_t>(b) * src_stride + k8 * 8u);
+    float4 v0 = s4[0];
+    float4 v1 = s4[1];
+    reinterpret_cast<uint4*>(dst)[idx] = make_uint4(
+        pack_bf16_pair(v0.x, v0.y),
+        pack_bf16_pair(v0.z, v0.w),
+        pack_bf16_pair(v1.x, v1.y),
+        pack_bf16_pair(v1.z, v1.w)
+    );
+}
+
+// 73. Hardware `v_dot2_f32_bf16` Q8_0 decode/verify GEMM (`B = 1..8` at <= 59 VGPRs, `B = 9..16` at
+//     <= 96 VGPRs, single weight pass up to 16 tokens): reads BF16 activations (halving L1 traffic)
+//     and executes 2 BF16 FMAs per instruction, pushing `B = 6` to ~214 GB/s and `B = 12..16` suffix
+//     verification to 2.2x-3.1x faster than `matmul_q8_b8` / `matmul_q8_wmma_128`.
+using v2bf16 = short __attribute__((ext_vector_type(2)));
+
+template <uint32_t NB>
+__device__ __forceinline__ void matmul_q8_dot2_specialized(
+    const uint2* __restrict__ q2,
+    const float* __restrict__ sc_row,
+    const uint4* __restrict__ xbase,
+    uint64_t stride8,
+    uint32_t nvec,
+    uint32_t lane,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t row,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    float a[NB];
+    #pragma clang loop unroll(full)
+    for (uint32_t bi = 0u; bi < NB; ++bi) a[bi] = 0.0f;
+
+    auto pack_pair = [](float f0, float f1) -> uint32_t {
+        uint32_t u0 = __float_as_uint(f0) + 0x7FFFu;
+        uint32_t u1 = __float_as_uint(f1) + 0x7FFFu;
+        return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+    };
+    uint32_t do_relu = apply_clamped_relu2 & 1u;
+    uint32_t rot_v = ((apply_clamped_relu2 & 2u) != 0u) ? ((row & 31u) * 8u) : 0u;
+    if (rot_v == 0u) {
+        for (uint32_t k = lane; k < nvec; k += WARP) {
+            uint2 p = q2[k];
+            float sc = sc_row[k >> 2];
+            v2bf16 vw0 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 0) * sc, sbfe_i8_f32(p.x, 8) * sc));
+            v2bf16 vw1 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 16) * sc, sbfe_i8_f32(p.x, 24) * sc));
+            v2bf16 vw2 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 0) * sc, sbfe_i8_f32(p.y, 8) * sc));
+            v2bf16 vw3 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 16) * sc, sbfe_i8_f32(p.y, 24) * sc));
+            #pragma clang loop unroll(full)
+            for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {
+                uint4 xv0 = xbase[b0 * stride8 + k];
+                uint4 xv1 = (b0 + 1u < NB) ? xbase[(b0 + 1u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv2 = (b0 + 2u < NB) ? xbase[(b0 + 2u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv3 = (b0 + 3u < NB) ? xbase[(b0 + 3u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv0.x), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv0.y), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv0.z), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv0.w), a[b0], false);
+                if (b0 + 1u < NB) {
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv1.x), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv1.y), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv1.z), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv1.w), a[b0 + 1u], false);
+                }
+                if (b0 + 2u < NB) {
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv2.x), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv2.y), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv2.z), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv2.w), a[b0 + 2u], false);
+                }
+                if (b0 + 3u < NB) {
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv3.x), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv3.y), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv3.z), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv3.w), a[b0 + 3u], false);
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < nvec; k += WARP) {
+            uint2 p = q2[k];
+            float sc = sc_row[k >> 2];
+            uint32_t kx = unrot_idx(k, rot_v, nvec);
+            v2bf16 vw0 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 0) * sc, sbfe_i8_f32(p.x, 8) * sc));
+            v2bf16 vw1 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 16) * sc, sbfe_i8_f32(p.x, 24) * sc));
+            v2bf16 vw2 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 0) * sc, sbfe_i8_f32(p.y, 8) * sc));
+            v2bf16 vw3 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 16) * sc, sbfe_i8_f32(p.y, 24) * sc));
+            #pragma clang loop unroll(full)
+            for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {
+                uint4 xv0 = xbase[b0 * stride8 + kx];
+                uint4 xv1 = (b0 + 1u < NB) ? xbase[(b0 + 1u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv2 = (b0 + 2u < NB) ? xbase[(b0 + 2u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv3 = (b0 + 3u < NB) ? xbase[(b0 + 3u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv0.x), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv0.y), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv0.z), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv0.w), a[b0], false);
+                if (b0 + 1u < NB) {
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv1.x), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv1.y), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv1.z), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv1.w), a[b0 + 1u], false);
+                }
+                if (b0 + 2u < NB) {
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv2.x), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv2.y), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv2.z), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv2.w), a[b0 + 2u], false);
+                }
+                if (b0 + 3u < NB) {
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv3.x), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv3.y), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv3.z), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv3.w), a[b0 + 3u], false);
+                }
+            }
+        }
+    }
+
+    float inv_clamp = do_relu ? (1.0f / clamp_scale) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint32_t bi = 0u; bi < NB; ++bi) {
+        float v = warp_sum(a[bi]);
+        if (lane == 0u) {
+            if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+            out[static_cast<uint64_t>(bi) * rows + row] = v;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_matmul_q8_dot2_b8(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+    uint32_t num_blocks = cols >> 5;
+    uint32_t nvec = cols >> 3;
+    const uint2* q2 = reinterpret_cast<const uint2*>(codes + static_cast<uint64_t>(row) * cols);
+    const float* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
+    const uint4* xbase = reinterpret_cast<const uint4*>(x_bf16);
+    uint64_t stride8 = cols >> 3;
+    switch (batch) {
+        case 1u: matmul_q8_dot2_specialized<1u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 2u: matmul_q8_dot2_specialized<2u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 3u: matmul_q8_dot2_specialized<3u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 4u: matmul_q8_dot2_specialized<4u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 5u: matmul_q8_dot2_specialized<5u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 6u: matmul_q8_dot2_specialized<6u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 7u: matmul_q8_dot2_specialized<7u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        default: matmul_q8_dot2_specialized<8u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_matmul_q8_dot2_b12(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+    uint32_t num_blocks = cols >> 5;
+    uint32_t nvec = cols >> 3;
+    const uint2* q2 = reinterpret_cast<const uint2*>(codes + static_cast<uint64_t>(row) * cols);
+    const float* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
+    const uint4* xbase = reinterpret_cast<const uint4*>(x_bf16);
+    uint64_t stride8 = cols >> 3;
+    switch (batch) {
+        case 9u:  matmul_q8_dot2_specialized<9u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 10u: matmul_q8_dot2_specialized<10u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 11u: matmul_q8_dot2_specialized<11u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        default:  matmul_q8_dot2_specialized<12u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+    }
+}
+
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128)))
+__attribute__((amdgpu_waves_per_eu(2, 8))) void nemochonk_matmul_q8_dot2_b16(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+    uint32_t num_blocks = cols >> 5;
+    uint32_t nvec = cols >> 3;
+    const uint2* q2 = reinterpret_cast<const uint2*>(codes + static_cast<uint64_t>(row) * cols);
+    const float* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
+    const uint4* xbase = reinterpret_cast<const uint4*>(x_bf16);
+    uint64_t stride8 = cols >> 3;
+    switch (batch) {
+        case 13u: matmul_q8_dot2_specialized<13u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 14u: matmul_q8_dot2_specialized<14u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 15u: matmul_q8_dot2_specialized<15u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        default:  matmul_q8_dot2_specialized<16u>(q2, sc_row, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+    }
+}
+
+// 74. Hardware `v_dot2_f32_bf16` BF16 single-pass verify GEMM for `B = 9..16` (15-token suffix
+//     verification at ~200-210 GB/s instead of two `b8` passes or 7/8-empty `BM=128` WMMA).
+template <uint32_t NB>
+__device__ __forceinline__ void matmul_bf16_dot2_specialized(
+    const uint4* __restrict__ w4,
+    const uint4* __restrict__ xbase,
+    uint64_t stride8,
+    uint32_t nvec,
+    uint32_t lane,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t row,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    float a[NB];
+    #pragma clang loop unroll(full)
+    for (uint32_t bi = 0u; bi < NB; ++bi) a[bi] = 0.0f;
+
+    uint32_t do_relu = apply_clamped_relu2 & 1u;
+    uint32_t rot_v = ((apply_clamped_relu2 & 2u) != 0u) ? ((row & 31u) * 8u) : 0u;
+    if (rot_v == 0u) {
+        for (uint32_t k = lane; k < nvec; k += WARP) {
+            uint4 wv = w4[k];
+            v2bf16 vw0 = __builtin_bit_cast(v2bf16, wv.x);
+            v2bf16 vw1 = __builtin_bit_cast(v2bf16, wv.y);
+            v2bf16 vw2 = __builtin_bit_cast(v2bf16, wv.z);
+            v2bf16 vw3 = __builtin_bit_cast(v2bf16, wv.w);
+            #pragma clang loop unroll(full)
+            for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {
+                uint4 xv0 = xbase[b0 * stride8 + k];
+                uint4 xv1 = (b0 + 1u < NB) ? xbase[(b0 + 1u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv2 = (b0 + 2u < NB) ? xbase[(b0 + 2u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv3 = (b0 + 3u < NB) ? xbase[(b0 + 3u) * stride8 + k] : make_uint4(0u, 0u, 0u, 0u);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv0.x), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv0.y), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv0.z), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv0.w), a[b0], false);
+                if (b0 + 1u < NB) {
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv1.x), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv1.y), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv1.z), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv1.w), a[b0 + 1u], false);
+                }
+                if (b0 + 2u < NB) {
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv2.x), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv2.y), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv2.z), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv2.w), a[b0 + 2u], false);
+                }
+                if (b0 + 3u < NB) {
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv3.x), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv3.y), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv3.z), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv3.w), a[b0 + 3u], false);
+                }
+            }
+        }
+    } else {
+        for (uint32_t k = lane; k < nvec; k += WARP) {
+            uint4 wv = w4[k];
+            uint32_t kx = unrot_idx(k, rot_v, nvec);
+            v2bf16 vw0 = __builtin_bit_cast(v2bf16, wv.x);
+            v2bf16 vw1 = __builtin_bit_cast(v2bf16, wv.y);
+            v2bf16 vw2 = __builtin_bit_cast(v2bf16, wv.z);
+            v2bf16 vw3 = __builtin_bit_cast(v2bf16, wv.w);
+            #pragma clang loop unroll(full)
+            for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {
+                uint4 xv0 = xbase[b0 * stride8 + kx];
+                uint4 xv1 = (b0 + 1u < NB) ? xbase[(b0 + 1u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv2 = (b0 + 2u < NB) ? xbase[(b0 + 2u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv3 = (b0 + 3u < NB) ? xbase[(b0 + 3u) * stride8 + kx] : make_uint4(0u, 0u, 0u, 0u);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv0.x), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv0.y), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv0.z), a[b0], false);
+                a[b0] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv0.w), a[b0], false);
+                if (b0 + 1u < NB) {
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv1.x), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv1.y), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv1.z), a[b0 + 1u], false);
+                    a[b0 + 1u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv1.w), a[b0 + 1u], false);
+                }
+                if (b0 + 2u < NB) {
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv2.x), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv2.y), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv2.z), a[b0 + 2u], false);
+                    a[b0 + 2u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv2.w), a[b0 + 2u], false);
+                }
+                if (b0 + 3u < NB) {
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw0, __builtin_bit_cast(v2bf16, xv3.x), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw1, __builtin_bit_cast(v2bf16, xv3.y), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw2, __builtin_bit_cast(v2bf16, xv3.z), a[b0 + 3u], false);
+                    a[b0 + 3u] = __builtin_amdgcn_fdot2_f32_bf16(vw3, __builtin_bit_cast(v2bf16, xv3.w), a[b0 + 3u], false);
+                }
+            }
+        }
+    }
+
+    float inv_clamp = do_relu ? (1.0f / clamp_scale) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint32_t bi = 0u; bi < NB; ++bi) {
+        float v = warp_sum(a[bi]);
+        if (lane == 0u) {
+            if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+            out[static_cast<uint64_t>(bi) * rows + row] = v;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_matmul_bf16_dot2_b12(
+    const uint16_t* __restrict__ weight,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+    uint32_t nvec = cols >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(weight + static_cast<uint64_t>(row) * cols);
+    const uint4* xbase = reinterpret_cast<const uint4*>(x_bf16);
+    uint64_t stride8 = cols >> 3;
+    switch (batch) {
+        case 9u:  matmul_bf16_dot2_specialized<9u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 10u: matmul_bf16_dot2_specialized<10u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 11u: matmul_bf16_dot2_specialized<11u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        default:  matmul_bf16_dot2_specialized<12u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+    }
+}
+
+extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(128, 128)))
+__attribute__((amdgpu_waves_per_eu(2, 8))) void nemochonk_matmul_bf16_dot2_b16(
+    const uint16_t* __restrict__ weight,
+    const uint16_t* __restrict__ x_bf16,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+    uint32_t nvec = cols >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(weight + static_cast<uint64_t>(row) * cols);
+    const uint4* xbase = reinterpret_cast<const uint4*>(x_bf16);
+    uint64_t stride8 = cols >> 3;
+    switch (batch) {
+        case 13u: matmul_bf16_dot2_specialized<13u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 14u: matmul_bf16_dot2_specialized<14u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        case 15u: matmul_bf16_dot2_specialized<15u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+        default:  matmul_bf16_dot2_specialized<16u>(w4, xbase, stride8, nvec, lane, out, rows, row, apply_clamped_relu2, clamp_scale); break;
+    }
+}
+
+// 75. Device-side near-best candidate filter for bit-exact sampled `verify_batch`:
+//     Reads `argmax_part_v[b, 0..num_parts)` to get row maximum `best_v`, then collects every
+//     `(token_id, logit)` pair with `logit >= best_v - delta - 1e-3f` into `out_pairs[b, 0..cap)`.
+//     If `!isfinite(best_v)` or count exceeds `cap`, `out_counts[b] > cap` signals the host to
+//     fall back to downloading that row directly from `logits`.
+//     Grid: (64, batch, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_filter_near_logits(
+    const float* __restrict__ logits,
+    const float* __restrict__ part_v,
+    uint2* __restrict__ out_pairs,
+    uint32_t* __restrict__ out_counts,
+    uint32_t batch,
+    uint32_t vocab,
+    uint32_t num_parts,
+    float delta,
+    uint32_t cap
+) {
+    uint32_t b = blockIdx.y;
+    if (b >= batch) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+
+    __shared__ float sh_best;
+    if (tid < WARP) {
+        float bv = -INFINITY;
+        for (uint32_t p = tid; p < num_parts; p += WARP) {
+            float v = part_v[static_cast<uint64_t>(b) * num_parts + p];
+            if (v > bv) bv = v;
+        }
+        for (int off = WARP / 2; off > 0; off >>= 1) {
+            float ov = __shfl_down(bv, off, WARP);
+            if (ov > bv) bv = ov;
+        }
+        if (tid == 0u) sh_best = bv;
+    }
+    __syncthreads();
+
+    float best_v = sh_best;
+    if (!isfinite(best_v)) {
+        if (blockIdx.x == 0u && tid == 0u) out_counts[b] = cap + 1u;
+        return;
+    }
+    float floor_v = best_v - delta - 1e-3f;
+    const float* row = logits + static_cast<uint64_t>(b) * vocab;
+    uint2* dst = out_pairs + static_cast<uint64_t>(b) * cap;
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t start = blockIdx.x * blockDim.x + tid;
+
+    for (uint32_t i = start; i < vocab; i += stride) {
+        float v = row[i];
+        bool keep = (v >= floor_v);
+        unsigned long long mask = __ballot(keep);
+        if (mask != 0ULL) {
+            uint32_t cnt = __popcll(mask);
+            uint32_t base = 0u;
+            if (lane == 0u) base = atomicAdd(&out_counts[b], cnt);
+            base = __shfl(base, 0, WARP);
+            if (keep) {
+                uint32_t rank = __popcll(mask & ((1ULL << lane) - 1ULL));
+                uint32_t pos = base + rank;
+                if (pos < cap) {
+                    dst[pos] = make_uint2(i, __float_as_uint(v));
                 }
             }
         }

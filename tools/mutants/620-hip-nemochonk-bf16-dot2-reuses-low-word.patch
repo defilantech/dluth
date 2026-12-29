@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr9_dot2_strided_moe_and_near_logits_match_cpu_oracle
+# Bug: matmul_bf16_dot2_specialized reuses wv.x instead of wv.z for the third BF16 pair.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -9132,7 +9132,7 @@ __device__ __forceinline__ void matmul_bf16_dot2_specialized(
+             uint4 wv = w4[k];
+             v2bf16 vw0 = __builtin_bit_cast(v2bf16, wv.x);
+             v2bf16 vw1 = __builtin_bit_cast(v2bf16, wv.y);
+-            v2bf16 vw2 = __builtin_bit_cast(v2bf16, wv.z);
++            v2bf16 vw2 = __builtin_bit_cast(v2bf16, wv.x);
+             v2bf16 vw3 = __builtin_bit_cast(v2bf16, wv.w);
+             #pragma clang loop unroll(full)
+             for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {

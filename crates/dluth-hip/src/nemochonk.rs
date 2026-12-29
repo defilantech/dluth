@@ -1012,7 +1012,11 @@ struct Scratch {
     argmax_part_v: Buffer,
     argmax_part_i: Buffer,
     argmax_part_v2: Buffer,
+    near_pairs: Buffer,
+    near_counts: Buffer,
 }
+
+const NEAR_LOGITS_CAP: usize = 2048;
 
 impl Scratch {
     fn new(dev: &HipDevice, cfg: &NemoChonkConfig, max_seq: usize) -> Result<Self, ModelError> {
@@ -1134,6 +1138,8 @@ impl Scratch {
             argmax_part_v: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
             argmax_part_i: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
             argmax_part_v2: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
+            near_pairs: alloc_zero_f32(dev, max_verify * NEAR_LOGITS_CAP * 2)?,
+            near_counts: alloc_zero_f32(dev, max_verify)?,
         })
     }
 }
@@ -1172,10 +1178,15 @@ struct Kernels<'m> {
     quantize_bf16_to_q8: Kernel<'m>,
     matvec_q8: Kernel<'m>,
     matmul_q8_b8: Kernel<'m>,
+    matmul_q8_dot2_b8: Kernel<'m>,
+    matmul_q8_dot2_b12: Kernel<'m>,
+    matmul_q8_dot2_b16: Kernel<'m>,
     matmul_q8_wmma_128: Kernel<'m>,
     matmul_q8_wmma_256: Kernel<'m>,
     quantize_bf16_to_q4: Kernel<'m>,
     matvec_q4: Kernel<'m>,
+    matmul_bf16_dot2_b12: Kernel<'m>,
+    matmul_bf16_dot2_b16: Kernel<'m>,
     matmul_bf16_wmma: Kernel<'m>,
     matmul_bf16_wmma_128: Kernel<'m>,
     matmul_bf16_wmma_256: Kernel<'m>,
@@ -1213,8 +1224,10 @@ struct Kernels<'m> {
     dsa_sparse_mqa_dpos_fp8: Kernel<'m>,
     dsa_mqa_shared_fp8_wmma: Kernel<'m>,
     f32_to_bf16: Kernel<'m>,
+    f32_to_bf16_strided: Kernel<'m>,
     f32_to_bf16_rot: Kernel<'m>,
     rotate_rows_in_place: Kernel<'m>,
+    filter_near_logits: Kernel<'m>,
 }
 
 impl<'m> Kernels<'m> {
@@ -1251,10 +1264,15 @@ impl<'m> Kernels<'m> {
             quantize_bf16_to_q8: module.kernel("nemochonk_quantize_bf16_to_q8").map_err(hip_err)?,
             matvec_q8: module.kernel("nemochonk_matvec_q8").map_err(hip_err)?,
             matmul_q8_b8: module.kernel("nemochonk_matmul_q8_b8").map_err(hip_err)?,
+            matmul_q8_dot2_b8: module.kernel("nemochonk_matmul_q8_dot2_b8").map_err(hip_err)?,
+            matmul_q8_dot2_b12: module.kernel("nemochonk_matmul_q8_dot2_b12").map_err(hip_err)?,
+            matmul_q8_dot2_b16: module.kernel("nemochonk_matmul_q8_dot2_b16").map_err(hip_err)?,
             matmul_q8_wmma_128: module.kernel("nemochonk_matmul_q8_wmma_128").map_err(hip_err)?,
             matmul_q8_wmma_256: module.kernel("nemochonk_matmul_q8_wmma_256").map_err(hip_err)?,
             quantize_bf16_to_q4: module.kernel("nemochonk_quantize_bf16_to_q4").map_err(hip_err)?,
             matvec_q4: module.kernel("nemochonk_matvec_q4").map_err(hip_err)?,
+            matmul_bf16_dot2_b12: module.kernel("nemochonk_matmul_bf16_dot2_b12").map_err(hip_err)?,
+            matmul_bf16_dot2_b16: module.kernel("nemochonk_matmul_bf16_dot2_b16").map_err(hip_err)?,
             matmul_bf16_wmma: module.kernel("nemochonk_matmul_bf16_wmma").map_err(hip_err)?,
             matmul_bf16_wmma_128: module.kernel("nemochonk_matmul_bf16_wmma_128").map_err(hip_err)?,
             matmul_bf16_wmma_256: module.kernel("nemochonk_matmul_bf16_wmma_256").map_err(hip_err)?,
@@ -1294,8 +1312,10 @@ impl<'m> Kernels<'m> {
             dsa_sparse_mqa_dpos_fp8: module.kernel("nemochonk_dsa_sparse_mqa_dpos_fp8").map_err(hip_err)?,
             dsa_mqa_shared_fp8_wmma: module.kernel("nemochonk_dsa_mqa_shared_fp8_wmma").map_err(hip_err)?,
             f32_to_bf16: module.kernel("nemochonk_f32_to_bf16").map_err(hip_err)?,
+            f32_to_bf16_strided: module.kernel("nemochonk_f32_to_bf16_strided").map_err(hip_err)?,
             f32_to_bf16_rot: module.kernel("nemochonk_f32_to_bf16_rot").map_err(hip_err)?,
             rotate_rows_in_place: module.kernel("nemochonk_rotate_rows_in_place").map_err(hip_err)?,
+            filter_near_logits: module.kernel("nemochonk_filter_near_logits").map_err(hip_err)?,
         })
     }
 }
@@ -2320,11 +2340,21 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     }
 
     fn uses_wmma_bf16(&self, weight: &DevLinear, cols: usize, batch: usize) -> bool {
-        matches!(weight, DevLinear::Bf16 { .. } | DevLinear::Q8 { .. }) && batch >= 16 && cols.is_multiple_of(64)
+        match weight {
+            DevLinear::Q8 { .. } => batch >= 5 && cols.is_multiple_of(64),
+            DevLinear::Bf16 { .. } => {
+                (batch >= 17 && cols.is_multiple_of(64))
+                    || ((9..=16).contains(&batch) && cols >= 128 && cols.is_multiple_of(64))
+            }
+            DevLinear::Q4 { .. } => false,
+        }
     }
 
     fn uses_wmma_bf16_128(&self, weight: &DevLinear, rows: usize, cols: usize, batch: usize) -> bool {
-        self.uses_wmma_bf16(weight, cols, batch) && batch >= 1536 && rows >= 1024
+        matches!(weight, DevLinear::Bf16 { .. } | DevLinear::Q8 { .. })
+            && batch >= 1536
+            && rows >= 1024
+            && cols.is_multiple_of(64)
     }
 
     fn launch_wide_write_read_batch(
@@ -2566,7 +2596,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     return unsafe { self.k.matvec_bf16.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
                         .map_err(hip_err);
                 }
-                if batch >= 16 && cols.is_multiple_of(64) {
+                if batch >= 17 && cols.is_multiple_of(64) {
                     let (mut xb_p, effective_x_rot) = if x_is_bf16 {
                         (x_ptr, x_is_rot)
                     } else if w_rot {
@@ -2637,7 +2667,29 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         }
                         .map_err(hip_err)
                     }
-                } else if batch >= 5 {
+                } else if (9..=16).contains(&batch) && cols >= 128 && cols.is_multiple_of(64) {
+                    debug_assert!(!x_is_rot && !out_is_bf16 && !out_is_rot);
+                    let mut xb_p = if x_is_bf16 {
+                        x_ptr
+                    } else {
+                        self.launch_f32_to_bf16(x_ptr, self.scratch.x_bf16.handle, batch * cols)?;
+                        self.scratch.x_bf16.handle
+                    };
+                    let mut apply = u32::from(relu2) | (u32::from(w_rot) << 1);
+                    let mut args = [
+                        ptr_arg(&mut w_p),
+                        ptr_arg(&mut xb_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut b),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                    ];
+                    let kern = if batch <= 12 { &self.k.matmul_bf16_dot2_b12 } else { &self.k.matmul_bf16_dot2_b16 };
+                    // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `xb_p[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                    unsafe { kern.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)
+                } else if batch >= 2 {
                     debug_assert!(!x_is_bf16 && !x_is_rot && !out_is_bf16 && !out_is_rot);
                     let mut apply = u32::from(relu2) | (u32::from(w_rot) << 1);
                     let mut args = [
@@ -2691,7 +2743,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     return unsafe { self.k.matvec_q8.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
                         .map_err(hip_err);
                 }
-                if batch >= 16 && cols.is_multiple_of(64) {
+                if batch >= 17 && cols.is_multiple_of(64) {
                     let (mut xb_p, effective_x_rot) = if x_is_bf16 {
                         (x_ptr, x_is_rot)
                     } else if w_rot {
@@ -2746,6 +2798,36 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         }
                         .map_err(hip_err)
                     }
+                } else if (5..=16).contains(&batch) && cols.is_multiple_of(64) {
+                    debug_assert!(!x_is_rot && !out_is_bf16 && !out_is_rot);
+                    let mut xb_p = if x_is_bf16 {
+                        x_ptr
+                    } else {
+                        self.launch_f32_to_bf16(x_ptr, self.scratch.x_bf16.handle, batch * cols)?;
+                        self.scratch.x_bf16.handle
+                    };
+                    let mut apply = u32::from(relu2) | (u32::from(w_rot) << 1);
+                    let mut args = [
+                        ptr_arg(&mut c_p),
+                        ptr_arg(&mut s_p),
+                        ptr_arg(&mut xb_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut b),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                    ];
+                    let kern = if batch <= 8 {
+                        &self.k.matmul_q8_dot2_b8
+                    } else if batch <= 12 {
+                        &self.k.matmul_q8_dot2_b12
+                    } else {
+                        &self.k.matmul_q8_dot2_b16
+                    };
+                    // SAFETY: `cols % 32 == 0`, `codes[rows, cols]` i8, `scales[rows, cols/32]` f32,
+                    // `xb_p[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                    unsafe { kern.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)
                 } else {
                     debug_assert!(!x_is_bf16 && !x_is_rot && !out_is_bf16 && !out_is_rot);
                     let mut apply = u32::from(relu2) | (u32::from(w_rot) << 1);
@@ -4220,9 +4302,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             batch,
             false,
         )?;
-        let (router_ptr, latent_ptr) = if batch == 1 {
+        let mxfp4_strided = batch >= 2
+            && m.num_experts <= 512
+            && m.num_experts.is_multiple_of(4)
+            && gd_rows <= 0xFFFF
+            && m.expert_latent_dim.is_multiple_of(8)
+            && matches!(experts, DevExperts::Mxfp4 { .. });
+        let (router_ptr, router_ne_packed, latent_ptr, latent_stride) = if batch == 1 {
             let base = self.scratch.fused_out.handle;
-            (base, base + (m.num_experts * 4) as u64)
+            (base, m.num_experts as u32, base + (m.num_experts * 4) as u64, 0u32)
+        } else if mxfp4_strided {
+            let base = self.scratch.fused_out.handle;
+            (base, (m.num_experts as u32) | ((gd_rows as u32) << 16), base + (m.num_experts * 4) as u64, gd_rows as u32)
         } else {
             self.launch_deinterleave_6(
                 batch,
@@ -4235,7 +4326,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     (0, 0),
                 ],
             )?;
-            (self.scratch.router_logits.handle, self.scratch.latent.handle)
+            (self.scratch.router_logits.handle, m.num_experts as u32, self.scratch.latent.handle, 0u32)
         };
         {
             let mut rl = router_ptr;
@@ -4243,7 +4334,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             let mut ids = self.scratch.topk_ids.handle;
             let mut ws = self.scratch.topk_weights.handle;
             let mut b = nb;
-            let mut ne = m.num_experts as u32;
+            let mut ne = router_ne_packed;
             let mut tk = top_k;
             let mut rs = m.routed_scale;
             let mut args = [
@@ -4321,7 +4412,36 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         }
                     };
                     if use_moe_wmma {
-                        self.launch_f32_to_bf16(latent_ptr, self.scratch.x_bf16.handle, batch * m.expert_latent_dim)?;
+                        if latent_stride != 0 {
+                            let mut s_p = latent_ptr;
+                            let mut d_p = self.scratch.x_bf16.handle;
+                            let mut nb_u = batch as u32;
+                            let mut c_u = m.expert_latent_dim as u32;
+                            let mut st_u = latent_stride;
+                            let mut args = [
+                                ptr_arg(&mut s_p),
+                                ptr_arg(&mut d_p),
+                                u32_arg(&mut nb_u),
+                                u32_arg(&mut c_u),
+                                u32_arg(&mut st_u),
+                            ];
+                            let total_v8 = (batch * (m.expert_latent_dim / 8)) as u32;
+                            // SAFETY: `latent_ptr` sits inside `fused_out` with stride `latent_stride` and `cols % 8 == 0`.
+                            unsafe {
+                                self.k.f32_to_bf16_strided.launch(
+                                    (total_v8.div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                )
+                            }
+                            .map_err(hip_err)?;
+                        } else {
+                            self.launch_f32_to_bf16(
+                                latent_ptr,
+                                self.scratch.x_bf16.handle,
+                                batch * m.expert_latent_dim,
+                            )?;
+                        }
                     }
                     {
                         let mut c = w1_codes.handle;
@@ -4331,7 +4451,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         let mut rows = m.expert_hidden_dim as u32;
                         let mut cols = m.expert_latent_dim as u32;
                         let mut tk = top_k;
-                        let mut per_slot = 0u32;
+                        let mut per_slot = if use_moe_wmma { 0u32 } else { latent_stride << 16 };
                         let mut relu2 = 1u32;
                         let mut clamp = self.cfg.squared_relu_tanh_clamp_scale;
                         if use_moe_wmma {
@@ -6338,6 +6458,76 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
 
     fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
         self.verify_batch_greedy(tokens)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn verify_batch_near(&mut self, tokens: &[u32], delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        self.verify_batch_inner(tokens)?;
+        let nb = tokens.len();
+        let vocab = self.cfg.vocab_size;
+        self.dev.zero_async(&self.scratch.near_counts).map_err(core_err)?;
+        {
+            let mut lp = self.scratch.logits_verify.handle;
+            let mut pv = self.scratch.argmax_part_v.handle;
+            let mut op = self.scratch.near_pairs.handle;
+            let mut oc = self.scratch.near_counts.handle;
+            let mut b = nb as u32;
+            let mut v = vocab as u32;
+            let mut np = ARGMAX_PARTS;
+            let mut dl = delta;
+            let mut cap = NEAR_LOGITS_CAP as u32;
+            let mut args = [
+                ptr_arg(&mut lp),
+                ptr_arg(&mut pv),
+                ptr_arg(&mut op),
+                ptr_arg(&mut oc),
+                u32_arg(&mut b),
+                u32_arg(&mut v),
+                u32_arg(&mut np),
+                f32_arg(&mut dl),
+                u32_arg(&mut cap),
+            ];
+            // SAFETY: `logits_verify` holds `nb * vocab` f32s, `argmax_part_v` holds `nb * ARGMAX_PARTS` f32s,
+            // `near_pairs` holds `nb * NEAR_LOGITS_CAP` uint2s, and `near_counts` holds `nb` u32s.
+            unsafe { self.k.filter_near_logits.launch((64, b, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
+        }
+        let mut cnt_bytes = vec![0u8; nb * 4];
+        self.dev.download(&self.scratch.near_counts, &mut cnt_bytes).map_err(core_err)?;
+        let counts: Vec<u32> = cnt_bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+
+        let mut rows = Vec::with_capacity(nb);
+        for (b, &cnt_u32) in counts.iter().enumerate() {
+            let cnt = cnt_u32 as usize;
+            if cnt > 0 && cnt <= NEAR_LOGITS_CAP {
+                let mut pair_bytes = vec![0u8; cnt * 8];
+                self.dev
+                    .download_at(&self.scratch.near_pairs, b * NEAR_LOGITS_CAP * 8, &mut pair_bytes)
+                    .map_err(core_err)?;
+                let mut row = Vec::with_capacity(cnt);
+                for chunk in pair_bytes.as_chunks::<8>().0 {
+                    let id = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let val = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    row.push((id, val));
+                }
+                rows.push(row);
+            } else {
+                // Rare overflow or non-finite row: download just this row from `logits_verify`
+                // directly without re-running the target pass.
+                let mut row_bytes = vec![0u8; vocab * 4];
+                self.dev.download_at(&self.scratch.logits_verify, b * vocab * 4, &mut row_bytes).map_err(core_err)?;
+                let scores: Vec<f32> = row_bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+                let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                if !best.is_finite() {
+                    rows.push(vec![(0, best)]);
+                } else {
+                    let floor = best - delta - 1e-3;
+                    let row =
+                        scores.iter().enumerate().filter_map(|(i, &v)| (v >= floor).then_some((i as u32, v))).collect();
+                    rows.push(row);
+                }
+            }
+        }
+        Ok(Some(rows))
     }
 
     fn step_argmax(&mut self, token: u32) -> Result<u32, ModelError> {

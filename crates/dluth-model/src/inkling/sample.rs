@@ -405,6 +405,13 @@ impl Sampler {
         self.temperature
     }
 
+    /// Logit reach window `REACH * temperature` when `pick_from_top` matches `pick` bit-for-bit
+    /// on any unordered superset of tokens with `logit >= max_logit - delta` (positive temperature
+    /// and zero presence penalty), or `None` when full logits or greedy argmax should be used.
+    pub fn near_reach_delta(&self) -> Option<f32> {
+        (self.temperature > 0.0 && self.presence_penalty == 0.0).then_some(REACH * self.temperature)
+    }
+
     /// True when sampling draws from the unfiltered softmax (`temperature > 0`, `top_p == 1`,
     /// `top_k == 0`, and `presence_penalty == 0`), eligible for distributed GPU rejection sampling.
     pub fn is_unfiltered_sampled(&self) -> bool {
@@ -746,6 +753,41 @@ mod tests {
         assert_eq!(
             Sampler::new(Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 1 })
                 .effective_top_k(),
+            None
+        );
+    }
+
+    #[test]
+    fn near_reach_delta_unordered_candidates_match_full_pick_bit_for_bit() {
+        let logits: Vec<f32> = (0..256)
+            .map(|i| {
+                let x = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65536.0;
+                (x * 30.0) - 25.0
+            })
+            .collect();
+        let best = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sampling = Sampling { temperature: 0.7, top_p: 0.95, top_k: 0, presence_penalty: 0.0, seed: 99 };
+        let mut full = Sampler::new(sampling);
+        let mut near = Sampler::new(sampling);
+        let delta = near.near_reach_delta().expect("positive temp without presence penalty");
+        // Reverse order to prove unordered GPU candidate extraction matches full `pick` bit-for-bit.
+        let mut pairs: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v >= best - delta - 1e-3).then_some((i as u32, v)))
+            .collect();
+        pairs.reverse();
+        for step in 0..128 {
+            assert_eq!(near.pick_from_top(&pairs), full.pick(&logits), "mismatch at step {step}");
+        }
+        assert_eq!(
+            Sampler::new(Sampling { temperature: 0.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 1 })
+                .near_reach_delta(),
+            None
+        );
+        assert_eq!(
+            Sampler::new(Sampling { temperature: 0.7, top_p: 0.95, top_k: 0, presence_penalty: 0.5, seed: 1 })
+                .near_reach_delta(),
             None
         );
     }
