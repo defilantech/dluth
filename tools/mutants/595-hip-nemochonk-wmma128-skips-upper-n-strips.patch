@@ -1,0 +1,14 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_batch4096_wmma_and_moe_decode_match_cpu_oracle
+# Bug: nemochonk_matmul_bf16_wmma_128 skips accumulating the upper N-strip (vc03, vc13).
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -2511,7 +2511,6 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_matmul_bf16_wmma_
+             vc12 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb2, vc12);
+             v16bf16 vb3 = load_v16bf16_lds(&sh_b[wn0 + 48u + r_lane][ks]);
+             vc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb3, vc03);
+-            vc13 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb3, vc13);
+         }
+ 
+         if (k0 + 64u < cols) {

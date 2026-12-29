@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_batch4096_wmma_and_moe_decode_match_cpu_oracle
+# Bug: nemochonk_moe_mxfp4_grouped_wmma_m128 skips the active1 lower-16-row WMMA strip.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -4074,7 +4074,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_moe_mxfp4_grouped
+                 vc02 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb2, vc02);
+                 v16bf16 vb3 = load_v16bf16_lds(&sh_b[wn0 + 48u + r_lane][ks]);
+                 vc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb3, vc03);
+-                if (active1) {
++                if (false && active1) {
+                     v16bf16 va1 = load_v16bf16_lds(&sh_a[wm0 + 16u + r_lane][ks]);
+                     vc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb0, vc10);
+                     vc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb1, vc11);

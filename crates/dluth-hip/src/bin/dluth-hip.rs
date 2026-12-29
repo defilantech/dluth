@@ -29,7 +29,7 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     let context =
         if args.context_given { args.context } else { cfg.max_position_embeddings.min(cli::NEMOCHONK_DEFAULT_CONTEXT) };
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 1024;
+        args.options.prompt_batch = 4096;
     }
     let mtp_depth = cfg.mtp.map_or(0, |m| m.depth);
     if !args.head {

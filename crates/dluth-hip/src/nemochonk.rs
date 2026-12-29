@@ -25,7 +25,8 @@ use std::ffi::c_void;
 
 const INDEXER_AMAX_FLOOR: f32 = 1e-10;
 const FP8_CACHE_GROUP: usize = 128;
-const MAX_GPU_BATCH: usize = 1024;
+const MAX_GPU_BATCH: usize = 4096;
+const DSA_PREFILL_SUB_CAP: usize = 256;
 const ARGMAX_PARTS: u32 = 64;
 
 fn hip_err(e: HipError) -> ModelError {
@@ -686,6 +687,18 @@ impl Scratch {
             .max(m.num_experts + m.expert_latent_dim);
         let max_conv_hist = g.q_dim().max(g.k_dim()).max(g.v_dim()) * (g.conv_kernel_size - 1).max(1);
         let max_moe_tiles = (b * top_k).min(m.num_experts) + (b * top_k) / 32 + 1;
+        // MXFP4 prefill (`batch >= 48`) writes `exp_mid` in BF16 (2 B/elem), halving scratch from
+        // 671 MB to 335 MB at `MAX_GPU_BATCH = 4096`, while small-batch (`< 48`) and BF16 models
+        // still get full FP32 capacity.
+        let mxfp4_moe_wmma_capable = cfg.weight_format == NemoChonkWeightFormat::Fp8Mxfp4
+            && m.num_experts <= 512
+            && m.expert_latent_dim.is_multiple_of(64)
+            && m.expert_hidden_dim.is_multiple_of(64);
+        let exp_mid_f32s = if mxfp4_moe_wmma_capable {
+            (b * top_k * m.expert_hidden_dim).div_ceil(2).max(48.min(b) * top_k * m.expert_hidden_dim)
+        } else {
+            b * top_k * m.expert_hidden_dim
+        };
         let max_x_bf16_cols = d
             .max(2 * d)
             .max(cfg.hidden_dim)
@@ -729,7 +742,7 @@ impl Scratch {
             dsa_idx_w: alloc_zero_f32(dev, b * idx_nh)?,
             dsa_scores: alloc_zero_f32(dev, dsa_scores_cap)?,
             dsa_scores_cap,
-            dsa_selected: alloc_zero_f32(dev, 64 * topk_cap)?,
+            dsa_selected: alloc_zero_f32(dev, DSA_PREFILL_SUB_CAP * topk_cap)?,
             dsa_topk_s1_scores: alloc_zero_f32(dev, max_verify * 8 * topk_cap)?,
             dsa_topk_s1_indices: alloc_zero_f32(dev, max_verify * 8 * topk_cap)?,
             dense_mid: alloc_zero_f32(dev, b * cfg.hidden_dim)?,
@@ -746,7 +759,7 @@ impl Scratch {
             moe_tile_count: alloc_zero_f32(dev, max_moe_tiles)?,
             moe_n_tiles: alloc_zero_f32(dev, 1)?,
             latent: alloc_zero_f32(dev, b * m.expert_latent_dim)?,
-            exp_mid: alloc_zero_f32(dev, b * top_k * m.expert_hidden_dim)?,
+            exp_mid: alloc_zero_f32(dev, exp_mid_f32s)?,
             exp_out: alloc_zero_f32(dev, b * top_k * m.expert_latent_dim)?,
             routed_latent: alloc_zero_f32(dev, b * m.expert_latent_dim)?,
             fused_out: alloc_zero_f32(dev, b * fused_rows)?,
@@ -796,12 +809,16 @@ struct Kernels<'m> {
     matvec_q8: Kernel<'m>,
     matmul_q8: Kernel<'m>,
     matmul_bf16_wmma: Kernel<'m>,
+    matmul_bf16_wmma_128: Kernel<'m>,
     matmul_q8_wmma: Kernel<'m>,
     gdp_conv1d_silu_batch: Kernel<'m>,
     gdp_recurrent_norm_batch: Kernel<'m>,
     moe_group_slots: Kernel<'m>,
     moe_mxfp4_grouped: Kernel<'m>,
+    moe_mxfp4_grouped_8l: Kernel<'m>,
     moe_mxfp4_grouped_wmma: Kernel<'m>,
+    moe_mxfp4_grouped_wmma_m64: Kernel<'m>,
+    moe_mxfp4_grouped_wmma_m128: Kernel<'m>,
     dsa_cache_write_dpos: Kernel<'m>,
     dsa_sparse_mqa_dpos: Kernel<'m>,
     deinterleave_6: Kernel<'m>,
@@ -859,12 +876,16 @@ impl<'m> Kernels<'m> {
             matvec_q8: module.kernel("nemochonk_matvec_q8").map_err(hip_err)?,
             matmul_q8: module.kernel("nemochonk_matmul_q8").map_err(hip_err)?,
             matmul_bf16_wmma: module.kernel("nemochonk_matmul_bf16_wmma").map_err(hip_err)?,
+            matmul_bf16_wmma_128: module.kernel("nemochonk_matmul_bf16_wmma_128").map_err(hip_err)?,
             matmul_q8_wmma: module.kernel("nemochonk_matmul_q8_wmma").map_err(hip_err)?,
             gdp_conv1d_silu_batch: module.kernel("nemochonk_gdp_conv1d_silu_batch").map_err(hip_err)?,
             gdp_recurrent_norm_batch: module.kernel("nemochonk_gdp_recurrent_norm_batch").map_err(hip_err)?,
             moe_group_slots: module.kernel("nemochonk_moe_group_slots").map_err(hip_err)?,
             moe_mxfp4_grouped: module.kernel("nemochonk_moe_mxfp4_grouped").map_err(hip_err)?,
+            moe_mxfp4_grouped_8l: module.kernel("nemochonk_moe_mxfp4_grouped_8l").map_err(hip_err)?,
             moe_mxfp4_grouped_wmma: module.kernel("nemochonk_moe_mxfp4_grouped_wmma").map_err(hip_err)?,
+            moe_mxfp4_grouped_wmma_m64: module.kernel("nemochonk_moe_mxfp4_grouped_wmma_m64").map_err(hip_err)?,
+            moe_mxfp4_grouped_wmma_m128: module.kernel("nemochonk_moe_mxfp4_grouped_wmma_m128").map_err(hip_err)?,
             dsa_cache_write_dpos: module.kernel("nemochonk_dsa_cache_write_dpos").map_err(hip_err)?,
             dsa_sparse_mqa_dpos: module.kernel("nemochonk_dsa_sparse_mqa_dpos").map_err(hip_err)?,
             deinterleave_6: module.kernel("nemochonk_deinterleave_6").map_err(hip_err)?,
@@ -1907,11 +1928,23 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         u32_arg(&mut apply),
                         f32_arg(&mut clamp),
                     ];
-                    // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
-                    unsafe {
-                        self.k.matmul_bf16_wmma.launch((b.div_ceil(128), r.div_ceil(64), 1), (256, 1, 1), &mut args)
+                    if batch >= 1536 && rows >= 1024 {
+                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                        unsafe {
+                            self.k.matmul_bf16_wmma_128.launch(
+                                (b.div_ceil(128), r.div_ceil(128), 1),
+                                (256, 1, 1),
+                                &mut args,
+                            )
+                        }
+                        .map_err(hip_err)
+                    } else {
+                        // SAFETY: `cols % 64 == 0`, `buf[rows, cols]` BF16, `x_bf16[batch, cols]` BF16, `out_ptr[batch, rows]` f32.
+                        unsafe {
+                            self.k.matmul_bf16_wmma.launch((b.div_ceil(128), r.div_ceil(64), 1), (256, 1, 1), &mut args)
+                        }
+                        .map_err(hip_err)
                     }
-                    .map_err(hip_err)
                 } else {
                     let mut args = [
                         ptr_arg(&mut w_p),
@@ -2668,14 +2701,32 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 self.launch_dsa_mqa_dpos(q_ptr, cache, 0, 0, start_pos as u32, batch, dcfg.topk)?;
             }
         } else if self.cfg.n_heads == 16 && self.cfg.n_kv_heads == 1 && self.cfg.head_dim == 256 {
-            // Batched >topk sparse prefill: WMMA tiled indexer (32 tokens sharing 1 packed-FP8 K tile),
-            // vectorized O(seq_len) radix top-k, and 16-wave shared-KV MQA across up to 64 tokens per launch!
-            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
+            // Handle any prefix tokens with `pos < topk` directly via contiguous causal MQA (no
+            // indexer scores, top-k selection, or scattered gathers needed), then run sparse >topk
+            // prefill in chunks of up to `DSA_PREFILL_SUB_CAP` (256) tokens to keep all 40 CUs busy.
             let mut b0 = 0usize;
+            if start_pos < dcfg.topk {
+                let prefix = (dcfg.topk - start_pos).min(batch);
+                if prefix >= 32 {
+                    self.launch_dsa_mqa_shared(
+                        q_ptr,
+                        cache,
+                        0,
+                        self.scratch.dsa_ctx.handle,
+                        start_pos,
+                        prefix,
+                        dcfg.topk,
+                    )?;
+                } else {
+                    self.launch_dsa_mqa_dpos(q_ptr, cache, 0, 0, start_pos as u32, prefix, dcfg.topk)?;
+                }
+                b0 = prefix;
+            }
+            let w_scale = (dcfg.head_dim as f32).powf(-0.5) * (dcfg.n_heads as f32).powf(-0.5);
             while b0 < batch {
                 let rem = batch - b0;
                 let max_sl_cap = start_pos + batch;
-                let sub = (self.scratch.dsa_scores_cap / max_sl_cap.max(1)).clamp(1, 64).min(rem);
+                let sub = (self.scratch.dsa_scores_cap / max_sl_cap.max(1)).clamp(1, DSA_PREFILL_SUB_CAP).min(rem);
                 let sub_start = start_pos + b0;
                 let max_sl = sub_start + sub;
                 let score_stride = max_sl;
@@ -3222,8 +3273,17 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 if batch >= 2 && m.num_experts <= 512 {
                     let use_moe_wmma =
                         batch >= 48 && m.expert_latent_dim.is_multiple_of(64) && m.expert_hidden_dim.is_multiple_of(64);
+                    let tile_m_usize = if !use_moe_wmma {
+                        0usize
+                    } else if batch >= 2560 {
+                        128usize
+                    } else if batch >= 1280 {
+                        64usize
+                    } else {
+                        32usize
+                    };
                     // Group slots by expert on GPU and (for WMMA prefill) build a flat load-balanced
-                    // `(tile_eid, tile_start, tile_count)` worklist of up to 64 tokens per tile.
+                    // `(tile_eid, tile_start, tile_count)` worklist of up to `tile_m` tokens per tile.
                     {
                         let mut ids = self.scratch.topk_ids.handle;
                         let mut off = self.scratch.moe_offsets.handle;
@@ -3236,7 +3296,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         let mut nt = self.scratch.moe_n_tiles.handle;
                         let mut total_slots = (batch * m.num_experts_per_tok) as u32;
                         let mut ne = m.num_experts as u32;
-                        let mut tile_m = if use_moe_wmma { 32u32 } else { 0u32 };
+                        let mut tile_m = tile_m_usize as u32;
                         let mut args = [
                             ptr_arg(&mut ids),
                             ptr_arg(&mut off),
@@ -3256,7 +3316,14 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     }
                     let total_slots = batch * m.num_experts_per_tok;
                     let ne_grid = total_slots.min(m.num_experts) as u32;
-                    let max_tiles = (total_slots.min(m.num_experts) + total_slots / 32) as u32;
+                    let max_tiles = total_slots
+                        .checked_div(tile_m_usize)
+                        .map_or(0u32, |q| (total_slots.min(m.num_experts) + q) as u32);
+                    let moe_wmma_k = match tile_m_usize {
+                        128 => &self.k.moe_mxfp4_grouped_wmma_m128,
+                        64 => &self.k.moe_mxfp4_grouped_wmma_m64,
+                        _ => &self.k.moe_mxfp4_grouped_wmma,
+                    };
                     if use_moe_wmma {
                         self.launch_f32_to_bf16(latent_ptr, self.scratch.x_bf16.handle, batch * m.expert_latent_dim)?;
                     }
@@ -3297,14 +3364,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 u32_arg(&mut out_bf16),
                             ];
                             // SAFETY: `cols % 64 == 0`, `*n_tiles <= max_tiles`, `x_bf16` holds `batch * cols` BF16s, `exp_mid` holds `total_slots * rows` BF16s.
-                            unsafe {
-                                self.k.moe_mxfp4_grouped_wmma.launch(
-                                    (rows.div_ceil(128), max_tiles, 1),
-                                    (256, 1, 1),
-                                    &mut args,
-                                )
-                            }
-                            .map_err(hip_err)?;
+                            unsafe { moe_wmma_k.launch((rows.div_ceil(128), max_tiles, 1), (256, 1, 1), &mut args) }
+                                .map_err(hip_err)?;
                         } else {
                             let mut act = self.scratch.moe_active_experts.handle;
                             let mut n_act = self.scratch.moe_n_active.handle;
@@ -3326,11 +3387,27 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 u32_arg(&mut relu2),
                                 f32_arg(&mut clamp),
                             ];
-                            // SAFETY: active experts list has at most `min(batch * top_k, num_experts)` entries.
-                            unsafe {
-                                self.k.moe_mxfp4_grouped.launch((rows.div_ceil(4), ne_grid, 1), (128, 1, 1), &mut args)
+                            if m.expert_latent_dim < 2048 && m.expert_latent_dim.is_multiple_of(256) {
+                                // SAFETY: active experts list has at most `min(batch * top_k, num_experts)` entries.
+                                unsafe {
+                                    self.k.moe_mxfp4_grouped_8l.launch(
+                                        (rows.div_ceil(16), ne_grid, 1),
+                                        (128, 1, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(hip_err)?;
+                            } else {
+                                // SAFETY: active experts list has at most `min(batch * top_k, num_experts)` entries.
+                                unsafe {
+                                    self.k.moe_mxfp4_grouped.launch(
+                                        (rows.div_ceil(4), ne_grid, 1),
+                                        (128, 1, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(hip_err)?;
                             }
-                            .map_err(hip_err)?;
                         }
                     }
                     {
@@ -3370,14 +3447,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 u32_arg(&mut out_bf16),
                             ];
                             // SAFETY: `cols % 64 == 0`, `exp_mid` holds `total_slots * cols` BF16s from `w1`, `exp_out` holds `total_slots * rows` f32s.
-                            unsafe {
-                                self.k.moe_mxfp4_grouped_wmma.launch(
-                                    (rows.div_ceil(128), max_tiles, 1),
-                                    (256, 1, 1),
-                                    &mut args,
-                                )
-                            }
-                            .map_err(hip_err)?;
+                            unsafe { moe_wmma_k.launch((rows.div_ceil(128), max_tiles, 1), (256, 1, 1), &mut args) }
+                                .map_err(hip_err)?;
                         } else {
                             let mut act = self.scratch.moe_active_experts.handle;
                             let mut n_act = self.scratch.moe_n_active.handle;
@@ -3399,11 +3470,27 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 u32_arg(&mut relu2),
                                 f32_arg(&mut clamp),
                             ];
-                            // SAFETY: `exp_mid` and `exp_out` hold `batch * top_k` slots.
-                            unsafe {
-                                self.k.moe_mxfp4_grouped.launch((rows.div_ceil(4), ne_grid, 1), (128, 1, 1), &mut args)
+                            if m.expert_hidden_dim < 2048 && m.expert_hidden_dim.is_multiple_of(256) {
+                                // SAFETY: `exp_mid` and `exp_out` hold `batch * top_k` slots.
+                                unsafe {
+                                    self.k.moe_mxfp4_grouped_8l.launch(
+                                        (rows.div_ceil(16), ne_grid, 1),
+                                        (128, 1, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(hip_err)?;
+                            } else {
+                                // SAFETY: `exp_mid` and `exp_out` hold `batch * top_k` slots.
+                                unsafe {
+                                    self.k.moe_mxfp4_grouped.launch(
+                                        (rows.div_ceil(4), ne_grid, 1),
+                                        (128, 1, 1),
+                                        &mut args,
+                                    )
+                                }
+                                .map_err(hip_err)?;
                             }
-                            .map_err(hip_err)?;
                         }
                     }
                 } else {
