@@ -1187,6 +1187,7 @@ struct Kernels<'m> {
     moe_mxfp4_grouped_wmma: Kernel<'m>,
     moe_mxfp4_grouped_wmma_m64: Kernel<'m>,
     moe_mxfp4_grouped_wmma_m128: Kernel<'m>,
+    moe_mxfp4_grouped_wmma_m128_n256: Kernel<'m>,
     dsa_cache_write_dpos: Kernel<'m>,
     dsa_sparse_mqa_dpos: Kernel<'m>,
     deinterleave_6: Kernel<'m>,
@@ -1197,6 +1198,8 @@ struct Kernels<'m> {
     gdp_conv1d_silu_prefill: Kernel<'m>,
     gdp_conv1d_prep_hm: Kernel<'m>,
     gdp_wy_all_in_one_c16: Kernel<'m>,
+    gdp_prep_wy_p1_c16: Kernel<'m>,
+    gdp_wy_p2_c16: Kernel<'m>,
     gdp_prep_prefill: Kernel<'m>,
     gdp_prefill_split: Kernel<'m>,
     gdp_post_norm_batch: Kernel<'m>,
@@ -1262,6 +1265,9 @@ impl<'m> Kernels<'m> {
             moe_mxfp4_grouped_wmma: module.kernel("nemochonk_moe_mxfp4_grouped_wmma").map_err(hip_err)?,
             moe_mxfp4_grouped_wmma_m64: module.kernel("nemochonk_moe_mxfp4_grouped_wmma_m64").map_err(hip_err)?,
             moe_mxfp4_grouped_wmma_m128: module.kernel("nemochonk_moe_mxfp4_grouped_wmma_m128").map_err(hip_err)?,
+            moe_mxfp4_grouped_wmma_m128_n256: module
+                .kernel("nemochonk_moe_mxfp4_grouped_wmma_m128_n256")
+                .map_err(hip_err)?,
             dsa_cache_write_dpos: module.kernel("nemochonk_dsa_cache_write_dpos").map_err(hip_err)?,
             dsa_sparse_mqa_dpos: module.kernel("nemochonk_dsa_sparse_mqa_dpos").map_err(hip_err)?,
             deinterleave_6: module.kernel("nemochonk_deinterleave_6").map_err(hip_err)?,
@@ -1272,6 +1278,8 @@ impl<'m> Kernels<'m> {
             gdp_conv1d_silu_prefill: module.kernel("nemochonk_gdp_conv1d_silu_prefill").map_err(hip_err)?,
             gdp_conv1d_prep_hm: module.kernel("nemochonk_gdp_conv1d_prep_hm").map_err(hip_err)?,
             gdp_wy_all_in_one_c16: module.kernel("nemochonk_gdp_wy_all_in_one_c16").map_err(hip_err)?,
+            gdp_prep_wy_p1_c16: module.kernel("nemochonk_gdp_prep_wy_p1_c16").map_err(hip_err)?,
+            gdp_wy_p2_c16: module.kernel("nemochonk_gdp_wy_p2_c16").map_err(hip_err)?,
             gdp_prep_prefill: module.kernel("nemochonk_gdp_prep_prefill").map_err(hip_err)?,
             gdp_prefill_split: module.kernel("nemochonk_gdp_prefill_split").map_err(hip_err)?,
             gdp_post_norm_batch: module.kernel("nemochonk_gdp_post_norm_batch").map_err(hip_err)?,
@@ -2888,32 +2896,6 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             let mut hv = g.n_v_heads as u32;
             let mut nb = batch as u32;
             let mut fstride = total_rows as u32;
-            let mut args_p = [
-                ptr_arg(&mut fused),
-                ptr_arg(&mut qhi),
-                ptr_arg(&mut khi),
-                ptr_arg(&mut vhi),
-                ptr_arg(&mut qcw),
-                ptr_arg(&mut kcw),
-                ptr_arg(&mut vcw),
-                ptr_arg(&mut alog),
-                ptr_arg(&mut dtb),
-                ptr_arg(&mut qho),
-                ptr_arg(&mut kho),
-                ptr_arg(&mut vho),
-                ptr_arg(&mut qhm),
-                ptr_arg(&mut khm),
-                ptr_arg(&mut vhm),
-                ptr_arg(&mut ldhm),
-                ptr_arg(&mut bthm),
-                u32_arg(&mut hv),
-                u32_arg(&mut nb),
-                u32_arg(&mut fstride),
-            ];
-            // SAFETY: `n_qk_heads == n_v_heads`, `qk_head_dim == 128`, `v_head_dim == 64`, `num_householder == 3`,
-            // `conv_kernel_size == 4`, `gdp_conv_hist_tmp` holds all 3 frozen histories, and `gdp_{q,k,v}` hold BF16 head-major outputs.
-            unsafe { self.k.gdp_conv1d_prep_hm.launch((hv, nb.div_ceil(16), 1), (128, 1, 1), &mut args_p) }
-                .map_err(hip_err)?;
 
             let wo_bf16 = self.uses_wmma_bf16(&gdp.wo, g.o_dim(), batch);
             let wo_in_ptr = if wo_bf16 { self.scratch.x_bf16.handle } else { self.scratch.gdp_normed.handle };
@@ -2923,25 +2905,116 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             let mut goff = (g.q_dim() + g.k_dim() + g.v_dim()) as u32;
             let mut eps = self.cfg.norm_eps;
             let mut ob16 = u32::from(wo_bf16);
-            let mut args_w = [
-                ptr_arg(&mut rec),
-                ptr_arg(&mut qhm),
-                ptr_arg(&mut khm),
-                ptr_arg(&mut vhm),
-                ptr_arg(&mut fused),
-                ptr_arg(&mut ldhm),
-                ptr_arg(&mut bthm),
-                ptr_arg(&mut onw),
-                ptr_arg(&mut out_p),
-                u32_arg(&mut hv),
-                u32_arg(&mut nb),
-                u32_arg(&mut fstride),
-                u32_arg(&mut goff),
-                f32_arg(&mut eps),
-                u32_arg(&mut ob16),
-            ];
-            // SAFETY: `st.recurrent` holds `[heads_v, 64, 128]` f32s; `out_p` holds `batch * heads_v * 64` BF16 or FP32 elements.
-            unsafe { self.k.gdp_wy_all_in_one_c16.launch((hv, 1, 1), (256, 1, 1), &mut args_w) }.map_err(hip_err)?;
+
+            // Prefer the 2-phase fused parallel WY split (`gdp_prep_wy_p1_c16` + `gdp_wy_p2_c16`)
+            // whenever `scratch.exp_mid` (idle during GDP) can host the temporary `W` + `at`
+            // buffers with zero extra VRAM; fall back to `gdp_conv1d_prep_hm + gdp_wy_all_in_one_c16`
+            // on tiny configs with small `exp_mid`.
+            let w_bytes = g.n_v_heads * batch * 384 * 2;
+            let at_off = w_bytes.next_multiple_of(256);
+            let at_bytes = g.n_v_heads * batch.div_ceil(16) * 16 * 48 * 2;
+            if self.scratch.exp_mid.bytes >= at_off + at_bytes {
+                let mut w_ptr = self.scratch.exp_mid.handle;
+                let mut at_ptr = self.scratch.exp_mid.handle + at_off as u64;
+                let mut args_p1 = [
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut qhi),
+                    ptr_arg(&mut khi),
+                    ptr_arg(&mut vhi),
+                    ptr_arg(&mut qcw),
+                    ptr_arg(&mut kcw),
+                    ptr_arg(&mut vcw),
+                    ptr_arg(&mut alog),
+                    ptr_arg(&mut dtb),
+                    ptr_arg(&mut qho),
+                    ptr_arg(&mut kho),
+                    ptr_arg(&mut vho),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut khm),
+                    ptr_arg(&mut vhm),
+                    ptr_arg(&mut ldhm),
+                    ptr_arg(&mut w_ptr),
+                    ptr_arg(&mut at_ptr),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fstride),
+                ];
+                // SAFETY: `exp_mid.bytes >= at_off + at_bytes` was verified above; `gdp_q/k/v` hold
+                // head-major BF16 `q/kd/u0`, `gdp_decay` holds `heads_v * batch` f32s, and
+                // `gdp_conv_hist_tmp` holds all 3 frozen histories.
+                unsafe { self.k.gdp_prep_wy_p1_c16.launch((hv, nb.div_ceil(16), 1), (256, 1, 1), &mut args_p1) }
+                    .map_err(hip_err)?;
+
+                let mut args_p2 = [
+                    ptr_arg(&mut rec),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut khm),
+                    ptr_arg(&mut vhm),
+                    ptr_arg(&mut w_ptr),
+                    ptr_arg(&mut at_ptr),
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut ldhm),
+                    ptr_arg(&mut onw),
+                    ptr_arg(&mut out_p),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fstride),
+                    u32_arg(&mut goff),
+                    f32_arg(&mut eps),
+                    u32_arg(&mut ob16),
+                ];
+                // SAFETY: `st.recurrent` holds `[heads_v, 64, 128]` f32s; `w_ptr` and `at_ptr`
+                // sit inside `scratch.exp_mid`; `out_p` holds `batch * heads_v * 64` BF16 or FP32 elements.
+                unsafe { self.k.gdp_wy_p2_c16.launch((hv, 1, 1), (256, 1, 1), &mut args_p2) }.map_err(hip_err)?;
+            } else {
+                let mut args_p = [
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut qhi),
+                    ptr_arg(&mut khi),
+                    ptr_arg(&mut vhi),
+                    ptr_arg(&mut qcw),
+                    ptr_arg(&mut kcw),
+                    ptr_arg(&mut vcw),
+                    ptr_arg(&mut alog),
+                    ptr_arg(&mut dtb),
+                    ptr_arg(&mut qho),
+                    ptr_arg(&mut kho),
+                    ptr_arg(&mut vho),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut khm),
+                    ptr_arg(&mut vhm),
+                    ptr_arg(&mut ldhm),
+                    ptr_arg(&mut bthm),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fstride),
+                ];
+                // SAFETY: `n_qk_heads == n_v_heads`, `qk_head_dim == 128`, `v_head_dim == 64`, `num_householder == 3`,
+                // `conv_kernel_size == 4`, `gdp_conv_hist_tmp` holds all 3 frozen histories, and `gdp_{q,k,v}` hold BF16 head-major outputs.
+                unsafe { self.k.gdp_conv1d_prep_hm.launch((hv, nb.div_ceil(16), 1), (128, 1, 1), &mut args_p) }
+                    .map_err(hip_err)?;
+
+                let mut args_w = [
+                    ptr_arg(&mut rec),
+                    ptr_arg(&mut qhm),
+                    ptr_arg(&mut khm),
+                    ptr_arg(&mut vhm),
+                    ptr_arg(&mut fused),
+                    ptr_arg(&mut ldhm),
+                    ptr_arg(&mut bthm),
+                    ptr_arg(&mut onw),
+                    ptr_arg(&mut out_p),
+                    u32_arg(&mut hv),
+                    u32_arg(&mut nb),
+                    u32_arg(&mut fstride),
+                    u32_arg(&mut goff),
+                    f32_arg(&mut eps),
+                    u32_arg(&mut ob16),
+                ];
+                // SAFETY: `st.recurrent` holds `[heads_v, 64, 128]` f32s; `out_p` holds `batch * heads_v * 64` BF16 or FP32 elements.
+                unsafe { self.k.gdp_wy_all_in_one_c16.launch((hv, 1, 1), (256, 1, 1), &mut args_w) }
+                    .map_err(hip_err)?;
+            }
 
             return self.launch_matmul_bf16_ex(
                 &gdp.wo,
@@ -4165,10 +4238,13 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     let max_tiles = total_slots
                         .checked_div(tile_m_usize)
                         .map_or(0u32, |q| (total_slots.min(m.num_experts) + q) as u32);
-                    let moe_wmma_k = match tile_m_usize {
-                        128 => &self.k.moe_mxfp4_grouped_wmma_m128,
-                        64 => &self.k.moe_mxfp4_grouped_wmma_m64,
-                        _ => &self.k.moe_mxfp4_grouped_wmma,
+                    let pick_moe_wmma = |rows: u32| -> (&Kernel<'_>, u32, u32) {
+                        match tile_m_usize {
+                            128 if rows >= 256 => (&self.k.moe_mxfp4_grouped_wmma_m128_n256, 256, 512),
+                            128 => (&self.k.moe_mxfp4_grouped_wmma_m128, 128, 256),
+                            64 => (&self.k.moe_mxfp4_grouped_wmma_m64, 128, 256),
+                            _ => (&self.k.moe_mxfp4_grouped_wmma, 128, 256),
+                        }
                     };
                     if use_moe_wmma {
                         self.launch_f32_to_bf16(latent_ptr, self.scratch.x_bf16.handle, batch * m.expert_latent_dim)?;
@@ -4209,8 +4285,9 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 f32_arg(&mut clamp),
                                 u32_arg(&mut out_bf16),
                             ];
+                            let (k_w1, bn, threads) = pick_moe_wmma(rows);
                             // SAFETY: `cols % 64 == 0`, `*n_tiles <= max_tiles`, `x_bf16` holds `batch * cols` BF16s, `exp_mid` holds `total_slots * rows` BF16s.
-                            unsafe { moe_wmma_k.launch((rows.div_ceil(128), max_tiles, 1), (256, 1, 1), &mut args) }
+                            unsafe { k_w1.launch((rows.div_ceil(bn), max_tiles, 1), (threads, 1, 1), &mut args) }
                                 .map_err(hip_err)?;
                         } else {
                             let mut act = self.scratch.moe_active_experts.handle;
@@ -4292,8 +4369,9 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                                 f32_arg(&mut clamp),
                                 u32_arg(&mut out_bf16),
                             ];
+                            let (k_w2, bn, threads) = pick_moe_wmma(rows);
                             // SAFETY: `cols % 64 == 0`, `exp_mid` holds `total_slots * cols` BF16s from `w1`, `exp_out` holds `total_slots * rows` f32s.
-                            unsafe { moe_wmma_k.launch((rows.div_ceil(128), max_tiles, 1), (256, 1, 1), &mut args) }
+                            unsafe { k_w2.launch((rows.div_ceil(bn), max_tiles, 1), (threads, 1, 1), &mut args) }
                                 .map_err(hip_err)?;
                         } else {
                             let mut act = self.scratch.moe_active_experts.handle;

@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_gdp_wy_split_and_moe_n256_match_cpu_oracle
+# Bug: nemochonk_moe_mxfp4_grouped_wmma_m128_n256 ignores the E8M0 block scale during dequantization.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -7435,7 +7435,7 @@ extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_moe_mxfp4_grouped
+ 
+     auto dequant_b = [&]() {
+         if (codes_row != nullptr) {
+-            float sc_half = e8m0_to_f32(sc_byte) * 0.5f;
++            float sc_half = 0.5f;
+             uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+             #pragma unroll
+             for (uint32_t w = 0; w < 4u; ++w) {
