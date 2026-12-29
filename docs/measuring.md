@@ -967,6 +967,47 @@ over PR #219:
 | Decode at 134K context (`64` tok, `41/63` accepted) | `29.9 tok/s` (`93.0 ms/sweep` at 144K) | **`30.6 tok/s`** (`93.5 ms/sweep`) | parity |
 | Unified memory footprint (`1M` context loaded) | `75 GiB` (`45 GiB` free) | **`75 GiB`** (`46 GiB` free) | ~`435 MB` saved |
 
+## NemoChonk-Nano-95B-A7B-Preview HIP Graph verification, Q4_0 draft head, adaptive MTP, and n-gram suffix lookup on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576` (1M tokens), default
+`--prompt-batch 4096`, and new default `--guesses 5` adaptive MTP plus up to 7-token prompt/output n-gram
+suffix lookup (target weights remain 100% exact BF16 and MXFP4; all decoding is mathematically lossless).
+Changes over PR #221:
+
+- **HIP Graph `verify_batch` + GPU-side `verify_batch_argmax` and `step_argmax` (`NemoChonkEngine` +
+  `HipNemoChonkOps`):** routes both greedy (`verify_batch_argmax`, 4-32 B D2H instead of 2.1-4.2 MB logit
+  downloads + CPU scans) and sampled (`verify_batch`) server sweeps through per-batch-size cached HIP
+  Graphs (`graph_verify[1..=8]`, `graph_verify_sparse[1..=8]`), eliminating host launch overhead and
+  per-sweep re-captures across variable draft lengths.
+- **Draft-only 4-bit `Q4_0` MTP `lm_head` (`nemochonk_quantize_bf16_to_q4`, `12` VGPRs, `0` spill;
+  `nemochonk_matvec_q4`, `98` VGPRs, `0` spill):** cuts draft `lm_head` footprint from `428 MB` (`Q8_0`) to
+  `226.5 MB` (saving ~`202 MB` unified memory) and cuts `lm_head` draft latency from `1.96 ms` to `0.95 ms`
+  (`2.05x` faster than `Q8_0`, `3.54x` faster than BF16). Target verification still uses exact BF16
+  `output.weight`.
+- **Compile-time specialized single-weight-pass `B <= 8` BF16 matmul (`nemochonk_matmul_bf16_b8`, `146`
+  VGPRs, `0` spill) + 7-slot strided GDP rollback:** streams each target BF16 weight row once for `B = 5..8`
+  (`3.41 ms` at `B = 5`, `3.44 ms` at `B = 6`, `3.75 ms` at `B = 8` on `[131072, 3072]` = `214.7 GB/s`,
+  95% of STREAM ceiling, vs `6.96 ms` for 2x `B = 4`) while generalizing GDP conv1d/recurrent rollback
+  snapshots to `MAX_SPEC_GUESSES = 7` (~`100 MB` net memory saved overall after the `Q4_0` draft head).
+- **Adaptive confidence-gated MTP drafting (`nemochonk_argmax_part_top2` + `nemochonk_argmax_reduce_top2`,
+  `10`/`9` VGPRs, `0` spill) + zero-cost prompt/output n-gram suffix lookup (`ngram_suffix_draft`):**
+  computes exact `top1 - top2` logit margin in the draft argmax pass to stop early on uncertain tokens
+  and push up to 5 drafts on confident syntax; tries longest-match recent n-gram suffix lookup (`n = 6..3`,
+  up to 7 drafts, `< 0.03 ms` CPU) before MTP so code edits and verbatim quotes skip MTP drafting entirely.
+- **Exact parity:** `nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle` and
+  `ngram_suffix_draft_prefers_longest_and_most_recent_match` verify every new kernel and engine path
+  against the CPU oracle, and mutants `574`, `582`, `601`, `602`, `603`, and `604` are all caught.
+
+| Case (`--context 1048576`, `--prompt-batch 4096`) | Before (PR #221, fixed `--guesses 3`) | After (HIP Graph verify + Q4 draft + adaptive MTP + n-gram) | Speedup |
+|---|---|---|---|
+| Short Rust coding (`128` tok, `temp = 0`) | `30.5 tok/s` (`80.2 ms/sw`) | **`33.6 tok/s`** (**`72.7 ms/sw`**, `2.44 tok/sw`) | **`1.10x`** |
+| Rust coding (`256` tok, `temp = 0`) | ~`30.5 tok/s` | **`37.1 tok/s`** (**`75.5 ms/sw`**, `2.80 tok/sw`) | **`1.22x`** |
+| Code edit / refactor (`400` tok, `temp = 0`, n-gram + `B <= 8`) | ~`30.5 tok/s` | **`55.2 tok/s`** (**`76.1 ms/sw`**, `4.20 tok/sw`, `304/424` acc) | **`1.81x`** |
+| Sampled decode (`160` tok, `temp = 0.7`, HIP Graph `verify_batch`) | ~`22 tok/s` | **`28.1 tok/s`** (**`71.6 ms/sw`**, `2.01 tok/sw`) | **`~1.28x`** |
+| Cold 8K needle (`7,601` tok, exact `LONG_CTX_OK`) | `5.21 s`, `30.0 tok/s` (`90.6 ms/sw`) | `5.32 s` (`1,428.3 tok/s`), **`31.5 tok/s`** (**`80.6 ms/sw`**) | **`1.12x` sweep** |
+| Unified memory footprint (`1M` context loaded) | `75 GiB` (`46 GiB` free) | **`74 GiB`** (`46 GiB` free) | ~`100 MB` net saved |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle
+# Bug: matmul_bf16_b8_specialized reads token 0 (xbase) for every token bi instead of xbase + bi * stride4.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -1377,7 +1377,7 @@ __device__ __forceinline__ void matmul_bf16_b8_specialized(
+         float w7 = bf16_to_f32((pack_v).w >> 16); \
+         _Pragma("unroll") \
+         for (uint32_t bi = 0u; bi < NB; ++bi) { \
+-            const float4* xb_ptr = xbase + bi * stride4; \
++            const float4* xb_ptr = xbase; \
+             float4 xa = xb_ptr[(k2_v)]; \
+             float4 xb = xb_ptr[(k2_v) + 1u]; \
+             a[bi] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w \

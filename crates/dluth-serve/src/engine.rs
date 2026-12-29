@@ -4087,6 +4087,38 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
     }
 }
 
+/// Searches the recent token history for the longest matching n-gram (`6..=min_ngram`) ending
+/// with `anchor` and returns up to `max_drafts` following tokens (when at least 2 tokens follow).
+/// Prefers the longest match, breaking ties by most recent occurrence.
+fn ngram_suffix_draft(history: &[u32], anchor: u32, max_drafts: usize, min_ngram: usize) -> Vec<u32> {
+    if max_drafts < 2 || history.len() < 4 {
+        return Vec::new();
+    }
+    let min_n = min_ngram.clamp(3, 6);
+    let len = history.len();
+    let window_start = len.saturating_sub(32_768);
+    for n in (min_n..=6).rev() {
+        let prefix_len = n - 1;
+        if len < prefix_len + 3 {
+            continue;
+        }
+        let tail = &history[len - prefix_len..len];
+        let earliest = window_start.max(prefix_len);
+        // `idx + 2 < len` ensures at least 2 continuation tokens exist after the matched anchor.
+        let latest = len - 3;
+        if earliest > latest {
+            continue;
+        }
+        for idx in (earliest..=latest).rev() {
+            if history[idx] == anchor && &history[idx - prefix_len..idx] == tail {
+                let end = (idx + 1 + max_drafts).min(len);
+                return history[idx + 1..end].to_vec();
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// A Mistral 5 Nano / NemoChonk model answering chat requests over any `NemoChonkOps` backend.
 pub struct NemoChonkEngine<'t, O: NemoChonkOps> {
     model: NemoChonk<O>,
@@ -4327,11 +4359,15 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
             (false, false, false)
         };
 
-        let spec_depth = if self.options.guesses > 0 && self.model.ops().has_mtp() {
-            self.options.guesses.min(self.model.ops().mtp_depth())
+        let max_verify = self.model.ops().max_verify_guesses();
+        let mtp_depth = if self.options.guesses > 0 && self.model.ops().has_mtp() {
+            self.options.guesses.min(max_verify)
         } else {
             0
         };
+        let suffix_depth = if self.options.guesses > 0 { max_verify } else { 0 };
+        let greedy_fast = sampler.is_greedy_no_penalty();
+        let mut suffix_cooldown = 0usize;
 
         if max_new > 0 {
             let mut anchor = sampler.pick(&logits);
@@ -4351,11 +4387,18 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                 while generated < max_new && self.live_tokens.len() < max_seq {
                     let remaining = max_new - generated;
                     let room = max_seq.saturating_sub(self.live_tokens.len() + 1);
-                    let want = spec_depth.min(remaining.saturating_sub(1)).min(room);
+                    let mtp_want = mtp_depth.min(remaining.saturating_sub(1)).min(room);
+                    let suffix_want = suffix_depth.min(remaining.saturating_sub(1)).min(room);
+                    let want = mtp_want.max(suffix_want);
                     if want == 0 {
-                        logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                        let next_tok = if greedy_fast {
+                            self.model.ops_mut().step_argmax(anchor).map_err(|e| EngineError::Failed(e.to_string()))?
+                        } else {
+                            logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                            sampler.pick(&logits)
+                        };
                         self.live_tokens.push(anchor);
-                        anchor = sampler.pick(&logits);
+                        anchor = next_tok;
                         generated += 1;
                         sweeps += 1;
                         let (e, s, g) = emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
@@ -4377,15 +4420,40 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         continue;
                     }
 
-                    let (drafts, _) = self
-                        .model
-                        .ops_mut()
-                        .draft_mtp(anchor, want, false)
-                        .map_err(|e| EngineError::Failed(e.to_string()))?;
+                    // Try zero-cost prompt/output n-gram suffix lookup first; require >= 3 tokens
+                    // to skip MTP when an MTP head is active, or >= 2 otherwise.
+                    let min_ngram = if suffix_cooldown > 0 { 5 } else { 3 };
+                    let suffix_min_len = if mtp_want > 0 { 3 } else { 2 };
+                    let suffix_drafts = if suffix_want >= suffix_min_len {
+                        let cand = ngram_suffix_draft(&self.live_tokens, anchor, suffix_want, min_ngram);
+                        if cand.len() >= suffix_min_len {
+                            cand
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let used_suffix = !suffix_drafts.is_empty();
+                    let drafts = if used_suffix {
+                        suffix_drafts
+                    } else if mtp_want > 0 {
+                        self.model
+                            .ops_mut()
+                            .draft_mtp_adaptive(anchor, mtp_want)
+                            .map_err(|e| EngineError::Failed(e.to_string()))?
+                    } else {
+                        Vec::new()
+                    };
                     if drafts.is_empty() {
-                        logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                        let next_tok = if greedy_fast {
+                            self.model.ops_mut().step_argmax(anchor).map_err(|e| EngineError::Failed(e.to_string()))?
+                        } else {
+                            logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
+                            sampler.pick(&logits)
+                        };
                         self.live_tokens.push(anchor);
-                        anchor = sampler.pick(&logits);
+                        anchor = next_tok;
                         generated += 1;
                         sweeps += 1;
                         let (e, s, g) = emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
@@ -4407,36 +4475,70 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                     let mut verify_tokens = Vec::with_capacity(1 + drafts.len());
                     verify_tokens.push(anchor);
                     verify_tokens.extend_from_slice(&drafts);
-                    let verify_logits = self
-                        .model
-                        .ops_mut()
-                        .verify_batch(&verify_tokens)
-                        .map_err(|e| EngineError::Failed(e.to_string()))?;
-                    sweeps += 1;
-                    guessed += drafts.len();
 
                     let mut accepted = 0usize;
                     let mut bonus_opt: Option<u32> = None;
                     let mut accepted_hit_eos = false;
-                    for (j, &d) in drafts.iter().enumerate() {
-                        let picked = sampler.pick(&verify_logits[j]);
-                        if picked == d {
-                            accepted += 1;
-                            if picked == self.eos {
-                                accepted_hit_eos = true;
+                    if greedy_fast {
+                        let verified = self
+                            .model
+                            .ops_mut()
+                            .verify_batch_argmax(&verify_tokens)
+                            .map_err(|e| EngineError::Failed(e.to_string()))?;
+                        for (j, &d) in drafts.iter().enumerate() {
+                            let picked = verified[j];
+                            if picked == d {
+                                accepted += 1;
+                                if picked == self.eos {
+                                    accepted_hit_eos = true;
+                                    break;
+                                }
+                            } else {
+                                bonus_opt = Some(picked);
                                 break;
                             }
-                        } else {
-                            bonus_opt = Some(picked);
-                            break;
+                        }
+                        if !accepted_hit_eos && bonus_opt.is_none() {
+                            bonus_opt = Some(verified[accepted]);
+                        }
+                    } else {
+                        let verify_logits = self
+                            .model
+                            .ops_mut()
+                            .verify_batch(&verify_tokens)
+                            .map_err(|e| EngineError::Failed(e.to_string()))?;
+                        for (j, &d) in drafts.iter().enumerate() {
+                            let picked = sampler.pick(&verify_logits[j]);
+                            if picked == d {
+                                accepted += 1;
+                                if picked == self.eos {
+                                    accepted_hit_eos = true;
+                                    break;
+                                }
+                            } else {
+                                bonus_opt = Some(picked);
+                                break;
+                            }
+                        }
+                        if !accepted_hit_eos && bonus_opt.is_none() {
+                            bonus_opt = Some(sampler.pick(&verify_logits[accepted]));
                         }
                     }
-                    let bonus = if accepted_hit_eos {
-                        None
-                    } else {
-                        Some(bonus_opt.unwrap_or_else(|| sampler.pick(&verify_logits[accepted])))
-                    };
+                    sweeps += 1;
+                    guessed += drafts.len();
+                    let bonus = if accepted_hit_eos { None } else { bonus_opt };
                     guessed_right += accepted;
+                    if used_suffix {
+                        if accepted >= 2 {
+                            suffix_cooldown = 0;
+                        } else if accepted == 0 {
+                            suffix_cooldown = 4;
+                        } else {
+                            suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                        }
+                    } else {
+                        suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                    }
                     self.model.ops_mut().commit_verified(accepted).map_err(|e| EngineError::Failed(e.to_string()))?;
                     self.live_tokens.extend_from_slice(&verify_tokens[..=accepted]);
 
@@ -4726,6 +4828,29 @@ mod tests {
             assert_eq!(u0.guessed, 0);
             assert!(u3.guessed > 0, "MTP guesses=3 must draft tokens at temp={temp}");
         }
+    }
+
+    #[test]
+    fn ngram_suffix_draft_prefers_longest_and_most_recent_match() {
+        use crate::engine::ngram_suffix_draft;
+
+        let history = vec![
+            1, 2, 10, 11, 12, 99, 98, 97, // older 3-gram
+            8, 9, 10, 11, 12, 40, 41, 42, 43, // 5-gram match
+            5, 6, 10, 11, 12, 70, 71, 72, // newer 3-gram
+            8, 9, 10, 11, // trailing prefix before anchor=12
+        ];
+        assert_eq!(ngram_suffix_draft(&history, 12, 7, 3), vec![40, 41, 42, 43, 5, 6, 10]);
+        assert_eq!(ngram_suffix_draft(&history, 12, 2, 3), vec![40, 41]);
+        assert!(ngram_suffix_draft(&history, 12, 7, 6).is_empty());
+
+        let h2 = vec![10, 11, 12, 1, 2, 3, 10, 11, 12, 7, 8, 9, 99, 10, 11];
+        assert_eq!(ngram_suffix_draft(&h2, 12, 5, 3), vec![7, 8, 9, 99, 10]);
+        let h3 = vec![10, 11, 12, 10, 11];
+        assert_eq!(ngram_suffix_draft(&h3, 12, 5, 3), vec![10, 11]);
+        assert!(ngram_suffix_draft(&h3, 12, 1, 3).is_empty());
+        let h4 = vec![1, 2, 3, 10, 11];
+        assert!(ngram_suffix_draft(&h4, 12, 5, 3).is_empty());
     }
 
     #[test]
