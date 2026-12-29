@@ -90,11 +90,12 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   tokens/s on Rust coding (`69.0` to `70.3 ms/sweep`), `83.2` tokens/s greedy (`80.8` tokens/s sampled) on code
   edits/refactors, `30.1` tokens/s sampled (`temperature=0.7`) on Rust coding, and `34.7` to `42.4` tokens/s at
   8K to 85K context, matching `--guesses 0` and the CPU oracle. With opt-in `--linear-quant q8` (block-32 `Q8_0`
-  on-load quantization of eligible BF16 projections, `71 GiB` unified memory at 1M context), decode rises to
-  `43.7` tokens/s on Rust coding (`54.3 ms/sweep`), `95.1` tokens/s greedy (`80.3` tokens/s sampled) on code
-  edits, `38.4` to `46.2` tokens/s sampled, and `41.4` to `49.6` tokens/s at 8K to 85K context with `1,958.0`
-  server prompt tokens/s (`1,861.5` HTTP TTFT) at 4K, `1,736.8` at 8K, `1,708.5` at 32K, `1,660.3` at 64K, and
-  `1,625.6` at 85.1K (exact needle recall).
+  on-load quantization of eligible BF16 projections and Q8-calibrated adaptive MTP confidence gating, `71 GiB`
+  unified memory at 1M context), decode rises to `46.3` tokens/s on Rust coding (`47.2 ms/sweep`), `42.9`
+  tokens/s sampled (`temperature=0.7`, `45.5 ms/sweep`), `43.3` tokens/s on math proofs, `37.2` tokens/s on
+  technical prose, `95.1` tokens/s greedy (`80.3` tokens/s sampled) on code edits, and `41.4` to `49.6`
+  tokens/s at 8K to 85K context with `1,958.0` server prompt tokens/s (`1,861.5` HTTP TTFT) at 4K, `1,736.8`
+  at 8K, `1,708.5` at 32K, `1,660.3` at 64K, and `1,625.6` at 85.1K (exact needle recall).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
