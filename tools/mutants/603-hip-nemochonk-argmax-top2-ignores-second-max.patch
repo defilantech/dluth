@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle
+# Bug: nemochonk_argmax_part_top2 skips updating v2 when v <= v1, producing wrong logit margins.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -4987,8 +4987,6 @@ extern "C" __global__ void nemochonk_argmax_part_top2(
+             v2 = v1;
+             v1 = v;
+             i1 = i;
+-        } else if (v > v2) {
+-            v2 = v;
+         }
+     }
+     for (int off = WARP / 2; off > 0; off >>= 1) {

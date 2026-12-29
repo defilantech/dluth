@@ -26,6 +26,7 @@ use std::ffi::c_void;
 const INDEXER_AMAX_FLOOR: f32 = 1e-10;
 const FP8_CACHE_GROUP: usize = 128;
 const MAX_GPU_BATCH: usize = 4096;
+const MAX_SPEC_GUESSES: usize = 7;
 const DSA_PREFILL_SUB_CAP: usize = 256;
 const ARGMAX_PARTS: u32 = 64;
 
@@ -91,11 +92,11 @@ fn upload_bf16_concat(dev: &HipDevice, w: &Weights, names: &[&str]) -> Result<Bu
     Ok(buf)
 }
 
-/// Linear projection weight stored either in raw BF16 or block-32 symmetric INT8 (`Q8_0`:
-/// `int8[rows, cols]` + `f32[rows, cols / 32]`, used strictly for zero-loss MTP speculative drafting).
+/// Linear projection weight stored either in raw BF16 or block-32 symmetric Q4_0 (`u8[rows, cols/2]`
+/// + `bf16[rows, cols / 32]`, used strictly for zero-loss MTP speculative drafting).
 enum DevLinear {
     Bf16(Buffer),
-    Q8 { codes: Buffer, scales: Buffer },
+    Q4 { codes: Buffer, scales: Buffer },
 }
 
 impl DevLinear {
@@ -107,7 +108,7 @@ impl DevLinear {
         Ok(DevLinear::Bf16(upload_bf16_concat(dev, w, names)?))
     }
 
-    fn quantize_from_bf16_gpu(
+    fn quantize_from_bf16_q4_gpu(
         dev: &HipDevice,
         k: &Kernel<'_>,
         src_bf16: &Buffer,
@@ -115,17 +116,17 @@ impl DevLinear {
         cols: usize,
     ) -> Result<Self, ModelError> {
         let num_blocks = cols / 32;
-        let codes = dev.alloc(rows * cols).map_err(core_err)?;
-        let scales = dev.alloc(rows * num_blocks * 4).map_err(core_err)?;
+        let codes = dev.alloc(rows * (cols / 2)).map_err(core_err)?;
+        let scales = dev.alloc(rows * num_blocks * 2).map_err(core_err)?;
         let mut s = src_bf16.handle;
         let mut c = codes.handle;
         let mut sc = scales.handle;
         let mut r = rows as u32;
         let mut col = cols as u32;
         let mut args = [ptr_arg(&mut s), ptr_arg(&mut c), ptr_arg(&mut sc), u32_arg(&mut r), u32_arg(&mut col)];
-        // SAFETY: `src_bf16[rows, cols]` BF16, `codes[rows, cols]` i8, `scales[rows, cols/32]` f32.
+        // SAFETY: `src_bf16[rows, cols]` BF16, `codes[rows, cols/2]` u8, `scales[rows, cols/32]` u16 BF16.
         unsafe { k.launch((r, (num_blocks as u32).div_ceil(8), 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
-        Ok(DevLinear::Q8 { codes, scales })
+        Ok(DevLinear::Q4 { codes, scales })
     }
 }
 
@@ -371,12 +372,47 @@ impl DevGdpState {
         Ok(())
     }
 
-    fn copy_from(&self, dev: &HipDevice, src: &Self) -> Result<(), ModelError> {
-        dev.copy_dto_d(&self.q_conv, 0, &src.q_conv, 0, src.q_conv.bytes).map_err(core_err)?;
-        dev.copy_dto_d(&self.k_conv, 0, &src.k_conv, 0, src.k_conv.bytes).map_err(core_err)?;
-        dev.copy_dto_d(&self.v_conv, 0, &src.v_conv, 0, src.v_conv.bytes).map_err(core_err)?;
-        dev.copy_dto_d(&self.recurrent, 0, &src.recurrent, 0, src.recurrent.bytes).map_err(core_err)?;
+    fn copy_from_snapshot(&self, dev: &HipDevice, snap: &DevGdpSnapshots, idx: usize) -> Result<(), ModelError> {
+        dev.copy_dto_d(&self.q_conv, 0, &snap.q_conv, idx * snap.q_conv_bytes, snap.q_conv_bytes).map_err(core_err)?;
+        dev.copy_dto_d(&self.k_conv, 0, &snap.k_conv, idx * snap.k_conv_bytes, snap.k_conv_bytes).map_err(core_err)?;
+        dev.copy_dto_d(&self.v_conv, 0, &snap.v_conv, idx * snap.v_conv_bytes, snap.v_conv_bytes).map_err(core_err)?;
+        dev.copy_dto_d(&self.recurrent, 0, &snap.recurrent, idx * snap.rec_bytes, snap.rec_bytes).map_err(core_err)?;
         Ok(())
+    }
+}
+
+/// Contiguous strided rollback snapshots for one GDP layer (`[max_snaps, ...]`).
+struct DevGdpSnapshots {
+    q_conv: Buffer,
+    k_conv: Buffer,
+    v_conv: Buffer,
+    recurrent: Buffer,
+    q_conv_bytes: usize,
+    k_conv_bytes: usize,
+    v_conv_bytes: usize,
+    rec_bytes: usize,
+    max_snaps: usize,
+}
+
+impl DevGdpSnapshots {
+    fn new(dev: &HipDevice, cfg: &NemoChonkConfig, max_snaps: usize) -> Result<Self, ModelError> {
+        let g = &cfg.gdp;
+        let taps = (g.conv_kernel_size - 1).max(1);
+        let q_elems = g.q_dim() * taps;
+        let k_elems = g.k_dim() * taps;
+        let v_elems = g.v_dim() * taps;
+        let r_elems = g.n_v_heads * g.v_head_dim * g.qk_head_dim;
+        Ok(Self {
+            q_conv: alloc_zero_f32(dev, max_snaps * q_elems)?,
+            k_conv: alloc_zero_f32(dev, max_snaps * k_elems)?,
+            v_conv: alloc_zero_f32(dev, max_snaps * v_elems)?,
+            recurrent: alloc_zero_f32(dev, max_snaps * r_elems)?,
+            q_conv_bytes: q_elems * 4,
+            k_conv_bytes: k_elems * 4,
+            v_conv_bytes: v_elems * 4,
+            rec_bytes: r_elems * 4,
+            max_snaps,
+        })
     }
 }
 
@@ -442,9 +478,10 @@ struct MtpDev {
     norm_h: Buffer,
     linear: DevLinear,
     final_norm: Buffer,
-    /// Optional Q8_0 copy of `output.weight` used strictly for speculative drafting (never for
-    /// target verification), cutting 3-draft sweep DRAM traffic by ~2.1 GB with zero quality loss.
-    lm_head_q8: Option<DevLinear>,
+    /// Optional Q4_0 copy of `output.weight` used strictly for speculative drafting (never for
+    /// target verification), cutting draft head DRAM to ~226 MB (1.89x smaller than Q8_0) with
+    /// zero target quality loss.
+    lm_head_q4: Option<DevLinear>,
     layers: Vec<MtpLayerDev>,
     caches: Vec<DevDsaCache>,
     // Persistent target hidden states for MTP sync & rollback.
@@ -458,15 +495,17 @@ struct MtpDev {
     next_h_a: Buffer,
     next_h_b: Buffer,
     draft_toks: Buffer,
-    // GDP snapshots for speculative verification rollback (`depth` snapshots x `num_gdp_layers`).
-    gdp_snapshots: Vec<Vec<DevGdpState>>,
+    draft_margin: Buffer,
+    // Per-layer strided GDP snapshots for speculative verification rollback (`max_snaps` slots).
+    gdp_snapshots: Vec<DevGdpSnapshots>,
+    max_snaps: usize,
 }
 
 impl MtpDev {
     #[allow(clippy::too_many_arguments)]
     fn upload(
         dev: &HipDevice,
-        quant_kernel: &Kernel<'_>,
+        quant_q4_kernel: &Kernel<'_>,
         output_weight_bf16: &Buffer,
         w: &Weights,
         cfg: &NemoChonkConfig,
@@ -477,27 +516,24 @@ impl MtpDev {
             return Ok(None);
         };
         let d = cfg.dim;
-        let max_verify = (mtp.depth + 1).min(MAX_GPU_BATCH);
+        let max_snaps = mtp.depth.max(MAX_SPEC_GUESSES);
+        let max_verify = (max_snaps + 1).min(MAX_GPU_BATCH);
         let mut layers = Vec::with_capacity(mtp.n_layers);
         let mut caches = Vec::with_capacity(mtp.n_layers);
         for i in 0..mtp.n_layers {
             layers.push(MtpLayerDev::upload(dev, w, &format!("mtp_layers.{i}"), cfg)?);
             caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &mtp.dsa)?);
         }
-        let mut gdp_snapshots = Vec::with_capacity(mtp.depth);
-        for _ in 0..mtp.depth {
-            let mut snap = Vec::with_capacity(num_gdp);
-            for _ in 0..num_gdp {
-                snap.push(DevGdpState::new(dev, cfg)?);
-            }
-            gdp_snapshots.push(snap);
+        let mut gdp_snapshots = Vec::with_capacity(num_gdp);
+        for _ in 0..num_gdp {
+            gdp_snapshots.push(DevGdpSnapshots::new(dev, cfg, max_snaps)?);
         }
         let norm_e = upload_f32_tensor(dev, w, "mtp_norm_e.weight")?;
         let norm_h = upload_f32_tensor(dev, w, "mtp_norm_h.weight")?;
         let linear = DevLinear::upload_bf16(dev, w, "mtp_linear.weight")?;
         let final_norm = upload_f32_tensor(dev, w, "mtp_norm.weight")?;
-        let lm_head_q8 = if d.is_multiple_of(32) && cfg.weight_format == NemoChonkWeightFormat::Fp8Mxfp4 {
-            Some(DevLinear::quantize_from_bf16_gpu(dev, quant_kernel, output_weight_bf16, cfg.vocab_size, d)?)
+        let lm_head_q4 = if d.is_multiple_of(32) && cfg.weight_format == NemoChonkWeightFormat::Fp8Mxfp4 {
+            Some(DevLinear::quantize_from_bf16_q4_gpu(dev, quant_q4_kernel, output_weight_bf16, cfg.vocab_size, d)?)
         } else {
             None
         };
@@ -508,7 +544,7 @@ impl MtpDev {
             norm_h,
             linear,
             final_norm,
-            lm_head_q8,
+            lm_head_q4,
             layers,
             caches,
             last_target_hidden: alloc_zero_f32(dev, d)?,
@@ -519,8 +555,10 @@ impl MtpDev {
             prev_h_batch: alloc_zero_f32(dev, MAX_GPU_BATCH * d)?,
             next_h_a: alloc_zero_f32(dev, d)?,
             next_h_b: alloc_zero_f32(dev, d)?,
-            draft_toks: alloc_zero_f32(dev, mtp.depth + 2)?,
+            draft_toks: alloc_zero_f32(dev, max_snaps + 2)?,
+            draft_margin: alloc_zero_f32(dev, 1)?,
             gdp_snapshots,
+            max_snaps,
         }))
     }
 
@@ -665,12 +703,13 @@ struct Scratch {
     argmax_tok: Buffer,
     argmax_part_v: Buffer,
     argmax_part_i: Buffer,
+    argmax_part_v2: Buffer,
 }
 
 impl Scratch {
     fn new(dev: &HipDevice, cfg: &NemoChonkConfig, max_seq: usize) -> Result<Self, ModelError> {
         let b = MAX_GPU_BATCH;
-        let max_verify = cfg.mtp.map_or(1, |m| m.depth + 1).min(b);
+        let max_verify = cfg.mtp.map_or(1, |m| m.depth.max(MAX_SPEC_GUESSES) + 1).min(b);
         let d = cfg.dim;
         let g = &cfg.gdp;
         let m = &cfg.moe;
@@ -786,6 +825,7 @@ impl Scratch {
             argmax_tok: alloc_zero_f32(dev, max_verify)?,
             argmax_part_v: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
             argmax_part_i: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
+            argmax_part_v2: alloc_zero_f32(dev, max_verify * ARGMAX_PARTS as usize)?,
         })
     }
 }
@@ -809,6 +849,7 @@ struct Kernels<'m> {
     embed_broadcast_batch: Kernel<'m>,
     wide_write_read_rmsnorm_batch: Kernel<'m>,
     matmul_bf16: Kernel<'m>,
+    matmul_bf16_b8: Kernel<'m>,
     layernorm_batch: Kernel<'m>,
     sigmoid_route_batch: Kernel<'m>,
     moe_mxfp4_matvec_batch: Kernel<'m>,
@@ -819,13 +860,11 @@ struct Kernels<'m> {
     add_inplace: Kernel<'m>,
     embed_mixed_batch: Kernel<'m>,
     mtp_fuse_norm_f32: Kernel<'m>,
-    // Strix Halo performance kernels (Q8_0 draft head, WMMA, fused GDP, grouped MoE, d_pos graphs)
-    quantize_bf16_to_q8: Kernel<'m>,
-    matvec_q8: Kernel<'m>,
-    matmul_q8: Kernel<'m>,
+    // Strix Halo performance kernels (Q4_0 draft head, WMMA, fused GDP, grouped MoE, d_pos graphs)
+    quantize_bf16_to_q4: Kernel<'m>,
+    matvec_q4: Kernel<'m>,
     matmul_bf16_wmma: Kernel<'m>,
     matmul_bf16_wmma_128: Kernel<'m>,
-    matmul_q8_wmma: Kernel<'m>,
     gdp_conv1d_silu_batch: Kernel<'m>,
     gdp_recurrent_norm_batch: Kernel<'m>,
     moe_group_slots: Kernel<'m>,
@@ -839,6 +878,8 @@ struct Kernels<'m> {
     deinterleave_6: Kernel<'m>,
     argmax_part: Kernel<'m>,
     argmax_reduce: Kernel<'m>,
+    argmax_part_top2: Kernel<'m>,
+    argmax_reduce_top2: Kernel<'m>,
     gdp_conv1d_silu_prefill: Kernel<'m>,
     gdp_conv1d_prep_hm: Kernel<'m>,
     gdp_wy_all_in_one_c16: Kernel<'m>,
@@ -878,6 +919,7 @@ impl<'m> Kernels<'m> {
             embed_broadcast_batch: module.kernel("nemochonk_embed_broadcast_bf16_batch").map_err(hip_err)?,
             wide_write_read_rmsnorm_batch: module.kernel("nemochonk_wide_write_read_rmsnorm_batch").map_err(hip_err)?,
             matmul_bf16: module.kernel("nemochonk_matmul_bf16").map_err(hip_err)?,
+            matmul_bf16_b8: module.kernel("nemochonk_matmul_bf16_b8").map_err(hip_err)?,
             layernorm_batch: module.kernel("nemochonk_layernorm_batch").map_err(hip_err)?,
             sigmoid_route_batch: module.kernel("nemochonk_sigmoid_score_bias_route_batch").map_err(hip_err)?,
             moe_mxfp4_matvec_batch: module.kernel("nemochonk_moe_mxfp4_matvec_batch").map_err(hip_err)?,
@@ -888,12 +930,10 @@ impl<'m> Kernels<'m> {
             add_inplace: module.kernel("nemochonk_add_inplace").map_err(hip_err)?,
             embed_mixed_batch: module.kernel("nemochonk_embed_mixed_batch").map_err(hip_err)?,
             mtp_fuse_norm_f32: module.kernel("nemochonk_mtp_fuse_norm_f32").map_err(hip_err)?,
-            quantize_bf16_to_q8: module.kernel("nemochonk_quantize_bf16_to_q8").map_err(hip_err)?,
-            matvec_q8: module.kernel("nemochonk_matvec_q8").map_err(hip_err)?,
-            matmul_q8: module.kernel("nemochonk_matmul_q8").map_err(hip_err)?,
+            quantize_bf16_to_q4: module.kernel("nemochonk_quantize_bf16_to_q4").map_err(hip_err)?,
+            matvec_q4: module.kernel("nemochonk_matvec_q4").map_err(hip_err)?,
             matmul_bf16_wmma: module.kernel("nemochonk_matmul_bf16_wmma").map_err(hip_err)?,
             matmul_bf16_wmma_128: module.kernel("nemochonk_matmul_bf16_wmma_128").map_err(hip_err)?,
-            matmul_q8_wmma: module.kernel("nemochonk_matmul_q8_wmma").map_err(hip_err)?,
             gdp_conv1d_silu_batch: module.kernel("nemochonk_gdp_conv1d_silu_batch").map_err(hip_err)?,
             gdp_recurrent_norm_batch: module.kernel("nemochonk_gdp_recurrent_norm_batch").map_err(hip_err)?,
             moe_group_slots: module.kernel("nemochonk_moe_group_slots").map_err(hip_err)?,
@@ -907,6 +947,8 @@ impl<'m> Kernels<'m> {
             deinterleave_6: module.kernel("nemochonk_deinterleave_6").map_err(hip_err)?,
             argmax_part: module.kernel("nemochonk_argmax_part").map_err(hip_err)?,
             argmax_reduce: module.kernel("nemochonk_argmax_reduce").map_err(hip_err)?,
+            argmax_part_top2: module.kernel("nemochonk_argmax_part_top2").map_err(hip_err)?,
+            argmax_reduce_top2: module.kernel("nemochonk_argmax_reduce_top2").map_err(hip_err)?,
             gdp_conv1d_silu_prefill: module.kernel("nemochonk_gdp_conv1d_silu_prefill").map_err(hip_err)?,
             gdp_conv1d_prep_hm: module.kernel("nemochonk_gdp_conv1d_prep_hm").map_err(hip_err)?,
             gdp_wy_all_in_one_c16: module.kernel("nemochonk_gdp_wy_all_in_one_c16").map_err(hip_err)?,
@@ -962,10 +1004,12 @@ pub struct HipNemoChonkOps<'d, 'm> {
     pending_verify: Option<PendingVerifyDev>,
     graph_decode: Option<HipGraphExec>,
     graph_decode_sparse: Option<HipGraphExec>,
-    graph_verify: Option<(usize, HipGraphExec)>,
-    graph_verify_sparse: Option<(usize, HipGraphExec)>,
+    graph_verify: Vec<Option<HipGraphExec>>,
+    graph_verify_sparse: Vec<Option<HipGraphExec>>,
     graph_draft: Option<(usize, HipGraphExec)>,
     graph_draft_sparse: Option<(usize, HipGraphExec)>,
+    graph_draft_step: [Option<HipGraphExec>; 3],
+    graph_draft_step_sparse: [Option<HipGraphExec>; 3],
 }
 
 impl Drop for HipNemoChonkOps<'_, '_> {
@@ -976,17 +1020,31 @@ impl Drop for HipNemoChonkOps<'_, '_> {
         if let Some(g) = self.graph_decode_sparse.take() {
             let _ = self.dev.destroy_graph(g);
         }
-        if let Some((_, g)) = self.graph_verify.take() {
-            let _ = self.dev.destroy_graph(g);
+        for slot in &mut self.graph_verify {
+            if let Some(g) = slot.take() {
+                let _ = self.dev.destroy_graph(g);
+            }
         }
-        if let Some((_, g)) = self.graph_verify_sparse.take() {
-            let _ = self.dev.destroy_graph(g);
+        for slot in &mut self.graph_verify_sparse {
+            if let Some(g) = slot.take() {
+                let _ = self.dev.destroy_graph(g);
+            }
         }
         if let Some((_, g)) = self.graph_draft.take() {
             let _ = self.dev.destroy_graph(g);
         }
         if let Some((_, g)) = self.graph_draft_sparse.take() {
             let _ = self.dev.destroy_graph(g);
+        }
+        for slot in &mut self.graph_draft_step {
+            if let Some(g) = slot.take() {
+                let _ = self.dev.destroy_graph(g);
+            }
+        }
+        for slot in &mut self.graph_draft_step_sparse {
+            if let Some(g) = slot.take() {
+                let _ = self.dev.destroy_graph(g);
+            }
         }
     }
 }
@@ -1090,7 +1148,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         weights.advise_dontneed_all();
 
         let mtp =
-            MtpDev::upload(dev, &k.quantize_bf16_to_q8, &output_weight_buf, weights, &cfg, max_seq, gdp_states.len())?;
+            MtpDev::upload(dev, &k.quantize_bf16_to_q4, &output_weight_buf, weights, &cfg, max_seq, gdp_states.len())?;
+        let max_verify_slots = cfg.mtp.map_or(1, |m| m.depth.max(MAX_SPEC_GUESSES) + 1).min(MAX_GPU_BATCH) + 1;
         let output_weight = DevLinear::Bf16(output_weight_buf);
         let scratch = Scratch::new(dev, &cfg, max_seq)?;
         dev.synchronize().map_err(core_err)?;
@@ -1115,10 +1174,12 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             pending_verify: None,
             graph_decode: None,
             graph_decode_sparse: None,
-            graph_verify: None,
-            graph_verify_sparse: None,
+            graph_verify: (0..max_verify_slots).map(|_| None).collect(),
+            graph_verify_sparse: (0..max_verify_slots).map(|_| None).collect(),
             graph_draft: None,
             graph_draft_sparse: None,
+            graph_draft_step: [None, None, None],
+            graph_draft_step_sparse: [None, None, None],
         })
     }
 
@@ -1280,6 +1341,46 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         unsafe { self.k.argmax_reduce.launch((nb, 1, 1), (ARGMAX_PARTS, 1, 1), &mut args2) }.map_err(hip_err)
     }
 
+    fn launch_argmax_top2(
+        &self,
+        logits_ptr: u64,
+        out_tok_ptr: u64,
+        out_margin_ptr: u64,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let mut lg = logits_ptr;
+        let mut pv1 = self.scratch.argmax_part_v.handle;
+        let mut pi1 = self.scratch.argmax_part_i.handle;
+        let mut pv2 = self.scratch.argmax_part_v2.handle;
+        let mut nb = batch as u32;
+        let mut vs = self.cfg.vocab_size as u32;
+        let mut args1 = [
+            ptr_arg(&mut lg),
+            ptr_arg(&mut pv1),
+            ptr_arg(&mut pi1),
+            ptr_arg(&mut pv2),
+            u32_arg(&mut nb),
+            u32_arg(&mut vs),
+        ];
+        // SAFETY: `logits_ptr[batch, vocab_size]` and `argmax_part_{v,i,v2}[batch, ARGMAX_PARTS]` are valid.
+        unsafe { self.k.argmax_part_top2.launch((ARGMAX_PARTS, nb, 1), (256, 1, 1), &mut args1) }.map_err(hip_err)?;
+
+        let mut ot = out_tok_ptr;
+        let mut om = out_margin_ptr;
+        let mut np = ARGMAX_PARTS;
+        let mut args2 = [
+            ptr_arg(&mut pv1),
+            ptr_arg(&mut pi1),
+            ptr_arg(&mut pv2),
+            ptr_arg(&mut ot),
+            ptr_arg(&mut om),
+            u32_arg(&mut nb),
+            u32_arg(&mut np),
+        ];
+        // SAFETY: `argmax_part_{v,i,v2}[batch, 64]`, `out_tok_ptr[batch]`, and `out_margin_ptr[batch]` are valid.
+        unsafe { self.k.argmax_reduce_top2.launch((nb, 1, 1), (ARGMAX_PARTS, 1, 1), &mut args2) }.map_err(hip_err)
+    }
+
     fn run_gdp(&self, gdp: &GdpDevWeights, gdp_slot: usize) -> Result<(), ModelError> {
         let d = self.cfg.dim;
         let g = &self.cfg.gdp;
@@ -1333,9 +1434,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         let mut dt_bias = gdp.dt_bias.handle;
         let mut o_norm = gdp.o_norm.handle;
         let mut normed = self.scratch.gdp_normed.handle;
-        let mut s0 = 0u64;
-        let mut s1 = 0u64;
-        let mut s2 = 0u64;
+        let mut snap_base = 0u64;
+        let mut max_snaps = 0u32;
         let mut hqk = g.n_qk_heads as u32;
         let mut hv = g.n_v_heads as u32;
         let mut qkd = g.qk_head_dim as u32;
@@ -1355,9 +1455,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             ptr_arg(&mut dt_bias),
             ptr_arg(&mut o_norm),
             ptr_arg(&mut normed),
-            ptr_arg(&mut s0),
-            ptr_arg(&mut s1),
-            ptr_arg(&mut s2),
+            ptr_arg(&mut snap_base),
+            u32_arg(&mut max_snaps),
             u32_arg(&mut hqk),
             u32_arg(&mut hv),
             u32_arg(&mut qkd),
@@ -2098,6 +2197,21 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         }
                         .map_err(hip_err)
                     }
+                } else if batch >= 5 {
+                    debug_assert!(!x_is_bf16 && !out_is_bf16);
+                    let mut args = [
+                        ptr_arg(&mut w_p),
+                        ptr_arg(&mut x_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut b),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                    ];
+                    // SAFETY: `buf[rows, cols]` BF16, `x_ptr[batch, cols]` f32, `out_ptr[batch, rows]` f32.
+                    unsafe { self.k.matmul_bf16_b8.launch((r.div_ceil(4), b.div_ceil(8), 1), (128, 1, 1), &mut args) }
+                        .map_err(hip_err)
                 } else {
                     debug_assert!(!x_is_bf16 && !out_is_bf16);
                     let mut args = [
@@ -2115,24 +2229,12 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                         .map_err(hip_err)
                 }
             }
-            DevLinear::Q8 { codes, scales } => {
+            DevLinear::Q4 { codes, scales } => {
+                if batch != 1 {
+                    return Err(ModelError::Unsupported("Q4_0 draft head only supports batch == 1".into()));
+                }
                 let mut c_p = codes.handle;
                 let mut s_p = scales.handle;
-                if batch == 1 {
-                    let mut args = [
-                        ptr_arg(&mut c_p),
-                        ptr_arg(&mut s_p),
-                        ptr_arg(&mut x_p),
-                        ptr_arg(&mut o_p),
-                        u32_arg(&mut r),
-                        u32_arg(&mut c),
-                        u32_arg(&mut apply),
-                        f32_arg(&mut clamp),
-                    ];
-                    // SAFETY: `codes[rows, cols]` i8, `scales[rows, cols/32]` f32, `x_ptr[cols]` f32, `out_ptr[rows]` f32.
-                    return unsafe { self.k.matvec_q8.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
-                        .map_err(hip_err);
-                }
                 let mut args = [
                     ptr_arg(&mut c_p),
                     ptr_arg(&mut s_p),
@@ -2140,19 +2242,11 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     ptr_arg(&mut o_p),
                     u32_arg(&mut r),
                     u32_arg(&mut c),
-                    u32_arg(&mut b),
                     u32_arg(&mut apply),
                     f32_arg(&mut clamp),
                 ];
-                if batch >= 16 {
-                    // SAFETY: `cols % 32 == 0` guaranteed by `DevLinear::Q8` construction.
-                    unsafe { self.k.matmul_q8_wmma.launch((r.div_ceil(64), b.div_ceil(64), 1), (128, 1, 1), &mut args) }
-                        .map_err(hip_err)
-                } else {
-                    // SAFETY: `codes[rows, cols]` i8, `scales[rows, cols/32]` f32, `x_ptr[batch, cols]` f32.
-                    unsafe { self.k.matmul_q8.launch((r.div_ceil(4), b.div_ceil(16), 1), (128, 1, 1), &mut args) }
-                        .map_err(hip_err)
-                }
+                // SAFETY: `codes[rows, cols/2]` u8, `scales[rows, cols/32]` u16 BF16, `x_ptr[cols]` f32, `out_ptr[rows]` f32.
+                unsafe { self.k.matvec_q4.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.map_err(hip_err)
             }
         }
     }
@@ -2395,25 +2489,22 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         };
 
         // Fused batched conv1d+SiLU across `0..batch` tokens (3 launches total instead of 3*batch),
-        // writing per-step history snapshots directly for MTP rollback when `save_snapshots`.
-        let snap_handles = |sel: fn(&DevGdpState) -> u64| -> (u64, u64, u64) {
+        // writing strided per-step history snapshots directly for rollback when `save_snapshots`.
+        let snap_info = |sel: fn(&DevGdpSnapshots) -> u64| -> (u64, u32) {
             if !save_snapshots {
-                return (0, 0, 0);
+                return (0, 0);
             }
             if let Some(mtp) = &self.mtp {
-                let s0 = mtp.gdp_snapshots.first().map_or(0, |v| sel(&v[gdp_slot]));
-                let s1 = mtp.gdp_snapshots.get(1).map_or(0, |v| sel(&v[gdp_slot]));
-                let s2 = mtp.gdp_snapshots.get(2).map_or(0, |v| sel(&v[gdp_slot]));
-                (s0, s1, s2)
+                mtp.gdp_snapshots.get(gdp_slot).map_or((0, 0), |s| (sel(s), s.max_snaps as u32))
             } else {
-                (0, 0, 0)
+                (0, 0)
             }
         };
 
-        for (hist, x_ptr, stride, w_conv, out_buf, (mut s0, mut s1, mut s2)) in [
-            (&st.q_conv, q_raw_ptr, g.q_dim(), &gdp.q_conv, &self.scratch.gdp_q, snap_handles(|s| s.q_conv.handle)),
-            (&st.k_conv, k_raw_ptr, g.k_dim(), &gdp.k_conv, &self.scratch.gdp_k, snap_handles(|s| s.k_conv.handle)),
-            (&st.v_conv, v_raw_ptr, g.v_dim(), &gdp.v_conv, &self.scratch.gdp_v, snap_handles(|s| s.v_conv.handle)),
+        for (hist, x_ptr, stride, w_conv, out_buf, (mut snap_base, mut max_snaps)) in [
+            (&st.q_conv, q_raw_ptr, g.q_dim(), &gdp.q_conv, &self.scratch.gdp_q, snap_info(|s| s.q_conv.handle)),
+            (&st.k_conv, k_raw_ptr, g.k_dim(), &gdp.k_conv, &self.scratch.gdp_k, snap_info(|s| s.k_conv.handle)),
+            (&st.v_conv, v_raw_ptr, g.v_dim(), &gdp.v_conv, &self.scratch.gdp_v, snap_info(|s| s.v_conv.handle)),
         ] {
             if use_parallel_prefill {
                 self.dev.copy_dto_d(&self.scratch.gdp_conv_hist_tmp, 0, hist, 0, hist.bytes).map_err(core_err)?;
@@ -2457,14 +2548,13 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     ptr_arg(&mut x_p),
                     ptr_arg(&mut w_p),
                     ptr_arg(&mut o_p),
-                    ptr_arg(&mut s0),
-                    ptr_arg(&mut s1),
-                    ptr_arg(&mut s2),
+                    ptr_arg(&mut snap_base),
+                    u32_arg(&mut max_snaps),
                     u32_arg(&mut ch),
                     u32_arg(&mut ksz),
                     u32_arg(&mut nb),
                 ];
-                // SAFETY: `x_ptr`, `out_buf` hold `batch * stride` f32s; optional `s0..s2` hold `stride * (ksz-1)` f32s.
+                // SAFETY: `x_ptr`, `out_buf` hold `batch * stride` f32s; optional `snap_base` holds `max_snaps * stride * (ksz-1)`.
                 unsafe { self.k.gdp_conv1d_silu_batch.launch((ch.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
                     .map_err(hip_err)?;
             }
@@ -2526,7 +2616,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             unsafe { self.k.gdp_post_norm_batch.launch((nb, hv.div_ceil(4), 1), (128, 1, 1), &mut args_n) }
                 .map_err(hip_err)?;
         } else {
-            let (mut s0, mut s1, mut s2) = snap_handles(|s| s.recurrent.handle);
+            let (mut snap_base, mut max_snaps) = snap_info(|s| s.recurrent.handle);
             let mut rec = st.recurrent.handle;
             let mut q = self.scratch.gdp_q.handle;
             let mut k = self.scratch.gdp_k.handle;
@@ -2557,9 +2647,8 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 ptr_arg(&mut dt_bias),
                 ptr_arg(&mut o_norm),
                 ptr_arg(&mut normed),
-                ptr_arg(&mut s0),
-                ptr_arg(&mut s1),
-                ptr_arg(&mut s2),
+                ptr_arg(&mut snap_base),
+                u32_arg(&mut max_snaps),
                 u32_arg(&mut hqk),
                 u32_arg(&mut hv),
                 u32_arg(&mut qkd),
@@ -2568,7 +2657,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 u32_arg(&mut nb),
                 f32_arg(&mut eps),
             ];
-            // SAFETY: all batched GDP scratch and optional snapshot buffers match `batch <= MAX_GPU_BATCH`.
+            // SAFETY: all batched GDP scratch and optional strided snapshot buffers match `batch <= MAX_GPU_BATCH`.
             unsafe { self.k.gdp_recurrent_norm_batch.launch((hv, 1, 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
         }
 
@@ -4193,7 +4282,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         if want_last_logits {
             let last_h_ptr = out_h_ptr + ((batch - 1) * d * 4) as u64;
             let head = if use_draft_lm_head {
-                mtp.lm_head_q8.as_ref().unwrap_or(&self.output_weight)
+                mtp.lm_head_q4.as_ref().unwrap_or(&self.output_weight)
             } else {
                 &self.output_weight
             };
@@ -4736,17 +4825,18 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         self.step_greedy_target_only(token)
     }
 
-    /// Runs a batched target verification pass over `tokens` (`1 + K`) and returns only the `1 + K`
-    /// greedy argmax token IDs (4*(1+K) bytes D2H instead of transferring full FP32 logits).
-    /// Must be followed by `commit_verified(accepted)`.
-    pub fn verify_batch_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+    fn max_verify_batch_len(&self) -> usize {
+        self.mtp.as_ref().map_or(1, |m| m.max_snaps + 1).min(MAX_GPU_BATCH)
+    }
+
+    fn verify_batch_inner(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         if tokens.is_empty() {
-            return Err(ModelError::Format("verify_batch_greedy requires at least one token".into()));
+            return Err(ModelError::Format("verify_batch requires at least one token".into()));
         }
-        let max_verify = self.cfg.mtp.map_or(1, |m| m.depth + 1).min(MAX_GPU_BATCH);
+        let max_verify = self.max_verify_batch_len();
         if tokens.len() > max_verify {
             return Err(ModelError::Format(format!(
-                "verify_batch_greedy length {} exceeds maximum {max_verify}",
+                "verify_batch length {} exceeds maximum {max_verify}",
                 tokens.len()
             )));
         }
@@ -4763,46 +4853,41 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             )));
         }
         let start_pos = self.pos;
-        let sparse_gt_topk = start_pos + tokens.len() > self.cfg.dsa.topk;
+        let b_len = tokens.len();
+        let sparse_gt_topk = start_pos + b_len > self.cfg.dsa.topk;
         let can_graph = !self.dev.timing()
             && (!sparse_gt_topk
                 || (self.cfg.dsa.n_heads == 4
                     && self.cfg.dsa.head_dim == 128
-                    && tokens.len() * self.max_seq <= self.scratch.dsa_scores_cap));
+                    && b_len * self.max_seq <= self.scratch.dsa_scores_cap));
         if can_graph {
             self.upload_u32s(&self.scratch.token_ids, tokens)?;
             self.upload_u32s(&self.scratch.d_pos, &[start_pos as u32])?;
             let need_capture = if sparse_gt_topk {
-                self.graph_verify_sparse.as_ref().is_none_or(|(b, _)| *b != tokens.len())
+                self.graph_verify_sparse[b_len].is_none()
             } else {
-                self.graph_verify.as_ref().is_none_or(|(b, _)| *b != tokens.len())
+                self.graph_verify[b_len].is_none()
             };
             if need_capture {
-                let old = if sparse_gt_topk { self.graph_verify_sparse.take() } else { self.graph_verify.take() };
-                if let Some((_, g)) = old {
-                    let _ = self.dev.destroy_graph(g);
-                }
                 self.dev.begin_capture().map_err(hip_err)?;
-                let body = self.enqueue_target_graph_body(tokens.len(), true, sparse_gt_topk);
+                let body = self.enqueue_target_graph_body(b_len, true, sparse_gt_topk);
                 let captured = self.dev.end_capture().map_err(hip_err);
                 body?;
                 if sparse_gt_topk {
-                    self.graph_verify_sparse = Some((tokens.len(), captured?));
+                    self.graph_verify_sparse[b_len] = Some(captured?);
                 } else {
-                    self.graph_verify = Some((tokens.len(), captured?));
+                    self.graph_verify[b_len] = Some(captured?);
                 }
             }
             let graph = if sparse_gt_topk {
-                &self.graph_verify_sparse.as_ref().expect("captured above").1
+                self.graph_verify_sparse[b_len].as_ref().expect("captured above")
             } else {
-                &self.graph_verify.as_ref().expect("captured above").1
+                self.graph_verify[b_len].as_ref().expect("captured above")
             };
             self.dev.launch_graph(graph).map_err(hip_err)?;
-            self.pos += tokens.len();
+            self.pos += b_len;
             self.pending_verify = Some(PendingVerifyDev { start_pos, tokens: tokens.to_vec() });
-            let mut bytes = vec![0u8; tokens.len() * 4];
-            self.dev.download(&self.scratch.argmax_tok, &mut bytes).map_err(core_err)?;
-            return Ok(bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect());
+            return Ok(());
         }
 
         if let Some(mtp) = &self.mtp {
@@ -4813,12 +4898,19 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         self.enqueue_target_batch(tokens, true, true, false)?;
         if let Some(mtp) = &self.mtp {
             self.dev
-                .copy_dto_d(&mtp.verify_hiddens, 0, &self.scratch.final_h, 0, tokens.len() * self.cfg.dim * 4)
+                .copy_dto_d(&mtp.verify_hiddens, 0, &self.scratch.final_h, 0, b_len * self.cfg.dim * 4)
                 .map_err(core_err)?;
         }
         self.pending_verify = Some(PendingVerifyDev { start_pos, tokens: tokens.to_vec() });
-        self.launch_argmax_fast(self.scratch.logits_verify.handle, self.scratch.argmax_tok.handle, tokens.len())?;
+        self.launch_argmax_fast(self.scratch.logits_verify.handle, self.scratch.argmax_tok.handle, b_len)?;
+        Ok(())
+    }
 
+    /// Runs a batched target verification pass over `tokens` (`1 + K`) and returns only the `1 + K`
+    /// greedy argmax token IDs (4*(1+K) bytes D2H instead of transferring full FP32 logits).
+    /// Must be followed by `commit_verified(accepted)`.
+    pub fn verify_batch_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        self.verify_batch_inner(tokens)?;
         let mut bytes = vec![0u8; tokens.len() * 4];
         self.dev.download(&self.scratch.argmax_tok, &mut bytes).map_err(core_err)?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect())
@@ -4911,7 +5003,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
             return Ok(stats);
         }
 
-        let depth = guesses.min(self.mtp_depth());
+        let depth = guesses.min(self.max_verify_guesses());
         while stats.produced < max_new {
             let remaining = max_new - stats.produced;
             let want = depth.min(remaining.saturating_sub(1));
@@ -5297,6 +5389,10 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         Ok(Some(logits))
     }
 
+    fn max_verify_guesses(&self) -> usize {
+        self.mtp.as_ref().map_or(0, |m| m.max_snaps)
+    }
+
     fn draft_mtp(
         &mut self,
         anchor_token: u32,
@@ -5315,7 +5411,7 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         let base_mtp_pos = self.mtp_pos;
         let room_target = self.max_seq.saturating_sub(self.pos + 1);
         let room_mtp = self.max_seq.saturating_sub(base_mtp_pos);
-        let steps = num_drafts.min(mtp_cfg.depth).min(room_target).min(room_mtp);
+        let steps = num_drafts.min(mtp.max_snaps).min(room_target).min(room_mtp);
         if steps == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -5439,31 +5535,134 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         Ok((drafts, all_logits))
     }
 
-    fn verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
-        if tokens.is_empty() {
-            return Err(ModelError::Format("verify_batch requires at least one token".into()));
+    fn draft_mtp_adaptive(&mut self, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        let Some(mtp_cfg) = self.cfg.mtp else {
+            return Ok(Vec::new());
+        };
+        if max_drafts == 0 || self.pos == 0 {
+            return Ok(Vec::new());
         }
-        let max_verify = self.cfg.mtp.map_or(1, |m| m.depth + 1).min(MAX_GPU_BATCH);
-        if tokens.len() > max_verify {
-            return Err(ModelError::Format(format!(
-                "verify_batch length {} exceeds maximum {max_verify}",
-                tokens.len()
-            )));
+        let max_snaps = self.mtp.as_ref().map_or(0, |m| m.max_snaps);
+        let base_mtp_pos = self.mtp_pos;
+        let room_target = self.max_seq.saturating_sub(self.pos + 1);
+        let room_mtp = self.max_seq.saturating_sub(base_mtp_pos);
+        let steps = max_drafts.min(max_snaps).min(room_target).min(room_mtp);
+        if steps <= 1 {
+            return Ok(self.draft_mtp(anchor_token, steps, false)?.0);
         }
-        let start_pos = self.pos;
-        if let Some(mtp) = &self.mtp {
-            self.dev
-                .copy_dto_d(&mtp.prev_target_hidden_verify, 0, &mtp.last_target_hidden, 0, self.cfg.dim * 4)
-                .map_err(core_err)?;
-        }
-        self.enqueue_target_batch(tokens, true, true, false)?;
-        if let Some(mtp) = &self.mtp {
-            self.dev
-                .copy_dto_d(&mtp.verify_hiddens, 0, &self.scratch.final_h, 0, tokens.len() * self.cfg.dim * 4)
-                .map_err(core_err)?;
-        }
-        self.pending_verify = Some(PendingVerifyDev { start_pos, tokens: tokens.to_vec() });
 
+        let mut drafts = Vec::with_capacity(steps);
+        let mut cur_tok = anchor_token;
+        for d in 0..steps {
+            let step_pos = base_mtp_pos + d;
+            let sparse_gt_topk = step_pos >= mtp_cfg.dsa.topk;
+            let can_graph =
+                !self.dev.timing() && (!sparse_gt_topk || (mtp_cfg.dsa.n_heads == 4 && mtp_cfg.dsa.head_dim == 128));
+            let slot = if d == 0 {
+                0usize
+            } else if d % 2 == 1 {
+                1usize
+            } else {
+                2usize
+            };
+
+            let mtp_draft_toks = self.mtp.as_ref().expect("mtp checked above").draft_toks.handle;
+            let mtp_draft_margin = self.mtp.as_ref().expect("mtp checked above").draft_margin.handle;
+            self.upload_u32s(&self.mtp.as_ref().expect("mtp").draft_toks, &[cur_tok])?;
+
+            if can_graph {
+                self.upload_u32s(&self.scratch.d_mtp_pos, &[step_pos as u32])?;
+                let need_capture = if sparse_gt_topk {
+                    self.graph_draft_step_sparse[slot].is_none()
+                } else {
+                    self.graph_draft_step[slot].is_none()
+                };
+                if need_capture {
+                    let mtp_ref = self.mtp.as_ref().expect("mtp checked above");
+                    let (in_h_ptr, out_h_ptr) = match slot {
+                        0 => (mtp_ref.last_target_hidden.handle, mtp_ref.next_h_a.handle),
+                        1 => (mtp_ref.next_h_a.handle, mtp_ref.next_h_b.handle),
+                        _ => (mtp_ref.next_h_b.handle, mtp_ref.next_h_a.handle),
+                    };
+                    let d_mtp_pos_ptr = self.scratch.d_mtp_pos.handle;
+                    self.dev.begin_capture().map_err(hip_err)?;
+                    let r1 = self.enqueue_mtp_batch_inner(
+                        mtp_ref,
+                        0,
+                        Some((d_mtp_pos_ptr, 0, sparse_gt_topk)),
+                        mtp_draft_toks,
+                        in_h_ptr,
+                        1,
+                        out_h_ptr,
+                        true,
+                        true,
+                    );
+                    let r2 = r1.and_then(|()| {
+                        self.launch_argmax_top2(self.scratch.logits.handle, mtp_draft_toks + 4, mtp_draft_margin, 1)
+                    });
+                    let captured = self.dev.end_capture().map_err(hip_err);
+                    r2?;
+                    if sparse_gt_topk {
+                        self.graph_draft_step_sparse[slot] = Some(captured?);
+                    } else {
+                        self.graph_draft_step[slot] = Some(captured?);
+                    }
+                }
+                let graph = if sparse_gt_topk {
+                    self.graph_draft_step_sparse[slot].as_ref().expect("captured above")
+                } else {
+                    self.graph_draft_step[slot].as_ref().expect("captured above")
+                };
+                self.dev.launch_graph(graph).map_err(hip_err)?;
+            } else {
+                let mtp_ref = self.mtp.as_ref().expect("mtp checked above");
+                let (in_h_ptr, out_h_ptr) = match slot {
+                    0 => (mtp_ref.last_target_hidden.handle, mtp_ref.next_h_a.handle),
+                    1 => (mtp_ref.next_h_a.handle, mtp_ref.next_h_b.handle),
+                    _ => (mtp_ref.next_h_b.handle, mtp_ref.next_h_a.handle),
+                };
+                self.enqueue_mtp_batch_inner(
+                    mtp_ref,
+                    step_pos,
+                    None,
+                    mtp_draft_toks,
+                    in_h_ptr,
+                    1,
+                    out_h_ptr,
+                    true,
+                    true,
+                )?;
+                self.launch_argmax_top2(self.scratch.logits.handle, mtp_draft_toks + 4, mtp_draft_margin, 1)?;
+            }
+
+            let mtp_ref = self.mtp.as_ref().expect("mtp checked above");
+            let mut raw_toks = [0u8; 8];
+            self.dev.download(&mtp_ref.draft_toks, &mut raw_toks).map_err(core_err)?;
+            let next_tok = u32::from_le_bytes([raw_toks[4], raw_toks[5], raw_toks[6], raw_toks[7]]);
+            let mut raw_margin = [0u8; 4];
+            self.dev.download(&mtp_ref.draft_margin, &mut raw_margin).map_err(core_err)?;
+            let margin = f32::from_le_bytes(raw_margin);
+
+            drafts.push(next_tok);
+            cur_tok = next_tok;
+
+            // Confidence-gated early stop: stop drafting if top1 - top2 logit margin is too narrow
+            // to justify another MTP step; push further (up to `steps`) when the draft is sharp.
+            let min_margin = match d {
+                0 => 0.6f32,
+                1 => 1.0f32,
+                _ => 1.8f32,
+            };
+            if margin < min_margin {
+                break;
+            }
+        }
+        self.mtp_slot0_synced = Some((self.pos, anchor_token));
+        Ok(drafts)
+    }
+
+    fn verify_batch(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.verify_batch_inner(tokens)?;
         let vocab = self.cfg.vocab_size;
         let mut bytes = vec![0u8; tokens.len() * vocab * 4];
         self.dev.download(&self.scratch.logits_verify, &mut bytes).map_err(core_err)?;
@@ -5473,6 +5672,14 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
             out.push(slice.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect());
         }
         Ok(out)
+    }
+
+    fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        self.verify_batch_greedy(tokens)
+    }
+
+    fn step_argmax(&mut self, token: u32) -> Result<u32, ModelError> {
+        self.step_greedy(token)
     }
 
     fn commit_verified(&mut self, accepted: usize) -> Result<(), ModelError> {
@@ -5488,7 +5695,7 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
         if let Some(mtp) = &self.mtp {
             if accepted < k {
                 for (slot, st) in self.gdp_states.iter().enumerate() {
-                    st.copy_from(self.dev, &mtp.gdp_snapshots[accepted][slot])?;
+                    st.copy_from_snapshot(self.dev, &mtp.gdp_snapshots[slot], accepted)?;
                 }
             }
             self.dev

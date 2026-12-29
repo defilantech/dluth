@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle
+# Bug: nemochonk_matvec_q4 omits the `- 8.0f * sx` zero-point term.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -2627,7 +2627,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_matvec_q4(
+         Q4_WORD_DOT((pack_v).y, x4[xb + 2u], x4[xb + 3u], p, sx); \
+         Q4_WORD_DOT((pack_v).z, x4[xb + 4u], x4[xb + 5u], p, sx); \
+         Q4_WORD_DOT((pack_v).w, x4[xb + 6u], x4[xb + 7u], p, sx); \
+-        acc += (p - 8.0f * sx) * (sc_v); \
++        acc += p * (sc_v); \
+     } while (0)
+ 
+     float acc = 0.0f;

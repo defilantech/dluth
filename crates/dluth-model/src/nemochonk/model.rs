@@ -440,6 +440,12 @@ pub trait NemoChonkOps {
         self.cfg().mtp.map_or(0, |m| m.depth)
     }
 
+    /// Maximum number of speculative guesses that `verify_batch` can verify and roll back in a
+    /// single sweep (may exceed `mtp_depth()` for recurrent MTP or prompt/output n-gram lookup).
+    fn max_verify_guesses(&self) -> usize {
+        self.mtp_depth()
+    }
+
     /// Runs up to `num_drafts` autoregressive MTP draft steps from `(anchor_token, last_hidden)`
     /// without advancing committed target or MTP state. When `return_logits` is true, also returns
     /// each draft step's FP32 `[vocab_size]` logits (used by golden and parity tests).
@@ -452,11 +458,38 @@ pub trait NemoChonkOps {
         Ok((Vec::new(), Vec::new()))
     }
 
+    /// Runs confidence-gated autoregressive MTP drafting up to `max_drafts` steps, stopping early
+    /// when draft confidence is low. Defaults to fixed `draft_mtp`.
+    fn draft_mtp_adaptive(&mut self, anchor_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+        Ok(self.draft_mtp(anchor_token, max_drafts, false)?.0)
+    }
+
     /// Runs a batched target verification pass over `tokens` (`1 + K`: anchor plus `K` drafts),
     /// snapshotting GDP states for rollback, and returns FP32 `[vocab_size]` logits for every
     /// position `0..=K`. Must be followed by `commit_verified(accepted)`.
     fn verify_batch(&mut self, _tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         Err(ModelError::Format("verify_batch is not supported by this backend".into()))
+    }
+
+    /// Greedy variant of `verify_batch`: returns only the `1 + K` argmax token IDs, allowing GPU
+    /// backends to replay captured graphs without downloading `[1 + K, vocab_size]` logits.
+    fn verify_batch_argmax(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        let logits = self.verify_batch(tokens)?;
+        Ok(logits
+            .iter()
+            .map(|row| {
+                row.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0)
+            })
+            .collect())
+    }
+
+    /// Greedy variant of `step_token_inner(token, true)`: advances by one token and returns its
+    /// argmax token ID without transferring `[vocab_size]` logits to the host.
+    fn step_argmax(&mut self, token: u32) -> Result<u32, ModelError> {
+        let logits = self
+            .step_token_inner(token, true)?
+            .ok_or_else(|| ModelError::Format("step_token_inner returned no logits".into()))?;
+        Ok(logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(0))
     }
 
     /// Commits `accepted` drafted tokens (`0..=K`) from the preceding `verify_batch`, rolling back
@@ -897,22 +930,23 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
         Ok(logits)
     }
 
+    fn max_verify_guesses(&self) -> usize {
+        self.mtp_depth().max(7)
+    }
+
     fn draft_mtp(
         &mut self,
         anchor_token: u32,
         num_drafts: usize,
         return_logits: bool,
     ) -> Result<(Vec<u32>, Vec<Vec<f32>>), ModelError> {
-        let Some(mtp_cfg) = self.cfg.mtp else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        if num_drafts == 0 || self.pos == 0 {
+        if self.cfg.mtp.is_none() || num_drafts == 0 || self.pos == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         let base_mtp_pos = self.mtp.as_ref().expect("mtp").pos;
         let room_target = self.max_seq.saturating_sub(self.pos + 1);
         let room_mtp = self.max_seq.saturating_sub(base_mtp_pos);
-        let steps = num_drafts.min(mtp_cfg.depth).min(room_target).min(room_mtp);
+        let steps = num_drafts.min(self.max_verify_guesses()).min(room_target).min(room_mtp);
         if steps == 0 {
             return Ok((Vec::new(), Vec::new()));
         }

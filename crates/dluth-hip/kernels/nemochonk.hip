@@ -1346,6 +1346,124 @@ extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_matmul_bf16(
     }
 }
 
+// 20b. Single-weight-pass BF16 matmul for speculative verification batches `5 <= batch <= 15`
+//      (streams each weight row ONCE for up to 8 tokens instead of twice at `B = 5..8`).
+//      Compile-time `NB` specialization keeps all `a[0..NB-1]` accumulators strictly in VGPRs
+//      (avoiding dynamic register-file indexing that doubles latency at `nb = 5, 6, 7`).
+//      Grid: (ceil(rows / 4), ceil(batch / 8), 1), Block: (128, 1, 1).
+template <uint32_t NB>
+__device__ __forceinline__ void matmul_bf16_b8_specialized(
+    const uint4* __restrict__ w4,
+    const float4* __restrict__ xbase,
+    uint64_t stride4,
+    uint32_t nvec,
+    uint32_t lane,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t row,
+    uint32_t b0,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    float a[NB];
+    #pragma unroll
+    for (uint32_t bi = 0u; bi < NB; ++bi) a[bi] = 0.0f;
+
+    #define DOT_B8_STEP(pack_v, k2_v) do { \
+        float w0 = bf16_to_f32((pack_v).x & 0xFFFFu); \
+        float w1 = bf16_to_f32((pack_v).x >> 16); \
+        float w2 = bf16_to_f32((pack_v).y & 0xFFFFu); \
+        float w3 = bf16_to_f32((pack_v).y >> 16); \
+        float w4v = bf16_to_f32((pack_v).z & 0xFFFFu); \
+        float w5 = bf16_to_f32((pack_v).z >> 16); \
+        float w6 = bf16_to_f32((pack_v).w & 0xFFFFu); \
+        float w7 = bf16_to_f32((pack_v).w >> 16); \
+        _Pragma("unroll") \
+        for (uint32_t bi = 0u; bi < NB; ++bi) { \
+            const float4* xb_ptr = xbase + bi * stride4; \
+            float4 xa = xb_ptr[(k2_v)]; \
+            float4 xb = xb_ptr[(k2_v) + 1u]; \
+            a[bi] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w \
+                   + w4v * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w; \
+        } \
+    } while (0)
+
+    uint32_t k = lane;
+    for (; k + WARP < nvec; k += 2u * WARP) {
+        uint4 p0 = w4[k];
+        uint4 p1 = w4[k + WARP];
+        DOT_B8_STEP(p0, static_cast<uint64_t>(k) * 2u);
+        DOT_B8_STEP(p1, static_cast<uint64_t>(k + WARP) * 2u);
+    }
+    if (k < nvec) {
+        uint4 p0 = w4[k];
+        DOT_B8_STEP(p0, static_cast<uint64_t>(k) * 2u);
+    }
+    #undef DOT_B8_STEP
+
+    float inv_clamp = apply_clamped_relu2 ? (1.0f / clamp_scale) : 0.0f;
+    #pragma unroll
+    for (uint32_t bi = 0u; bi < NB; ++bi) {
+        float v = warp_sum(a[bi]);
+        if (lane == 0u) {
+            if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+            out[static_cast<uint64_t>(b0 + bi) * rows + row] = v;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void nemochonk_matmul_bf16_b8(
+    const uint16_t* __restrict__ weight,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    uint32_t b0 = blockIdx.y * 8u;
+    if (row >= rows || b0 >= batch) return;
+    uint32_t nb = (batch - b0 < 8u) ? (batch - b0) : 8u;
+
+    const uint16_t* row_ptr = weight + static_cast<uint64_t>(row) * cols;
+    if ((cols & 7u) == 0u && ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u)) {
+        const uint4* w4 = reinterpret_cast<const uint4*>(row_ptr);
+        const float4* xbase = reinterpret_cast<const float4*>(x + static_cast<uint64_t>(b0) * cols);
+        uint64_t stride4 = static_cast<uint64_t>(cols >> 2);
+        uint32_t nvec = cols >> 3;
+        switch (nb) {
+            case 8u: matmul_bf16_b8_specialized<8u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 7u: matmul_bf16_b8_specialized<7u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 6u: matmul_bf16_b8_specialized<6u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 5u: matmul_bf16_b8_specialized<5u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 4u: matmul_bf16_b8_specialized<4u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 3u: matmul_bf16_b8_specialized<3u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            case 2u: matmul_bf16_b8_specialized<2u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+            default: matmul_bf16_b8_specialized<1u>(w4, xbase, stride4, nvec, lane, out, rows, row, b0, apply_clamped_relu2, clamp_scale); return;
+        }
+    }
+
+    float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = lane; k < cols; k += WARP) {
+        float wv = bf16_to_f32(row_ptr[k]);
+        for (uint32_t bi = 0u; bi < nb; ++bi) {
+            a[bi] += wv * x[static_cast<uint64_t>(b0 + bi) * cols + k];
+        }
+    }
+    float inv_clamp = apply_clamped_relu2 ? (1.0f / clamp_scale) : 0.0f;
+    for (uint32_t bi = 0u; bi < nb; ++bi) {
+        float v = warp_sum(a[bi]);
+        if (lane == 0u) {
+            if (apply_clamped_relu2 != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+            out[static_cast<uint64_t>(b0 + bi) * rows + row] = v;
+        }
+    }
+}
+
 // 21. Batched standard LayerNorm: Grid (batch, 1, 1), Block (256, 1, 1).
 extern "C" __global__ void nemochonk_layernorm_batch(
     const float* __restrict__ x,
@@ -2454,6 +2572,118 @@ extern "C" __global__ void nemochonk_matvec_q8(
     }
 }
 
+// 38b. Draft-only symmetric per-32-block Q4_0 quantizer (BF16 -> packed 4-bit codes + BF16 scales).
+//      Used strictly for speculative MTP drafting (`lm_head_q4`), cutting draft head DRAM by ~1.89x
+//      vs Q8_0 (`226 MB` vs `428 MB`) and saving ~202 MB unified memory with zero target quality loss.
+//      Grid: (rows, ceil((cols / 32) / 8), 1), Block: (256, 1, 1) (1 wave = 1 block of 32).
+extern "C" __global__ void nemochonk_quantize_bf16_to_q4(
+    const uint16_t* __restrict__ src_bf16,
+    uint8_t* __restrict__ dst_codes,
+    uint16_t* __restrict__ dst_scales,
+    uint32_t rows,
+    uint32_t cols
+) {
+    uint32_t row = blockIdx.x;
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t num_blocks = cols >> 5;
+    uint32_t blk = blockIdx.y * 8u + wave;
+    if (row >= rows || blk >= num_blocks) return;
+
+    uint64_t idx = static_cast<uint64_t>(row) * cols + static_cast<uint64_t>(blk) * 32u + lane;
+    float v = bf16_to_f32(src_bf16[idx]);
+    float amax = __shfl(warp_max(fabsf(v)), 0, WARP);
+    uint16_t sc_bf16 = f32_to_bf16_rne((amax > 0.0f) ? (amax / 7.0f) : 0.0f);
+    float sc = bf16_to_f32(sc_bf16);
+    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (lane == 0u) {
+        dst_scales[static_cast<uint64_t>(row) * num_blocks + blk] = sc_bf16;
+    }
+    int q = static_cast<int>(rintf(v * inv_sc));
+    if (q > 7) q = 7;
+    if (q < -8) q = -8;
+    uint32_t uq = static_cast<uint32_t>(q + 8);
+    uint32_t hi = __shfl_xor(uq, 1, WARP);
+    if ((lane & 1u) == 0u) {
+        uint64_t dst_off = static_cast<uint64_t>(row) * (cols >> 1) + static_cast<uint64_t>(blk) * 16u + (lane >> 1);
+        dst_codes[dst_off] = static_cast<uint8_t>((uq & 0xFu) | ((hi & 0xFu) << 4));
+    }
+}
+
+// 38c. Wave32 Q4_0 GEMV (4 waves = 4 rows/WG, 2x prefetched coalesced uint4 = 32 Q4 weights/block,
+//      factored zero-point `- 8 * sum(x)` to eliminate 32 subtracts per block).
+//      Grid: (ceil(rows / 4), 1, 1), Block: (128, 1, 1).
+extern "C" __global__ __launch_bounds__(128, 6) void nemochonk_matvec_q4(
+    const uint8_t* __restrict__ codes,
+    const uint16_t* __restrict__ scales,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale
+) {
+    uint32_t wave = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * 4u + wave;
+    if (row >= rows) return;
+
+    uint32_t num_blocks = cols >> 5;
+    const uint4* q4 = reinterpret_cast<const uint4*>(codes + static_cast<uint64_t>(row) * (cols >> 1));
+    const uint16_t* sc_row = scales + static_cast<uint64_t>(row) * num_blocks;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+
+    #define Q4_WORD_DOT(word_v, xa, xb, dot_acc, sx_acc) do { \
+        (sx_acc) += (xa).x + (xa).y + (xa).z + (xa).w + (xb).x + (xb).y + (xb).z + (xb).w; \
+        (dot_acc) += static_cast<float>((word_v) & 0xFu) * (xa).x \
+                   + static_cast<float>(((word_v) >> 4) & 0xFu) * (xa).y \
+                   + static_cast<float>(((word_v) >> 8) & 0xFu) * (xa).z \
+                   + static_cast<float>(((word_v) >> 12) & 0xFu) * (xa).w \
+                   + static_cast<float>(((word_v) >> 16) & 0xFu) * (xb).x \
+                   + static_cast<float>(((word_v) >> 20) & 0xFu) * (xb).y \
+                   + static_cast<float>(((word_v) >> 24) & 0xFu) * (xb).z \
+                   + static_cast<float>(((word_v) >> 28) & 0xFu) * (xb).w; \
+    } while (0)
+
+    #define Q4_BLK_ACCUM(pack_v, sc_v, blk_idx) do { \
+        uint32_t xb = (blk_idx) * 8u; \
+        float p = 0.0f; \
+        float sx = 0.0f; \
+        Q4_WORD_DOT((pack_v).x, x4[xb + 0u], x4[xb + 1u], p, sx); \
+        Q4_WORD_DOT((pack_v).y, x4[xb + 2u], x4[xb + 3u], p, sx); \
+        Q4_WORD_DOT((pack_v).z, x4[xb + 4u], x4[xb + 5u], p, sx); \
+        Q4_WORD_DOT((pack_v).w, x4[xb + 6u], x4[xb + 7u], p, sx); \
+        acc += (p - 8.0f * sx) * (sc_v); \
+    } while (0)
+
+    float acc = 0.0f;
+    uint32_t b = lane;
+    for (; b + WARP < num_blocks; b += 2u * WARP) {
+        uint4 p0 = q4[b];
+        float s0 = bf16_to_f32(sc_row[b]);
+        uint4 p1 = q4[b + WARP];
+        float s1 = bf16_to_f32(sc_row[b + WARP]);
+        Q4_BLK_ACCUM(p0, s0, b);
+        Q4_BLK_ACCUM(p1, s1, b + WARP);
+    }
+    if (b < num_blocks) {
+        uint4 p0 = q4[b];
+        float s0 = bf16_to_f32(sc_row[b]);
+        Q4_BLK_ACCUM(p0, s0, b);
+    }
+
+    #undef Q4_BLK_ACCUM
+    #undef Q4_WORD_DOT
+
+    acc = warp_sum(acc);
+    if (lane == 0u) {
+        if (apply_clamped_relu2 != 0u) {
+            acc = clamped_relu2_f32(acc, clamp_scale, 1.0f / clamp_scale);
+        }
+        out[row] = acc;
+    }
+}
+
 // 39. Batched Wave32 Q8_0 matmul (`BT = 16`, specialized `nb = 2, 3, 4, 8, 16`).
 //     Grid: (ceil(rows / 4), ceil(batch / 16), 1), Block: (128, 1, 1).
 extern "C" __global__ void nemochonk_matmul_q8(
@@ -3017,9 +3247,8 @@ extern "C" __global__ void nemochonk_gdp_conv1d_silu_batch(
     const float* __restrict__ x,
     const float* __restrict__ weight,
     float* __restrict__ out,
-    float* __restrict__ snap0,
-    float* __restrict__ snap1,
-    float* __restrict__ snap2,
+    float* __restrict__ snap_base,
+    uint32_t max_snaps,
     uint32_t channels,
     uint32_t kernel,
     uint32_t batch
@@ -3029,6 +3258,7 @@ extern "C" __global__ void nemochonk_gdp_conv1d_silu_batch(
     uint32_t taps = kernel - 1u;
     const float* w = weight + static_cast<uint64_t>(c) * kernel;
     float* h_ptr = history + static_cast<uint64_t>(c) * taps;
+    uint64_t snap_stride = static_cast<uint64_t>(channels) * taps;
 
     float w_reg[8];
     float h_reg[7];
@@ -3044,9 +3274,8 @@ extern "C" __global__ void nemochonk_gdp_conv1d_silu_batch(
             for (uint32_t j = 0; j + 1u < taps; ++j) h_reg[j] = h_reg[j + 1u];
             h_reg[taps - 1u] = xc;
         }
-        float* snap = (b == 0u) ? snap0 : ((b == 1u) ? snap1 : ((b == 2u) ? snap2 : nullptr));
-        if (snap != nullptr && b + 1u < batch) {
-            float* sh = snap + static_cast<uint64_t>(c) * taps;
+        if (snap_base != nullptr && b < max_snaps && b + 1u < batch) {
+            float* sh = snap_base + static_cast<uint64_t>(b) * snap_stride + static_cast<uint64_t>(c) * taps;
             for (uint32_t j = 0; j < taps; ++j) sh[j] = h_reg[j];
         }
     }
@@ -3067,9 +3296,8 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
     const float* __restrict__ dt_bias,
     const float* __restrict__ o_norm_w,
     float* __restrict__ normed_all,
-    float* __restrict__ snap0,
-    float* __restrict__ snap1,
-    float* __restrict__ snap2,
+    float* __restrict__ snap_base,
+    uint32_t max_snaps,
     uint32_t heads_qk,
     uint32_t heads_v,
     uint32_t qk_dim,
@@ -3206,9 +3434,9 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
                 }
             }
 
-            float* snap = (b == 0u) ? snap0 : ((b == 1u) ? snap1 : ((b == 2u) ? snap2 : nullptr));
-            if (snap != nullptr && b + 1u < batch) {
-                float* S_snap = snap + static_cast<uint64_t>(hv) * (64u * 128u);
+            if (snap_base != nullptr && b < max_snaps && b + 1u < batch) {
+                uint64_t snap_stride = static_cast<uint64_t>(heads_v) * (64u * 128u);
+                float* S_snap = snap_base + static_cast<uint64_t>(b) * snap_stride + static_cast<uint64_t>(hv) * (64u * 128u);
                 #pragma unroll
                 for (uint32_t r = 0; r < 8u; ++r) {
                     uint32_t dv = wave + r * NWAVES;
@@ -3329,9 +3557,9 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
         for (uint32_t dv = tid; dv < v_dim; dv += blockDim.x) {
             normed_out[o_base + dv] = sh_gated[dv] * o_scale * o_norm_w[o_base + dv];
         }
-        float* snap = (b == 0u) ? snap0 : ((b == 1u) ? snap1 : ((b == 2u) ? snap2 : nullptr));
-        if (snap != nullptr && b + 1u < batch) {
-            float* S_snap = snap + static_cast<uint64_t>(hv) * v_dim * qk_dim;
+        if (snap_base != nullptr && b < max_snaps && b + 1u < batch) {
+            uint64_t snap_stride = static_cast<uint64_t>(heads_v) * s_elems;
+            float* S_snap = snap_base + static_cast<uint64_t>(b) * snap_stride + static_cast<uint64_t>(hv) * s_elems;
             for (uint32_t idx = tid; idx < s_elems; idx += blockDim.x) S_snap[idx] = S[idx];
         }
         __syncthreads();
@@ -4750,6 +4978,146 @@ extern "C" __global__ void nemochonk_argmax_reduce(
             bi = sh_i[1];
         }
         out_tokens[b] = bi;
+    }
+}
+
+// 50b. Two-stage parallel top-2 argmax reporting `(top1_token, top1 - top2)` logit margin for
+//      adaptive confidence-gated MTP drafting (zero extra DRAM pass over vocab logits).
+//      Stage 1 Grid: (64, batch, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_argmax_part_top2(
+    const float* __restrict__ logits,
+    float* __restrict__ part_v1,
+    uint32_t* __restrict__ part_i1,
+    float* __restrict__ part_v2,
+    uint32_t batch,
+    uint32_t vocab_size
+) {
+    uint32_t blk = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    if (b >= batch) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t lane = tid & 31u;
+    __shared__ float sh_v1[8];
+    __shared__ uint32_t sh_i1[8];
+    __shared__ float sh_v2[8];
+
+    const float* lb = logits + static_cast<uint64_t>(b) * vocab_size;
+    float v1 = -INFINITY;
+    uint32_t i1 = 0xFFFFFFFFu;
+    float v2 = -INFINITY;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blk * blockDim.x + tid; i < vocab_size; i += stride) {
+        float v = lb[i];
+        if (v > v1 || (v == v1 && i < i1)) {
+            v2 = v1;
+            v1 = v;
+            i1 = i;
+        } else if (v > v2) {
+            v2 = v;
+        }
+    }
+    for (int off = WARP / 2; off > 0; off >>= 1) {
+        float ov1 = __shfl_down(v1, off, WARP);
+        uint32_t oi1 = __shfl_down(i1, off, WARP);
+        float ov2 = __shfl_down(v2, off, WARP);
+        if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+            v2 = fmaxf(v1, ov2);
+            v1 = ov1;
+            i1 = oi1;
+        } else if (ov1 > v2) {
+            v2 = ov1;
+        }
+    }
+    if (lane == 0u) {
+        sh_v1[wave] = v1;
+        sh_i1[wave] = i1;
+        sh_v2[wave] = v2;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv1 = -INFINITY;
+        uint32_t bi1 = 0xFFFFFFFFu;
+        float bv2 = -INFINITY;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            float cv1 = sh_v1[w];
+            uint32_t ci1 = sh_i1[w];
+            float cv2 = sh_v2[w];
+            if (cv1 > bv1 || (cv1 == bv1 && ci1 < bi1)) {
+                bv2 = fmaxf(bv1, cv2);
+                bv1 = cv1;
+                bi1 = ci1;
+            } else if (cv1 > bv2) {
+                bv2 = cv1;
+            }
+        }
+        uint32_t out_idx = b * gridDim.x + blk;
+        part_v1[out_idx] = bv1;
+        part_i1[out_idx] = bi1;
+        part_v2[out_idx] = bv2;
+    }
+}
+
+// 50c. Stage 2 top-2 argmax reduction across 64 partial pairs -> `(out_tokens[b], out_margins[b])`.
+//      Grid: (batch, 1, 1), Block: (64, 1, 1).
+extern "C" __global__ void nemochonk_argmax_reduce_top2(
+    const float* __restrict__ part_v1,
+    const uint32_t* __restrict__ part_i1,
+    const float* __restrict__ part_v2,
+    uint32_t* __restrict__ out_tokens,
+    float* __restrict__ out_margins,
+    uint32_t batch,
+    uint32_t num_parts
+) {
+    uint32_t b = blockIdx.x;
+    if (b >= batch) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t lane = tid & 31u;
+    __shared__ float sh_v1[2];
+    __shared__ uint32_t sh_i1[2];
+    __shared__ float sh_v2[2];
+
+    float v1 = -INFINITY;
+    uint32_t i1 = 0xFFFFFFFFu;
+    float v2 = -INFINITY;
+    if (tid < num_parts) {
+        uint32_t idx = b * num_parts + tid;
+        v1 = part_v1[idx];
+        i1 = part_i1[idx];
+        v2 = part_v2[idx];
+    }
+    for (int off = WARP / 2; off > 0; off >>= 1) {
+        float ov1 = __shfl_down(v1, off, WARP);
+        uint32_t oi1 = __shfl_down(i1, off, WARP);
+        float ov2 = __shfl_down(v2, off, WARP);
+        if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+            v2 = fmaxf(v1, ov2);
+            v1 = ov1;
+            i1 = oi1;
+        } else if (ov1 > v2) {
+            v2 = ov1;
+        }
+    }
+    if (lane == 0u) {
+        sh_v1[wave] = v1;
+        sh_i1[wave] = i1;
+        sh_v2[wave] = v2;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv1 = sh_v1[0];
+        uint32_t bi1 = sh_i1[0];
+        float bv2 = sh_v2[0];
+        if (sh_v1[1] > bv1 || (sh_v1[1] == bv1 && sh_i1[1] < bi1)) {
+            bv2 = fmaxf(bv1, sh_v2[1]);
+            bv1 = sh_v1[1];
+            bi1 = sh_i1[1];
+        } else if (sh_v1[1] > bv2) {
+            bv2 = sh_v1[1];
+        }
+        out_tokens[b] = bi1;
+        out_margins[b] = isfinite(bv2) ? (bv1 - bv2) : 100.0f;
     }
 }
 

@@ -7,7 +7,8 @@ use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Mo
 use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::nemochonk::{
-    self, NemoChonkEffort, NemoChonkVisionEncoder, SpecialTokenPolicy, TekkenTokenizer, DEFAULT_MAX_IMAGE_PIXELS,
+    self, NemoChonkEffort, NemoChonkOps, NemoChonkVisionEncoder, SpecialTokenPolicy, TekkenTokenizer,
+    DEFAULT_MAX_IMAGE_PIXELS,
 };
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
@@ -31,11 +32,11 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     if !args.prompt_batch_given {
         args.options.prompt_batch = 4096;
     }
-    let mtp_depth = cfg.mtp.map_or(0, |m| m.depth);
+    let mtp_present = cfg.mtp.is_some();
     if !args.head {
         args.options.guesses = 0;
     } else if !args.guesses_given {
-        args.options.guesses = mtp_depth;
+        args.options.guesses = if mtp_present { 5 } else { 0 };
     }
     let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
     let tokenizer = TekkenTokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
@@ -54,12 +55,14 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
     eprintln!("dluth-hip: loaded NemoChonk onto {} in {:.2}s", dev.gcn_arch(), t0.elapsed().as_secs_f64());
 
+    let max_spec = ops.max_verify_guesses();
     let model = HipNemoChonk::from_ops(ops);
     let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
     let mut summary = format!(
-        "{} context {context} tokens, {} MTP guesses, prompt batch {}",
+        "{} context {context} tokens, {} adaptive MTP guesses (+{} n-gram suffix), prompt batch {}",
         dev.gcn_arch(),
-        args.options.guesses.min(mtp_depth),
+        args.options.guesses.min(max_spec),
+        if args.options.guesses > 0 { max_spec } else { 0 },
         args.options.prompt_batch
     );
     if let Some(vis) = vision {

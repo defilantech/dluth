@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve ngram_suffix_draft_prefers_longest_and_most_recent_match
+# Bug: ngram_suffix_draft checks shortest n-grams first instead of longest first.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4097,7 +4097,7 @@ fn ngram_suffix_draft(history: &[u32], anchor: u32, max_drafts: usize, min_ngram
+     let min_n = min_ngram.clamp(3, 6);
+     let len = history.len();
+     let window_start = len.saturating_sub(32_768);
+-    for n in (min_n..=6).rev() {
++    for n in min_n..=6 {
+         let prefix_len = n - 1;
+         if len < prefix_len + 3 {
+             continue;

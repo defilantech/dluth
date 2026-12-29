@@ -2864,3 +2864,341 @@ fn nemochonk_gpu_gdp_wy_and_fused_wide_match_cpu_oracle() {
         }
     }
 }
+
+#[test]
+fn nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16, Backend};
+    use dluth_kernels::nemochonk::clamped_relu2_inplace;
+    use std::ffi::c_void;
+
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let ptr_arg = |p: &mut u64| -> *mut c_void { (p as *mut u64).cast() };
+    let u32_arg = |v: &mut u32| -> *mut c_void { (v as *mut u32).cast() };
+    let f32_arg = |v: &mut f32| -> *mut c_void { (v as *mut f32).cast() };
+
+    let upload_f32 = |data: &[f32]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 4).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |data: &[u16]| -> dluth_core::Buffer {
+        let buf = dev.alloc(data.len() * 2).unwrap();
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+    let download_u32 = |buf: &dluth_core::Buffer, n: usize| -> Vec<u32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    };
+    let download_u16 = |buf: &dluth_core::Buffer, n: usize| -> Vec<u16> {
+        let mut bytes = vec![0u8; n * 2];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+
+    let mut seed: u64 = 0x59EC_D3C0_1151_7788u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+
+    // 1. Single-weight-pass `nemochonk_matmul_bf16_b8` across `batch = 5, 7, 8, 9` (aligned and tail).
+    {
+        let k_b8 = module.kernel("nemochonk_matmul_bf16_b8").unwrap();
+        let (rows, cols) = (73usize, 128usize);
+        let w_bf16: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(next_f32(0.3))).collect();
+        let d_w = upload_u16(&w_bf16);
+        for batch in [5usize, 7, 8, 9] {
+            let x: Vec<f32> = (0..batch * cols).map(|_| next_f32(0.4)).collect();
+            let d_x = upload_f32(&x);
+            let d_out = dev.alloc(batch * rows * 4).unwrap();
+            for relu2 in [false, true] {
+                let mut wp = d_w.handle;
+                let mut xp = d_x.handle;
+                let mut op = d_out.handle;
+                let mut r = rows as u32;
+                let mut c = cols as u32;
+                let mut b = batch as u32;
+                let mut apply = u32::from(relu2);
+                let mut clamp = 15.0f32;
+                let mut args = [
+                    ptr_arg(&mut wp),
+                    ptr_arg(&mut xp),
+                    ptr_arg(&mut op),
+                    u32_arg(&mut r),
+                    u32_arg(&mut c),
+                    u32_arg(&mut b),
+                    u32_arg(&mut apply),
+                    f32_arg(&mut clamp),
+                ];
+                // SAFETY: buffers match `rows`, `cols`, `batch`.
+                unsafe { k_b8.launch((r.div_ceil(4), b.div_ceil(8), 1), (128, 1, 1), &mut args) }.unwrap();
+                let got = download_f32(&d_out, batch * rows);
+                let mut max_diff = 0.0f32;
+                for bi in 0..batch {
+                    let mut ref_row = vec![0.0f32; rows];
+                    for (ri, slot) in ref_row.iter_mut().enumerate() {
+                        let mut sum = 0.0f32;
+                        for ci in 0..cols {
+                            sum += bf16_to_f32(w_bf16[ri * cols + ci]) * x[bi * cols + ci];
+                        }
+                        *slot = sum;
+                    }
+                    if relu2 {
+                        clamped_relu2_inplace(&mut ref_row, clamp);
+                    }
+                    for ri in 0..rows {
+                        max_diff = max_diff.max((got[bi * rows + ri] - ref_row[ri]).abs());
+                    }
+                }
+                assert!(max_diff < 5e-4, "matmul_bf16_b8 (batch={batch}, relu2={relu2}) max diff {max_diff}");
+            }
+            dev.free(d_x).unwrap();
+            dev.free(d_out).unwrap();
+        }
+        dev.free(d_w).unwrap();
+    }
+
+    // 2. Draft-only Q4_0 quantizer + GEMV (`nemochonk_quantize_bf16_to_q4` + `nemochonk_matvec_q4`):
+    //    `rows = 128, cols = 3072` (exact 95.2B hidden dim -> 96 blocks = 3 blocks/lane).
+    {
+        let k_q4 = module.kernel("nemochonk_quantize_bf16_to_q4").unwrap();
+        let k_mv = module.kernel("nemochonk_matvec_q4").unwrap();
+        let (rows, cols) = (128usize, 3072usize);
+        let num_blocks = cols / 32;
+        let w_bf16: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(next_f32(0.25))).collect();
+        let x: Vec<f32> = (0..cols).map(|_| next_f32(0.5)).collect();
+
+        let d_w = upload_u16(&w_bf16);
+        let d_codes = dev.alloc(rows * (cols / 2)).unwrap();
+        let d_scales = dev.alloc(rows * num_blocks * 2).unwrap();
+        let d_x = upload_f32(&x);
+        let d_out = dev.alloc(rows * 4).unwrap();
+
+        {
+            let mut sp = d_w.handle;
+            let mut cp = d_codes.handle;
+            let mut scp = d_scales.handle;
+            let mut r = rows as u32;
+            let mut c = cols as u32;
+            let mut args = [ptr_arg(&mut sp), ptr_arg(&mut cp), ptr_arg(&mut scp), u32_arg(&mut r), u32_arg(&mut c)];
+            // SAFETY: `cols % 32 == 0`, buffers hold `rows * cols/2` u8 codes and `rows * num_blocks` u16 scales.
+            unsafe { k_q4.launch((r, (num_blocks as u32).div_ceil(8), 1), (256, 1, 1), &mut args) }.unwrap();
+        }
+        {
+            let mut cp = d_codes.handle;
+            let mut scp = d_scales.handle;
+            let mut xp = d_x.handle;
+            let mut op = d_out.handle;
+            let mut r = rows as u32;
+            let mut c = cols as u32;
+            let mut apply = 0u32;
+            let mut clamp = 15.0f32;
+            let mut args = [
+                ptr_arg(&mut cp),
+                ptr_arg(&mut scp),
+                ptr_arg(&mut xp),
+                ptr_arg(&mut op),
+                u32_arg(&mut r),
+                u32_arg(&mut c),
+                u32_arg(&mut apply),
+                f32_arg(&mut clamp),
+            ];
+            // SAFETY: Q4 buffers match `rows` and `cols`.
+            unsafe { k_mv.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+
+        let mut codes_host = vec![0u8; rows * (cols / 2)];
+        dev.download(&d_codes, &mut codes_host).unwrap();
+        let scales_host = download_u16(&d_scales, rows * num_blocks);
+        let got = download_f32(&d_out, rows);
+
+        let mut max_dequant_diff = 0.0f32;
+        for ri in 0..rows {
+            let mut sum = 0.0f32;
+            for blk in 0..num_blocks {
+                let sc = bf16_to_f32(scales_host[ri * num_blocks + blk]);
+                let base_c = ri * (cols / 2) + blk * 16;
+                for i in 0..16 {
+                    let byte = codes_host[base_c + i];
+                    let q0 = (byte & 0xF) as i32 - 8;
+                    let q1 = (byte >> 4) as i32 - 8;
+                    sum += (q0 as f32 * sc) * x[blk * 32 + i * 2] + (q1 as f32 * sc) * x[blk * 32 + i * 2 + 1];
+                }
+            }
+            max_dequant_diff = max_dequant_diff.max((got[ri] - sum).abs());
+        }
+        assert!(max_dequant_diff < 5e-4, "matvec_q4 vs CPU Q4 dequant max diff {max_dequant_diff}");
+        for buf in [d_w, d_codes, d_scales, d_x, d_out] {
+            dev.free(buf).unwrap();
+        }
+    }
+
+    // 3. Margin-reporting top-2 argmax (`nemochonk_argmax_part_top2` + `nemochonk_argmax_reduce_top2`):
+    //    `batch = 4, vocab = 131_072`, checking exact top-1 index (with tie-breaking) and exact `top1 - top2`.
+    {
+        let k_p2 = module.kernel("nemochonk_argmax_part_top2").unwrap();
+        let k_r2 = module.kernel("nemochonk_argmax_reduce_top2").unwrap();
+        let (batch, vocab) = (4usize, 131_072usize);
+        let mut logits = vec![-10.0f32; batch * vocab];
+        let planted = [
+            (17usize, 9.5f32, 81_921usize, 7.25f32),
+            (65_535usize, 4.0f32, 65_536usize, 4.0f32), // exact tie -> lower index wins, margin = 0.0
+            (131_071usize, 12.0f32, 0usize, 11.75f32),
+            (4096usize, 3.5f32, 4096usize + 64 * 256, 1.0f32), // same thread sees v1 then v2 -> exercises per-thread v2 update
+        ];
+        for (b, &(i1, v1, i2, v2)) in planted.iter().enumerate() {
+            logits[b * vocab + i1] = v1;
+            logits[b * vocab + i2] = v2;
+        }
+        let d_lg = upload_f32(&logits);
+        let d_pv1 = dev.alloc(batch * 64 * 4).unwrap();
+        let d_pi1 = dev.alloc(batch * 64 * 4).unwrap();
+        let d_pv2 = dev.alloc(batch * 64 * 4).unwrap();
+        let d_tok = dev.alloc(batch * 4).unwrap();
+        let d_mar = dev.alloc(batch * 4).unwrap();
+        let mut lg = d_lg.handle;
+        let mut pv1 = d_pv1.handle;
+        let mut pi1 = d_pi1.handle;
+        let mut pv2 = d_pv2.handle;
+        let mut nb = batch as u32;
+        let mut vs = vocab as u32;
+        let mut a1 = [
+            ptr_arg(&mut lg),
+            ptr_arg(&mut pv1),
+            ptr_arg(&mut pi1),
+            ptr_arg(&mut pv2),
+            u32_arg(&mut nb),
+            u32_arg(&mut vs),
+        ];
+        // SAFETY: `d_lg[4, 131072]` and partial buffers `[4, 64]` are valid.
+        unsafe { k_p2.launch((64, nb, 1), (256, 1, 1), &mut a1) }.unwrap();
+        let mut ot = d_tok.handle;
+        let mut om = d_mar.handle;
+        let mut np = 64u32;
+        let mut a2 = [
+            ptr_arg(&mut pv1),
+            ptr_arg(&mut pi1),
+            ptr_arg(&mut pv2),
+            ptr_arg(&mut ot),
+            ptr_arg(&mut om),
+            u32_arg(&mut nb),
+            u32_arg(&mut np),
+        ];
+        // SAFETY: partial buffers `[4, 64]` and output buffers `[4]` are valid.
+        unsafe { k_r2.launch((nb, 1, 1), (64, 1, 1), &mut a2) }.unwrap();
+
+        let got_tok = download_u32(&d_tok, batch);
+        let got_mar = download_f32(&d_mar, batch);
+        for (b, &(i1, v1, _, v2)) in planted.iter().enumerate() {
+            assert_eq!(got_tok[b] as usize, i1, "argmax_top2 token mismatch at batch {b}");
+            assert!(
+                (got_mar[b] - (v1 - v2)).abs() < 1e-5,
+                "argmax_top2 margin mismatch at batch {b}: got {}",
+                got_mar[b]
+            );
+        }
+        for buf in [d_lg, d_pv1, d_pi1, d_pv2, d_tok, d_mar] {
+            dev.free(buf).unwrap();
+        }
+    }
+
+    // 4. End-to-end 7-guess strided GDP rollback + HIP Graph `verify_batch_argmax` + `draft_mtp_adaptive`
+    //    on the tiny NemoChonk GPU model vs exact sequential greedy CPU oracle.
+    {
+        let dir = tiny_dir();
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+        let prompt: Vec<u32> =
+            golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+
+        let mut cpu = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+        let mut gpu = HipNemoChonk::from_ops(HipNemoChonkOps::load(&dev, &module, cfg, &weights, 64).unwrap());
+        assert!(gpu.ops().max_verify_guesses() >= 7);
+
+        let mut cpu_tok = cpu
+            .ops_mut()
+            .prefill_batch(&prompt, true)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(i, _)| i as u32)
+            .unwrap();
+        let mut cpu_seq = vec![cpu_tok];
+        for _ in 0..14 {
+            let l = cpu.step(cpu_tok).unwrap();
+            cpu_tok = l.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+            cpu_seq.push(cpu_tok);
+        }
+
+        // First exercise a 7-token verify batch (anchor + 6 guesses, deliberate mismatch at slot 2 -> rollback slot 2),
+        // then finish via `draft_mtp_adaptive` + `verify_batch_argmax`.
+        let mut anchor = gpu.ops_mut().prefill_greedy(&prompt).unwrap();
+        let mut gpu_seq = vec![anchor];
+        let mut fake_batch = vec![anchor, cpu_seq[1], cpu_seq[2], cpu_seq[3] ^ 1, 0, 1, 2];
+        let verified = gpu.ops_mut().verify_batch_argmax(&fake_batch).unwrap();
+        assert_eq!(verified[0], cpu_seq[1]);
+        assert_eq!(verified[1], cpu_seq[2]);
+        assert_eq!(verified[2], cpu_seq[3]);
+        gpu.ops_mut().commit_verified(2).unwrap();
+        gpu_seq.push(cpu_seq[1]);
+        gpu_seq.push(cpu_seq[2]);
+        gpu_seq.push(verified[2]);
+        anchor = verified[2];
+
+        // Now exercise full 6-of-6 acceptance on a 7-token verify batch (using exact `matmul_bf16_b8`).
+        fake_batch = vec![anchor, cpu_seq[4], cpu_seq[5], cpu_seq[6], cpu_seq[7], cpu_seq[8], cpu_seq[9]];
+        let verified2 = gpu.ops_mut().verify_batch_argmax(&fake_batch).unwrap();
+        for j in 0..6 {
+            assert_eq!(verified2[j], cpu_seq[4 + j], "7-tok verify mismatch at slot {j}");
+        }
+        assert_eq!(verified2[6], cpu_seq[10]);
+        gpu.ops_mut().commit_verified(6).unwrap();
+        gpu_seq.extend_from_slice(&cpu_seq[4..=10]);
+        anchor = cpu_seq[10];
+
+        // Finish remaining steps with `draft_mtp_adaptive` + `verify_batch_argmax`.
+        while gpu_seq.len() < cpu_seq.len() {
+            let rem = cpu_seq.len() - gpu_seq.len();
+            let want = 5usize.min(rem.saturating_sub(1));
+            if want == 0 {
+                anchor = gpu.ops_mut().step_argmax(anchor).unwrap();
+                gpu_seq.push(anchor);
+                break;
+            }
+            let drafts = gpu.ops_mut().draft_mtp_adaptive(anchor, want).unwrap();
+            assert!(!drafts.is_empty());
+            let mut vb = Vec::with_capacity(1 + drafts.len());
+            vb.push(anchor);
+            vb.extend_from_slice(&drafts);
+            let res = gpu.ops_mut().verify_batch_argmax(&vb).unwrap();
+            let mut acc = 0usize;
+            for (j, &d) in drafts.iter().enumerate() {
+                if res[j] == d {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            gpu.ops_mut().commit_verified(acc).unwrap();
+            gpu_seq.extend_from_slice(&drafts[..acc]);
+            anchor = res[acc];
+            gpu_seq.push(anchor);
+        }
+        assert_eq!(gpu_seq, cpu_seq, "7-guess rollback + adaptive MTP must match CPU greedy oracle token for token");
+    }
+}
