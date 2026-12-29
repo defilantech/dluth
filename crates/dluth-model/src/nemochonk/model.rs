@@ -350,6 +350,87 @@ struct PendingVerifyCpu {
     gdp_snapshots: Vec<Vec<GdpState>>,
 }
 
+/// Host-side snapshot of one DSA cache buffer (`k`, `v`, or `idx_k`) up to `pos` tokens.
+#[derive(Clone, Debug)]
+pub enum NemoChonkDsaBufSnapshot {
+    Fp32(Vec<f32>),
+    Fp8 { q: Vec<u8>, sc: Vec<f32> },
+}
+
+impl NemoChonkDsaBufSnapshot {
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Fp32(v) => v.len() * std::mem::size_of::<f32>(),
+            Self::Fp8 { q, sc } => q.len() + sc.len() * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+/// Host-side snapshot of one DSA layer's KV and indexer-key caches up to `pos` tokens.
+#[derive(Clone, Debug)]
+pub struct NemoChonkDsaSnapshot {
+    pub k: NemoChonkDsaBufSnapshot,
+    pub v: NemoChonkDsaBufSnapshot,
+    pub idx_k: NemoChonkDsaBufSnapshot,
+}
+
+impl NemoChonkDsaSnapshot {
+    pub fn byte_size(&self) -> usize {
+        self.k.byte_size() + self.v.byte_size() + self.idx_k.byte_size()
+    }
+}
+
+/// Host-side snapshot of one GDP linear-attention layer (conv1d taps and recurrent matrix).
+#[derive(Clone, Debug)]
+pub struct NemoChonkGdpSnapshot {
+    pub q_conv: Vec<f32>,
+    pub k_conv: Vec<f32>,
+    pub v_conv: Vec<f32>,
+    pub recurrent: Vec<f32>,
+}
+
+impl NemoChonkGdpSnapshot {
+    pub fn byte_size(&self) -> usize {
+        (self.q_conv.len() + self.k_conv.len() + self.v_conv.len() + self.recurrent.len()) * std::mem::size_of::<f32>()
+    }
+}
+
+/// Host-side snapshot of the Shortcut-MoE MTP head state (DSA caches up to `pos` and last target hidden).
+#[derive(Clone, Debug)]
+pub struct NemoChonkMtpSnapshot {
+    pub pos: usize,
+    pub last_target_hidden: Vec<f32>,
+    pub caches: Vec<NemoChonkDsaSnapshot>,
+}
+
+impl NemoChonkMtpSnapshot {
+    pub fn byte_size(&self) -> usize {
+        let h = self.last_target_hidden.len() * std::mem::size_of::<f32>();
+        let c: usize = self.caches.iter().map(NemoChonkDsaSnapshot::byte_size).sum();
+        h + c
+    }
+}
+
+/// Complete host-side snapshot of a NemoChonk conversation prefix (GDP recurrent states, DSA KV +
+/// indexer caches up to `pos`, and optional MTP state).
+#[derive(Clone, Debug)]
+pub struct NemoChonkSnapshot {
+    pub pos: usize,
+    pub gdp_states: Vec<NemoChonkGdpSnapshot>,
+    pub dsa_caches: Vec<NemoChonkDsaSnapshot>,
+    pub mtp: Option<NemoChonkMtpSnapshot>,
+}
+
+impl NemoChonkSnapshot {
+    /// Approximate heap bytes occupied by this snapshot, used by `PrefixCache` for LRU eviction.
+    pub fn byte_size(&self) -> usize {
+        let gdp: usize = self.gdp_states.iter().map(NemoChonkGdpSnapshot::byte_size).sum();
+        let dsa: usize = self.dsa_caches.iter().map(NemoChonkDsaSnapshot::byte_size).sum();
+        let mtp = self.mtp.as_ref().map_or(0, NemoChonkMtpSnapshot::byte_size);
+        gdp + dsa + mtp
+    }
+}
+
 /// Statistics returned by speculative NemoChonk generation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpecStats {
@@ -496,6 +577,22 @@ pub trait NemoChonkOps {
     /// rejected target GDP + DSA states and syncing the MTP KV cache with exact target hiddens.
     fn commit_verified(&mut self, _accepted: usize) -> Result<(), ModelError> {
         Err(ModelError::Format("commit_verified is not supported by this backend".into()))
+    }
+
+    /// Estimated heap bytes needed by [`Self::snapshot`] at the current position, used to pre-evict
+    /// older LRU cache entries before allocating a new snapshot.
+    fn estimate_snapshot_bytes(&self) -> usize {
+        0
+    }
+
+    /// Captures a lossless host-side snapshot of the live conversation state up to `cached()`.
+    fn snapshot(&self) -> Result<NemoChonkSnapshot, ModelError> {
+        Err(ModelError::Unsupported("prefix snapshotting is not supported by this backend".into()))
+    }
+
+    /// Restores the live conversation state from a snapshot previously produced by this backend.
+    fn restore(&mut self, _snap: &NemoChonkSnapshot) -> Result<(), ModelError> {
+        Err(ModelError::Unsupported("prefix restore is not supported by this backend".into()))
     }
 }
 
@@ -1036,6 +1133,153 @@ impl<'a> NemoChonkOps for CpuNemoChonkOps<'a> {
         }
         Ok(())
     }
+
+    fn estimate_snapshot_bytes(&self) -> usize {
+        let f32_b = std::mem::size_of::<f32>();
+        let gdp: usize = self
+            .gdp_states
+            .iter()
+            .map(|st| (st.q_conv.len() + st.k_conv.len() + st.v_conv.len() + st.recurrent.len()) * f32_b)
+            .sum();
+        let dsa: usize = self.dsa_caches.iter().map(|c| self.pos * (2 * c.kv_stride + c.idx_dim) * f32_b).sum();
+        let mtp = self.mtp.as_ref().map_or(0, |m| {
+            let caches: usize = m.caches.iter().map(|c| m.pos * (2 * c.kv_stride + c.idx_dim) * f32_b).sum();
+            self.last_target_hidden.len() * f32_b + caches
+        });
+        gdp + dsa + mtp
+    }
+
+    fn snapshot(&self) -> Result<NemoChonkSnapshot, ModelError> {
+        if self.pending_verify.is_some() {
+            return Err(ModelError::Format("cannot snapshot while verify_batch commit is pending".into()));
+        }
+        let gdp_states = self
+            .gdp_states
+            .iter()
+            .map(|st| NemoChonkGdpSnapshot {
+                q_conv: st.q_conv.clone(),
+                k_conv: st.k_conv.clone(),
+                v_conv: st.v_conv.clone(),
+                recurrent: st.recurrent.clone(),
+            })
+            .collect();
+        let dsa_caches = self
+            .dsa_caches
+            .iter()
+            .map(|c| NemoChonkDsaSnapshot {
+                k: NemoChonkDsaBufSnapshot::Fp32(c.k[..self.pos * c.kv_stride].to_vec()),
+                v: NemoChonkDsaBufSnapshot::Fp32(c.v[..self.pos * c.kv_stride].to_vec()),
+                idx_k: NemoChonkDsaBufSnapshot::Fp32(c.idx_k[..self.pos * c.idx_dim].to_vec()),
+            })
+            .collect();
+        let mtp = self.mtp.as_ref().map(|m| NemoChonkMtpSnapshot {
+            pos: m.pos,
+            last_target_hidden: self.last_target_hidden.clone(),
+            caches: m
+                .caches
+                .iter()
+                .map(|c| NemoChonkDsaSnapshot {
+                    k: NemoChonkDsaBufSnapshot::Fp32(c.k[..m.pos * c.kv_stride].to_vec()),
+                    v: NemoChonkDsaBufSnapshot::Fp32(c.v[..m.pos * c.kv_stride].to_vec()),
+                    idx_k: NemoChonkDsaBufSnapshot::Fp32(c.idx_k[..m.pos * c.idx_dim].to_vec()),
+                })
+                .collect(),
+        });
+        Ok(NemoChonkSnapshot { pos: self.pos, gdp_states, dsa_caches, mtp })
+    }
+
+    fn restore(&mut self, snap: &NemoChonkSnapshot) -> Result<(), ModelError> {
+        if snap.pos > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "snapshot position {} exceeds cache of {}",
+                snap.pos, self.max_seq
+            )));
+        }
+        if snap.gdp_states.len() != self.gdp_states.len() {
+            return Err(ModelError::Format(format!(
+                "snapshot GDP layer count {} != {}",
+                snap.gdp_states.len(),
+                self.gdp_states.len()
+            )));
+        }
+        if snap.dsa_caches.len() != self.dsa_caches.len() {
+            return Err(ModelError::Format(format!(
+                "snapshot DSA layer count {} != {}",
+                snap.dsa_caches.len(),
+                self.dsa_caches.len()
+            )));
+        }
+        if snap.mtp.is_some() != self.mtp.is_some() {
+            return Err(ModelError::Format("snapshot MTP presence does not match model".into()));
+        }
+        for (st, s) in self.gdp_states.iter().zip(&snap.gdp_states) {
+            if st.q_conv.len() != s.q_conv.len()
+                || st.k_conv.len() != s.k_conv.len()
+                || st.v_conv.len() != s.v_conv.len()
+                || st.recurrent.len() != s.recurrent.len()
+            {
+                return Err(ModelError::Format("snapshot GDP state shape mismatch".into()));
+            }
+        }
+        let check_dsa = |caches: &[DsaCache], snaps: &[NemoChonkDsaSnapshot], pos: usize| -> Result<(), ModelError> {
+            for (c, s) in caches.iter().zip(snaps) {
+                let want_kv = pos * c.kv_stride;
+                let want_idx = pos * c.idx_dim;
+                match (&s.k, &s.v, &s.idx_k) {
+                    (
+                        NemoChonkDsaBufSnapshot::Fp32(k),
+                        NemoChonkDsaBufSnapshot::Fp32(v),
+                        NemoChonkDsaBufSnapshot::Fp32(idx_k),
+                    ) if k.len() == want_kv && v.len() == want_kv && idx_k.len() == want_idx => {}
+                    _ => return Err(ModelError::Format("snapshot DSA cache format or length mismatch".into())),
+                }
+            }
+            Ok(())
+        };
+        check_dsa(&self.dsa_caches, &snap.dsa_caches, snap.pos)?;
+        if let (Some(m), Some(ms)) = (&self.mtp, &snap.mtp) {
+            if ms.pos > self.max_seq {
+                return Err(ModelError::Capacity(format!(
+                    "snapshot MTP position {} exceeds cache of {}",
+                    ms.pos, self.max_seq
+                )));
+            }
+            if ms.last_target_hidden.len() != self.last_target_hidden.len() || ms.caches.len() != m.caches.len() {
+                return Err(ModelError::Format("snapshot MTP state shape mismatch".into()));
+            }
+            check_dsa(&m.caches, &ms.caches, ms.pos)?;
+        }
+
+        self.pending_verify = None;
+        self.pos = snap.pos;
+        for (st, s) in self.gdp_states.iter_mut().zip(&snap.gdp_states) {
+            st.q_conv.copy_from_slice(&s.q_conv);
+            st.k_conv.copy_from_slice(&s.k_conv);
+            st.v_conv.copy_from_slice(&s.v_conv);
+            st.recurrent.copy_from_slice(&s.recurrent);
+        }
+        let copy_dsa = |caches: &mut [DsaCache], snaps: &[NemoChonkDsaSnapshot], pos: usize| {
+            for (c, s) in caches.iter_mut().zip(snaps) {
+                if let (
+                    NemoChonkDsaBufSnapshot::Fp32(k),
+                    NemoChonkDsaBufSnapshot::Fp32(v),
+                    NemoChonkDsaBufSnapshot::Fp32(idx_k),
+                ) = (&s.k, &s.v, &s.idx_k)
+                {
+                    c.k[..pos * c.kv_stride].copy_from_slice(k);
+                    c.v[..pos * c.kv_stride].copy_from_slice(v);
+                    c.idx_k[..pos * c.idx_dim].copy_from_slice(idx_k);
+                }
+            }
+        };
+        copy_dsa(&mut self.dsa_caches, &snap.dsa_caches, snap.pos);
+        if let (Some(m), Some(ms)) = (&mut self.mtp, &snap.mtp) {
+            m.pos = ms.pos;
+            self.last_target_hidden.copy_from_slice(&ms.last_target_hidden);
+            copy_dsa(&mut m.caches, &ms.caches, ms.pos);
+        }
+        Ok(())
+    }
 }
 
 impl<'a> CpuNemoChonkOps<'a> {
@@ -1351,6 +1595,18 @@ impl<O: NemoChonkOps> NemoChonk<O> {
 
     pub fn reset(&mut self) {
         self.ops.reset();
+    }
+
+    pub fn estimate_snapshot_bytes(&self) -> usize {
+        self.ops.estimate_snapshot_bytes()
+    }
+
+    pub fn snapshot(&self) -> Result<NemoChonkSnapshot, ModelError> {
+        self.ops.snapshot()
+    }
+
+    pub fn restore(&mut self, snap: &NemoChonkSnapshot) -> Result<(), ModelError> {
+        self.ops.restore(snap)
     }
 
     /// Advances the model by one token and returns FP32 `[vocab_size]` logits.

@@ -1008,6 +1008,43 @@ Changes over PR #221:
 | Cold 8K needle (`7,601` tok, exact `LONG_CTX_OK`) | `5.21 s`, `30.0 tok/s` (`90.6 ms/sw`) | `5.32 s` (`1,428.3 tok/s`), **`31.5 tok/s`** (**`80.6 ms/sw`**) | **`1.12x` sweep** |
 | Unified memory footprint (`1M` context loaded) | `75 GiB` (`46 GiB` free) | **`74 GiB`** (`46 GiB` free) | ~`100 MB` net saved |
 
+## NemoChonk-Nano-95B-A7B-Preview host prefix snapshot cache and served-turn replay on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+7 n-gram suffix), and default `--cache-mb 2048` (`2048 MiB` host LRU prefix cache;
+target weights remain 100% exact BF16 and MXFP4). Changes over PR #222:
+
+- **Lossless packed-FP8 `NemoChonkSnapshot` + `restore` (`NemoChonkOps`, `CpuNemoChonkOps`,
+  `HipNemoChonkOps`):** snapshots all 32 GDP conv1d/recurrent states (`66.3 MiB` fixed), all 12 main DSA
+  layers + 1 MTP DSA layer in raw packed FP8-E4M3 + UE8M0 scales up to `pos` (`8.38 KiB/token`: ~`133 MiB`
+  at 8K tokens, ~`334 MiB` at 32K tokens, ~`1.16 GiB` at 134K tokens), and `last_target_hidden` + `mtp_pos`
+  with zero quantization drift and no unused-tail allocation.
+- **Bounded LRU `PrefixCache` + pre-eviction & `trim_host_heap()` (`NemoChonkEngine`):** respects
+  `--cache-mb`, pre-evicts oldest entries and trims glibc heap before allocating new snapshots, removes a
+  target cache-hit entry before flushing live state under tight budgets, and preserves partial prefills on
+  client cancellation both in-place (`--cache-mb 0`) and across intervening requests (`--cache-mb > 0`).
+- **Served-turn replay across stripped reasoning and reformatted tool JSON (`NemoChonkServed` +
+  `encode_chat_more_turns_after_multimodal` + `tool_calls_equivalent`):** OpenAI-compatible clients strip
+  `reasoning_content` (`[THINK]...[/THINK]`) or reformat tool-call JSON whitespace on follow-up turns,
+  previously forcing `0` reused tokens on every multi-turn tool call. `NemoChonkEngine` now matches served
+  turns in live state and `PrefixCache`, retains the exact prior token stream (including `[THINK]` blocks
+  and image spans), and encodes only new trailing messages.
+- **Tests and mutants:** added `incremental_more_turns_matches_full_encode`,
+  `nemochonk_engine_prefix_cache_survives_session_switch_evicts_lru_and_preserves_cancel`,
+  `nemochonk_engine_served_turn_reuses_prefix_when_client_strips_reasoning_or_reformats_tools`, and GPU
+  parity test `nemochonk_gpu_snapshot_restore_matches_cpu_and_survives_longer_pollution` (`28/28`
+  `dluth-hip` tests passing). Refreshed mutants `578` and `587` and added mutants `605`, `606`, `607`
+  (CPU), and `608` (HIP), all verified killed.
+
+| Case (`--context 1048576`, `--cache-mb 2048`, stripped reasoning on follow-up) | Cold prefill (before PR 4) | Warm restore after intervening side request (PR 4) | Speedup |
+|---|---|---|---|
+| 8K multi-turn (`8,453` tok, `8,438` held = `99.8%`, exact `ZEBRA-9472`) | `5.72 s` prompt (`5.86 s` TTFT) | **`0.13 s` prompt** (**`0.25 s` TTFT**, `33.1 tok/s`) | **`44x` prompt** (`23x` TTFT) |
+| 32K multi-turn (`33,285` tok, `33,271` held = `99.96%`, exact `ORCHID-5183`) | `24.07 s` prompt (`24.25 s` TTFT) | **`0.13 s` prompt** (**`0.26 s` TTFT**, `34.3 tok/s`) | **`185x` prompt** (`93x` TTFT) |
+| Switch back 32K -> 8K Turn 3 (`8,508` tok, `8,497` held = `99.9%`) | `5.72 s` prompt | **`0.11 s` prompt** (**`0.26 s` TTFT**, `38.3 tok/s`) | **`52x` prompt** |
+| Sparse FP8 2.7K multi-turn (`2,738` tok, `2,716` held, exact `FALCON-8841`) | `1.77 s` prompt (`1.94 s` TTFT) | **`0.15 s` prompt** (**`0.24 s` TTFT**, `31.6 tok/s`) | **`12x` prompt** (`8x` TTFT) |
+| Host RSS holding 8K + 32K + side snapshots (`1M` context loaded) | `74 GiB` used (`46 GiB` free) | **`75 GiB` used (`45 GiB` free)** (`726 MiB` `RssAnon`) | bounded by `--cache-mb` |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

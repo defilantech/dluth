@@ -1,0 +1,18 @@
+# test: cargo test -p dluth-serve nemochonk_engine_prefix_cache_survives_session_switch_evicts_lru_and_preserves_cancel
+# Bug: NemoChonkEngine resets live state on prefill cancellation instead of preserving committed tokens for retry.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4482,11 +4482,11 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+         while offset < to_feed.len() {
+             if !on_progress() {
+                 // If cancellation landed mid-image, reset live state so `live_media` never straddles a span.
+-                if !live_tokens.is_empty()
++                if false
+                     && self.model.cached() == live_tokens.len()
+                     && !prompt_media.iter().any(|m| m.start < live_tokens.len() && m.end > live_tokens.len())
+                 {
+                     let live_media: Vec<MediaKey> =
+                         prompt_media.iter().copied().filter(|m| m.end <= live_tokens.len()).collect();
+                     self.live = Some(NemoChonkLive { tokens: live_tokens, media: live_media, served: None });
+                 } else {

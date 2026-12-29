@@ -59,11 +59,12 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
     let model = HipNemoChonk::from_ops(ops);
     let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
     let mut summary = format!(
-        "{} context {context} tokens, {} adaptive MTP guesses (+{} n-gram suffix), prompt batch {}",
+        "{} context {context} tokens, {} adaptive MTP guesses (+{} n-gram suffix), prompt batch {}, prefix cache {} MiB",
         dev.gcn_arch(),
         args.options.guesses.min(max_spec),
         if args.options.guesses > 0 { max_spec } else { 0 },
-        args.options.prompt_batch
+        args.options.prompt_batch,
+        args.options.cache_bytes / (1024 * 1024),
     );
     if let Some(vis) = vision {
         engine = engine.with_vision(Box::new(vis), args.max_image_pixels);

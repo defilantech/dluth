@@ -13,10 +13,14 @@ pub use config::{
     NemoChonkConfig, NemoChonkDsaConfig, NemoChonkGdpConfig, NemoChonkMoeConfig, NemoChonkMtpConfig,
     NemoChonkQuantConfig, NemoChonkVisionConfig, NemoChonkWeightFormat, NemoChonkWideResidualConfig,
 };
-pub use model::{CpuNemoChonkOps, NemoChonk, NemoChonkCpu, NemoChonkOps, SpecStats};
+pub use model::{
+    CpuNemoChonkOps, NemoChonk, NemoChonkCpu, NemoChonkDsaBufSnapshot, NemoChonkDsaSnapshot, NemoChonkGdpSnapshot,
+    NemoChonkMtpSnapshot, NemoChonkOps, NemoChonkSnapshot, SpecStats,
+};
 pub use prompt::{
-    encode_chat, encode_chat_multimodal, encode_chat_multimodal_with_spans, encode_single_turn, parse_completion,
-    EncodedNemoChonkPrompt, NemoChonkEffort, NemoChonkImageSpan, ParsedNemoChonkCompletion,
+    encode_chat, encode_chat_more_turns_after_multimodal, encode_chat_multimodal, encode_chat_multimodal_with_spans,
+    encode_single_turn, parse_completion, tool_calls_equivalent, EncodedNemoChonkPrompt, NemoChonkEffort,
+    NemoChonkImageSpan, ParsedNemoChonkCompletion,
 };
 pub use tekken::{SpecialTokenInfo, SpecialTokenPolicy, TekkenImageConfig, TekkenModelSettings, TekkenTokenizer};
 pub use vision::{

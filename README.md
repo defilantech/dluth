@@ -78,7 +78,9 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   paired with prompt/output n-gram suffix lookup (target model stays exact BF16 + MXFP4). At `--context 1048576`
   (1M tokens in `74 GiB` unified memory), it encodes `20x20` patch (`100` merged token) images in `183.5 ms`,
   prefills cold prompts at `1,547.9` tokens/s at 4K tokens, `1,460.2` tokens/s at 8K tokens, and `1,259.2`
-  tokens/s at 134K tokens, and decodes the real 95.2B checkpoint at `33.6` to `37.1` tokens/s on Rust coding
+  tokens/s at 134K tokens, restores cached 8K to 32K multi-turn and cross-session prefixes (including stripped
+  `[THINK]` turns) from packed-FP8 host snapshots (`--cache-mb 2048`) in `0.11` to `0.15 s` prompt time
+  (`0.24` to `0.26 s` TTFT), and decodes the real 95.2B checkpoint at `33.6` to `37.1` tokens/s on Rust coding
   (`72.7` to `75.5 ms/sweep`), `55.2` tokens/s on code edits/refactors (`76.1 ms/sweep`), `28.1` tokens/s
   sampled (`temperature=0.7`), and `31.5` tokens/s at 8K context (`80.6 ms/sweep`), matching `--guesses 0` and
   the CPU oracle.
@@ -165,7 +167,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
-| `--cache-mb <MiB>` | host memory budget for recent Qwen4 and DeepSeek-V4.1 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
+| `--cache-mb <MiB>` | host memory budget for recent Qwen4, DeepSeek-V4.1, and NemoChonk conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, and NemoChonk models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 and Muse-Glimmer-1.5 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |

@@ -34,9 +34,11 @@ use dluth_model::muse_glimmer::{
     PreprocessedMuseGlimmerVideo,
 };
 use dluth_model::nemochonk::{
+    encode_chat_more_turns_after_multimodal as encode_nemochonk_more_turns_after_multimodal,
     encode_chat_multimodal_with_spans as encode_nemochonk_chat_multimodal_with_spans,
-    preprocess_image_bytes as preprocess_nemochonk_image_bytes, NemoChonk, NemoChonkEffort, NemoChonkOps,
-    NemoChonkVisionEncoder, PreparedNemoChonkImage, TekkenTokenizer, DEFAULT_MAX_IMAGE_PIXELS,
+    preprocess_image_bytes as preprocess_nemochonk_image_bytes, tool_calls_equivalent, NemoChonk, NemoChonkEffort,
+    NemoChonkOps, NemoChonkSnapshot, NemoChonkVisionEncoder, PreparedNemoChonkImage, TekkenTokenizer,
+    DEFAULT_MAX_IMAGE_PIXELS,
 };
 use dluth_model::qwen4::prompt::{
     encode_chat_with_tools, encode_chat_with_tools_multimodal, encode_more_turns_after,
@@ -4119,7 +4121,37 @@ fn ngram_suffix_draft(history: &[u32], anchor: u32, max_drafts: usize, min_ngram
     Vec::new()
 }
 
-/// A Mistral 5 Nano / NemoChonk model answering chat requests over any `NemoChonkOps` backend.
+struct NemoChonkServed {
+    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    effort: NemoChonkEffort,
+    text: Vec<u32>,
+    media: Vec<MediaKey>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+struct NemoChonkLive {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    served: Option<NemoChonkServed>,
+}
+
+struct NemoChonkCached {
+    snapshot: NemoChonkSnapshot,
+    served: Option<NemoChonkServed>,
+}
+
+struct NemoChonkPreparedPrompt {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    images: Vec<(MediaKey, PreparedNemoChonkImage)>,
+}
+
+/// A Mistral 5 Nano / NemoChonk model answering chat requests over any `NemoChonkOps` backend,
+/// with bounded host-memory LRU prefix caching (`--cache-mb`) across GDP recurrent states,
+/// DSA KV/indexer caches, and MTP state.
 pub struct NemoChonkEngine<'t, O: NemoChonkOps> {
     model: NemoChonk<O>,
     vision: Option<Box<dyn NemoChonkVisionEncoder + 't>>,
@@ -4128,8 +4160,8 @@ pub struct NemoChonkEngine<'t, O: NemoChonkOps> {
     markers: NemoChonkMarkers,
     eos: u32,
     options: Options,
-    live_tokens: Vec<u32>,
-    live_media: Vec<MediaKey>,
+    live: Option<NemoChonkLive>,
+    cache: PrefixCache<NemoChonkCached>,
     next_call_seq: u64,
 }
 
@@ -4137,6 +4169,7 @@ impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
     pub fn new(model: NemoChonk<O>, tokenizer: &'t TekkenTokenizer, options: Options) -> Result<Self, ModelError> {
         let eos = tokenizer.eos_id()?;
         let markers = NemoChonkMarkers::of(tokenizer);
+        let cache = PrefixCache::new(options.cache_bytes);
         Ok(Self {
             model,
             vision: None,
@@ -4145,8 +4178,8 @@ impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
             markers,
             eos,
             options,
-            live_tokens: Vec::new(),
-            live_media: Vec::new(),
+            live: None,
+            cache,
             next_call_seq: 0,
         })
     }
@@ -4156,6 +4189,162 @@ impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
         self.vision = Some(vision);
         self.max_image_pixels = max_image_pixels;
         self
+    }
+
+    pub fn cached_prefixes(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn cache_used_bytes(&self) -> usize {
+        self.cache.used_bytes()
+    }
+
+    fn matches_served(served: &NemoChonkServed, request: &ChatRequest, effort: NemoChonkEffort) -> bool {
+        let n = served.messages.len();
+        served.effort == effort
+            && served.tools == request.tools
+            && request.messages.len() > n + 1
+            && request.messages[..n] == served.messages[..]
+            && request.messages[n].role == Role::Assistant
+            && request.messages[n].content.trim() == served.content.trim()
+            && tool_calls_equivalent(&request.messages[n].tool_calls, &served.tool_calls)
+            && request.messages[n]
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .is_none_or(|r| r.trim() == served.reasoning.trim())
+    }
+
+    fn save_snapshot(
+        &mut self,
+        tokens: Vec<u32>,
+        media: Vec<MediaKey>,
+        served: Option<NemoChonkServed>,
+        reserved_bytes: usize,
+    ) {
+        let budget = self.cache.budget_bytes();
+        if budget == 0 || tokens.is_empty() {
+            return;
+        }
+        let tok_bytes = tokens.len() * std::mem::size_of::<u32>();
+        let est_snap = self.model.estimate_snapshot_bytes();
+        let est_total = est_snap.saturating_add(tok_bytes);
+        if est_total > budget {
+            return;
+        }
+        if est_snap > 0 {
+            let pre_evicted = self.cache.evict_to_fit(est_total, reserved_bytes);
+            if !pre_evicted.is_empty() {
+                drop(pre_evicted);
+                trim_host_heap();
+            }
+        }
+        if let Ok(snapshot) = self.model.snapshot() {
+            let bytes = snapshot.byte_size().saturating_add(tok_bytes);
+            let (stored, evicted) =
+                self.cache.insert_with_media_evicting(tokens, media, NemoChonkCached { snapshot, served }, bytes);
+            if !stored || !evicted.is_empty() {
+                drop(evicted);
+                trim_host_heap();
+            }
+        }
+    }
+
+    fn flush_live(&mut self, reserved_bytes: usize) {
+        if let Some(live) = self.live.take() {
+            if self.model.cached() == live.tokens.len() {
+                self.save_snapshot(live.tokens, live.media, live.served, reserved_bytes);
+            }
+        }
+    }
+
+    fn prepare_prompt(
+        &self,
+        request: &ChatRequest,
+        effort: NemoChonkEffort,
+    ) -> Result<NemoChonkPreparedPrompt, EngineError> {
+        let vis_cfg = self.vision.as_ref().map(|v| v.vision_cfg());
+        let max_image_pixels = self.max_image_pixels;
+
+        let live_served =
+            self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, effort));
+        let cache_served = self
+            .cache
+            .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, effort)))
+            .and_then(|idx| self.cache.get(idx))
+            .and_then(|entry| entry.state.served.as_ref());
+
+        let matched = match (live_served, cache_served) {
+            (Some(l), Some(c)) if l.text.len() >= c.text.len() => Some(l),
+            (Some(_), Some(c)) => Some(c),
+            (Some(l), None) => Some(l),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+
+        if let Some(served) = matched {
+            let n = served.messages.len();
+            let tail = &request.messages[n + 1..];
+            let first_user = !served.messages.iter().any(|m| m.role == Role::User);
+            let mut prepared_images: Vec<PreparedNemoChonkImage> = Vec::new();
+            let encoded = encode_nemochonk_more_turns_after_multimodal(
+                self.tokenizer,
+                vis_cfg.as_ref(),
+                tail,
+                &request.tools,
+                Some(effort),
+                first_user,
+                served.text.len(),
+                |bytes, _sha| {
+                    let vcfg = vis_cfg
+                        .as_ref()
+                        .ok_or_else(|| ModelError::Unsupported("this NemoChonk model has no vision encoder".into()))?;
+                    let prep = preprocess_nemochonk_image_bytes(bytes, vcfg, max_image_pixels)?;
+                    let dims = (prep.merged_h, prep.merged_w);
+                    prepared_images.push(prep);
+                    Ok(dims)
+                },
+            )
+            .map_err(|e| EngineError::Refused(e.to_string()))?;
+
+            let mut tokens = served.text.clone();
+            tokens.extend(encoded.tokens);
+            let mut media = served.media.clone();
+            let mut images = Vec::with_capacity(prepared_images.len());
+            for (span, prep) in encoded.image_spans.into_iter().zip(prepared_images) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                images.push((key, prep));
+            }
+            return Ok(NemoChonkPreparedPrompt { tokens, media, images });
+        }
+
+        let mut prepared_images: Vec<PreparedNemoChonkImage> = Vec::new();
+        let encoded = encode_nemochonk_chat_multimodal_with_spans(
+            self.tokenizer,
+            vis_cfg.as_ref(),
+            &request.messages,
+            &request.tools,
+            Some(effort),
+            |bytes, _sha| {
+                let vcfg = vis_cfg
+                    .as_ref()
+                    .ok_or_else(|| ModelError::Unsupported("this NemoChonk model has no vision encoder".into()))?;
+                let prep = preprocess_nemochonk_image_bytes(bytes, vcfg, max_image_pixels)?;
+                let dims = (prep.merged_h, prep.merged_w);
+                prepared_images.push(prep);
+                Ok(dims)
+            },
+        )
+        .map_err(|e| EngineError::Refused(e.to_string()))?;
+        let mut media = Vec::with_capacity(encoded.image_spans.len());
+        let mut images = Vec::with_capacity(prepared_images.len());
+        for (span, prep) in encoded.image_spans.into_iter().zip(prepared_images) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            images.push((key, prep));
+        }
+        Ok(NemoChonkPreparedPrompt { tokens: encoded.tokens, media, images })
     }
 
     fn effective_sampling(&self, request: &ChatRequest) -> Sampling {
@@ -4195,28 +4384,9 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
     ) -> Result<(Finish, Usage), EngineError> {
         let effort = NemoChonkEffort::from_effort(request.effort.unwrap_or(self.options.effort));
         let vis_cfg = self.vision.as_ref().map(|v| v.vision_cfg());
-        let max_image_pixels = self.max_image_pixels;
-        let mut prepared_images: Vec<PreparedNemoChonkImage> = Vec::new();
-        let encoded = encode_nemochonk_chat_multimodal_with_spans(
-            self.tokenizer,
-            vis_cfg.as_ref(),
-            &request.messages,
-            &request.tools,
-            Some(effort),
-            |bytes, _sha| {
-                let vcfg = vis_cfg
-                    .as_ref()
-                    .ok_or_else(|| ModelError::Unsupported("this NemoChonk model has no vision encoder".into()))?;
-                let prep = preprocess_nemochonk_image_bytes(bytes, vcfg, max_image_pixels)?;
-                let dims = (prep.merged_h, prep.merged_w);
-                prepared_images.push(prep);
-                Ok(dims)
-            },
-        )
-        .map_err(|e| EngineError::Refused(e.to_string()))?;
-        let prompt_tokens = encoded.tokens;
-        let prompt_media: Vec<MediaKey> =
-            encoded.image_spans.iter().map(|s| MediaKey { start: s.start, end: s.end, sha256: s.sha256 }).collect();
+        let prepared = self.prepare_prompt(request, effort)?;
+        let prompt_tokens = prepared.tokens;
+        let prompt_media = prepared.media;
         if prompt_tokens.is_empty() {
             return Err(EngineError::Refused("prompt encoded to zero tokens".into()));
         }
@@ -4229,21 +4399,64 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
         }
 
         // Exact-prefix reuse: GDP linear attention is recurrent, so we can continue only when
-        // the new prompt strictly extends the exact live token sequence AND every media span
-        // inside the prefix has an identical range and SHA-256 digest.
-        let reused = if !self.live_tokens.is_empty()
-            && self.live_tokens.len() < prompt_tokens.len()
-            && prompt_tokens.starts_with(&self.live_tokens)
-            && media_prefix_matches(self.live_tokens.len(), &self.live_media, &prompt_media)
-            && self.model.cached() == self.live_tokens.len()
-        {
-            self.live_tokens.len()
-        } else {
-            self.model.reset();
-            self.live_tokens.clear();
-            self.live_media.clear();
-            0
+        // the new prompt strictly extends the exact live or cached token sequence AND every
+        // media span inside the prefix has an identical range and SHA-256 digest.
+        let live_prefix = self.live.as_ref().and_then(|live| {
+            let k = live.tokens.len();
+            (k > 0
+                && k < prompt_tokens.len()
+                && prompt_tokens.starts_with(&live.tokens)
+                && media_prefix_matches(k, &live.media, &prompt_media)
+                && self.model.cached() == k)
+                .then_some(k)
+        });
+        let cache_idx = self.cache.find_best(|entry| {
+            !entry.tokens.is_empty()
+                && entry.tokens.len() < prompt_tokens.len()
+                && prompt_tokens.starts_with(&entry.tokens)
+                && media_prefix_matches(entry.tokens.len(), &entry.media, &prompt_media)
+                && entry.state.snapshot.pos == entry.tokens.len()
+        });
+        let cache_prefix = cache_idx.and_then(|i| self.cache.get(i)).map(|e| e.tokens.len());
+
+        let reused = match (live_prefix, cache_prefix) {
+            (Some(l), Some(c)) if l >= c => {
+                self.live = None;
+                l
+            }
+            (Some(l), None) => {
+                self.live = None;
+                l
+            }
+            (_, Some(_)) => {
+                // Remove target entry before flushing live state so a tight cache budget cannot
+                // evict the entry we are about to restore (or shift its index).
+                let idx = cache_idx.expect("cache_prefix came from cache_idx");
+                let entry = self.cache.remove(idx);
+                self.flush_live(entry.bytes);
+                let n = entry.state.snapshot.pos;
+                let restore_res = self.model.restore(&entry.state.snapshot);
+                if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {
+                    let (_, evicted) =
+                        self.cache.insert_with_media_evicting(entry.tokens, entry.media, entry.state, entry.bytes);
+                    if !evicted.is_empty() {
+                        drop(evicted);
+                        trim_host_heap();
+                    }
+                } else {
+                    drop(entry);
+                    trim_host_heap();
+                }
+                restore_res.map_err(|e| EngineError::Failed(e.to_string()))?;
+                n
+            }
+            (None, None) => {
+                self.flush_live(0);
+                self.model.reset();
+                0
+            }
         };
+        let mut live_tokens = prompt_tokens[..reused].to_vec();
 
         let prompt_start = Instant::now();
         // Encode only images that sit after the reused prefix.
@@ -4251,7 +4464,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
         let image_token_id = vis_cfg.map(|v| v.image_token_id);
         let d = self.model.cfg().dim;
         if let Some(vision) = self.vision.as_deref() {
-            for (span, prep) in prompt_media.iter().zip(&prepared_images) {
+            for (span, prep) in &prepared.images {
                 if span.start >= reused {
                     let embeds = vision
                         .encode(&prep.patches, prep.grid_h, prep.grid_w)
@@ -4269,15 +4482,26 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
         while offset < to_feed.len() {
             if !on_progress() {
                 // If cancellation landed mid-image, reset live state so `live_media` never straddles a span.
-                if prompt_media.iter().any(|m| m.start < self.live_tokens.len() && m.end > self.live_tokens.len()) {
-                    self.model.reset();
-                    self.live_tokens.clear();
-                    self.live_media.clear();
+                if !live_tokens.is_empty()
+                    && self.model.cached() == live_tokens.len()
+                    && !prompt_media.iter().any(|m| m.start < live_tokens.len() && m.end > live_tokens.len())
+                {
+                    let live_media: Vec<MediaKey> =
+                        prompt_media.iter().copied().filter(|m| m.end <= live_tokens.len()).collect();
+                    self.live = Some(NemoChonkLive { tokens: live_tokens, media: live_media, served: None });
                 } else {
-                    self.live_media =
-                        prompt_media.iter().copied().filter(|m| m.end <= self.live_tokens.len()).collect();
+                    self.live = None;
+                    self.model.reset();
                 }
-                return Ok((Finish::Stop, Usage::default()));
+                return Ok((
+                    Finish::Stop,
+                    Usage {
+                        prompt_tokens: prompt_tokens.len(),
+                        reused_tokens: reused,
+                        prompt_seconds: prompt_start.elapsed().as_secs_f64(),
+                        ..Usage::default()
+                    },
+                ));
             }
             let end = (offset + chunk).min(to_feed.len());
             let slice = &to_feed[offset..end];
@@ -4300,10 +4524,9 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
             } else {
                 self.model.step_batch_no_logits(slice).map_err(|e| EngineError::Failed(e.to_string()))?;
             }
-            self.live_tokens.extend_from_slice(slice);
+            live_tokens.extend_from_slice(slice);
             offset = end;
         }
-        self.live_media = prompt_media;
         let prompt_seconds = prompt_start.elapsed().as_secs_f64();
 
         self.next_call_seq += 1;
@@ -4322,28 +4545,43 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
         let mut finish = Finish::Length;
         let mut deltas = Vec::new();
         let mut client_gone = false;
+        let mut hit_eos = false;
+        let mut hit_stop_string = false;
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
 
-        let emit_delta =
+        let mut emit_delta =
             |d: Delta, stop_filter: &mut StopFilter, sink: &mut dyn FnMut(Delta) -> bool| -> (bool, bool) {
                 match d {
                     Delta::Content(text) => {
                         let (emit, hit) = stop_filter.push(&text);
                         let mut gone = false;
-                        if !emit.is_empty() && !sink(Delta::Content(emit)) {
-                            gone = true;
+                        if !emit.is_empty() {
+                            content.push_str(&emit);
+                            if !sink(Delta::Content(emit)) {
+                                gone = true;
+                            }
                         }
                         (hit, gone)
                     }
-                    other => (false, !sink(other)),
+                    Delta::Reasoning(text) => {
+                        reasoning.push_str(&text);
+                        (false, !sink(Delta::Reasoning(text)))
+                    }
+                    Delta::ToolCall { index, call } => {
+                        tool_calls.push(call.clone());
+                        (false, !sink(Delta::ToolCall { index, call }))
+                    }
                 }
             };
 
-        let emit_token = |token: u32,
-                          eos: u32,
-                          reader: &mut NemoChonkReplyReader<'_>,
-                          deltas: &mut Vec<Delta>,
-                          stop_filter: &mut StopFilter,
-                          sink: &mut dyn FnMut(Delta) -> bool|
+        let mut emit_token = |token: u32,
+                              eos: u32,
+                              reader: &mut NemoChonkReplyReader<'_>,
+                              deltas: &mut Vec<Delta>,
+                              stop_filter: &mut StopFilter,
+                              sink: &mut dyn FnMut(Delta) -> bool|
          -> (bool, bool, bool) {
             if token == eos {
                 return (true, false, false);
@@ -4377,16 +4615,18 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                 emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
             client_gone = gone;
             if is_eos {
+                hit_eos = true;
                 finish = Finish::Stop;
-                if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
-                    self.live_tokens.push(anchor);
+                if live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                    live_tokens.push(anchor);
                 }
             } else if hit_stop {
+                hit_stop_string = true;
                 finish = Finish::Stop;
             } else if !client_gone {
-                while generated < max_new && self.live_tokens.len() < max_seq {
+                while generated < max_new && live_tokens.len() < max_seq {
                     let remaining = max_new - generated;
-                    let room = max_seq.saturating_sub(self.live_tokens.len() + 1);
+                    let room = max_seq.saturating_sub(live_tokens.len() + 1);
                     let mtp_want = mtp_depth.min(remaining.saturating_sub(1)).min(room);
                     let suffix_want = suffix_depth.min(remaining.saturating_sub(1)).min(room);
                     let want = mtp_want.max(suffix_want);
@@ -4397,20 +4637,22 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                             logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
                             sampler.pick(&logits)
                         };
-                        self.live_tokens.push(anchor);
+                        live_tokens.push(anchor);
                         anchor = next_tok;
                         generated += 1;
                         sweeps += 1;
                         let (e, s, g) = emit_token(anchor, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
                         client_gone = g;
                         if e {
+                            hit_eos = true;
                             finish = Finish::Stop;
-                            if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
-                                self.live_tokens.push(anchor);
+                            if live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                                live_tokens.push(anchor);
                             }
                             break;
                         }
                         if s {
+                            hit_stop_string = true;
                             finish = Finish::Stop;
                             break;
                         }
@@ -4425,7 +4667,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                     let min_ngram = if suffix_cooldown > 0 { 5 } else { 3 };
                     let suffix_min_len = if mtp_want > 0 { 3 } else { 2 };
                     let suffix_drafts = if suffix_want >= suffix_min_len {
-                        let cand = ngram_suffix_draft(&self.live_tokens, anchor, suffix_want, min_ngram);
+                        let cand = ngram_suffix_draft(&live_tokens, anchor, suffix_want, min_ngram);
                         if cand.len() >= suffix_min_len {
                             cand
                         } else {
@@ -4452,7 +4694,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                             logits = self.model.step(anchor).map_err(|e| EngineError::Failed(e.to_string()))?;
                             sampler.pick(&logits)
                         };
-                        self.live_tokens.push(anchor);
+                        live_tokens.push(anchor);
                         anchor = next_tok;
                         generated += 1;
                         sweeps += 1;
@@ -4460,11 +4702,13 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         client_gone = g;
                         if e || s || g {
                             if e {
+                                hit_eos = true;
                                 finish = Finish::Stop;
-                                if self.live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
-                                    self.live_tokens.push(anchor);
+                                if live_tokens.len() < max_seq && self.model.step_no_logits(anchor).is_ok() {
+                                    live_tokens.push(anchor);
                                 }
                             } else if s {
+                                hit_stop_string = true;
                                 finish = Finish::Stop;
                             }
                             break;
@@ -4540,7 +4784,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         suffix_cooldown = suffix_cooldown.saturating_sub(1);
                     }
                     self.model.ops_mut().commit_verified(accepted).map_err(|e| EngineError::Failed(e.to_string()))?;
-                    self.live_tokens.extend_from_slice(&verify_tokens[..=accepted]);
+                    live_tokens.extend_from_slice(&verify_tokens[..=accepted]);
 
                     let mut done = false;
                     for &tok in &drafts[..accepted] {
@@ -4548,7 +4792,11 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         let (e, s, g) = emit_token(tok, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
                         client_gone = g;
                         if e || s || g || generated == max_new {
-                            if e || s {
+                            if e {
+                                hit_eos = true;
+                                finish = Finish::Stop;
+                            } else if s {
+                                hit_stop_string = true;
                                 finish = Finish::Stop;
                             }
                             done = true;
@@ -4563,14 +4811,16 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                         let (e, s, g) = emit_token(b_tok, self.eos, &mut reader, &mut deltas, &mut stop_filter, sink);
                         client_gone = g;
                         if e {
+                            hit_eos = true;
                             finish = Finish::Stop;
-                            if self.live_tokens.len() < max_seq && self.model.step_no_logits(b_tok).is_ok() {
-                                self.live_tokens.push(b_tok);
+                            if live_tokens.len() < max_seq && self.model.step_no_logits(b_tok).is_ok() {
+                                live_tokens.push(b_tok);
                             }
                             break;
                         }
                         if s || g {
                             if s {
+                                hit_stop_string = true;
                                 finish = Finish::Stop;
                             }
                             break;
@@ -4592,6 +4842,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
                     break;
                 }
                 if hit {
+                    hit_stop_string = true;
                     finish = Finish::Stop;
                     stopped = true;
                     break;
@@ -4600,9 +4851,31 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
             if !stopped && !client_gone {
                 let tail = stop_filter.finish();
                 if !tail.is_empty() {
+                    content.push_str(&tail);
                     let _ = sink(Delta::Content(tail));
                 }
             }
+        }
+
+        if !live_tokens.is_empty() && self.model.cached() == live_tokens.len() {
+            let served = if hit_eos && !hit_stop_string && !client_gone && live_tokens.last() == Some(&self.eos) {
+                Some(NemoChonkServed {
+                    messages: request.messages.clone(),
+                    tools: request.tools.clone(),
+                    effort,
+                    text: live_tokens.clone(),
+                    media: prompt_media.clone(),
+                    content,
+                    reasoning,
+                    tool_calls,
+                })
+            } else {
+                None
+            };
+            self.live = Some(NemoChonkLive { tokens: live_tokens, media: prompt_media, served });
+        } else {
+            self.live = None;
+            self.model.reset();
         }
 
         if finish == Finish::Stop && reader.has_tool_calls() {
@@ -4978,5 +5251,314 @@ mod tests {
         let turn2_b = vec![user_b, Message::text(Role::Assistant, "ok"), Message::text(Role::User, "more")];
         let (_, u2_b) = engine.chat(&make_req(turn2_b, 2), &mut |_| true).unwrap();
         assert_eq!(u2_b.reused_tokens, 0, "different same-size image must never reuse prefix");
+    }
+
+    #[test]
+    fn nemochonk_engine_prefix_cache_survives_session_switch_evicts_lru_and_preserves_cancel() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Engine, NemoChonkEngine, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::nemochonk::{load_config, NemoChonkCpu, TekkenTokenizer};
+        use dluth_model::weights::Weights;
+        use std::path::PathBuf;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-nemochonk");
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+
+        let make_req = |msgs: Vec<Message>, max_tokens: usize| ChatRequest {
+            model: None,
+            messages: msgs,
+            tools: Vec::new(),
+            max_tokens: Some(max_tokens),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(7),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::Low),
+        };
+
+        // 1. Session A -> Session B -> Session A turn 2 restores from host PrefixCache and matches cold bit-for-bit.
+        let opts = Options {
+            name: "tiny-nemochonk".into(),
+            guesses: 3,
+            prompt_batch: 4,
+            temperature: 0.0,
+            effort: Effort::Low,
+            cache_bytes: 64 * 1024 * 1024,
+            ..Options::default()
+        };
+        let mut engine =
+            NemoChonkEngine::new(NemoChonkCpu::new(cfg.clone(), &weights, 128).unwrap(), &tok, opts.clone()).unwrap();
+
+        let (_, u_a1) =
+            engine.chat(&make_req(vec![Message::text(Role::User, "alpha beta")], 1), &mut |_| true).unwrap();
+        assert_eq!(u_a1.reused_tokens, 0);
+        assert_eq!(engine.cached_prefixes(), 0);
+
+        let (_, u_b1) =
+            engine.chat(&make_req(vec![Message::text(Role::User, "gamma delta")], 1), &mut |_| true).unwrap();
+        assert_eq!(u_b1.reused_tokens, 0);
+        assert_eq!(engine.cached_prefixes(), 1, "switching sessions must snapshot live A into host cache");
+        let snap_a_bytes = engine.cache_used_bytes();
+        assert!(snap_a_bytes > 0);
+
+        let turn2_a = vec![
+            Message::text(Role::User, "alpha beta"),
+            Message::text(Role::Assistant, "ok"),
+            Message::text(Role::User, "follow up"),
+        ];
+        let mut warm_a2 = Vec::new();
+        let (_, u_a2) = engine
+            .chat(&make_req(turn2_a.clone(), 6), &mut |d| {
+                warm_a2.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(u_a2.reused_tokens, u_a1.prompt_tokens, "Session A must restore from PrefixCache after Session B");
+
+        let mut cold_engine =
+            NemoChonkEngine::new(NemoChonkCpu::new(cfg.clone(), &weights, 128).unwrap(), &tok, opts.clone()).unwrap();
+        let mut cold_a2 = Vec::new();
+        let (_, u_cold) = cold_engine
+            .chat(&make_req(turn2_a.clone(), 6), &mut |d| {
+                cold_a2.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(u_cold.reused_tokens, 0);
+        assert_eq!(warm_a2, cold_a2, "restored snapshot continuation must match cold pass bit-for-bit");
+
+        // 2. Tight budget (fits only 1 snapshot): returning to A after B MUST remove A before flushing B,
+        //    otherwise flushing B would evict A before it can be restored.
+        let tight_budget = snap_a_bytes + (snap_a_bytes / 4).max(16);
+        let mut tight = NemoChonkEngine::new(
+            NemoChonkCpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tok,
+            Options { cache_bytes: tight_budget, ..opts.clone() },
+        )
+        .unwrap();
+        let _ = tight.chat(&make_req(vec![Message::text(Role::User, "alpha beta")], 1), &mut |_| true).unwrap();
+        let _ = tight.chat(&make_req(vec![Message::text(Role::User, "gamma delta")], 1), &mut |_| true).unwrap();
+        assert_eq!(tight.cached_prefixes(), 1);
+        let (_, u_tight_a2) = tight.chat(&make_req(turn2_a.clone(), 4), &mut |_| true).unwrap();
+        assert_eq!(
+            u_tight_a2.reused_tokens, u_a1.prompt_tokens,
+            "tight-budget restore must not evict target entry before reading it"
+        );
+
+        // 3. Cancelled prefill with cache_bytes = 0 must STILL keep live partial prefill for immediate retry.
+        let mut zero_cache = NemoChonkEngine::new(
+            NemoChonkCpu::new(cfg.clone(), &weights, 128).unwrap(),
+            &tok,
+            Options { cache_bytes: 0, prompt_batch: 4, ..opts.clone() },
+        )
+        .unwrap();
+        let mut ticks = 0usize;
+        let _ = zero_cache
+            .chat_with_progress(
+                &make_req(turn2_a.clone(), 4),
+                &mut || {
+                    ticks += 1;
+                    ticks <= 1
+                },
+                &mut |_| true,
+            )
+            .unwrap();
+        assert_eq!(zero_cache.cached_prefixes(), 0);
+        let (_, u_retry) = zero_cache.chat(&make_req(turn2_a.clone(), 4), &mut |_| true).unwrap();
+        assert_eq!(u_retry.reused_tokens, 4, "immediate retry after cancel must reuse committed live chunk");
+
+        // 4. Cancelled prefill with cache_bytes > 0 survives an intervening side request via PrefixCache.
+        let mut cancel_cache =
+            NemoChonkEngine::new(NemoChonkCpu::new(cfg.clone(), &weights, 128).unwrap(), &tok, opts).unwrap();
+        let mut ticks2 = 0usize;
+        let _ = cancel_cache
+            .chat_with_progress(
+                &make_req(turn2_a.clone(), 4),
+                &mut || {
+                    ticks2 += 1;
+                    ticks2 <= 2
+                },
+                &mut |_| true,
+            )
+            .unwrap();
+        // Side request with a distinct system prompt flushes the partial prefill (8 tokens) into PrefixCache.
+        let _ = cancel_cache
+            .chat(
+                &make_req(vec![Message::text(Role::System, "title"), Message::text(Role::User, "side")], 1),
+                &mut |_| true,
+            )
+            .unwrap();
+        let mut resumed = Vec::new();
+        let (_, u_resumed) = cancel_cache
+            .chat(&make_req(turn2_a, 6), &mut |d| {
+                resumed.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(u_resumed.reused_tokens, 8, "cancelled prefill must restore after an intervening side request");
+        assert_eq!(resumed, cold_a2, "resumed prefill after cancel + side request must match cold pass");
+    }
+
+    #[test]
+    fn nemochonk_engine_served_turn_reuses_prefix_when_client_strips_reasoning_or_reformats_tools() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Engine, NemoChonkEngine, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role, Tool, ToolCall};
+        use dluth_model::nemochonk::{
+            load_config, CpuNemoChonkOps, NemoChonk, NemoChonkConfig, NemoChonkOps, NemoChonkSnapshot, TekkenTokenizer,
+        };
+        use dluth_model::weights::Weights;
+        use dluth_model::ModelError;
+        use serde_json::json;
+        use std::path::PathBuf;
+
+        /// Wraps `CpuNemoChonkOps` to force Turn 1 to emit a scripted `[THINK]...[/THINK] + content +
+        /// `[TOOL_CALLS]` + `</s>` reply while running all real model state, snapshots, and restores.
+        struct ScriptedTurn1Ops<'a> {
+            inner: CpuNemoChonkOps<'a>,
+            script: Vec<u32>,
+            cursor: usize,
+        }
+
+        impl<'a> ScriptedTurn1Ops<'a> {
+            fn forced_logits(&mut self, mut real: Vec<f32>) -> Vec<f32> {
+                if self.cursor < self.script.len() {
+                    let target = self.script[self.cursor] as usize;
+                    self.cursor += 1;
+                    for v in &mut real {
+                        *v = -10.0;
+                    }
+                    real[target] = 10.0;
+                }
+                real
+            }
+        }
+
+        impl NemoChonkOps for ScriptedTurn1Ops<'_> {
+            fn cfg(&self) -> &NemoChonkConfig {
+                self.inner.cfg()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn cached(&self) -> usize {
+                self.inner.cached()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step_token_inner(&mut self, token: u32, want_logits: bool) -> Result<Option<Vec<f32>>, ModelError> {
+                let out = self.inner.step_token_inner(token, want_logits)?;
+                Ok(out.map(|l| self.forced_logits(l)))
+            }
+            fn prefill_batch(
+                &mut self,
+                tokens: &[u32],
+                want_last_logits: bool,
+            ) -> Result<Option<Vec<f32>>, ModelError> {
+                let out = self.inner.prefill_batch(tokens, want_last_logits)?;
+                Ok(out.map(|l| self.forced_logits(l)))
+            }
+            fn estimate_snapshot_bytes(&self) -> usize {
+                self.inner.estimate_snapshot_bytes()
+            }
+            fn snapshot(&self) -> Result<NemoChonkSnapshot, ModelError> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &NemoChonkSnapshot) -> Result<(), ModelError> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-nemochonk");
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let tok = TekkenTokenizer::from_dir(&dir).unwrap();
+
+        let mut script = Vec::new();
+        script.push(tok.require_special_token("[THINK]").unwrap());
+        script.extend(tok.encode_ordinary("p").unwrap());
+        script.push(tok.require_special_token("[/THINK]").unwrap());
+        script.extend(tok.encode_ordinary("ok").unwrap());
+        script.push(tok.require_special_token("[TOOL_CALLS]").unwrap());
+        script.extend(tok.encode_ordinary("f").unwrap());
+        script.push(tok.require_special_token("[ARGS]").unwrap());
+        script.extend(tok.encode_ordinary("{\"a\": 1}").unwrap());
+        script.push(tok.eos_id().unwrap());
+
+        let ops = ScriptedTurn1Ops {
+            inner: CpuNemoChonkOps::new(cfg, &weights, 128).unwrap(),
+            script: script.clone(),
+            cursor: 0,
+        };
+        let opts = Options {
+            name: "tiny-nemochonk".into(),
+            guesses: 0,
+            temperature: 0.0,
+            effort: Effort::Low,
+            cache_bytes: 64 * 1024 * 1024,
+            ..Options::default()
+        };
+        let mut engine = NemoChonkEngine::new(NemoChonk::from_ops(ops), &tok, opts).unwrap();
+
+        let tools = vec![Tool { name: "f".into(), definition: json!({"name": "f"}) }];
+        let req1 = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: tools.clone(),
+            max_tokens: Some(32),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::Low),
+        };
+        let mut turn1_deltas = Vec::new();
+        let (fin1, u1) = engine
+            .chat(&req1, &mut |d| {
+                turn1_deltas.push(d);
+                true
+            })
+            .unwrap();
+        assert_eq!(fin1, crate::engine::Finish::ToolCalls);
+        let expected_turn1_total = u1.prompt_tokens + script.len();
+
+        // Interleave an unrelated side request so Turn 1's served state is flushed to PrefixCache.
+        let side_req = ChatRequest {
+            messages: vec![Message::text(Role::System, "t"), Message::text(Role::User, "x")],
+            tools: Vec::new(),
+            max_tokens: Some(1),
+            ..req1.clone()
+        };
+        let _ = engine.chat(&side_req, &mut |_| true).unwrap();
+        assert_eq!(engine.cached_prefixes(), 1);
+
+        // Turn 2: OpenAI client sends back the assistant message WITHOUT `reasoning` and with
+        // compact JSON tool arguments (`{"a":1}`), followed by a Tool result.
+        let mut asst = Message::text(Role::Assistant, "ok");
+        asst.tool_calls.push(ToolCall { id: "call_1".into(), name: "f".into(), arguments: r#"{"a":1}"#.into() });
+        let req2 = ChatRequest {
+            messages: vec![Message::text(Role::User, "hi"), asst, Message::text(Role::Tool, "2")],
+            max_tokens: Some(3),
+            ..req1
+        };
+        let (_, u2) = engine.chat(&req2, &mut |_| true).unwrap();
+        assert_eq!(
+            u2.reused_tokens, expected_turn1_total,
+            "Turn 2 must restore Turn 1's full served prefix (including [THINK]...[/THINK]) even when client strips reasoning"
+        );
     }
 }

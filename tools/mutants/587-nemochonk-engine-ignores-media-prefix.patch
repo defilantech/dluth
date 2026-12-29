@@ -3,11 +3,11 @@
 diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
 --- a/crates/dluth-serve/src/engine.rs
 +++ b/crates/dluth-serve/src/engine.rs
-@@ -4202,7 +4202,6 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
-         let reused = if !self.live_tokens.is_empty()
-             && self.live_tokens.len() < prompt_tokens.len()
-             && prompt_tokens.starts_with(&self.live_tokens)
--            && media_prefix_matches(self.live_tokens.len(), &self.live_media, &prompt_media)
-             && self.model.cached() == self.live_tokens.len()
-         {
-             self.live_tokens.len()
+@@ -4406,7 +4406,6 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+             (k > 0
+                 && k < prompt_tokens.len()
+                 && prompt_tokens.starts_with(&live.tokens)
+-                && media_prefix_matches(k, &live.media, &prompt_media)
+                 && self.model.cached() == k)
+                 .then_some(k)
+         });
