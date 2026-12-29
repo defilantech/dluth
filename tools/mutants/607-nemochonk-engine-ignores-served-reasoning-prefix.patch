@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve nemochonk_engine_served_turn_reuses_prefix_when_client_strips_reasoning_or_reformats_tools
+# Bug: NemoChonkEngine skips served-turn matching in prepare_prompt, breaking prefix reuse when clients strip reasoning.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4281,7 +4281,7 @@ impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
+             (None, None) => None,
+         };
+ 
+-        if let Some(served) = matched {
++        if let Some(served) = None::<&NemoChonkServed> {
+             let n = served.messages.len();
+             let tail = &request.messages[n + 1..];
+             let first_user = !served.messages.iter().any(|m| m.role == Role::User);

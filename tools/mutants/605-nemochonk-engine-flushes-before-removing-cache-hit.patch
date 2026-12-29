@@ -1,0 +1,16 @@
+# test: cargo test -p dluth-serve nemochonk_engine_prefix_cache_survives_session_switch_evicts_lru_and_preserves_cancel
+# Bug: NemoChonkEngine flushes live state before removing the cache-hit entry, evicting the target under a tight budget.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4433,8 +4433,8 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
+                 // Remove target entry before flushing live state so a tight cache budget cannot
+                 // evict the entry we are about to restore (or shift its index).
+                 let idx = cache_idx.expect("cache_prefix came from cache_idx");
+-                let entry = self.cache.remove(idx);
+-                self.flush_live(entry.bytes);
++                self.flush_live(0);
++                let entry = self.cache.remove(idx);
+                 let n = entry.state.snapshot.pos;
+                 let restore_res = self.model.restore(&entry.state.snapshot);
+                 if self.cache.used_bytes().saturating_add(entry.bytes) <= self.cache.budget_bytes() {

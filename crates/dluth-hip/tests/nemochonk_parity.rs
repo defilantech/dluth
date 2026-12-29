@@ -3202,3 +3202,104 @@ fn nemochonk_gpu_spec_decode_q4_b8_top2_match_cpu_oracle() {
         assert_eq!(gpu_seq, cpu_seq, "7-guess rollback + adaptive MTP must match CPU greedy oracle token for token");
     }
 }
+
+#[test]
+fn nemochonk_gpu_snapshot_restore_matches_cpu_and_survives_longer_pollution() {
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+    let dir = tiny_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+
+    let mut cpu = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+    let mut gpu = HipNemoChonk::from_ops(HipNemoChonkOps::load(&dev, &module, cfg.clone(), &weights, 64).unwrap());
+
+    // Reference: continuous CPU run over `prompt` + 10 generated tokens.
+    let mut ref_tok = cpu
+        .step_batch(&prompt)
+        .unwrap()
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i as u32)
+        .unwrap();
+    let mut ref_seq = vec![ref_tok];
+    for _ in 0..9 {
+        let l = cpu.step(ref_tok).unwrap();
+        ref_tok = l.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+        ref_seq.push(ref_tok);
+    }
+
+    // 1. Prefill `prompt`, take GPU snapshot, verify byte-size estimate matches actual snapshot.
+    let first = gpu.ops_mut().prefill_greedy(&prompt).unwrap();
+    assert_eq!(first, ref_seq[0]);
+    let est = gpu.estimate_snapshot_bytes();
+    let snap = gpu.snapshot().unwrap();
+    assert_eq!(snap.pos, prompt.len());
+    assert_eq!(est, snap.byte_size(), "GPU snapshot byte estimate must match actual snapshot size");
+
+    // 2. Pollute GPU GDP, DSA, and MTP caches with a much longer unrelated sequence (`pos = 36`).
+    gpu.reset();
+    let noise: Vec<u32> = (0..36u32).map(|i| (i * 13 + 5) % cfg.vocab_size as u32).collect();
+    let _ = gpu.ops_mut().prefill_greedy(&noise).unwrap();
+    assert_eq!(gpu.cached(), 36);
+
+    // 3. Restore shorter snapshot and verify plain decode matches CPU oracle bit-for-bit.
+    gpu.restore(&snap).unwrap();
+    assert_eq!(gpu.cached(), prompt.len());
+    let mut plain_seq = vec![first];
+    let mut tok = first;
+    for _ in 0..9 {
+        tok = gpu.ops_mut().step_argmax(tok).unwrap();
+        plain_seq.push(tok);
+    }
+    assert_eq!(plain_seq, ref_seq, "plain decode after GPU snapshot restore must match CPU oracle");
+
+    // 4. Restore again and verify speculative adaptive MTP + verify_batch_argmax matches CPU oracle.
+    gpu.restore(&snap).unwrap();
+    let mut spec_seq = vec![first];
+    let mut anchor = first;
+    while spec_seq.len() < ref_seq.len() {
+        let rem = ref_seq.len() - spec_seq.len();
+        let want = 5usize.min(rem.saturating_sub(1));
+        if want == 0 {
+            anchor = gpu.ops_mut().step_argmax(anchor).unwrap();
+            spec_seq.push(anchor);
+            break;
+        }
+        let drafts = gpu.ops_mut().draft_mtp_adaptive(anchor, want).unwrap();
+        if drafts.is_empty() {
+            anchor = gpu.ops_mut().step_argmax(anchor).unwrap();
+            spec_seq.push(anchor);
+            continue;
+        }
+        let mut vb = Vec::with_capacity(1 + drafts.len());
+        vb.push(anchor);
+        vb.extend_from_slice(&drafts);
+        let verified = gpu.ops_mut().verify_batch_argmax(&vb).unwrap();
+        let mut acc = 0usize;
+        for (j, &d) in drafts.iter().enumerate() {
+            if verified[j] == d {
+                acc += 1;
+            } else {
+                break;
+            }
+        }
+        gpu.ops_mut().commit_verified(acc).unwrap();
+        spec_seq.extend_from_slice(&drafts[..acc]);
+        anchor = verified[acc];
+        spec_seq.push(anchor);
+    }
+    assert_eq!(spec_seq, ref_seq, "speculative MTP decode after GPU snapshot restore must match CPU oracle");
+
+    // 5. Validation checks: pending verify refuses snapshot; oversized snapshot position refuses restore.
+    let _ = gpu.ops_mut().verify_batch_argmax(&[anchor, 0]).unwrap();
+    assert!(gpu.snapshot().is_err(), "snapshot must refuse pending verify_batch");
+    gpu.ops_mut().commit_verified(0).unwrap();
+
+    let mut bad = snap.clone();
+    bad.pos = 999;
+    assert!(gpu.restore(&bad).is_err(), "restore must refuse position exceeding max_seq");
+}

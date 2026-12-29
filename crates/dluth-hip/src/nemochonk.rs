@@ -17,7 +17,8 @@ use crate::error::HipError;
 use crate::module::{Kernel, Module};
 use dluth_core::{bf16_to_f32, Backend, Buffer, CoreError, DType};
 use dluth_model::nemochonk::{
-    validate_weights, NemoChonk, NemoChonkBlockKind, NemoChonkConfig, NemoChonkOps, NemoChonkWeightFormat,
+    validate_weights, NemoChonk, NemoChonkBlockKind, NemoChonkConfig, NemoChonkDsaBufSnapshot, NemoChonkDsaSnapshot,
+    NemoChonkGdpSnapshot, NemoChonkMtpSnapshot, NemoChonkOps, NemoChonkSnapshot, NemoChonkWeightFormat,
 };
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
@@ -50,6 +51,26 @@ fn upload_f32_slice(dev: &HipDevice, vals: &[f32]) -> Result<Buffer, ModelError>
         bytes.extend_from_slice(&v.to_le_bytes());
     }
     upload_bytes(dev, &bytes)
+}
+
+fn upload_f32_into(dev: &HipDevice, buf: &Buffer, vals: &[f32]) -> Result<(), ModelError> {
+    if vals.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    dev.upload(buf, &bytes).map_err(core_err)
+}
+
+fn download_f32_vec(dev: &HipDevice, buf: &Buffer, elems: usize) -> Result<Vec<f32>, ModelError> {
+    if elems == 0 {
+        return Ok(Vec::new());
+    }
+    let mut bytes = vec![0u8; elems * 4];
+    dev.download(buf, &mut bytes).map_err(core_err)?;
+    Ok(bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect())
 }
 
 fn upload_f32_tensor(dev: &HipDevice, w: &Weights, name: &str) -> Result<Buffer, ModelError> {
@@ -601,12 +622,64 @@ impl DevDsaBuf {
         }
         Ok(())
     }
+
+    fn estimate_bytes(&self, pos: usize, dim: usize) -> usize {
+        match self {
+            Self::Fp32(_) => pos * dim * std::mem::size_of::<f32>(),
+            Self::Fp8 { .. } => {
+                let groups = dim / FP8_CACHE_GROUP;
+                pos * (dim + groups * std::mem::size_of::<f32>())
+            }
+        }
+    }
+
+    fn snapshot(&self, dev: &HipDevice, pos: usize, dim: usize) -> Result<NemoChonkDsaBufSnapshot, ModelError> {
+        match self {
+            Self::Fp32(b) => Ok(NemoChonkDsaBufSnapshot::Fp32(download_f32_vec(dev, b, pos * dim)?)),
+            Self::Fp8 { q, sc } => {
+                let groups = dim / FP8_CACHE_GROUP;
+                let mut q_bytes = vec![0u8; pos * dim];
+                if !q_bytes.is_empty() {
+                    dev.download(q, &mut q_bytes).map_err(core_err)?;
+                }
+                let sc_vals = download_f32_vec(dev, sc, pos * groups)?;
+                Ok(NemoChonkDsaBufSnapshot::Fp8 { q: q_bytes, sc: sc_vals })
+            }
+        }
+    }
+
+    fn validate_snapshot(&self, snap: &NemoChonkDsaBufSnapshot, pos: usize, dim: usize) -> Result<(), ModelError> {
+        match (self, snap) {
+            (Self::Fp32(_), NemoChonkDsaBufSnapshot::Fp32(v)) if v.len() == pos * dim => Ok(()),
+            (Self::Fp8 { .. }, NemoChonkDsaBufSnapshot::Fp8 { q, sc })
+                if q.len() == pos * dim && sc.len() == pos * (dim / FP8_CACHE_GROUP) =>
+            {
+                Ok(())
+            }
+            _ => Err(ModelError::Format("snapshot DSA buffer format or length mismatch".into())),
+        }
+    }
+
+    fn restore(&self, dev: &HipDevice, snap: &NemoChonkDsaBufSnapshot) -> Result<(), ModelError> {
+        match (self, snap) {
+            (Self::Fp32(b), NemoChonkDsaBufSnapshot::Fp32(v)) => upload_f32_into(dev, b, v),
+            (Self::Fp8 { q, sc }, NemoChonkDsaBufSnapshot::Fp8 { q: q_bytes, sc: sc_vals }) => {
+                if !q_bytes.is_empty() {
+                    dev.upload(q, q_bytes).map_err(core_err)?;
+                }
+                upload_f32_into(dev, sc, sc_vals)
+            }
+            _ => Err(ModelError::Format("snapshot DSA buffer format mismatch".into())),
+        }
+    }
 }
 
 struct DevDsaCache {
     k: DevDsaBuf,
     v: DevDsaBuf,
     idx_k: DevDsaBuf,
+    kv_dim: usize,
+    idx_dim: usize,
 }
 
 impl DevDsaCache {
@@ -623,6 +696,8 @@ impl DevDsaCache {
             k: DevDsaBuf::new(dev, max_seq, kv_dim, packed_kv)?,
             v: DevDsaBuf::new(dev, max_seq, kv_dim, packed_kv)?,
             idx_k: DevDsaBuf::new(dev, max_seq, dcfg.head_dim, packed_idx)?,
+            kv_dim,
+            idx_dim: dcfg.head_dim,
         })
     }
 
@@ -630,6 +705,34 @@ impl DevDsaCache {
         self.k.reset(dev)?;
         self.v.reset(dev)?;
         self.idx_k.reset(dev)?;
+        Ok(())
+    }
+
+    fn estimate_bytes(&self, pos: usize) -> usize {
+        self.k.estimate_bytes(pos, self.kv_dim)
+            + self.v.estimate_bytes(pos, self.kv_dim)
+            + self.idx_k.estimate_bytes(pos, self.idx_dim)
+    }
+
+    fn snapshot(&self, dev: &HipDevice, pos: usize) -> Result<NemoChonkDsaSnapshot, ModelError> {
+        Ok(NemoChonkDsaSnapshot {
+            k: self.k.snapshot(dev, pos, self.kv_dim)?,
+            v: self.v.snapshot(dev, pos, self.kv_dim)?,
+            idx_k: self.idx_k.snapshot(dev, pos, self.idx_dim)?,
+        })
+    }
+
+    fn validate_snapshot(&self, snap: &NemoChonkDsaSnapshot, pos: usize) -> Result<(), ModelError> {
+        self.k.validate_snapshot(&snap.k, pos, self.kv_dim)?;
+        self.v.validate_snapshot(&snap.v, pos, self.kv_dim)?;
+        self.idx_k.validate_snapshot(&snap.idx_k, pos, self.idx_dim)?;
+        Ok(())
+    }
+
+    fn restore(&self, dev: &HipDevice, snap: &NemoChonkDsaSnapshot) -> Result<(), ModelError> {
+        self.k.restore(dev, &snap.k)?;
+        self.v.restore(dev, &snap.v)?;
+        self.idx_k.restore(dev, &snap.idx_k)?;
         Ok(())
     }
 }
@@ -5739,6 +5842,125 @@ impl NemoChonkOps for HipNemoChonkOps<'_, '_> {
             }
             self.mtp_pos = base_mtp_pos + (accepted + 1).saturating_sub(usize::from(pending.start_pos == 0));
         }
+        Ok(())
+    }
+
+    fn estimate_snapshot_bytes(&self) -> usize {
+        let gdp: usize = self
+            .gdp_states
+            .iter()
+            .map(|st| st.q_conv.bytes + st.k_conv.bytes + st.v_conv.bytes + st.recurrent.bytes)
+            .sum();
+        let dsa: usize = self.dsa_caches.iter().map(|c| c.estimate_bytes(self.pos)).sum();
+        let mtp = self.mtp.as_ref().map_or(0, |m| {
+            let caches: usize = m.caches.iter().map(|c| c.estimate_bytes(self.mtp_pos)).sum();
+            m.last_target_hidden.bytes + caches
+        });
+        gdp + dsa + mtp
+    }
+
+    fn snapshot(&self) -> Result<NemoChonkSnapshot, ModelError> {
+        if self.pending_verify.is_some() {
+            return Err(ModelError::Format("cannot snapshot while verify_batch commit is pending".into()));
+        }
+        let mut gdp_states = Vec::with_capacity(self.gdp_states.len());
+        for st in &self.gdp_states {
+            gdp_states.push(NemoChonkGdpSnapshot {
+                q_conv: download_f32_vec(self.dev, &st.q_conv, st.q_conv.bytes / 4)?,
+                k_conv: download_f32_vec(self.dev, &st.k_conv, st.k_conv.bytes / 4)?,
+                v_conv: download_f32_vec(self.dev, &st.v_conv, st.v_conv.bytes / 4)?,
+                recurrent: download_f32_vec(self.dev, &st.recurrent, st.recurrent.bytes / 4)?,
+            });
+        }
+        let mut dsa_caches = Vec::with_capacity(self.dsa_caches.len());
+        for c in &self.dsa_caches {
+            dsa_caches.push(c.snapshot(self.dev, self.pos)?);
+        }
+        let mtp = if let Some(m) = &self.mtp {
+            let last_target_hidden = download_f32_vec(self.dev, &m.last_target_hidden, m.last_target_hidden.bytes / 4)?;
+            let mut caches = Vec::with_capacity(m.caches.len());
+            for c in &m.caches {
+                caches.push(c.snapshot(self.dev, self.mtp_pos)?);
+            }
+            Some(NemoChonkMtpSnapshot { pos: self.mtp_pos, last_target_hidden, caches })
+        } else {
+            None
+        };
+        Ok(NemoChonkSnapshot { pos: self.pos, gdp_states, dsa_caches, mtp })
+    }
+
+    fn restore(&mut self, snap: &NemoChonkSnapshot) -> Result<(), ModelError> {
+        if snap.pos > self.max_seq {
+            return Err(ModelError::Capacity(format!(
+                "snapshot position {} exceeds cache of {}",
+                snap.pos, self.max_seq
+            )));
+        }
+        if snap.gdp_states.len() != self.gdp_states.len() {
+            return Err(ModelError::Format(format!(
+                "snapshot GDP layer count {} != {}",
+                snap.gdp_states.len(),
+                self.gdp_states.len()
+            )));
+        }
+        if snap.dsa_caches.len() != self.dsa_caches.len() {
+            return Err(ModelError::Format(format!(
+                "snapshot DSA layer count {} != {}",
+                snap.dsa_caches.len(),
+                self.dsa_caches.len()
+            )));
+        }
+        if snap.mtp.is_some() != self.mtp.is_some() {
+            return Err(ModelError::Format("snapshot MTP presence does not match model".into()));
+        }
+        for (st, s) in self.gdp_states.iter().zip(&snap.gdp_states) {
+            if st.q_conv.bytes != s.q_conv.len() * 4
+                || st.k_conv.bytes != s.k_conv.len() * 4
+                || st.v_conv.bytes != s.v_conv.len() * 4
+                || st.recurrent.bytes != s.recurrent.len() * 4
+            {
+                return Err(ModelError::Format("snapshot GDP state shape mismatch".into()));
+            }
+        }
+        for (c, s) in self.dsa_caches.iter().zip(&snap.dsa_caches) {
+            c.validate_snapshot(s, snap.pos)?;
+        }
+        if let (Some(m), Some(ms)) = (&self.mtp, &snap.mtp) {
+            if ms.pos > self.max_seq {
+                return Err(ModelError::Capacity(format!(
+                    "snapshot MTP position {} exceeds cache of {}",
+                    ms.pos, self.max_seq
+                )));
+            }
+            if ms.last_target_hidden.len() * 4 != m.last_target_hidden.bytes || ms.caches.len() != m.caches.len() {
+                return Err(ModelError::Format("snapshot MTP state shape mismatch".into()));
+            }
+            for (c, s) in m.caches.iter().zip(&ms.caches) {
+                c.validate_snapshot(s, ms.pos)?;
+            }
+        }
+
+        self.pending_verify = None;
+        self.mtp_slot0_synced = None;
+        for (st, s) in self.gdp_states.iter().zip(&snap.gdp_states) {
+            upload_f32_into(self.dev, &st.q_conv, &s.q_conv)?;
+            upload_f32_into(self.dev, &st.k_conv, &s.k_conv)?;
+            upload_f32_into(self.dev, &st.v_conv, &s.v_conv)?;
+            upload_f32_into(self.dev, &st.recurrent, &s.recurrent)?;
+        }
+        for (c, s) in self.dsa_caches.iter().zip(&snap.dsa_caches) {
+            c.restore(self.dev, s)?;
+        }
+        if let (Some(m), Some(ms)) = (&self.mtp, &snap.mtp) {
+            upload_f32_into(self.dev, &m.last_target_hidden, &ms.last_target_hidden)?;
+            for (c, s) in m.caches.iter().zip(&ms.caches) {
+                c.restore(self.dev, s)?;
+            }
+            self.mtp_pos = ms.pos;
+        } else {
+            self.mtp_pos = 0;
+        }
+        self.pos = snap.pos;
         Ok(())
     }
 }

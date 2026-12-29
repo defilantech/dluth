@@ -182,12 +182,70 @@ pub fn encode_chat_multimodal_with_spans<F>(
     messages: &[Message],
     tools: &[Tool],
     effort: Option<NemoChonkEffort>,
-    mut on_image: F,
+    on_image: F,
 ) -> Result<EncodedNemoChonkPrompt, ModelError>
 where
     F: FnMut(&[u8], [u8; 32]) -> Result<(usize, usize), ModelError>,
 {
     let bos = tok.bos_id()?;
+    let mut out = vec![bos];
+    let mut image_spans = Vec::new();
+    encode_messages_into(tok, vision, messages, tools, effort, true, 0, &mut out, &mut image_spans, on_image)?;
+    Ok(EncodedNemoChonkPrompt { tokens: out, image_spans })
+}
+
+/// Encodes only trailing follow-up turns (`messages`) to append after an already-cached
+/// NemoChonk token prefix of length `span_offset` (without emitting `<s>`).
+///
+/// `first_user` indicates whether no `Role::User` message appeared in the prior prefix yet
+/// (if true, tools and model settings are injected before the first user turn in `messages`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_chat_more_turns_after_multimodal<F>(
+    tok: &TekkenTokenizer,
+    vision: Option<&NemoChonkVisionConfig>,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Option<NemoChonkEffort>,
+    first_user: bool,
+    span_offset: usize,
+    on_image: F,
+) -> Result<EncodedNemoChonkPrompt, ModelError>
+where
+    F: FnMut(&[u8], [u8; 32]) -> Result<(usize, usize), ModelError>,
+{
+    let mut out = Vec::new();
+    let mut image_spans = Vec::new();
+    encode_messages_into(
+        tok,
+        vision,
+        messages,
+        tools,
+        effort,
+        first_user,
+        span_offset,
+        &mut out,
+        &mut image_spans,
+        on_image,
+    )?;
+    Ok(EncodedNemoChonkPrompt { tokens: out, image_spans })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_messages_into<F>(
+    tok: &TekkenTokenizer,
+    vision: Option<&NemoChonkVisionConfig>,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Option<NemoChonkEffort>,
+    mut first_user: bool,
+    span_offset: usize,
+    out: &mut Vec<u32>,
+    image_spans: &mut Vec<NemoChonkImageSpan>,
+    mut on_image: F,
+) -> Result<(), ModelError>
+where
+    F: FnMut(&[u8], [u8; 32]) -> Result<(usize, usize), ModelError>,
+{
     let eos = tok.eos_id()?;
     let begin_inst = tok.require_special_token("[INST]")?;
     let end_inst = tok.require_special_token("[/INST]")?;
@@ -203,10 +261,6 @@ where
     let args_id = tok.require_special_token("[ARGS]")?;
     let begin_tool_results = tok.require_special_token("[TOOL_RESULTS]")?;
     let end_tool_results = tok.require_special_token("[/TOOL_RESULTS]")?;
-
-    let mut out = vec![bos];
-    let mut image_spans = Vec::new();
-    let mut first_user = true;
 
     let mut encode_parts =
         |msg: &Message, out: &mut Vec<u32>, spans: &mut Vec<NemoChonkImageSpan>| -> Result<(), ModelError> {
@@ -225,7 +279,7 @@ where
                         if mh == 0 || mw == 0 {
                             return Err(ModelError::Format("encoded image grid has zero rows or columns".into()));
                         }
-                        let start = out.len();
+                        let start = span_offset + out.len();
                         for r in 0..mh {
                             for _ in 0..mw {
                                 out.push(vcfg.image_token_id);
@@ -236,7 +290,7 @@ where
                                 out.push(vcfg.image_end_token_id);
                             }
                         }
-                        let end = out.len();
+                        let end = span_offset + out.len();
                         spans.push(NemoChonkImageSpan { start, end, sha256: *sha256 });
                     }
                     ContentPart::Video { .. } => {
@@ -272,7 +326,7 @@ where
                     }
                 }
                 out.push(begin_inst);
-                encode_parts(msg, &mut out, &mut image_spans)?;
+                encode_parts(msg, out, image_spans)?;
                 out.push(end_inst);
             }
             Role::Assistant => {
@@ -306,12 +360,32 @@ where
             }
             Role::Tool => {
                 out.push(begin_tool_results);
-                encode_parts(msg, &mut out, &mut image_spans)?;
+                encode_parts(msg, out, image_spans)?;
                 out.push(end_tool_results);
             }
         }
     }
-    Ok(EncodedNemoChonkPrompt { tokens: out, image_spans })
+    Ok(())
+}
+
+/// Returns whether two slices of tool calls carry the same names and semantically equivalent
+/// arguments (comparing parsed JSON values when both parse as JSON, otherwise trimmed text).
+pub fn tool_calls_equivalent(a: &[ToolCall], b: &[ToolCall]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).all(|(x, y)| {
+        if x.name != y.name {
+            return false;
+        }
+        if x.arguments.trim() == y.arguments.trim() {
+            return true;
+        }
+        match (serde_json::from_str::<Value>(&x.arguments), serde_json::from_str::<Value>(&y.arguments)) {
+            (Ok(vx), Ok(vy)) => vx == vy,
+            _ => false,
+        }
+    })
 }
 
 /// Parses generated NemoChonk token IDs into reasoning, visible text, and structured tool calls.
@@ -469,5 +543,34 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].arguments, "{\"x\": 1}");
         assert_eq!(parsed.tool_calls[1].name, "fn_b");
         assert_eq!(parsed.tool_calls[1].arguments, "{}");
+    }
+
+    #[test]
+    fn incremental_more_turns_matches_full_encode() {
+        let tok = TekkenTokenizer::from_slice(&tiny_tekken_json()).unwrap();
+        let mut assistant = Message::text(Role::Assistant, "done");
+        assistant.reasoning = Some("plan".into());
+        let messages = vec![
+            Message::text(Role::System, "Be brief."),
+            Message::text(Role::User, "hi"),
+            assistant,
+            Message::text(Role::User, "next"),
+        ];
+        let full = encode_chat(&tok, &messages, &[], Some(NemoChonkEffort::High)).unwrap();
+        let prefix = encode_chat(&tok, &messages[..3], &[], Some(NemoChonkEffort::High)).unwrap();
+        let tail = encode_chat_more_turns_after_multimodal(
+            &tok,
+            None,
+            &messages[3..],
+            &[],
+            Some(NemoChonkEffort::High),
+            false,
+            prefix.len(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut combined = prefix;
+        combined.extend(tail.tokens);
+        assert_eq!(combined, full);
     }
 }
