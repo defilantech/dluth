@@ -1214,6 +1214,46 @@ mathematically lossless and compile with zero VGPR/SGPR spills:
 | Rust coding sampled (`256` tok, `temp = 0.7`) | `28.9 tok/s` | **`37.5 tok/s`** | HIP Graph `verify_batch` |
 | Code edit/refactor (`320` tok, `temp = 0`, 15-tok suffix) | **`78.2 tok/s`** | **`84.5 tok/s`** | `+41.7%` BF16 / `+20.2%` Q8 vs PR #226 |
 
+## NemoChonk-Nano-95B-A7B-Preview hardware `v_dot2_f32_bf16` verify GEMMs, zero-deinterleave MoE, and GPU near-best candidate filtering on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+15 n-gram suffix), and default `--cache-mb 2048` in both default lossless
+`--linear-quant bf16` (`74 GiB` used) and opt-in `--linear-quant q8` (`71 GiB` used). All three changes are
+lossless and compile with zero VGPR/SGPR spills:
+
+- **Single-pass hardware `v_dot2_f32_bf16` decode and verify GEMMs (`nemochonk_matmul_q8_dot2_b8/b12/b16`,
+  `63`/`83`/`103` VGPRs; `nemochonk_matmul_bf16_dot2_b12/b16`, `81`/`101` VGPRs, `0` spill) and `B = 17`
+  WMMA threshold:** replaces two-pass `b8` splits and 7/8-empty `BM=128` WMMA tiles across `B = 5..16` with
+  single-pass `v_dot2_f32_bf16` kernels (`amdgpu_waves_per_eu(2, 8)` on `b16` avoids the 96-VGPR register-pressure
+  serialization cliff, sustaining `189 GB/s` on 134 MB BF16 at `B = 16`). Also routes BF16 `B = 2..4` through
+  `nemochonk_matmul_bf16_b8`.
+- **Zero-deinterleave MoE routing and input conversion (`src_stride` on `nemochonk_sigmoid_score_bias_route_batch`,
+  `x_stride` on `moe_mxfp4_grouped_impl`, and `nemochonk_f32_to_bf16_strided`, `14` VGPRs, `0` spill):** eliminates
+  all 29 `deinterleave_6` calls per sweep in both decode and prefill whenever `num_experts % 4 == 0 &&
+  expert_latent_dim % 8 == 0`, pushing cold live 4K server prompt speed past `2,000 tok/s` (`2,006.4 tok/s`
+  BF16, `2,020.1 tok/s` in the 4K kernel profile) and cutting 8-sweep MTP profile time from `631.9` to `618.0 ms`.
+- **Bit-exact GPU near-best candidate filter for sampled `verify_batch` (`nemochonk_filter_near_logits`, `9` VGPRs,
+  `0` spill + `NemoChonkOps::verify_batch_near` + `Sampler::near_reach_delta`):** replaces `6.3` to `16.8 MB`
+  full-vocab logit downloads on sampled speculative verification (`temperature > 0`, `presence_penalty == 0`) with
+  a `< 2 KB` candidate download fed into `Sampler::pick_from_top`, matching `Sampler::pick` bit-for-bit and lifting
+  sampled code edits to `80.8 tok/s` BF16 (`81.8 ms/sw`) and `80.3 tok/s` Q8 (`69.3 ms/sw`).
+- **Parity tests and mutants:** added `nemochonk_gpu_pr9_dot2_strided_moe_and_near_logits_match_cpu_oracle`
+  (`33/33` `dluth-hip` tests passing), `near_reach_delta_unordered_candidates_match_full_pick_bit_for_bit`,
+  HIP mutants `619`, `620`, and `621`, and CPU mutant `622`, all verified killed.
+
+| Case (`--context 1048576`, `--prompt-batch 4096`, `--guesses 5`, `0` cached) | BF16 (`--linear-quant bf16`, `74 GiB`) | Q8_0 (`--linear-quant q8`, `71 GiB`) | Notes |
+|---|---|---|---|
+| 4K kernel profile (`4,046` tok, cold) | **`2,020.1 tok/s`** (`2,002.9 ms`) | n/a | `0` MoE `deinterleave_6` calls |
+| Cold 4K needle (`4,053` tok, exact `LONG_CTX_OK`) | **`2,006.4 tok/s`** server (`1,890.0` HTTP TTFT, `2.02 s` prompt) | **`1,958.0 tok/s`** server (`1,861.5` HTTP TTFT, `2.07 s` prompt) | crosses `2,000 tok/s` live server prefill |
+| Cold 8K needle (`8,265` tok, exact `LONG_CTX_OK`) | **`1,778.2 tok/s`** (`4.65 s`), **`41.2 tok/s`** decode | **`1,736.8 tok/s`** (`4.76 s`), **`42.0 tok/s`** decode | exact recall |
+| Cold 32K needle (`32,913` tok, exact `LONG_CTX_OK`) | **`1,761.9 tok/s`** (`18.68 s`), `34.7 tok/s` decode | **`1,708.5 tok/s`** (`19.26 s`), **`41.4 tok/s`** decode | exact recall |
+| Cold 64K needle (`65,829` tok, exact `LONG_CTX_OK`) | **`1,712.0 tok/s`** (`38.45 s`), `36.7 tok/s` decode | **`1,660.3 tok/s`** (`39.65 s`), **`46.4 tok/s`** decode | crosses `1,700 tok/s` at 64K |
+| Rust coding greedy (`256` tok, `temp = 0`) | **`34.3 tok/s`** (`70.3 ms/sw`) | **`43.7 tok/s`** (`54.3 ms/sw`) | `+17.1%` BF16 / `+10.1%` Q8 vs PR #227 |
+| Rust coding sampled (`256` tok, `temp = 0.7`) | **`30.1 tok/s`** (`69.0 ms/sw`) | **`38.4 tok/s`** (`52.1 ms/sw`) | bit-exact `filter_near_logits` |
+| Code edit/refactor greedy (`320` tok, `temp = 0`) | **`83.2 tok/s`** (`81.3 ms/sw`) | **`95.1 tok/s`** (`69.4 ms/sw`) | `+6.4%` BF16 / `+12.5%` Q8 vs PR #227 |
+| Code edit/refactor sampled (`320` tok, `temp = 0.7`) | **`80.8 tok/s`** (`81.8 ms/sw`) | **`80.3 tok/s`** (`69.3 ms/sw`) | bit-exact `filter_near_logits` + `dot2_b16` |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

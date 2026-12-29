@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr9_dot2_strided_moe_and_near_logits_match_cpu_oracle
+# Bug: matmul_q8_dot2_specialized drops the upper 4 int8 weights (`p.y` -> `p.x`) in unrotated mode.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -8932,7 +8932,7 @@ __device__ __forceinline__ void matmul_q8_dot2_specialized(
+             float sc = sc_row[k >> 2];
+             v2bf16 vw0 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 0) * sc, sbfe_i8_f32(p.x, 8) * sc));
+             v2bf16 vw1 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 16) * sc, sbfe_i8_f32(p.x, 24) * sc));
+-            v2bf16 vw2 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 0) * sc, sbfe_i8_f32(p.y, 8) * sc));
++            v2bf16 vw2 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.x, 0) * sc, sbfe_i8_f32(p.x, 8) * sc));
+             v2bf16 vw3 = __builtin_bit_cast(v2bf16, pack_pair(sbfe_i8_f32(p.y, 16) * sc, sbfe_i8_f32(p.y, 24) * sc));
+             #pragma clang loop unroll(full)
+             for (uint32_t b0 = 0u; b0 < NB; b0 += 4u) {

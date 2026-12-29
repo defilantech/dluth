@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr9_dot2_strided_moe_and_near_logits_match_cpu_oracle
+# Bug: nemochonk_filter_near_logits filters strictly above best_v instead of >= floor_v.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -9187,7 +9187,7 @@ extern "C" __global__ void nemochonk_filter_near_logits(
+ 
+     for (uint32_t i = start; i < vocab; i += stride) {
+         float v = row[i];
+-        bool keep = (v >= floor_v);
++        bool keep = (v > best_v);
+         unsigned long long mask = __ballot(keep);
+         if (mask != 0ULL) {
+             uint32_t cnt = __popcll(mask);

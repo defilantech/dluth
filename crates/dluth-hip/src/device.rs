@@ -499,6 +499,31 @@ impl HipDevice {
         };
         check("hipMemcpyDtoDAsync", code, "").map_err(backend)
     }
+
+    /// Downloads `dst.len()` bytes starting at `byte_offset` inside `buf` into `dst`.
+    pub fn download_at(&self, buf: &Buffer, byte_offset: usize, dst: &mut [u8]) -> Result<(), CoreError> {
+        let capacity = self.size_of(buf)?;
+        if byte_offset > capacity || dst.len() > capacity - byte_offset {
+            return Err(CoreError::OutOfBounds { bytes: byte_offset.saturating_add(dst.len()), capacity });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.make_current().map_err(backend)?;
+        // SAFETY: `buf.handle + byte_offset` is within the live allocation of `capacity` bytes,
+        // `dst` is exclusively borrowed for `dst.len()` bytes, and `self.stream` is synchronized before return.
+        let code = unsafe {
+            sys::hipMemcpyDtoHAsync(
+                dst.as_mut_ptr() as *mut c_void,
+                (buf.handle + byte_offset as u64) as usize as *mut c_void,
+                dst.len(),
+                self.stream,
+            )
+        };
+        check("hipMemcpyDtoHAsync", code, "").map_err(backend)?;
+        // SAFETY: `self.stream` is owned by this device until `Drop`.
+        check("hipStreamSynchronize", unsafe { sys::hipStreamSynchronize(self.stream) }, "").map_err(backend)
+    }
 }
 
 impl Backend for HipDevice {

@@ -77,21 +77,24 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   16 MiB staged weight upload, and built-in adaptive Shortcut-MoE MTP speculative decoding (Q4_0 draft `lm_head`)
   paired with prompt/output n-gram suffix lookup (target model stays exact BF16 + MXFP4). At `--context 1048576`
   (1M tokens in `74 GiB` unified memory), it encodes `20x20` patch (`100` merged token) images in `183.5 ms`,
-  prefills cold prompts at `2,018.5` tokens/s in the 4K kernel profile (`1,900.0` HTTP prompt tokens/s at 4K,
-  `1,772.1` HTTP TTFT tokens/s at 10.4K, `1,745.5` at 42.4K, and `1,676.1` at 85.1K with exact needle recall,
-  using unified 4-barrier FP8/FP32 RDNA 3.5 BF16 WMMA FlashMQA, zero-byte per-row circular K-tile rotation,
-  templated BF16-fused parallel Phase-1/Phase-2 chunked WY GDP, and 512-thread `BM=128, BN=256` target linear
+  prefills cold prompts at `2,020.1` tokens/s in the 4K kernel profile (`2,006.4` server prompt tokens/s and
+  `1,890.0` HTTP TTFT tokens/s at 4K, `1,778.2` HTTP TTFT tokens/s at 8K, `1,761.9` at 32K, `1,712.0` at 64K,
+  and `1,676.1` at 85.1K with exact needle recall, using unified 4-barrier FP8/FP32 RDNA 3.5 BF16 WMMA FlashMQA,
+  zero-byte per-row circular K-tile rotation, templated BF16-fused parallel Phase-1/Phase-2 chunked WY GDP,
+  zero-deinterleave strided MoE routing and input conversion, and 512-thread `BM=128, BN=256` target linear
   and MXFP4 MoE prefill), restores cached 8K to 32K multi-turn and cross-session prefixes (including stripped
   `[THINK]` turns) from packed-FP8 host snapshots (`--cache-mb 2048`) in `0.11` to `0.15 s` prompt time (`0.24`
-  to `0.26 s` TTFT), and decodes the real 95.2B checkpoint (with zero-deinterleave fused GDP conv1d/recurrence
-  and adaptive MTP + up to 15-token lossless n-gram suffix verification) at `29.3` to `38.6` tokens/s on Rust
-  coding (`69.0` to `75.5 ms/sweep`), `78.2` tokens/s on code edits/refactors, `28.1` to `29.7` tokens/s
-  sampled (`temperature=0.6` to `0.7`), and `33.4` to `42.4` tokens/s at 8K to 85K context, matching
-  `--guesses 0` and the CPU oracle. With opt-in `--linear-quant q8` (block-32 `Q8_0` on-load quantization of
-  eligible BF16 projections, `71 GiB` unified memory at 1M context), decode rises to `37.1` to `42.6` tokens/s
-  on Rust coding (`50.1` to `53.3 ms/sweep`), `84.5` tokens/s on code edits, `37.5` to `46.2` tokens/s sampled,
-  and `39.6` to `49.6` tokens/s at 8K to 85K context with `1,873.7` tokens/s cold 4K prefill, `1,808.5` HTTP
-  TTFT tokens/s at 8K, `1,697.9` at 42.4K, and `1,625.6` at 85.1K (exact needle recall).
+  to `0.26 s` TTFT), and decodes the real 95.2B checkpoint (with zero-deinterleave GDP/MoE, single-pass
+  hardware `v_dot2_f32_bf16` verification for `B <= 16`, bit-exact GPU near-best candidate filtering for sampled
+  verification, and adaptive MTP + up to 15-token lossless n-gram suffix verification) at `34.3` to `38.6`
+  tokens/s on Rust coding (`69.0` to `70.3 ms/sweep`), `83.2` tokens/s greedy (`80.8` tokens/s sampled) on code
+  edits/refactors, `30.1` tokens/s sampled (`temperature=0.7`) on Rust coding, and `34.7` to `42.4` tokens/s at
+  8K to 85K context, matching `--guesses 0` and the CPU oracle. With opt-in `--linear-quant q8` (block-32 `Q8_0`
+  on-load quantization of eligible BF16 projections, `71 GiB` unified memory at 1M context), decode rises to
+  `43.7` tokens/s on Rust coding (`54.3 ms/sweep`), `95.1` tokens/s greedy (`80.3` tokens/s sampled) on code
+  edits, `38.4` to `46.2` tokens/s sampled, and `41.4` to `49.6` tokens/s at 8K to 85K context with `1,958.0`
+  server prompt tokens/s (`1,861.5` HTTP TTFT) at 4K, `1,736.8` at 8K, `1,708.5` at 32K, `1,660.3` at 64K, and
+  `1,625.6` at 85.1K (exact needle recall).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that

@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model near_reach_delta_unordered_candidates_match_full_pick_bit_for_bit
+# Bug: near_reach_delta returns 0.0 instead of REACH * self.temperature, dropping valid sampled candidates.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -409,7 +409,7 @@ impl Sampler {
+     /// Logit reach window `REACH * temperature` when `pick_from_top` matches `pick` bit-for-bit
+     /// on any unordered superset of tokens with `logit >= max_logit - delta` (positive temperature
+     /// and zero presence penalty), or `None` when full logits or greedy argmax should be used.
+     pub fn near_reach_delta(&self) -> Option<f32> {
+-        (self.temperature > 0.0 && self.presence_penalty == 0.0).then_some(REACH * self.temperature)
++        (self.temperature > 0.0 && self.presence_penalty == 0.0).then_some(0.0)
+     }
+ 
+     /// True when sampling draws from the unfiltered softmax (`temperature > 0`, `top_p == 1`,
