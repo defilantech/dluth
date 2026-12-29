@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_wmma_mqa_and_row_k_rotation_match_cpu_oracle
+# needs: hip
+# Bug: nemochonk_dsa_mqa_shared_fp8_wmma skips the online-softmax alpha rescale on the running output accumulators.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -7430,7 +7430,7 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
+         // 5. Rescale running O accumulators by alpha and accumulate O += P[16, 32] @ V[32, 256] via WMMA.
+         #pragma unroll
+         for (uint32_t i = 0u; i < 8u; ++i) {
+-            float a = sh_alpha[i * 2u + half];
++            float a = 1.0f;
+             vo0[i] *= a;
+             vo1[i] *= a;
+             vo2[i] *= a;

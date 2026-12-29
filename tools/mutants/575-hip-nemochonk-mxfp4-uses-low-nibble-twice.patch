@@ -4,9 +4,9 @@
 diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
 --- a/crates/dluth-hip/kernels/nemochonk.hip
 +++ b/crates/dluth-hip/kernels/nemochonk.hip
-@@ -823,7 +823,7 @@ extern "C" __global__ void nemochonk_moe_mxfp4_matvec(
-             float4 xa = x_v4[b * 8u + w * 2u];
-             float4 xb = x_v4[b * 8u + w * 2u + 1u];
+@@ -927,7 +927,7 @@ extern "C" __global__ void nemochonk_moe_mxfp4_matvec(
+             float4 xa = x_v4[bx * 8u + w * 2u];
+             float4 xb = x_v4[bx * 8u + w * 2u + 1u];
              partial += e2m1_to_f32(u & 0xFu) * xa.x;
 -            partial += e2m1_to_f32((u >> 4) & 0xFu) * xa.y;
 +            partial += e2m1_to_f32(u & 0xFu) * xa.y;
