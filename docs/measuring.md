@@ -1167,6 +1167,53 @@ changes are mathematically lossless and use zero extra device memory. Changes ov
 | Rust coding greedy (`200` tok, `temp = 0`) | `30.8 tok/s` (`69.0 ms/sw`) | **`39.1 tok/s`** (`53.3 ms/sw`) | `-4.9 ms/sw` BF16 / `-2.2 ms/sw` Q8 sweep |
 | Rust coding sampled (`200` tok, `temp = 0.6`) | `29.7 tok/s` (`70.1 ms/sw`) | **`36.9 tok/s`** (`55.3 ms/sw`) | HIP Graph `verify_batch` |
 
+## NemoChonk-Nano-95B-A7B-Preview unified FP32/FP8 FlashMQA, wide target WMMA, zero-deinterleave GDP, and 15-token suffix verification on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576`, `--prompt-batch 4096`,
+adaptive `--guesses 5` (+15 n-gram suffix), and default `--cache-mb 2048` in both default lossless
+`--linear-quant bf16` (`74 GiB` used) and opt-in `--linear-quant q8` (`71 GiB` used). All five changes are
+mathematically lossless and compile with zero VGPR/SGPR spills:
+
+- **Unified 4-barrier FP8 + FP32 WMMA FlashMQA (`nemochonk_dsa_mqa_shared_fp8_wmma`, `209` VGPRs, `0` spill)
+  and hoisted `idx_q` BF16 cast:** folds the MTP layer's FP32 KV cache (`k_sc == nullptr`) directly into the
+  4-wave BF16 WMMA FlashMQA kernel (eliminating the scalar FP32 `dsa_mqa_prefill` + `dsa_mqa_selected_batch`
+  fallback), drops per-tile barriers from 6 to 4 by overlapping V transpose with `sh_s` accumulation, and casts
+  `dsa_idx_q` to BF16 once per layer instead of once per 64-token sub-batch (`206.3 ms` -> `159.5 ms` across
+  all 9 DSA layers at 4K).
+- **Fixed `pos_ptr != nullptr` indexer scoring for `batch > 4` (`nemochonk_dsa_indexer_scores_wmma`, `102`
+  VGPRs, `0` spill):** launches `(160, batch.div_ceil(8), 1)` with `blockDim.x == 128` and scores up to 8
+  tokens (`32` rows) per Y-block, fixing a latent bug where slots `4..7` were unscored above `seq > 2048` and
+  enabling arbitrary verification batches up to 16 tokens (`MAX_SPEC_GUESSES = 15`).
+- **512-thread `BM=128, BN=256, BK=64` wide target linears (`nemochonk_matmul_bf16_wmma_256`, `166` VGPRs;
+  `nemochonk_matmul_q8_wmma_256`, `171` VGPRs, `0` spill) + templated BF16-fused GDP parallel WY
+  (`nemochonk_gdp_prep_wy_p1_c16_bf16`, `78` VGPRs, `0` spill):** halves GDP `fused_out` traffic (`303.6 MB`
+  -> `151.8 MB` across 32 layers) while dropping `p1` VGPRs from `82` to `78`, cutting 4K `gdp_prep_wy_p1_c16`
+  from `153.3 ms` to `137.5 ms` (`-15.8 ms`) and pushing the 4,046-token BF16 kernel profile past `2,000 tok/s`
+  (`2,073.2 ms` -> `2,004.5 ms`, `2,018.5 tok/s`).
+- **Zero-deinterleave decode GDP (`nemochonk_gdp_conv1d_silu_fused_batch`, `39` VGPRs, `0` spill +
+  `gdb_stride` on `nemochonk_gdp_recurrent_norm_batch`):** eliminates `deinterleave_6` (`32` calls/sweep) and
+  2 of 3 conv1d launches per GDP layer (`96` fewer kernel launches per decode sweep, `6,045` -> `5,277` calls
+  over 8 sweeps).
+- **Single-download adaptive MTP drafting and 15-token lossless n-gram suffix verification
+  (`MAX_SPEC_GUESSES = 15`):** packs `(next_tok, margin)` contiguously in `draft_toks` (1 host download per
+  draft step instead of 2) and widens lossless n-gram suffix verification from 7 to 15 tokens per sweep,
+  lifting code-edit/refactor throughput from `55.2` to `78.2 tok/s` (BF16) and `70.3` to `84.5 tok/s` (Q8_0).
+- **Parity tests and mutants:** added
+  `nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle` (`32/32` `dluth-hip` tests
+  passing) and HIP mutants `616`, `617`, and `618`, all verified killed on `gfx1151`.
+
+| Case (`--context 1048576`, `--prompt-batch 4096`, `--guesses 5`, `0` cached) | BF16 (`--linear-quant bf16`, `74 GiB`) | Q8_0 (`--linear-quant q8`, `71 GiB`) | Notes |
+|---|---|---|---|
+| 4K kernel profile (`4,046` tok, cold) | **`2,018.5 tok/s`** (`2,004.5 ms`) | n/a | crosses `2,000 tok/s` (`-68.7 ms` vs PR #226) |
+| Cold 8K HTTP TTFT (`8,086` tok) | n/a | **`1,808.5 tok/s`** (`4.47 s`) | `+45.3 tok/s` vs PR #226 |
+| Cold 10.4K needle (`10,449` tok, exact `LONG_CTX_OK`) | **`1,772.1 tok/s`** (`5.90 s`), `42.4 tok/s` decode | **`1,719.6 tok/s`** (`6.08 s`), **`44.8 tok/s`** decode | exact recall |
+| Cold 42.4K needle (`42,429` tok, exact `LONG_CTX_OK`) | **`1,745.5 tok/s`** (`24.31 s`), `33.4 tok/s` decode | **`1,697.9 tok/s`** (`24.99 s`), **`39.6 tok/s`** decode | exact recall |
+| Cold 85.1K needle (`85,069` tok, exact `LONG_CTX_OK`) | **`1,676.1 tok/s`** (`50.75 s`), `36.2 tok/s` decode | **`1,625.6 tok/s`** (`52.33 s`), **`45.5 tok/s`** decode | exact recall at 85K |
+| Rust coding greedy (`256` tok, `temp = 0`) | `29.3 tok/s` | **`39.7 tok/s`** | exact lossless decode |
+| Rust coding sampled (`256` tok, `temp = 0.7`) | `28.9 tok/s` | **`37.5 tok/s`** | HIP Graph `verify_batch` |
+| Code edit/refactor (`320` tok, `temp = 0`, 15-tok suffix) | **`78.2 tok/s`** | **`84.5 tok/s`** | `+41.7%` BF16 / `+20.2%` Q8 vs PR #226 |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:

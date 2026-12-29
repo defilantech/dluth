@@ -3687,7 +3687,84 @@ extern "C" __global__ void nemochonk_gdp_conv1d_silu_batch(
     for (uint32_t j = 0; j < taps; ++j) h_ptr[j] = h_reg[j];
 }
 
+// 42a. Single-launch fused strided Q/K/V GDP depthwise causal conv1d + SiLU across `0..batch`
+//      tokens reading directly from `fused_out` (eliminates `deinterleave_6` + 2 of 3 conv
+//      launches per GDP layer during decode/verification!).
+//      Grid: (ceil((q_dim + k_dim + v_dim) / 256), 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void nemochonk_gdp_conv1d_silu_fused_batch(
+    const float* __restrict__ fused_out,
+    float* __restrict__ q_hist,
+    float* __restrict__ k_hist,
+    float* __restrict__ v_hist,
+    const float* __restrict__ q_w,
+    const float* __restrict__ k_w,
+    const float* __restrict__ v_w,
+    float* __restrict__ q_out,
+    float* __restrict__ k_out,
+    float* __restrict__ v_out,
+    float* __restrict__ q_snap,
+    float* __restrict__ k_snap,
+    float* __restrict__ v_snap,
+    uint32_t max_snaps,
+    uint32_t q_dim,
+    uint32_t k_dim,
+    uint32_t v_dim,
+    uint32_t fused_stride,
+    uint32_t kernel,
+    uint32_t batch
+) {
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = q_dim + k_dim + v_dim;
+    if (gid >= total) return;
+
+    float* history;
+    const float* weight;
+    float* out;
+    float* snap_base;
+    uint32_t channels;
+    uint32_t c;
+    uint32_t src_off;
+    if (gid < q_dim) {
+        history = q_hist; weight = q_w; out = q_out; snap_base = q_snap;
+        channels = q_dim; c = gid; src_off = 0u;
+    } else if (gid < q_dim + k_dim) {
+        history = k_hist; weight = k_w; out = k_out; snap_base = k_snap;
+        channels = k_dim; c = gid - q_dim; src_off = q_dim;
+    } else {
+        history = v_hist; weight = v_w; out = v_out; snap_base = v_snap;
+        channels = v_dim; c = gid - q_dim - k_dim; src_off = q_dim + k_dim;
+    }
+
+    uint32_t taps = kernel - 1u;
+    const float* w = weight + static_cast<uint64_t>(c) * kernel;
+    float* h_ptr = history + static_cast<uint64_t>(c) * taps;
+    uint64_t snap_stride = static_cast<uint64_t>(channels) * taps;
+
+    float w_reg[8];
+    float h_reg[7];
+    for (uint32_t j = 0; j < kernel; ++j) w_reg[j] = w[j];
+    for (uint32_t j = 0; j < taps; ++j) h_reg[j] = h_ptr[j];
+
+    for (uint32_t b = 0; b < batch; ++b) {
+        float xc = fused_out[static_cast<uint64_t>(b) * fused_stride + src_off + c];
+        float sum = w_reg[kernel - 1u] * xc;
+        for (uint32_t j = 0; j < taps; ++j) sum += w_reg[j] * h_reg[j];
+        out[static_cast<uint64_t>(b) * channels + c] = siluf_f32(sum);
+        if (taps > 0u) {
+            for (uint32_t j = 0; j + 1u < taps; ++j) h_reg[j] = h_reg[j + 1u];
+            h_reg[taps - 1u] = xc;
+        }
+        if (snap_base != nullptr && b < max_snaps && b + 1u < batch) {
+            float* sh = snap_base + static_cast<uint64_t>(b) * snap_stride + static_cast<uint64_t>(c) * taps;
+            for (uint32_t j = 0; j < taps; ++j) sh[j] = h_reg[j];
+        }
+    }
+    for (uint32_t j = 0; j < taps; ++j) h_ptr[j] = h_reg[j];
+}
+
 // 43. Register-resident batched GDP recurrent update + Mamba2 SiLU post-gate RMSNorm!
+//     `gdb_stride`: 0 = contiguous `(o_stride, heads_v, b_stride)` for `(gate, decay, beta)`,
+//     non-zero = strided `fused_stride` reading directly from `fused_out`.
 //     Grid: (heads_v, 1, 1), Block: (256, 1, 1) (8 Wave32 waves per value head).
 extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
     float* __restrict__ recurrent,
@@ -3709,7 +3786,8 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
     uint32_t v_dim,
     uint32_t num_householder,
     uint32_t batch,
-    float norm_eps
+    float norm_eps,
+    uint32_t gdb_stride
 ) {
     uint32_t hv = blockIdx.x;
     if (hv >= heads_v) return;
@@ -3733,6 +3811,9 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
     uint64_t v_stride = static_cast<uint64_t>(heads_v) * num_householder * v_dim;
     uint64_t o_stride = static_cast<uint64_t>(heads_v) * v_dim;
     uint64_t b_stride = static_cast<uint64_t>(heads_v) * num_householder;
+    uint64_t g_st = (gdb_stride != 0u) ? static_cast<uint64_t>(gdb_stride) : o_stride;
+    uint64_t d_st = (gdb_stride != 0u) ? static_cast<uint64_t>(gdb_stride) : static_cast<uint64_t>(heads_v);
+    uint64_t bt_st = (gdb_stride != 0u) ? static_cast<uint64_t>(gdb_stride) : b_stride;
     float inv_sqrt_qk = rsqrtf(static_cast<float>(qk_dim));
     float a_val = -expf(a_log[hv]);
     float dt_b = dt_bias[hv];
@@ -3758,9 +3839,9 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
             const float* q = q_all + static_cast<uint64_t>(b) * q_stride;
             const float* k = k_all + static_cast<uint64_t>(b) * k_stride;
             const float* v = v_all + static_cast<uint64_t>(b) * v_stride;
-            const float* gate = gate_all + static_cast<uint64_t>(b) * o_stride;
-            const float* decay_raw = decay_all + static_cast<uint64_t>(b) * heads_v;
-            const float* beta_raw = beta_all + static_cast<uint64_t>(b) * b_stride;
+            const float* gate = gate_all + static_cast<uint64_t>(b) * g_st;
+            const float* decay_raw = decay_all + static_cast<uint64_t>(b) * d_st;
+            const float* beta_raw = beta_all + static_cast<uint64_t>(b) * bt_st;
             float* normed_out = normed_all + static_cast<uint64_t>(b) * o_stride;
 
             float decay = expf(a_val * softplus_f32(decay_raw[hv] + dt_b));
@@ -3871,9 +3952,9 @@ extern "C" __global__ void nemochonk_gdp_recurrent_norm_batch(
         const float* q = q_all + static_cast<uint64_t>(b) * q_stride;
         const float* k = k_all + static_cast<uint64_t>(b) * k_stride;
         const float* v = v_all + static_cast<uint64_t>(b) * v_stride;
-        const float* gate = gate_all + static_cast<uint64_t>(b) * o_stride;
-        const float* decay_raw = decay_all + static_cast<uint64_t>(b) * heads_v;
-        const float* beta_raw = beta_all + static_cast<uint64_t>(b) * b_stride;
+        const float* gate = gate_all + static_cast<uint64_t>(b) * g_st;
+        const float* decay_raw = decay_all + static_cast<uint64_t>(b) * d_st;
+        const float* beta_raw = beta_all + static_cast<uint64_t>(b) * bt_st;
         float* normed_out = normed_all + static_cast<uint64_t>(b) * o_stride;
 
         if (tid == 0u) sh_decay = expf(a_val * softplus_f32(decay_raw[hv] + dt_b));
@@ -6504,30 +6585,39 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_dsa_indexer_score
     uint32_t k_row = tid >> 2;         // 0..63
     uint32_t k_d0 = (tid & 3u) * 32u;  // 0, 32, 64, 96
 
-    // Persistent d_pos decode/verify path (`batch <= 4`, `blockDim.x == 128` = 4 waves, 1 wave per
-    // 16 keys): load all `batch * 4 <= 16` query rows once into `sh_q[0..15]` before the key loop.
+    // Persistent d_pos decode/verify path (arbitrary `batch`, `grid = (160, ceil(batch / 8), 1)`,
+    // `blockDim.x == 128` = 4 waves, 1 wave per 16 keys): load up to 8 tokens (`32` query rows)
+    // once into `sh_q[32][136]` before the key loop, running 1 WMMA for `nb_sub <= 4` or 2 WMMAs
+    // for `nb_sub = 5..8` on the same loaded `sh_k[64][136]`.
     if (pos_ptr != nullptr) {
-        // `blockDim.x == 128` (4 waves, 1 wave per 16 keys). Load `batch * 4` query rows ONCE!
-        uint32_t q_rows = batch * 4u;
-        uint32_t qr = tid >> 3;         // 0..15
+        uint32_t b_off = blockIdx.y * 8u;
+        if (b_off >= batch) return;
+        uint32_t nb_sub = (batch - b_off < 8u) ? (batch - b_off) : 8u;
+        uint32_t q_rows = nb_sub * 4u;
+        uint32_t qr0 = tid >> 3;        // 0..15
         uint32_t qd = (tid & 7u) * 16u; // 0, 16, ..., 112 (16 bf16 = 32 B = 2x uint4)
-        if (qr < q_rows) {
-            const uint4* src4 = reinterpret_cast<const uint4*>(idx_q_bf16 + static_cast<uint64_t>(qr) * 128u + qd);
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            uint32_t qr = pass * 16u + qr0;
             uint4* dst4 = reinterpret_cast<uint4*>(&sh_q[qr][qd]);
-            dst4[0] = src4[0];
-            dst4[1] = src4[1];
-        } else {
-            uint4* dst4 = reinterpret_cast<uint4*>(&sh_q[qr][qd]);
-            dst4[0] = make_uint4(0u, 0u, 0u, 0u);
-            dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            if (qr < q_rows) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(
+                    idx_q_bf16 + (static_cast<uint64_t>(b_off) * 4u + qr) * 128u + qd
+                );
+                dst4[0] = src4[0];
+                dst4[1] = src4[1];
+            } else {
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
         }
         __syncthreads();
 
-        float w_reg[4][2];
+        float w_reg[8][2];
         #pragma unroll
-        for (uint32_t qt = 0u; qt < 4u; ++qt) {
-            if (qt < batch) {
-                const float* iw = idx_w_batch + static_cast<uint64_t>(qt) * 4u;
+        for (uint32_t qt = 0u; qt < 8u; ++qt) {
+            if (qt < nb_sub) {
+                const float* iw = idx_w_batch + static_cast<uint64_t>(b_off + qt) * 4u;
                 w_reg[qt][0] = iw[half] * w_scale;
                 w_reg[qt][1] = iw[2u + half] * w_scale;
             } else {
@@ -6593,26 +6683,51 @@ extern "C" __global__ __launch_bounds__(256, 2) void nemochonk_dsa_indexer_score
             }
             __syncthreads();
 
-            v8f32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            v8f32 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            v8f32 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll 1
             for (uint32_t ks = 0u; ks < 128u; ks += 16u) {
-                v16bf16 va = load_v16bf16_lds(&sh_q[r_lane][ks]);
                 v16bf16 vb = load_v16bf16_lds(&sh_k[k_idx][ks]);
-                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va, vb, acc);
+                v16bf16 va0 = load_v16bf16_lds(&sh_q[r_lane][ks]);
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb, acc0);
+                if (nb_sub > 4u) {
+                    v16bf16 va1 = load_v16bf16_lds(&sh_q[16u + r_lane][ks]);
+                    acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb, acc1);
+                }
             }
             uint32_t t = t0 + k_idx;
             #pragma unroll
             for (uint32_t qt = 0u; qt < 4u; ++qt) {
-                if (qt < batch) {
+                if (qt < nb_sub) {
                     float s = 0.0f;
-                    float d0 = acc[qt * 2u];
-                    float d1 = acc[qt * 2u + 1u];
+                    float d0 = acc0[qt * 2u];
+                    float d1 = acc0[qt * 2u + 1u];
                     if (d0 > 0.0f) s += d0 * w_reg[qt][0];
                     if (d1 > 0.0f) s += d1 * w_reg[qt][1];
                     s += __shfl_xor(s, 16, WARP);
-                    uint32_t sl_b = start_pos + qt + 1u;
+                    uint32_t b = b_off + qt;
+                    uint32_t sl_b = start_pos + b + 1u;
                     if (half == 0u && sl_b > topk && t < sl_b) {
-                        scores_batch[static_cast<uint64_t>(qt) * score_stride + t] = s;
+                        scores_batch[static_cast<uint64_t>(b) * score_stride + t] = s;
+                    }
+                }
+            }
+            if (nb_sub > 4u) {
+                #pragma unroll
+                for (uint32_t qt = 0u; qt < 4u; ++qt) {
+                    uint32_t q_loc = 4u + qt;
+                    if (q_loc < nb_sub) {
+                        float s = 0.0f;
+                        float d0 = acc1[qt * 2u];
+                        float d1 = acc1[qt * 2u + 1u];
+                        if (d0 > 0.0f) s += d0 * w_reg[q_loc][0];
+                        if (d1 > 0.0f) s += d1 * w_reg[q_loc][1];
+                        s += __shfl_xor(s, 16, WARP);
+                        uint32_t b = b_off + q_loc;
+                        uint32_t sl_b = start_pos + b + 1u;
+                        if (half == 0u && sl_b > topk && t < sl_b) {
+                            scores_batch[static_cast<uint64_t>(b) * score_stride + t] = s;
+                        }
                     }
                 }
             }
@@ -7058,7 +7173,8 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
         ? (selected_batch + static_cast<uint64_t>(b) * topk)
         : nullptr;
 
-    // 8,448 + 20,480 + 2,048 + 1,280 + 320 = 32,576 B <= 32,768 B (2 WGs/WGP).
+    // 8,448 + 20,480 + 2,048 + 1,280 + 192 = 32,448 B <= 32,768 B (2 WGs/WGP).
+    // When `k_sc == nullptr`, `k_q` and `v_q` are FP32 KV caches (`[max_seq, 256]`) used by MTP.
     __shared__ uint16_t sh_q[16][264];
     __shared__ union {
         uint16_t k[32][264];
@@ -7069,7 +7185,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
     __shared__ float sh_m[16];
     __shared__ float sh_l[16];
     __shared__ float sh_alpha[16];
-    __shared__ uint32_t sh_pos[32];
 
     // Load and scale Q[16, 256] once into BF16 LDS (`rsqrtf(256) == 0.0625f`).
     constexpr float scale = 0.0625f;
@@ -7109,45 +7224,56 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
     uint32_t wave_n = wave >> 1;      // 0..1 (keys 0..15 or 16..31)
     uint32_t wave_k = wave & 1u;      // 0..1 (dim 0..127 or 128..255)
     uint32_t c0 = wave * 64u;
+    bool fp8_kv = (k_sc != nullptr);
+    const float* k_f32 = fp8_kv ? nullptr : reinterpret_cast<const float*>(k_q);
+    const float* v_f32 = fp8_kv ? nullptr : reinterpret_cast<const float*>(v_q);
 
     for (uint32_t t0 = 0u; t0 < n_sel; t0 += 32u) {
         uint32_t tn = (n_sel - t0 < 32u) ? (n_sel - t0) : 32u;
 
-        // 1. Load & dequantize K[tn, 256] (FP8-E4M3 * UE8M0 -> bit-exact BF16) into sh_kv.k[32][264].
-        if (tid < tn) {
-            sh_pos[tid] = (sel_b != nullptr) ? sel_b[t0 + tid] : (t0 + tid);
-        }
-        __syncthreads();
-
+        // 1. Load & convert K[tn, 256] (FP8-E4M3*UE8M0 or FP32 -> BF16) into sh_kv.k[32][264],
+        //    prefetching FP8 V into registers (no sh_pos barrier; 4 threads broadcast sel_b via L1).
+        uint32_t pos = (k_row < tn) ? ((sel_b != nullptr) ? sel_b[t0 + k_row] : (t0 + k_row)) : 0u;
         uint4 vp_buf[4];
         float vs_val = 0.0f;
         if (k_row < tn) {
-            uint32_t pos = sh_pos[k_row];
-            float ks = k_sc[static_cast<uint64_t>(pos) * 2u + k_grp];
-            vs_val = v_sc[static_cast<uint64_t>(pos) * 2u + k_grp];
-            const uint4* kp4 = reinterpret_cast<const uint4*>(k_q + static_cast<uint64_t>(pos) * 256u + k_d0);
-            const uint4* vp4 = reinterpret_cast<const uint4*>(v_q + static_cast<uint64_t>(pos) * 256u + k_d0);
-            uint4 pk0 = kp4[0], pk1 = kp4[1], pk2 = kp4[2], pk3 = kp4[3];
-            vp_buf[0] = vp4[0]; vp_buf[1] = vp4[1]; vp_buf[2] = vp4[2]; vp_buf[3] = vp4[3];
-            uint4 pks[4] = {pk0, pk1, pk2, pk3};
-            uint4* dst_k = reinterpret_cast<uint4*>(&sh_kv.k[k_row][k_d0]);
-            #pragma unroll
-            for (uint32_t q4i = 0u; q4i < 4u; ++q4i) {
-                uint4 pk = pks[q4i];
-                uint32_t ws[4] = {pk.x, pk.y, pk.z, pk.w};
-                uint32_t out_u32[8];
+            if (fp8_kv) {
+                float ks = k_sc[static_cast<uint64_t>(pos) * 2u + k_grp];
+                vs_val = v_sc[static_cast<uint64_t>(pos) * 2u + k_grp];
+                const uint4* kp4 = reinterpret_cast<const uint4*>(k_q + static_cast<uint64_t>(pos) * 256u + k_d0);
+                const uint4* vp4 = reinterpret_cast<const uint4*>(v_q + static_cast<uint64_t>(pos) * 256u + k_d0);
+                uint4 pks[4] = {kp4[0], kp4[1], kp4[2], kp4[3]};
+                vp_buf[0] = vp4[0]; vp_buf[1] = vp4[1]; vp_buf[2] = vp4[2]; vp_buf[3] = vp4[3];
+                uint4* dst_k = reinterpret_cast<uint4*>(&sh_kv.k[k_row][k_d0]);
                 #pragma unroll
-                for (uint32_t wi = 0u; wi < 4u; ++wi) {
-                    uint32_t u = ws[wi];
-                    float f0 = e4m3_code_to_f32(static_cast<uint8_t>(u & 0xFFu)) * ks;
-                    float f1 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 8) & 0xFFu)) * ks;
-                    float f2 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 16) & 0xFFu)) * ks;
-                    float f3 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 24) & 0xFFu)) * ks;
-                    out_u32[wi * 2u] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
-                    out_u32[wi * 2u + 1u] = __builtin_amdgcn_perm(__float_as_uint(f3), __float_as_uint(f2), 0x07060302u);
+                for (uint32_t q4i = 0u; q4i < 4u; ++q4i) {
+                    uint4 pk = pks[q4i];
+                    uint32_t ws[4] = {pk.x, pk.y, pk.z, pk.w};
+                    uint32_t out_u32[8];
+                    #pragma unroll
+                    for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                        uint32_t u = ws[wi];
+                        float f0 = e4m3_code_to_f32(static_cast<uint8_t>(u & 0xFFu)) * ks;
+                        float f1 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 8) & 0xFFu)) * ks;
+                        float f2 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 16) & 0xFFu)) * ks;
+                        float f3 = e4m3_code_to_f32(static_cast<uint8_t>((u >> 24) & 0xFFu)) * ks;
+                        out_u32[wi * 2u] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+                        out_u32[wi * 2u + 1u] = __builtin_amdgcn_perm(__float_as_uint(f3), __float_as_uint(f2), 0x07060302u);
+                    }
+                    dst_k[q4i * 2u] = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
+                    dst_k[q4i * 2u + 1u] = make_uint4(out_u32[4], out_u32[5], out_u32[6], out_u32[7]);
                 }
-                dst_k[q4i * 2u] = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
-                dst_k[q4i * 2u + 1u] = make_uint4(out_u32[4], out_u32[5], out_u32[6], out_u32[7]);
+            } else {
+                const float4* kf4 = reinterpret_cast<const float4*>(k_f32 + static_cast<uint64_t>(pos) * 256u + k_d0);
+                uint32_t* dst_k = reinterpret_cast<uint32_t*>(&sh_kv.k[k_row][k_d0]);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    float4 v = kf4[i];
+                    dst_k[i * 2u] = static_cast<uint32_t>(f32_to_bf16_rne(v.x))
+                                  | (static_cast<uint32_t>(f32_to_bf16_rne(v.y)) << 16);
+                    dst_k[i * 2u + 1u] = static_cast<uint32_t>(f32_to_bf16_rne(v.z))
+                                       | (static_cast<uint32_t>(f32_to_bf16_rne(v.w)) << 16);
+                }
             }
         } else {
             uint4* dst_k = reinterpret_cast<uint4*>(&sh_kv.k[k_row][k_d0]);
@@ -7179,9 +7305,46 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
                 sh_s[i * 2u + half][wave_n * 16u + r_lane] += vs[i];
             }
         }
+        // 3. sh_kv.k is dead after the barrier above: unpack/convert V[tn, 256] transposed into
+        //    sh_kv.vt[256][40] in the same barrier epoch as the sh_s accumulation!
+        if (k_row < tn) {
+            if (fp8_kv) {
+                #pragma unroll
+                for (uint32_t q4i = 0u; q4i < 4u; ++q4i) {
+                    uint4 pk = vp_buf[q4i];
+                    uint32_t ws[4] = {pk.x, pk.y, pk.z, pk.w};
+                    uint32_t d_base = k_d0 + q4i * 16u;
+                    #pragma unroll
+                    for (uint32_t wi = 0u; wi < 4u; ++wi) {
+                        uint32_t u = ws[wi];
+                        uint32_t dd = d_base + wi * 4u;
+                        sh_kv.vt[dd + 0u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>(u & 0xFFu)) * vs_val) >> 16);
+                        sh_kv.vt[dd + 1u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 8) & 0xFFu)) * vs_val) >> 16);
+                        sh_kv.vt[dd + 2u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 16) & 0xFFu)) * vs_val) >> 16);
+                        sh_kv.vt[dd + 3u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 24) & 0xFFu)) * vs_val) >> 16);
+                    }
+                }
+            } else {
+                const float4* vf4 = reinterpret_cast<const float4*>(v_f32 + static_cast<uint64_t>(pos) * 256u + k_d0);
+                #pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    float4 v = vf4[i];
+                    uint32_t dd = k_d0 + i * 4u;
+                    sh_kv.vt[dd + 0u][k_row] = f32_to_bf16_rne(v.x);
+                    sh_kv.vt[dd + 1u][k_row] = f32_to_bf16_rne(v.y);
+                    sh_kv.vt[dd + 2u][k_row] = f32_to_bf16_rne(v.z);
+                    sh_kv.vt[dd + 3u][k_row] = f32_to_bf16_rne(v.w);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t e = 0u; e < 64u; ++e) {
+                sh_kv.vt[k_d0 + e][k_row] = 0u;
+            }
+        }
         __syncthreads();
 
-        // 3. Exact FP32 online softmax: each of 4 waves updates 4 heads across all 32 keys.
+        // 4. Exact FP32 online softmax: each of 4 waves updates 4 heads across all 32 keys.
         #pragma unroll
         for (uint32_t hi = 0u; hi < 4u; ++hi) {
             uint32_t h = wave * 4u + hi;
@@ -7198,31 +7361,6 @@ extern "C" __global__ __launch_bounds__(128, 2) void nemochonk_dsa_mqa_shared_fp
                 sh_alpha[h] = alpha;
             }
             sh_p[h][lane] = f32_to_bf16_rne(p);
-        }
-        __syncthreads();
-
-        // 4. Dequantize already-prefetched V[tn, 256] transposed into sh_kv.vt[256][40].
-        if (k_row < tn) {
-            #pragma unroll
-            for (uint32_t q4i = 0u; q4i < 4u; ++q4i) {
-                uint4 pk = vp_buf[q4i];
-                uint32_t ws[4] = {pk.x, pk.y, pk.z, pk.w};
-                uint32_t d_base = k_d0 + q4i * 16u;
-                #pragma unroll
-                for (uint32_t wi = 0u; wi < 4u; ++wi) {
-                    uint32_t u = ws[wi];
-                    uint32_t dd = d_base + wi * 4u;
-                    sh_kv.vt[dd + 0u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>(u & 0xFFu)) * vs_val) >> 16);
-                    sh_kv.vt[dd + 1u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 8) & 0xFFu)) * vs_val) >> 16);
-                    sh_kv.vt[dd + 2u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 16) & 0xFFu)) * vs_val) >> 16);
-                    sh_kv.vt[dd + 3u][k_row] = static_cast<uint16_t>(__float_as_uint(e4m3_code_to_f32(static_cast<uint8_t>((u >> 24) & 0xFFu)) * vs_val) >> 16);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t e = 0u; e < 64u; ++e) {
-                sh_kv.vt[k_d0 + e][k_row] = 0u;
-            }
         }
         __syncthreads();
 
@@ -7619,8 +7757,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_moe_mxfp4_grouped
 //     keeping `k`, `v`, `G`, and `beta` in LDS without writing/reading them through DRAM.
 //     Writes Phase-2 inputs: `q_hm`, `kd_hm`, `u0_hm`, `expg_hm`, `w_out`, and `at_out`
 //     (where `w_out` + `at_out` reuse `scratch.exp_mid`, zero extra VRAM).
+//     Templated on `FUSED_BF16` to eliminate runtime branches and VGPR pressure inside the conv loop.
 //     Grid: (heads_v, ceil(batch / 16), 1), Block: (256, 1, 1).
-extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c16(
+template <bool FUSED_BF16>
+__device__ __forceinline__ void gdp_prep_wy_p1_c16_impl(
     const float* __restrict__ fused_out,
     const float* __restrict__ q_hist_in,
     const float* __restrict__ k_hist_in,
@@ -7671,6 +7811,39 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
     uint32_t gate_off = v_off + heads_v * 192u;
     uint32_t dec_off = gate_off + heads_v * 64u;
     uint32_t bet_off = dec_off + heads_v;
+    uint32_t fstride = fused_stride & 0x7FFFFFFFu;
+    const uint16_t* fused_u16 = reinterpret_cast<const uint16_t*>(fused_out);
+    auto load_f = [&](uint64_t idx) -> float {
+        if constexpr (FUSED_BF16) {
+            return bf16_to_f32(fused_u16[idx]);
+        } else {
+            return fused_out[idx];
+        }
+    };
+    auto load_f4 = [&](uint64_t idx) -> float4 {
+        if constexpr (FUSED_BF16) {
+            uint2 v = *reinterpret_cast<const uint2*>(fused_u16 + idx);
+            return make_float4(
+                bf16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(v.x >> 16)),
+                bf16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(v.y >> 16))
+            );
+        } else {
+            return *reinterpret_cast<const float4*>(fused_out + idx);
+        }
+    };
+    auto load_f2 = [&](uint64_t idx) -> float2 {
+        if constexpr (FUSED_BF16) {
+            uint32_t v = *reinterpret_cast<const uint32_t*>(fused_u16 + idx);
+            return make_float2(
+                bf16_to_f32(static_cast<uint16_t>(v & 0xFFFFu)),
+                bf16_to_f32(static_cast<uint16_t>(v >> 16))
+            );
+        } else {
+            return *reinterpret_cast<const float2*>(fused_out + idx);
+        }
+    };
 
     // Step 1: Fused strided conv1d + SiLU + L2-norm + decay/beta across 7 waves in parallel.
     if (wave == 0u) {
@@ -7685,7 +7858,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
                 int src_t = static_cast<int>(b0) - (3 - tap);
                 float val = (src_t < 0)
                     ? q_hist_in[static_cast<uint64_t>(ch) * 3u + static_cast<uint32_t>(src_t + 3)]
-                    : fused_out[static_cast<uint64_t>(src_t) * fused_stride + q_off + ch];
+                    : load_f(static_cast<uint64_t>(src_t) * fstride + q_off + ch);
                 if (tap == 0) h0[j] = val; else if (tap == 1) h1[j] = val; else h2[j] = val;
             }
         }
@@ -7698,8 +7871,8 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
         for (uint32_t lt = 0; lt < 16u; ++lt) {
             if (lt < c_len) {
                 uint32_t t = b0 + lt;
-                uint64_t row = static_cast<uint64_t>(t) * fused_stride;
-                float4 cur = *reinterpret_cast<const float4*>(fused_out + row + q_off + ch0);
+                uint64_t row = static_cast<uint64_t>(t) * fstride;
+                float4 cur = load_f4(row + q_off + ch0);
                 float x[4] = {cur.x, cur.y, cur.z, cur.w};
                 float y[4];
                 float ss = 0.0f;
@@ -7718,16 +7891,16 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
                 *reinterpret_cast<uint2*>(&sh_q[lt][lane * 4u]) = packed;
                 *reinterpret_cast<uint2*>(q_dst + static_cast<uint64_t>(t) * 128u + lane * 4u) = packed;
                 if (lane == 0u) {
-                    g_acc += a_val * softplus_f32(fused_out[row + dec_off + hv] + dtb);
+                    g_acc += a_val * softplus_f32(load_f(row + dec_off + hv) + dtb);
                     float eg = expf(g_acc), ieg = expf(-g_acc);
                     eg_dst[t] = eg;
                     sh_G[lt * 3u + 0u] = g_acc; sh_G[lt * 3u + 1u] = g_acc; sh_G[lt * 3u + 2u] = g_acc;
                     sh_expG[lt * 3u + 0u] = eg; sh_expG[lt * 3u + 1u] = eg; sh_expG[lt * 3u + 2u] = eg;
                     sh_invExpG[lt * 3u + 0u] = ieg; sh_invExpG[lt * 3u + 1u] = ieg; sh_invExpG[lt * 3u + 2u] = ieg;
-                    const float* bp = fused_out + row + bet_off + hv * 3u;
-                    sh_beta[lt * 3u + 0u] = sigmoidf_f32(bp[0]);
-                    sh_beta[lt * 3u + 1u] = sigmoidf_f32(bp[1]);
-                    sh_beta[lt * 3u + 2u] = sigmoidf_f32(bp[2]);
+                    uint64_t b_base = row + bet_off + hv * 3u;
+                    sh_beta[lt * 3u + 0u] = sigmoidf_f32(load_f(b_base + 0u));
+                    sh_beta[lt * 3u + 1u] = sigmoidf_f32(load_f(b_base + 1u));
+                    sh_beta[lt * 3u + 2u] = sigmoidf_f32(load_f(b_base + 2u));
                 }
             } else {
                 *reinterpret_cast<uint2*>(&sh_q[lt][lane * 4u]) = make_uint2(0u, 0u);
@@ -7760,14 +7933,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
                 int src_t = static_cast<int>(b0) - (3 - tap);
                 float val = (src_t < 0)
                     ? k_hist_in[static_cast<uint64_t>(ch) * 3u + static_cast<uint32_t>(src_t + 3)]
-                    : fused_out[static_cast<uint64_t>(src_t) * fused_stride + k_off + ch];
+                    : load_f(static_cast<uint64_t>(src_t) * fstride + k_off + ch);
                 if (tap == 0) kh0[j] = val; else if (tap == 1) kh1[j] = val; else kh2[j] = val;
             }
         }
         for (uint32_t lt = 0; lt < 16u; ++lt) {
             if (lt < c_len) {
-                uint64_t row = static_cast<uint64_t>(b0 + lt) * fused_stride;
-                float4 curk = *reinterpret_cast<const float4*>(fused_out + row + k_off + kch0);
+                uint64_t row = static_cast<uint64_t>(b0 + lt) * fstride;
+                float4 curk = load_f4(row + k_off + kch0);
                 float xk[4] = {curk.x, curk.y, curk.z, curk.w};
                 float yk[4];
                 float ss = 0.0f;
@@ -7807,14 +7980,14 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
                 int src_t = static_cast<int>(b0) - (3 - tap);
                 float val = (src_t < 0)
                     ? v_hist_in[static_cast<uint64_t>(ch) * 3u + static_cast<uint32_t>(src_t + 3)]
-                    : fused_out[static_cast<uint64_t>(src_t) * fused_stride + v_off + ch];
+                    : load_f(static_cast<uint64_t>(src_t) * fstride + v_off + ch);
                 if (tap == 0) vh0[j] = val; else if (tap == 1) vh1[j] = val; else vh2[j] = val;
             }
         }
         for (uint32_t lt = 0; lt < 16u; ++lt) {
             if (lt < c_len) {
-                uint64_t row = static_cast<uint64_t>(b0 + lt) * fused_stride;
-                float2 curv = *reinterpret_cast<const float2*>(fused_out + row + v_off + vch0);
+                uint64_t row = static_cast<uint64_t>(b0 + lt) * fstride;
+                float2 curv = load_f2(row + v_off + vch0);
                 float xv[2] = {curv.x, curv.y};
                 float yv[2];
                 #pragma unroll
@@ -8036,6 +8209,66 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c1
     }
 }
 
+extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c16(
+    const float* __restrict__ fused_out,
+    const float* __restrict__ q_hist_in,
+    const float* __restrict__ k_hist_in,
+    const float* __restrict__ v_hist_in,
+    const float* __restrict__ q_conv_w,
+    const float* __restrict__ k_conv_w,
+    const float* __restrict__ v_conv_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ q_hist_out,
+    float* __restrict__ k_hist_out,
+    float* __restrict__ v_hist_out,
+    uint16_t* __restrict__ q_hm,
+    uint16_t* __restrict__ kd_hm,
+    uint16_t* __restrict__ u0_hm,
+    float* __restrict__ expg_hm,
+    uint16_t* __restrict__ w_out,
+    uint16_t* __restrict__ at_out,
+    uint32_t heads_v,
+    uint32_t batch,
+    uint32_t fused_stride
+) {
+    gdp_prep_wy_p1_c16_impl<false>(
+        fused_out, q_hist_in, k_hist_in, v_hist_in, q_conv_w, k_conv_w, v_conv_w, a_log, dt_bias,
+        q_hist_out, k_hist_out, v_hist_out, q_hm, kd_hm, u0_hm, expg_hm, w_out, at_out,
+        heads_v, batch, fused_stride
+    );
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_prep_wy_p1_c16_bf16(
+    const float* __restrict__ fused_out,
+    const float* __restrict__ q_hist_in,
+    const float* __restrict__ k_hist_in,
+    const float* __restrict__ v_hist_in,
+    const float* __restrict__ q_conv_w,
+    const float* __restrict__ k_conv_w,
+    const float* __restrict__ v_conv_w,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ q_hist_out,
+    float* __restrict__ k_hist_out,
+    float* __restrict__ v_hist_out,
+    uint16_t* __restrict__ q_hm,
+    uint16_t* __restrict__ kd_hm,
+    uint16_t* __restrict__ u0_hm,
+    float* __restrict__ expg_hm,
+    uint16_t* __restrict__ w_out,
+    uint16_t* __restrict__ at_out,
+    uint32_t heads_v,
+    uint32_t batch,
+    uint32_t fused_stride
+) {
+    gdp_prep_wy_p1_c16_impl<true>(
+        fused_out, q_hist_in, k_hist_in, v_hist_in, q_conv_w, k_conv_w, v_conv_w, a_log, dt_bias,
+        q_hist_out, k_hist_out, v_hist_out, q_hm, kd_hm, u0_hm, expg_hm, w_out, at_out,
+        heads_v, batch, fused_stride
+    );
+}
+
 // 69. Slim Phase-2 Chunked WY GDP recurrent scan + fused `silu(gate)` + per-head `o_norm`:
 //     Consumes precomputed `(q_hm, kd_hm, u0_hm, w_hm, at_hm, expg_hm)` from `nemochonk_gdp_prep_wy_p1_c16`,
 //     removing all WY inversion and intra-chunk factorizations from the serial chunk loop.
@@ -8198,11 +8431,16 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_wy_p2_c16(
         }
         __syncthreads();
 
+        bool gate_bf16 = (gate_stride & 0x80000000u) != 0u;
+        uint32_t gstride = gate_stride & 0x7FFFFFFFu;
+        const uint16_t* gate_u16 = reinterpret_cast<const uint16_t*>(gate_all);
         for (uint32_t t = wave; t < c_len; t += 8u) {
             uint32_t g_tok = b0 + t;
-            const float* g_ptr = gate_all + static_cast<uint64_t>(g_tok) * gate_stride + gate_offset + hv * 64u;
-            float v0 = u.out_f32[t][lane] * siluf_f32(g_ptr[lane]);
-            float v1 = u.out_f32[t][lane + 32u] * siluf_f32(g_ptr[lane + 32u]);
+            uint64_t g_off = static_cast<uint64_t>(g_tok) * gstride + gate_offset + hv * 64u;
+            float g0 = gate_bf16 ? bf16_to_f32(gate_u16[g_off + lane]) : gate_all[g_off + lane];
+            float g1 = gate_bf16 ? bf16_to_f32(gate_u16[g_off + lane + 32u]) : gate_all[g_off + lane + 32u];
+            float v0 = u.out_f32[t][lane] * siluf_f32(g0);
+            float v1 = u.out_f32[t][lane + 32u] * siluf_f32(g1);
             float ss = __shfl(warp_sum(v0 * v0 + v1 * v1), 0, WARP);
             float inv = rsqrtf(ss * (1.0f / 64.0f) + norm_eps);
             float o0 = v0 * inv * sh_onw[lane];
@@ -8228,5 +8466,399 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_gdp_wy_p2_c16(
         S[r0 * 128u + wn0 + 16u + rl] = vs01[i];
         S[(r0 + 16u) * 128u + wn0 + rl] = vs10[i];
         S[(r0 + 16u) * 128u + wn0 + 16u + rl] = vs11[i];
+    }
+}
+
+// 70. 512-thread (16-wave = 4 M-waves x 4 N-waves) `BM=128, BN=256, BK=64` BF16 WMMA GEMM for wide
+//     target projections (`rows >= 8192`, `batch >= 1536`, e.g. GDP `w_qkvgdb [18528, 3072]` and
+//     Dense `w1 [12288, 3072]`): doubles active waves/CU (8 -> 16) and halves A activation reads.
+//     Grid: (ceil(batch / 128), ceil(rows / 256), 1), Block: (512, 1, 1). Requires `cols % 64 == 0`.
+extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_matmul_bf16_wmma_256(
+    const uint16_t* __restrict__ weight,
+    const uint16_t* __restrict__ x_bf16,
+    void* __restrict__ out_raw,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale,
+    uint32_t out_is_bf16
+) {
+    uint32_t num_m = (batch + 127u) >> 7;
+    uint32_t num_n = (rows + 255u) >> 8;
+    constexpr uint32_t GROUP_M = 4u;
+    uint32_t pid = blockIdx.y * gridDim.x + blockIdx.x;
+    uint32_t tiles_per_group = GROUP_M * num_n;
+    uint32_t grp = pid / tiles_per_group;
+    uint32_t first_m = grp * GROUP_M;
+    uint32_t cur_gm = (first_m + GROUP_M <= num_m) ? GROUP_M : (num_m - first_m);
+    uint32_t rem = pid - grp * tiles_per_group;
+    uint32_t b0 = (first_m + (rem % cur_gm)) * 128u;
+    uint32_t r0 = (rem / cur_gm) * 256u;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t wm0 = (wave >> 2) * 32u;
+    uint32_t wn0 = (wave & 3u) * 64u;
+    uint32_t lane = tid & 31u;
+    uint32_t r_lane = lane & 15u;
+    uint32_t half = lane >> 4;
+
+    __shared__ uint16_t sh_a[128][72];
+    __shared__ uint16_t sh_b[256][72];
+
+    v8f32 vc00 = {0, 0, 0, 0, 0, 0, 0, 0}, vc01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc02 = {0, 0, 0, 0, 0, 0, 0, 0}, vc03 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc10 = {0, 0, 0, 0, 0, 0, 0, 0}, vc11 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc12 = {0, 0, 0, 0, 0, 0, 0, 0}, vc13 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint32_t a_m = tid >> 3;        // 0..63
+    uint32_t a_k = (tid & 7u) * 8u; // 0, 8, ..., 56
+    uint32_t do_relu = apply_clamped_relu2 & 1u;
+    uint32_t w_rot = apply_clamped_relu2 & 2u;
+    uint32_t x_rot = apply_clamped_relu2 & 4u;
+
+    uint4 pa[2];
+    uint4 pb[4];
+    auto prefetch_tile = [&](uint32_t kb) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint32_t mm = i * 64u + a_m;
+            if (b0 + mm < batch) {
+                uint32_t kb_x = (x_rot != 0u) ? rot_idx(kb, ((b0 + mm) & 31u) << 6, cols) : kb;
+                pa[i] = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<uint64_t>(b0 + mm) * cols + kb_x + a_k);
+            } else {
+                pa[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            uint32_t rn = i * 64u + a_m;
+            if (r0 + rn < rows) {
+                uint32_t kb_w = (w_rot != 0u) ? rot_idx(kb, ((r0 + rn) & 31u) << 6, cols) : kb;
+                pb[i] = *reinterpret_cast<const uint4*>(weight + static_cast<uint64_t>(r0 + rn) * cols + kb_w + a_k);
+            } else {
+                pb[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    auto store_tile_lds = [&]() {
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) *reinterpret_cast<uint4*>(&sh_a[i * 64u + a_m][a_k]) = pa[i];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) *reinterpret_cast<uint4*>(&sh_b[i * 64u + a_m][a_k]) = pb[i];
+    };
+
+    prefetch_tile(0u);
+    store_tile_lds();
+    __syncthreads();
+
+    for (uint32_t k0 = 0; k0 < cols; k0 += 64u) {
+        if (k0 + 64u < cols) prefetch_tile(k0 + 64u);
+        #pragma unroll 1
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            v16bf16 va0 = load_v16bf16_lds(&sh_a[wm0 + 0u + r_lane][ks]);
+            v16bf16 va1 = load_v16bf16_lds(&sh_a[wm0 + 16u + r_lane][ks]);
+            v16bf16 vb0 = load_v16bf16_lds(&sh_b[wn0 + 0u + r_lane][ks]);
+            vc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb0, vc00);
+            vc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb0, vc10);
+            v16bf16 vb1 = load_v16bf16_lds(&sh_b[wn0 + 16u + r_lane][ks]);
+            vc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb1, vc01);
+            vc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb1, vc11);
+            v16bf16 vb2 = load_v16bf16_lds(&sh_b[wn0 + 32u + r_lane][ks]);
+            vc02 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb2, vc02);
+            vc12 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb2, vc12);
+            v16bf16 vb3 = load_v16bf16_lds(&sh_b[wn0 + 48u + r_lane][ks]);
+            vc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb3, vc03);
+            vc13 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb3, vc13);
+        }
+        if (k0 + 64u < cols) {
+            __syncthreads();
+            store_tile_lds();
+            __syncthreads();
+        }
+    }
+
+    uint32_t out_r0 = r0 + wn0 + r_lane;
+    uint32_t bm0 = b0 + wm0;
+    float inv_clamp = do_relu ? (1.0f / clamp_scale) : 0.0f;
+    if (out_is_bf16 != 0u) {
+        uint16_t* out_bf16 = reinterpret_cast<uint16_t*>(out_raw);
+        uint32_t out_rot = (out_is_bf16 == 2u) ? 1u : 0u;
+        #pragma unroll 1
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            if (m0 < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0) * rows;
+                uint32_t rshift = out_rot ? ((m0 & 31u) << 6) : 0u;
+                float vals[4] = {vc00[i], vc01[i], vc02[i], vc03[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out_bf16[rb + (rshift ? rot_idx(oc, rshift, rows) : oc)] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+            if (m0 + 16u < batch) {
+                uint32_t m1 = m0 + 16u;
+                uint64_t rb = static_cast<uint64_t>(m1) * rows;
+                uint32_t rshift = out_rot ? ((m1 & 31u) << 6) : 0u;
+                float vals[4] = {vc10[i], vc11[i], vc12[i], vc13[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out_bf16[rb + (rshift ? rot_idx(oc, rshift, rows) : oc)] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+        }
+    } else {
+        float* out = reinterpret_cast<float*>(out_raw);
+        #pragma unroll 1
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            if (m0 < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0) * rows;
+                float vals[4] = {vc00[i], vc01[i], vc02[i], vc03[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out[rb + oc] = v;
+                    }
+                }
+            }
+            if (m0 + 16u < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0 + 16u) * rows;
+                float vals[4] = {vc10[i], vc11[i], vc12[i], vc13[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out[rb + oc] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 71. 512-thread `BM=128, BN=256, BK=64` Q8_0->BF16 WMMA GEMM for wide target projections.
+//     Grid: (ceil(batch / 128), ceil(rows / 256), 1), Block: (512, 1, 1). Requires `cols % 64 == 0`.
+extern "C" __global__ __launch_bounds__(512, 1) void nemochonk_matmul_q8_wmma_256(
+    const int8_t* __restrict__ codes,
+    const float* __restrict__ scales,
+    const uint16_t* __restrict__ x_bf16,
+    void* __restrict__ out_raw,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t batch,
+    uint32_t apply_clamped_relu2,
+    float clamp_scale,
+    uint32_t out_is_bf16
+) {
+    uint32_t num_m = (batch + 127u) >> 7;
+    uint32_t num_n = (rows + 255u) >> 8;
+    constexpr uint32_t GROUP_M = 4u;
+    uint32_t pid = blockIdx.y * gridDim.x + blockIdx.x;
+    uint32_t tiles_per_group = GROUP_M * num_n;
+    uint32_t grp = pid / tiles_per_group;
+    uint32_t first_m = grp * GROUP_M;
+    uint32_t cur_gm = (first_m + GROUP_M <= num_m) ? GROUP_M : (num_m - first_m);
+    uint32_t rem = pid - grp * tiles_per_group;
+    uint32_t b0 = (first_m + (rem % cur_gm)) * 128u;
+    uint32_t r0 = (rem / cur_gm) * 256u;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t wave = tid >> 5;
+    uint32_t wm0 = (wave >> 2) * 32u;
+    uint32_t wn0 = (wave & 3u) * 64u;
+    uint32_t lane = tid & 31u;
+    uint32_t r_lane = lane & 15u;
+    uint32_t half = lane >> 4;
+
+    __shared__ uint16_t sh_a[128][72];
+    __shared__ uint16_t sh_b[256][72];
+
+    v8f32 vc00 = {0, 0, 0, 0, 0, 0, 0, 0}, vc01 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc02 = {0, 0, 0, 0, 0, 0, 0, 0}, vc03 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc10 = {0, 0, 0, 0, 0, 0, 0, 0}, vc11 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f32 vc12 = {0, 0, 0, 0, 0, 0, 0, 0}, vc13 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    uint32_t a_m = tid >> 3;
+    uint32_t a_k = (tid & 7u) * 8u;
+    uint32_t num_blocks = cols >> 5;
+    uint32_t do_relu = apply_clamped_relu2 & 1u;
+    uint32_t w_rot = apply_clamped_relu2 & 2u;
+    uint32_t x_rot = apply_clamped_relu2 & 4u;
+
+    uint4 pa[2];
+    uint2 pb_q[4];
+    float pb_sc[4];
+    uint4 pb_bf16[4];
+    auto prefetch_tile = [&](uint32_t kb) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) {
+            uint32_t mm = i * 64u + a_m;
+            if (b0 + mm < batch) {
+                uint32_t kb_x = (x_rot != 0u) ? rot_idx(kb, ((b0 + mm) & 31u) << 6, cols) : kb;
+                pa[i] = *reinterpret_cast<const uint4*>(x_bf16 + static_cast<uint64_t>(b0 + mm) * cols + kb_x + a_k);
+            } else {
+                pa[i] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            uint32_t rn = i * 64u + a_m;
+            if (r0 + rn < rows) {
+                uint64_t row_idx = static_cast<uint64_t>(r0 + rn);
+                uint32_t kb_w = (w_rot != 0u) ? rot_idx(kb, ((r0 + rn) & 31u) << 6, cols) : kb;
+                uint32_t blk = (kb_w + a_k) >> 5;
+                pb_q[i] = *reinterpret_cast<const uint2*>(codes + row_idx * cols + kb_w + a_k);
+                pb_sc[i] = scales[row_idx * num_blocks + blk];
+            } else {
+                pb_q[i] = make_uint2(0u, 0u);
+                pb_sc[i] = 0.0f;
+            }
+        }
+    };
+    auto dequant_pair = [](float f0, float f1) -> uint32_t {
+        uint32_t u0 = __float_as_uint(f0) + 0x7FFFu;
+        uint32_t u1 = __float_as_uint(f1) + 0x7FFFu;
+        return __builtin_amdgcn_perm(u1, u0, 0x07060302u);
+    };
+    auto dequant_tile = [&]() {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            float sc = pb_sc[i];
+            uint32_t u0 = pb_q[i].x;
+            uint32_t u1 = pb_q[i].y;
+            uint32_t b01 = dequant_pair(sbfe_i8_f32(u0, 0) * sc, sbfe_i8_f32(u0, 8) * sc);
+            uint32_t b23 = dequant_pair(sbfe_i8_f32(u0, 16) * sc, sbfe_i8_f32(u0, 24) * sc);
+            uint32_t b45 = dequant_pair(sbfe_i8_f32(u1, 0) * sc, sbfe_i8_f32(u1, 8) * sc);
+            uint32_t b67 = dequant_pair(sbfe_i8_f32(u1, 16) * sc, sbfe_i8_f32(u1, 24) * sc);
+            pb_bf16[i] = make_uint4(b01, b23, b45, b67);
+        }
+    };
+    auto store_tile_lds = [&]() {
+        #pragma unroll
+        for (uint32_t i = 0; i < 2u; ++i) *reinterpret_cast<uint4*>(&sh_a[i * 64u + a_m][a_k]) = pa[i];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) *reinterpret_cast<uint4*>(&sh_b[i * 64u + a_m][a_k]) = pb_bf16[i];
+    };
+
+    prefetch_tile(0u);
+    dequant_tile();
+    store_tile_lds();
+    __syncthreads();
+
+    for (uint32_t k0 = 0; k0 < cols; k0 += 64u) {
+        if (k0 + 64u < cols) prefetch_tile(k0 + 64u);
+        #pragma unroll 1
+        for (uint32_t ks = 0; ks < 64u; ks += 16u) {
+            v16bf16 va0 = load_v16bf16_lds(&sh_a[wm0 + 0u + r_lane][ks]);
+            v16bf16 va1 = load_v16bf16_lds(&sh_a[wm0 + 16u + r_lane][ks]);
+            v16bf16 vb0 = load_v16bf16_lds(&sh_b[wn0 + 0u + r_lane][ks]);
+            vc00 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb0, vc00);
+            vc10 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb0, vc10);
+            v16bf16 vb1 = load_v16bf16_lds(&sh_b[wn0 + 16u + r_lane][ks]);
+            vc01 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb1, vc01);
+            vc11 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb1, vc11);
+            v16bf16 vb2 = load_v16bf16_lds(&sh_b[wn0 + 32u + r_lane][ks]);
+            vc02 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb2, vc02);
+            vc12 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb2, vc12);
+            v16bf16 vb3 = load_v16bf16_lds(&sh_b[wn0 + 48u + r_lane][ks]);
+            vc03 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va0, vb3, vc03);
+            vc13 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(va1, vb3, vc13);
+        }
+        if (k0 + 64u < cols) {
+            dequant_tile();
+            __syncthreads();
+            store_tile_lds();
+            __syncthreads();
+        }
+    }
+
+    uint32_t out_r0 = r0 + wn0 + r_lane;
+    uint32_t bm0 = b0 + wm0;
+    float inv_clamp = do_relu ? (1.0f / clamp_scale) : 0.0f;
+    if (out_is_bf16 != 0u) {
+        uint16_t* out_bf16 = reinterpret_cast<uint16_t*>(out_raw);
+        uint32_t out_rot = (out_is_bf16 == 2u) ? 1u : 0u;
+        #pragma unroll 1
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            if (m0 < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0) * rows;
+                uint32_t rshift = out_rot ? ((m0 & 31u) << 6) : 0u;
+                float vals[4] = {vc00[i], vc01[i], vc02[i], vc03[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out_bf16[rb + (rshift ? rot_idx(oc, rshift, rows) : oc)] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+            if (m0 + 16u < batch) {
+                uint32_t m1 = m0 + 16u;
+                uint64_t rb = static_cast<uint64_t>(m1) * rows;
+                uint32_t rshift = out_rot ? ((m1 & 31u) << 6) : 0u;
+                float vals[4] = {vc10[i], vc11[i], vc12[i], vc13[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out_bf16[rb + (rshift ? rot_idx(oc, rshift, rows) : oc)] = f32_to_bf16_rne(v);
+                    }
+                }
+            }
+        }
+    } else {
+        float* out = reinterpret_cast<float*>(out_raw);
+        #pragma unroll 1
+        for (uint32_t i = 0; i < 8u; ++i) {
+            uint32_t m0 = bm0 + i * 2u + half;
+            if (m0 < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0) * rows;
+                float vals[4] = {vc00[i], vc01[i], vc02[i], vc03[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out[rb + oc] = v;
+                    }
+                }
+            }
+            if (m0 + 16u < batch) {
+                uint64_t rb = static_cast<uint64_t>(m0 + 16u) * rows;
+                float vals[4] = {vc10[i], vc11[i], vc12[i], vc13[i]};
+                #pragma unroll
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    uint32_t oc = out_r0 + j * 16u;
+                    if (oc < rows) {
+                        float v = vals[j];
+                        if (do_relu != 0u) v = clamped_relu2_f32(v, clamp_scale, inv_clamp);
+                        out[rb + oc] = v;
+                    }
+                }
+            }
+        }
     }
 }

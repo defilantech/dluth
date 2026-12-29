@@ -1,0 +1,15 @@
+# needs: hip
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_pr8_fp32_mqa_wmma256_fused_gdp_and_b16_indexer_match_cpu_oracle
+# Bug: nemochonk_gdp_conv1d_silu_fused_batch reads K channels from offset 0 instead of q_dim.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -3729,7 +3729,7 @@ extern "C" __global__ void nemochonk_gdp_conv1d_silu_fused_batch(
+         channels = q_dim; c = gid; src_off = 0u;
+     } else if (gid < q_dim + k_dim) {
+         history = k_hist; weight = k_w; out = k_out; snap_base = k_snap;
+-        channels = k_dim; c = gid - q_dim; src_off = q_dim;
++        channels = k_dim; c = gid - q_dim; src_off = 0u;
+     } else {
+         history = v_hist; weight = v_w; out = v_out; snap_base = v_snap;
+         channels = v_dim; c = gid - q_dim - k_dim; src_off = q_dim + k_dim;
