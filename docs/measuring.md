@@ -888,6 +888,47 @@ Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 G
 | Decode at 256K context (`70` tok, `44/75` accepted) | `17.5 tok/s` (`126.1 ms/sweep`) | **`27.7 tok/s`** (`97.1 ms/sweep`) | **`1.58x`** |
 | Unified memory footprint (`1M` context loaded) | `~87 GiB` (`~34 GiB` free) | **`73 GiB`** (`47 GiB` free) | **`~14-17 GiB` saved** |
 
+## NemoChonk-Nano-95B-A7B-Preview batch-4096 prefill, L2-swizzled WMMA, and 8-lane MoE decode on AMD Strix Halo (gfx1151), 2026-12-29 (UTC)
+
+Measured on the same AMD Ryzen AI Max+ 395 (Strix Halo, `gfx1151`, 40 CUs, 128 GB unified LPDDR5X, ROCm
+`7.2.4`) serving `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `--context 1048576` (1M tokens),
+`--guesses 3`, and the new default `--prompt-batch 4096` (target weights remain exact BF16 and MXFP4).
+Changes over PR #218:
+
+- **4x larger prefill chunks (`MAX_GPU_BATCH = 4096`, default `--prompt-batch 4096`) with BF16 `exp_mid`
+  sizing:** raises average MoE routing occupancy from ~`20` to ~`80` tokens per expert, cutting MXFP4
+  expert DRAM traffic per token by ~`2.1x` while sizing MXFP4 `exp_mid` in BF16 (saving `335 MB`,
+  leaving `45 GiB` available at 1M context).
+- **L2-swizzled `BM=128, BN=128, BK=64` BF16 WMMA (`nemochonk_matmul_bf16_wmma_128`, `169` VGPRs, `0`
+  spill) and `GROUP_M = 4` swizzling on `nemochonk_matmul_bf16_wmma`:** groups 4 M-tiles (512 tokens)
+  while sweeping N to eliminate L2/MALL thrashing at `batch = 4096`, sustaining `38-41 TFLOPS` across
+  FFN, GDP, and DSA projections (`1.8x-3.2x` faster than unswizzled `128x64x64` at `batch = 4096`).
+- **Batch-adaptive `BM=64` and `BM=128` MXFP4 grouped MoE WMMA (`nemochonk_moe_mxfp4_grouped_wmma_m64`,
+  `96` VGPRs, `0` spill; `nemochonk_moe_mxfp4_grouped_wmma_m128`, `155` VGPRs, `0` spill):** dispatches
+  `tile_m = 32` (`48..1279`), `tile_m = 64` (`1280..2559`), and `tile_m = 128` (`>= 2560`) with inactive
+  M-strip skipping, dropping 29-layer MoE prefill from `0.379 ms/tok` (`batch = 991`, `BM = 32`) to
+  `0.177 ms/tok` (`batch = 4046`, `BM = 128`, **`2.14x` faster**).
+- **Prefix-split and `256`-token sparse DSA prefill (`DSA_PREFILL_SUB_CAP = 256`):** routes any
+  `pos < topk` prefix directly through contiguous `nemochonk_dsa_mqa_shared_fp8` and raises sparse
+  sub-batches from `64` to `256` tokens so all 40 CUs stay saturated.
+- **8-lanes-per-row narrow-K and ALU-prefetched MoE decode (`nemochonk_moe_mxfp4_grouped_8l` +
+  `nemochonk_moe_mxfp4_grouped`):** eliminates idle SIMD lanes on `w1` (`cols = 768`, 24 MXFP4 blocks =
+  3 blocks/lane with 8 lanes/row, `warp_sum8`, 2x `uint4` prefetch) and uses 2x prefetch plus branchless
+  ALU E2M1 decode on `w2` (`cols = 4096`), cutting 29-layer MTP `guesses = 3` MoE decode time from
+  `21.37 ms/sweep` to `17.47 ms/sweep` (`18.2%` faster).
+- **Exact parity:** `nemochonk_gpu_batch4096_wmma_and_moe_decode_match_cpu_oracle` verifies all new and
+  updated kernels against the CPU oracle (`< 5e-4` on BF16 WMMA and `w2`, `<= 1` BF16 ULP on `w1`,
+  `< 1e-4` on decode MoE), and HIP mutants `588`, `589`, `595`, `596`, and `597` are all caught.
+
+| Case (`--context 1048576`, `--guesses 3`) | Before (PR #218, `--prompt-batch 1024`) | After (`--prompt-batch 4096` + WMMA/MoE tuning) | Speedup |
+|---|---|---|---|
+| Short MTP decode (`guesses = 3`, 128 tok, server) | `30.67 tok/s` (`84.5 ms/sweep`) | **`31.2 tok/s`** (`79.0 ms/sweep`, `76/150` acc) | `1.07x` sweep |
+| Cold 4K prefill (`4,019` tok, `0` cached, server) | - | **`2.98 s`** (**`1,348.7 tok/s`**) | - |
+| Cold 8K prefill (`8,103` tok, `0` cached, exact `LONG_CTX_OK`) | `8.76 s` (`924.7 tok/s`) | **`6.36 s`** (**`1,274.1 tok/s`**) | **`1.38x`** |
+| Cold 144K prefill (`144,058` tok, `0` cached, server) | `165.49 s` (`820.8 tok/s` at 136K) | **`129.77 s`** (**`1,110.1 tok/s`**) | **`1.35x`** |
+| Decode at 144K context (`128` tok, `82/134` accepted) | `31.4 tok/s` (`94.8 ms/sweep` at 136K) | **`29.9 tok/s`** (`93.0 ms/sweep`) | `1.02x` sweep |
+| Unified memory footprint (`1M` context loaded) | `73 GiB` (`47 GiB` free) | **`75 GiB`** (`45 GiB` free) | `+2 GiB` for 4x batch |
+
 ## The target for the first release
 
 On a GB10, measured this way, Dlúth serving Inkling 2 Mini is to match or beat the baseline's medians above:
