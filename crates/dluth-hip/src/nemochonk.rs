@@ -113,20 +113,103 @@ fn upload_bf16_concat(dev: &HipDevice, w: &Weights, names: &[&str]) -> Result<Bu
     Ok(buf)
 }
 
-/// Linear projection weight stored either in raw BF16 or block-32 symmetric Q4_0 (`u8[rows, cols/2]`
-/// + `bf16[rows, cols / 32]`, used strictly for zero-loss MTP speculative drafting).
+/// Target linear-weight precision for `HipNemoChonkOps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NemoChonkLinearQuant {
+    /// Keep all non-expert target linear projections in exact checkpoint BF16 (default).
+    #[default]
+    Bf16,
+    /// Quantize eligible (`cols % 32 == 0`) BF16 target linear projections on-load to block-32
+    /// symmetric `Q8_0` (`int8` + `f32` scale, ~1.78x less DRAM bandwidth and ~3.7 GB saved on 95.2B).
+    Q8,
+}
+
+/// Linear projection weight stored in raw BF16, block-32 symmetric Q8_0 (`i8[rows, cols]` +
+/// `f32[rows, cols / 32]`), or draft-only block-32 symmetric Q4_0 (`u8[rows, cols/2]` +
+/// `bf16[rows, cols / 32]`).
 enum DevLinear {
     Bf16(Buffer),
+    Q8 { codes: Buffer, scales: Buffer },
     Q4 { codes: Buffer, scales: Buffer },
 }
 
 impl DevLinear {
-    fn upload_bf16(dev: &HipDevice, w: &Weights, name: &str) -> Result<Self, ModelError> {
-        Ok(DevLinear::Bf16(upload_bytes(dev, w.bytes(name)?)?))
+    fn upload_quant(
+        dev: &HipDevice,
+        quant_q8: Option<&Kernel<'_>>,
+        w: &Weights,
+        name: &str,
+    ) -> Result<Self, ModelError> {
+        let raw = w.bytes(name)?;
+        if let Some(k_q8) = quant_q8 {
+            let shape = &w.info(name)?.shape;
+            if shape.len() == 2 && shape[0] > 0 && shape[1] > 0 && shape[1].is_multiple_of(32) {
+                let tmp = upload_bytes(dev, raw)?;
+                let res = Self::quantize_from_bf16_q8_gpu(dev, k_q8, &tmp, shape[0], shape[1]);
+                let sync_res = dev.synchronize().map_err(core_err);
+                let _ = dev.free(tmp);
+                sync_res?;
+                return res;
+            }
+        }
+        Ok(DevLinear::Bf16(upload_bytes(dev, raw)?))
     }
 
-    fn upload_bf16_concat(dev: &HipDevice, w: &Weights, names: &[&str]) -> Result<Self, ModelError> {
+    fn upload_quant_concat(
+        dev: &HipDevice,
+        quant_q8: Option<&Kernel<'_>>,
+        w: &Weights,
+        names: &[&str],
+    ) -> Result<Self, ModelError> {
+        if let Some(k_q8) = quant_q8 {
+            let mut total_rows = 0usize;
+            let mut cols = 0usize;
+            let mut ok = !names.is_empty();
+            for &n in names {
+                let shape = &w.info(n)?.shape;
+                if shape.len() != 2 || shape[0] == 0 || !shape[1].is_multiple_of(32) {
+                    ok = false;
+                    break;
+                }
+                if cols == 0 {
+                    cols = shape[1];
+                } else if cols != shape[1] {
+                    ok = false;
+                    break;
+                }
+                total_rows += shape[0];
+            }
+            if ok && total_rows > 0 && cols > 0 {
+                let tmp = upload_bf16_concat(dev, w, names)?;
+                let res = Self::quantize_from_bf16_q8_gpu(dev, k_q8, &tmp, total_rows, cols);
+                let sync_res = dev.synchronize().map_err(core_err);
+                let _ = dev.free(tmp);
+                sync_res?;
+                return res;
+            }
+        }
         Ok(DevLinear::Bf16(upload_bf16_concat(dev, w, names)?))
+    }
+
+    fn quantize_from_bf16_q8_gpu(
+        dev: &HipDevice,
+        k: &Kernel<'_>,
+        src_bf16: &Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, ModelError> {
+        let num_blocks = cols / 32;
+        let codes = dev.alloc(rows * cols).map_err(core_err)?;
+        let scales = dev.alloc(rows * num_blocks * 4).map_err(core_err)?;
+        let mut s = src_bf16.handle;
+        let mut c = codes.handle;
+        let mut sc = scales.handle;
+        let mut r = rows as u32;
+        let mut col = cols as u32;
+        let mut args = [ptr_arg(&mut s), ptr_arg(&mut c), ptr_arg(&mut sc), u32_arg(&mut r), u32_arg(&mut col)];
+        // SAFETY: `src_bf16[rows, cols]` BF16, `codes[rows, cols]` i8, `scales[rows, cols/32]` f32.
+        unsafe { k.launch((r, (num_blocks as u32).div_ceil(8), 1), (256, 1, 1), &mut args) }.map_err(hip_err)?;
+        Ok(DevLinear::Q8 { codes, scales })
     }
 
     fn quantize_from_bf16_q4_gpu(
@@ -182,7 +265,7 @@ struct GdpDevWeights {
 }
 
 impl GdpDevWeights {
-    fn upload(dev: &HipDevice, w: &Weights, p: &str) -> Result<Self, ModelError> {
+    fn upload(dev: &HipDevice, quant_q8: Option<&Kernel<'_>>, w: &Weights, p: &str) -> Result<Self, ModelError> {
         let names = [
             format!("{p}.attention.wq.weight"),
             format!("{p}.attention.wk.weight"),
@@ -195,8 +278,8 @@ impl GdpDevWeights {
         Ok(Self {
             norm: upload_f32_tensor(dev, w, &format!("{p}.attention_norm.weight"))?,
             conn: WideConnDev::upload(dev, w, &format!("{p}.attention_connection"))?,
-            w_qkvgdb: DevLinear::upload_bf16_concat(dev, w, &refs)?,
-            wo: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.wo.weight"))?,
+            w_qkvgdb: DevLinear::upload_quant_concat(dev, quant_q8, w, &refs)?,
+            wo: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.attention.wo.weight"))?,
             o_norm: upload_f32_tensor(dev, w, &format!("{p}.attention.o_norm.weight"))?,
             q_conv: upload_f32_tensor(dev, w, &format!("{p}.attention.q_conv1d.weight"))?,
             k_conv: upload_f32_tensor(dev, w, &format!("{p}.attention.k_conv1d.weight"))?,
@@ -222,7 +305,7 @@ struct DsaDevWeights {
 }
 
 impl DsaDevWeights {
-    fn upload(dev: &HipDevice, w: &Weights, p: &str) -> Result<Self, ModelError> {
+    fn upload(dev: &HipDevice, quant_q8: Option<&Kernel<'_>>, w: &Weights, p: &str) -> Result<Self, ModelError> {
         let names = [
             format!("{p}.attention.wq.weight"),
             format!("{p}.attention.wk.weight"),
@@ -233,14 +316,19 @@ impl DsaDevWeights {
         Ok(Self {
             norm: upload_f32_tensor(dev, w, &format!("{p}.attention_norm.weight"))?,
             conn: WideConnDev::upload(dev, w, &format!("{p}.attention_connection"))?,
-            w_qkvk: DevLinear::upload_bf16_concat(dev, w, &refs)?,
-            wo: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.wo.weight"))?,
+            w_qkvk: DevLinear::upload_quant_concat(dev, quant_q8, w, &refs)?,
+            wo: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.attention.wo.weight"))?,
             q_input_norm_w: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.q_input_norm.weight"))?,
             q_input_norm_b: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.q_input_norm.bias"))?,
             k_norm_w: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.k_norm.weight"))?,
             k_norm_b: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.k_norm.bias"))?,
-            idx_wq_b: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.indexer.wq_b.weight"))?,
-            idx_weights_proj: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.indexer.weights_proj.weight"))?,
+            idx_wq_b: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.attention.indexer.wq_b.weight"))?,
+            idx_weights_proj: DevLinear::upload_quant(
+                dev,
+                quant_q8,
+                w,
+                &format!("{p}.attention.indexer.weights_proj.weight"),
+            )?,
         })
     }
 }
@@ -253,12 +341,12 @@ struct DenseFfnDevWeights {
 }
 
 impl DenseFfnDevWeights {
-    fn upload(dev: &HipDevice, w: &Weights, p: &str) -> Result<Self, ModelError> {
+    fn upload(dev: &HipDevice, quant_q8: Option<&Kernel<'_>>, w: &Weights, p: &str) -> Result<Self, ModelError> {
         Ok(Self {
             norm: upload_f32_tensor(dev, w, &format!("{p}.ffn_norm.weight"))?,
             conn: WideConnDev::upload(dev, w, &format!("{p}.ffn_connection"))?,
-            w1: DevLinear::upload_bf16(dev, w, &format!("{p}.ffn.ffn.w1.weight"))?,
-            w2: DevLinear::upload_bf16(dev, w, &format!("{p}.ffn.ffn.w2.weight"))?,
+            w1: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.ffn.ffn.w1.weight"))?,
+            w2: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.ffn.ffn.w2.weight"))?,
         })
     }
 }
@@ -337,7 +425,13 @@ impl DevExperts {
 }
 
 impl MoeDevWeights {
-    fn upload(dev: &HipDevice, w: &Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
+    fn upload(
+        dev: &HipDevice,
+        quant_q8: Option<&Kernel<'_>>,
+        w: &Weights,
+        p: &str,
+        cfg: &NemoChonkConfig,
+    ) -> Result<Self, ModelError> {
         let experts = DevExperts::upload(dev, w, p, cfg)?;
         let gd_names = [format!("{p}.gate.weight"), format!("{p}.routed_expert_down_proj.weight")];
         let gd_refs: Vec<&str> = gd_names.iter().map(String::as_str).collect();
@@ -347,12 +441,12 @@ impl MoeDevWeights {
             ffn_conn: WideConnDev::upload(dev, w, &format!("{p}.ffn_connection"))?,
             shortcut_norm: upload_f32_tensor(dev, w, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
             shortcut_read_logit: upload_f32_tensor(dev, w, &format!("{p}.shortcut_moe_reader.read_logit"))?,
-            w_gate_down: DevLinear::upload_bf16_concat(dev, w, &gd_refs)?,
+            w_gate_down: DevLinear::upload_quant_concat(dev, quant_q8, w, &gd_refs)?,
             router_biases: upload_f32_tensor(dev, w, &format!("{p}.router_biases"))?,
             latent_norm: upload_f32_tensor(dev, w, &format!("{p}.routed_expert_norm.weight"))?,
-            up_proj: DevLinear::upload_bf16(dev, w, &format!("{p}.routed_expert_up_proj.weight"))?,
-            shared_w1: DevLinear::upload_bf16(dev, w, &format!("{p}.shared_experts.w1.weight"))?,
-            shared_w2: DevLinear::upload_bf16(dev, w, &format!("{p}.shared_experts.w2.weight"))?,
+            up_proj: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.routed_expert_up_proj.weight"))?,
+            shared_w1: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.shared_experts.w1.weight"))?,
+            shared_w2: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.shared_experts.w2.weight"))?,
             experts,
         })
     }
@@ -459,7 +553,13 @@ struct MtpLayerDev {
 }
 
 impl MtpLayerDev {
-    fn upload(dev: &HipDevice, w: &Weights, p: &str, cfg: &NemoChonkConfig) -> Result<Self, ModelError> {
+    fn upload(
+        dev: &HipDevice,
+        quant_q8: Option<&Kernel<'_>>,
+        w: &Weights,
+        p: &str,
+        cfg: &NemoChonkConfig,
+    ) -> Result<Self, ModelError> {
         let experts = DevExperts::upload(dev, w, p, cfg)?;
         let qkvk_names = [
             format!("{p}.attention.wq.weight"),
@@ -473,22 +573,27 @@ impl MtpLayerDev {
 
         Ok(Self {
             attn_norm: upload_f32_tensor(dev, w, &format!("{p}.attention_norm.weight"))?,
-            w_qkvk: DevLinear::upload_bf16_concat(dev, w, &qkvk_refs)?,
-            wo: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.wo.weight"))?,
+            w_qkvk: DevLinear::upload_quant_concat(dev, quant_q8, w, &qkvk_refs)?,
+            wo: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.attention.wo.weight"))?,
             q_input_norm_w: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.q_input_norm.weight"))?,
             q_input_norm_b: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.q_input_norm.bias"))?,
             k_norm_w: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.k_norm.weight"))?,
             k_norm_b: upload_f32_tensor(dev, w, &format!("{p}.attention.indexer.k_norm.bias"))?,
-            idx_wq_b: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.indexer.wq_b.weight"))?,
-            idx_weights_proj: DevLinear::upload_bf16(dev, w, &format!("{p}.attention.indexer.weights_proj.weight"))?,
+            idx_wq_b: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.attention.indexer.wq_b.weight"))?,
+            idx_weights_proj: DevLinear::upload_quant(
+                dev,
+                quant_q8,
+                w,
+                &format!("{p}.attention.indexer.weights_proj.weight"),
+            )?,
             ffn_norm: upload_f32_tensor(dev, w, &format!("{p}.ffn_norm.weight"))?,
             shortcut_norm: upload_f32_tensor(dev, w, &format!("{p}.shortcut_moe_pre_norm.weight"))?,
-            w_gate_down: DevLinear::upload_bf16_concat(dev, w, &gd_refs)?,
+            w_gate_down: DevLinear::upload_quant_concat(dev, quant_q8, w, &gd_refs)?,
             router_biases: upload_f32_tensor(dev, w, &format!("{p}.router_biases"))?,
             latent_norm: upload_f32_tensor(dev, w, &format!("{p}.routed_expert_norm.weight"))?,
-            up_proj: DevLinear::upload_bf16(dev, w, &format!("{p}.routed_expert_up_proj.weight"))?,
-            shared_w1: DevLinear::upload_bf16(dev, w, &format!("{p}.shared_experts.w1.weight"))?,
-            shared_w2: DevLinear::upload_bf16(dev, w, &format!("{p}.shared_experts.w2.weight"))?,
+            up_proj: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.routed_expert_up_proj.weight"))?,
+            shared_w1: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.shared_experts.w1.weight"))?,
+            shared_w2: DevLinear::upload_quant(dev, quant_q8, w, &format!("{p}.shared_experts.w2.weight"))?,
             experts,
         })
     }
@@ -526,6 +631,7 @@ impl MtpDev {
     #[allow(clippy::too_many_arguments)]
     fn upload(
         dev: &HipDevice,
+        quant_q8: Option<&Kernel<'_>>,
         quant_q4_kernel: &Kernel<'_>,
         output_weight_bf16: &Buffer,
         w: &Weights,
@@ -542,7 +648,7 @@ impl MtpDev {
         let mut layers = Vec::with_capacity(mtp.n_layers);
         let mut caches = Vec::with_capacity(mtp.n_layers);
         for i in 0..mtp.n_layers {
-            layers.push(MtpLayerDev::upload(dev, w, &format!("mtp_layers.{i}"), cfg)?);
+            layers.push(MtpLayerDev::upload(dev, quant_q8, w, &format!("mtp_layers.{i}"), cfg)?);
             caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &mtp.dsa)?);
         }
         let mut gdp_snapshots = Vec::with_capacity(num_gdp);
@@ -551,7 +657,7 @@ impl MtpDev {
         }
         let norm_e = upload_f32_tensor(dev, w, "mtp_norm_e.weight")?;
         let norm_h = upload_f32_tensor(dev, w, "mtp_norm_h.weight")?;
-        let linear = DevLinear::upload_bf16(dev, w, "mtp_linear.weight")?;
+        let linear = DevLinear::upload_quant(dev, quant_q8, w, "mtp_linear.weight")?;
         let final_norm = upload_f32_tensor(dev, w, "mtp_norm.weight")?;
         let lm_head_q4 = if d.is_multiple_of(32) && cfg.weight_format == NemoChonkWeightFormat::Fp8Mxfp4 {
             Some(DevLinear::quantize_from_bf16_q4_gpu(dev, quant_q4_kernel, output_weight_bf16, cfg.vocab_size, d)?)
@@ -963,7 +1069,11 @@ struct Kernels<'m> {
     add_inplace: Kernel<'m>,
     embed_mixed_batch: Kernel<'m>,
     mtp_fuse_norm_f32: Kernel<'m>,
-    // Strix Halo performance kernels (Q4_0 draft head, WMMA, fused GDP, grouped MoE, d_pos graphs)
+    // Strix Halo performance kernels (Q8_0/Q4_0, WMMA, fused GDP, grouped MoE, d_pos graphs)
+    quantize_bf16_to_q8: Kernel<'m>,
+    matvec_q8: Kernel<'m>,
+    matmul_q8_b8: Kernel<'m>,
+    matmul_q8_wmma_128: Kernel<'m>,
     quantize_bf16_to_q4: Kernel<'m>,
     matvec_q4: Kernel<'m>,
     matmul_bf16_wmma: Kernel<'m>,
@@ -1033,6 +1143,10 @@ impl<'m> Kernels<'m> {
             add_inplace: module.kernel("nemochonk_add_inplace").map_err(hip_err)?,
             embed_mixed_batch: module.kernel("nemochonk_embed_mixed_batch").map_err(hip_err)?,
             mtp_fuse_norm_f32: module.kernel("nemochonk_mtp_fuse_norm_f32").map_err(hip_err)?,
+            quantize_bf16_to_q8: module.kernel("nemochonk_quantize_bf16_to_q8").map_err(hip_err)?,
+            matvec_q8: module.kernel("nemochonk_matvec_q8").map_err(hip_err)?,
+            matmul_q8_b8: module.kernel("nemochonk_matmul_q8_b8").map_err(hip_err)?,
+            matmul_q8_wmma_128: module.kernel("nemochonk_matmul_q8_wmma_128").map_err(hip_err)?,
             quantize_bf16_to_q4: module.kernel("nemochonk_quantize_bf16_to_q4").map_err(hip_err)?,
             matvec_q4: module.kernel("nemochonk_matvec_q4").map_err(hip_err)?,
             matmul_bf16_wmma: module.kernel("nemochonk_matmul_bf16_wmma").map_err(hip_err)?,
@@ -1168,15 +1282,29 @@ fn f32_arg(val: &mut f32) -> *mut c_void {
 }
 
 impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
-    /// Validates `weights`, uploads all text-backbone weights to `dev` (periodically dropping
-    /// host mmap page cache so unified-memory systems never double-count weights), and allocates
-    /// device state for sequences up to `max_seq`.
+    /// Validates `weights`, uploads all text-backbone weights to `dev` in exact BF16 (periodically
+    /// dropping host mmap page cache so unified-memory systems never double-count weights), and
+    /// allocates device state for sequences up to `max_seq`.
     pub fn load(
         dev: &'d HipDevice,
         module: &'m Module<'d>,
         cfg: NemoChonkConfig,
         weights: &Weights,
         max_seq: usize,
+    ) -> Result<Self, ModelError> {
+        Self::load_with_quant(dev, module, cfg, weights, max_seq, NemoChonkLinearQuant::Bf16)
+    }
+
+    /// Validates `weights`, uploads all text-backbone weights to `dev` with optional on-load
+    /// block-32 `Q8_0` quantization of eligible BF16 target linear projections, and allocates
+    /// device state for sequences up to `max_seq`.
+    pub fn load_with_quant(
+        dev: &'d HipDevice,
+        module: &'m Module<'d>,
+        cfg: NemoChonkConfig,
+        weights: &Weights,
+        max_seq: usize,
+        linear_quant: NemoChonkLinearQuant,
     ) -> Result<Self, ModelError> {
         if max_seq == 0 || max_seq > cfg.max_position_embeddings {
             return Err(ModelError::Capacity(format!(
@@ -1196,6 +1324,10 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         }
         validate_weights(weights, &cfg)?;
         let k = Kernels::load(module)?;
+        let quant_q8 = match linear_quant {
+            NemoChonkLinearQuant::Bf16 => None,
+            NemoChonkLinearQuant::Q8 => Some(&k.quantize_bf16_to_q8),
+        };
 
         let tok_embeddings = upload_bytes(dev, weights.bytes("tok_embeddings.weight")?)?;
         let final_norm = upload_f32_tensor(dev, weights, "norm.weight")?;
@@ -1213,32 +1345,32 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                 NemoChonkBlockKind::GdpOnly => {
                     let gdp_slot = gdp_states.len();
                     gdp_states.push(DevGdpState::new(dev, &cfg)?);
-                    DevBlock::GdpOnly { gdp: GdpDevWeights::upload(dev, weights, &p)?, gdp_slot }
+                    DevBlock::GdpOnly { gdp: GdpDevWeights::upload(dev, quant_q8, weights, &p)?, gdp_slot }
                 }
                 NemoChonkBlockKind::DsaOnly => {
                     let dsa_slot = dsa_caches.len();
                     dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &cfg.dsa)?);
-                    DevBlock::DsaOnly { dsa: DsaDevWeights::upload(dev, weights, &p)?, dsa_slot }
+                    DevBlock::DsaOnly { dsa: DsaDevWeights::upload(dev, quant_q8, weights, &p)?, dsa_slot }
                 }
                 NemoChonkBlockKind::DenseFfn => {
-                    DevBlock::DenseFfn { ffn: DenseFfnDevWeights::upload(dev, weights, &p)? }
+                    DevBlock::DenseFfn { ffn: DenseFfnDevWeights::upload(dev, quant_q8, weights, &p)? }
                 }
                 NemoChonkBlockKind::GdpMoe => {
                     let gdp_slot = gdp_states.len();
                     gdp_states.push(DevGdpState::new(dev, &cfg)?);
                     DevBlock::GdpMoe {
-                        gdp: GdpDevWeights::upload(dev, weights, &p)?,
+                        gdp: GdpDevWeights::upload(dev, quant_q8, weights, &p)?,
                         gdp_slot,
-                        moe: MoeDevWeights::upload(dev, weights, &p, &cfg)?,
+                        moe: MoeDevWeights::upload(dev, quant_q8, weights, &p, &cfg)?,
                     }
                 }
                 NemoChonkBlockKind::DsaMoe => {
                     let dsa_slot = dsa_caches.len();
                     dsa_caches.push(DevDsaCache::new(dev, max_seq, cfg.attn_kv_dim(), cfg.n_kv_heads, &cfg.dsa)?);
                     DevBlock::DsaMoe {
-                        dsa: DsaDevWeights::upload(dev, weights, &p)?,
+                        dsa: DsaDevWeights::upload(dev, quant_q8, weights, &p)?,
                         dsa_slot,
-                        moe: MoeDevWeights::upload(dev, weights, &p, &cfg)?,
+                        moe: MoeDevWeights::upload(dev, quant_q8, weights, &p, &cfg)?,
                     }
                 }
             };
@@ -1250,10 +1382,30 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
         }
         weights.advise_dontneed_all();
 
-        let mtp =
-            MtpDev::upload(dev, &k.quantize_bf16_to_q4, &output_weight_buf, weights, &cfg, max_seq, gdp_states.len())?;
+        let mtp = MtpDev::upload(
+            dev,
+            quant_q8,
+            &k.quantize_bf16_to_q4,
+            &output_weight_buf,
+            weights,
+            &cfg,
+            max_seq,
+            gdp_states.len(),
+        )?;
         let max_verify_slots = cfg.mtp.map_or(1, |m| m.depth.max(MAX_SPEC_GUESSES) + 1).min(MAX_GPU_BATCH) + 1;
-        let output_weight = DevLinear::Bf16(output_weight_buf);
+        let output_weight = if let Some(k_q8) = quant_q8 {
+            if cfg.dim.is_multiple_of(32) {
+                let res = DevLinear::quantize_from_bf16_q8_gpu(dev, k_q8, &output_weight_buf, cfg.vocab_size, cfg.dim);
+                let sync_res = dev.synchronize().map_err(core_err);
+                let _ = dev.free(output_weight_buf);
+                sync_res?;
+                res?
+            } else {
+                DevLinear::Bf16(output_weight_buf)
+            }
+        } else {
+            DevLinear::Bf16(output_weight_buf)
+        };
         let scratch = Scratch::new(dev, &cfg, max_seq)?;
         dev.synchronize().map_err(core_err)?;
 
@@ -2048,7 +2200,7 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
     }
 
     fn uses_wmma_bf16(&self, weight: &DevLinear, cols: usize, batch: usize) -> bool {
-        matches!(weight, DevLinear::Bf16(_)) && batch >= 16 && cols.is_multiple_of(64)
+        matches!(weight, DevLinear::Bf16(_) | DevLinear::Q8 { .. }) && batch >= 16 && cols.is_multiple_of(64)
     }
 
     fn uses_wmma_bf16_128(&self, weight: &DevLinear, rows: usize, cols: usize, batch: usize) -> bool {
@@ -2329,6 +2481,70 @@ impl<'d, 'm> HipNemoChonkOps<'d, 'm> {
                     ];
                     // SAFETY: `buf[rows, cols]` BF16, `x_ptr[batch, cols]` f32, `out_ptr[batch, rows]` f32.
                     unsafe { self.k.matmul_bf16.launch((r.div_ceil(4), b.div_ceil(4), 1), (128, 1, 1), &mut args) }
+                        .map_err(hip_err)
+                }
+            }
+            DevLinear::Q8 { codes, scales } => {
+                let mut c_p = codes.handle;
+                let mut s_p = scales.handle;
+                if batch == 1 {
+                    debug_assert!(!x_is_bf16 && !out_is_bf16);
+                    let mut args = [
+                        ptr_arg(&mut c_p),
+                        ptr_arg(&mut s_p),
+                        ptr_arg(&mut x_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                    ];
+                    // SAFETY: `codes[rows, cols]` i8, `scales[rows, cols/32]` f32, `x_ptr[cols]` f32, `out_ptr[rows]` f32.
+                    return unsafe { self.k.matvec_q8.launch((r.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }
+                        .map_err(hip_err);
+                }
+                if batch >= 16 && cols.is_multiple_of(64) {
+                    let mut xb_p = if x_is_bf16 {
+                        x_ptr
+                    } else {
+                        self.launch_f32_to_bf16(x_ptr, self.scratch.x_bf16.handle, batch * cols)?;
+                        self.scratch.x_bf16.handle
+                    };
+                    let mut ob = u32::from(out_is_bf16);
+                    let mut args = [
+                        ptr_arg(&mut c_p),
+                        ptr_arg(&mut s_p),
+                        ptr_arg(&mut xb_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut b),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                        u32_arg(&mut ob),
+                    ];
+                    // SAFETY: `cols % 64 == 0`, `codes[rows, cols]` i8, `scales[rows, cols/32]` f32,
+                    // `xb_p[batch, cols]` BF16, `out_ptr[batch, rows]` f32/bf16.
+                    unsafe {
+                        self.k.matmul_q8_wmma_128.launch((b.div_ceil(128), r.div_ceil(128), 1), (256, 1, 1), &mut args)
+                    }
+                    .map_err(hip_err)
+                } else {
+                    debug_assert!(!x_is_bf16 && !out_is_bf16);
+                    let mut args = [
+                        ptr_arg(&mut c_p),
+                        ptr_arg(&mut s_p),
+                        ptr_arg(&mut x_p),
+                        ptr_arg(&mut o_p),
+                        u32_arg(&mut r),
+                        u32_arg(&mut c),
+                        u32_arg(&mut b),
+                        u32_arg(&mut apply),
+                        f32_arg(&mut clamp),
+                    ];
+                    // SAFETY: `cols % 32 == 0`, `codes[rows, cols]` i8, `scales[rows, cols/32]` f32,
+                    // `x_ptr[batch, cols]` f32, `out_ptr[batch, rows]` f32.
+                    unsafe { self.k.matmul_q8_b8.launch((r.div_ceil(4), b.div_ceil(8), 1), (128, 1, 1), &mut args) }
                         .map_err(hip_err)
                 }
             }

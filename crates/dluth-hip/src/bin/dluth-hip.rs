@@ -3,7 +3,7 @@
 //!     dluth-hip serve --model <directory> [--listen <address:port>] [--context <tokens>] ...
 //!     dluth-hip generate --model <directory> --prompt "..." [--effort low|high|max] [--max-new N] [--max-seq N]
 
-use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module};
+use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module, NemoChonkLinearQuant};
 use dluth_model::inkling::prompt::{ContentPart, Message, Role};
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::nemochonk::{
@@ -52,14 +52,23 @@ fn serve_nemochonk(mut args: cli::ServeArgs) -> Result<(), String> {
         }
         None
     };
-    let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, context).map_err(|e| text(&e))?;
+    let linear_quant = match args.linear_quant {
+        cli::LinearQuantKind::Bf16 => NemoChonkLinearQuant::Bf16,
+        cli::LinearQuantKind::Q8 => NemoChonkLinearQuant::Q8,
+    };
+    let ops =
+        HipNemoChonkOps::load_with_quant(&dev, &module, cfg, &weights, context, linear_quant).map_err(|e| text(&e))?;
     eprintln!("dluth-hip: loaded NemoChonk onto {} in {:.2}s", dev.gcn_arch(), t0.elapsed().as_secs_f64());
 
     let max_spec = ops.max_verify_guesses();
     let model = HipNemoChonk::from_ops(ops);
     let mut engine = NemoChonkEngine::new(model, &tokenizer, args.options.clone()).map_err(|e| text(&e))?;
+    let quant_label = match linear_quant {
+        NemoChonkLinearQuant::Bf16 => "bf16",
+        NemoChonkLinearQuant::Q8 => "q8",
+    };
     let mut summary = format!(
-        "{} context {context} tokens, {} adaptive MTP guesses (+{} n-gram suffix), prompt batch {}, prefix cache {} MiB",
+        "{} context {context} tokens, linear {quant_label}, {} adaptive MTP guesses (+{} n-gram suffix), prompt batch {}, prefix cache {} MiB",
         dev.gcn_arch(),
         args.options.guesses.min(max_spec),
         if args.options.guesses > 0 { max_spec } else { 0 },
@@ -80,6 +89,7 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
     let mut max_new = 64usize;
     let mut max_seq: Option<usize> = None;
     let mut guesses: Option<usize> = None;
+    let mut linear_quant = NemoChonkLinearQuant::Bf16;
     let mut images: Vec<PathBuf> = Vec::new();
     let mut max_image_pixels: Option<usize> = None;
     let mut i = 0;
@@ -122,6 +132,15 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
                         .parse()
                         .map_err(|_| "--guesses must be a non-negative integer")?,
                 );
+            }
+            "--linear-quant" => {
+                i += 1;
+                let v = args.get(i).ok_or("--linear-quant needs bf16 or q8")?;
+                linear_quant = match v.as_str() {
+                    "bf16" => NemoChonkLinearQuant::Bf16,
+                    "q8" => NemoChonkLinearQuant::Q8,
+                    other => return Err(format!("--linear-quant {other}: bf16 or q8 is needed")),
+                };
             }
             "--image" => {
                 i += 1;
@@ -190,7 +209,8 @@ fn generate_cmd(args: &[String]) -> Result<(), String> {
         .map_err(|e| text(&e))?;
         (ids, Some((vcfg.image_token_id, all_embeds)))
     };
-    let ops = HipNemoChonkOps::load(&dev, &module, cfg, &weights, max_seq).map_err(|e| text(&e))?;
+    let ops =
+        HipNemoChonkOps::load_with_quant(&dev, &module, cfg, &weights, max_seq, linear_quant).map_err(|e| text(&e))?;
     let mut model = HipNemoChonk::from_ops(ops);
     let load_s = t_load.elapsed().as_secs_f64();
 

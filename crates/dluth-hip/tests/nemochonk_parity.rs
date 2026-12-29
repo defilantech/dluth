@@ -8,7 +8,7 @@
 //!    checkpoint from `DLUTH_NEMOCHONK_95B` onto `gfx1151`, checks coherent reasoning/output,
 //!    and prints measured prefill and decode throughput.
 
-use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module};
+use dluth_hip::{HipDevice, HipNemoChonk, HipNemoChonkOps, HipNemoChonkVision, Module, NemoChonkLinearQuant};
 use dluth_model::nemochonk::{
     encode_single_turn, load_config, CpuNemoChonkVision, NemoChonkCpu, NemoChonkEffort, NemoChonkOps,
     NemoChonkVisionEncoder, SpecialTokenPolicy, TekkenTokenizer,
@@ -3302,4 +3302,288 @@ fn nemochonk_gpu_snapshot_restore_matches_cpu_and_survives_longer_pollution() {
     let mut bad = snap.clone();
     bad.pos = 999;
     assert!(gpu.restore(&bad).is_err(), "restore must refuse position exceeding max_seq");
+}
+
+#[test]
+fn nemochonk_gpu_q8_linears_match_cpu_oracle() {
+    use dluth_core::{bf16_to_f32, f32_to_bf16, Backend, Buffer};
+    use dluth_kernels::blockfloat::{matvec_q8, quantize_bf16_to_q8};
+    use dluth_kernels::nemochonk::clamped_relu2_inplace;
+    use std::ffi::c_void;
+
+    let dev = HipDevice::open(0).expect("open AMD HIP device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded gfx1151 HSACO");
+
+    let upload_f32 = |vals: &[f32]| -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |vals: &[u16]| -> Buffer {
+        let mut bytes = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, &bytes).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &Buffer, n: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; n * 4];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+    let download_u16 = |buf: &Buffer, n: usize| -> Vec<u16> {
+        let mut bytes = vec![0u8; n * 2];
+        dev.download(buf, &mut bytes).unwrap();
+        bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
+    };
+
+    // 1. Direct kernel parity: `quantize_bf16_to_q8`, `matvec_q8`, `matmul_q8_b8`, and
+    //    `matmul_q8_wmma_128` (non-multiple-of-128 rows & batch, FP32 & BF16 epilogues, relu2).
+    {
+        let rows = 192usize;
+        let cols = 256usize;
+        let num_blocks = cols / 32;
+        let mut w_bf16_bytes = Vec::with_capacity(rows * cols * 2);
+        for r in 0..rows {
+            for c in 0..cols {
+                let v = if r == 7 && c < 32 {
+                    0.0f32
+                } else {
+                    (((r * 41 + c * 17) as f32 * 0.031).sin() * 0.9) + (((r * 13 - c * 7) as f32 * 0.019).cos() * 0.4)
+                };
+                w_bf16_bytes.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        let (cpu_codes, cpu_scales) = quantize_bf16_to_q8(&w_bf16_bytes, rows, cols);
+
+        let d_w_bf16 = dev.alloc(w_bf16_bytes.len()).unwrap();
+        dev.upload(&d_w_bf16, &w_bf16_bytes).unwrap();
+        let d_codes = dev.alloc(rows * cols).unwrap();
+        let d_scales = dev.alloc(rows * num_blocks * 4).unwrap();
+
+        let k_q8 = module.kernel("nemochonk_quantize_bf16_to_q8").unwrap();
+        let mut p_src = d_w_bf16.handle;
+        let mut p_c = d_codes.handle;
+        let mut p_sc = d_scales.handle;
+        let mut r_u = rows as u32;
+        let mut c_u = cols as u32;
+        let mut q_args = [
+            &mut p_src as *mut u64 as *mut c_void,
+            &mut p_c as *mut u64 as *mut c_void,
+            &mut p_sc as *mut u64 as *mut c_void,
+            &mut r_u as *mut u32 as *mut c_void,
+            &mut c_u as *mut u32 as *mut c_void,
+        ];
+        // SAFETY: buffers match `[rows, cols]` BF16, `[rows, cols]` i8, `[rows, cols/32]` f32.
+        unsafe { k_q8.launch((r_u, (num_blocks as u32).div_ceil(8), 1), (256, 1, 1), &mut q_args) }.unwrap();
+
+        let mut got_codes = vec![0u8; rows * cols];
+        dev.download(&d_codes, &mut got_codes).unwrap();
+        let got_scales = download_f32(&d_scales, rows * num_blocks);
+        for (i, (&gc, &cc)) in got_codes.iter().zip(&cpu_codes).enumerate() {
+            let diff = (gc as i8 as i32 - cc as i32).abs();
+            assert!(diff <= 1, "Q8 code mismatch at {i}: gpu={} cpu={cc}", gc as i8);
+        }
+        for (i, (&gs, &cs)) in got_scales.iter().zip(&cpu_scales).enumerate() {
+            assert!((gs - cs).abs() <= 1e-6 * cs.abs().max(1.0), "Q8 scale mismatch at {i}: gpu={gs} cpu={cs}");
+        }
+
+        // 1a. `nemochonk_matvec_q8` (batch = 1) and `nemochonk_matmul_q8_b8` (batch = 2, 5, 6, 8)
+        let k_mv = module.kernel("nemochonk_matvec_q8").unwrap();
+        let k_b8 = module.kernel("nemochonk_matmul_q8_b8").unwrap();
+        for batch in [1usize, 2, 5, 6, 8] {
+            for relu2 in [false, true] {
+                let x: Vec<f32> = (0..batch * cols).map(|i| ((i * 23 + 5) as f32 * 0.037).cos() * 0.7).collect();
+                let d_x = upload_f32(&x);
+                let d_out = dev.alloc(batch * rows * 4).unwrap();
+                let mut p_c = d_codes.handle;
+                let mut p_sc = d_scales.handle;
+                let mut p_x = d_x.handle;
+                let mut p_o = d_out.handle;
+                let mut r_u = rows as u32;
+                let mut c_u = cols as u32;
+                let mut b_u = batch as u32;
+                let mut ap = u32::from(relu2);
+                let mut cl = 16.0f32;
+                if batch == 1 {
+                    let mut args = [
+                        &mut p_c as *mut u64 as *mut c_void,
+                        &mut p_sc as *mut u64 as *mut c_void,
+                        &mut p_x as *mut u64 as *mut c_void,
+                        &mut p_o as *mut u64 as *mut c_void,
+                        &mut r_u as *mut u32 as *mut c_void,
+                        &mut c_u as *mut u32 as *mut c_void,
+                        &mut ap as *mut u32 as *mut c_void,
+                        &mut cl as *mut f32 as *mut c_void,
+                    ];
+                    // SAFETY: valid device buffers matching `[rows, cols]` Q8, `[cols]` f32, `[rows]` f32.
+                    unsafe { k_mv.launch((r_u.div_ceil(4), 1, 1), (128, 1, 1), &mut args) }.unwrap();
+                } else {
+                    let mut args = [
+                        &mut p_c as *mut u64 as *mut c_void,
+                        &mut p_sc as *mut u64 as *mut c_void,
+                        &mut p_x as *mut u64 as *mut c_void,
+                        &mut p_o as *mut u64 as *mut c_void,
+                        &mut r_u as *mut u32 as *mut c_void,
+                        &mut c_u as *mut u32 as *mut c_void,
+                        &mut b_u as *mut u32 as *mut c_void,
+                        &mut ap as *mut u32 as *mut c_void,
+                        &mut cl as *mut f32 as *mut c_void,
+                    ];
+                    // SAFETY: valid device buffers matching `[rows, cols]` Q8, `[batch, cols]` f32, `[batch, rows]` f32.
+                    unsafe { k_b8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut args) }.unwrap();
+                }
+                let got = download_f32(&d_out, batch * rows);
+                let mut ref_row = vec![0.0f32; rows];
+                for bi in 0..batch {
+                    matvec_q8(&cpu_codes, &cpu_scales, rows, cols, &x[bi * cols..(bi + 1) * cols], &mut ref_row);
+                    if relu2 {
+                        clamped_relu2_inplace(&mut ref_row, cl);
+                    }
+                    for r in 0..rows {
+                        let g = got[bi * rows + r];
+                        let w = ref_row[r];
+                        assert!(
+                            (g - w).abs() <= 1e-3 * w.abs().max(1.0),
+                            "q8_b8 batch={batch} relu2={relu2} ({bi},{r}): gpu={g} cpu={w}"
+                        );
+                    }
+                }
+                dev.free(d_x).unwrap();
+                dev.free(d_out).unwrap();
+            }
+        }
+
+        // 1b. `nemochonk_matmul_q8_wmma_128` (batch = 150, rows = 192, cols = 256, FP32 & BF16 epilogues)
+        let k_wmma = module.kernel("nemochonk_matmul_q8_wmma_128").unwrap();
+        let batch = 150usize;
+        let x_bf16: Vec<u16> =
+            (0..batch * cols).map(|i| f32_to_bf16(((i * 19 + 3) as f32 * 0.023).sin() * 0.8)).collect();
+        let x_f32: Vec<f32> = x_bf16.iter().map(|&b| bf16_to_f32(b)).collect();
+        let d_x_bf16 = upload_u16(&x_bf16);
+        for (out_is_bf16, relu2) in [(false, false), (true, true)] {
+            let d_out = dev.alloc(batch * rows * if out_is_bf16 { 2 } else { 4 }).unwrap();
+            let mut p_c = d_codes.handle;
+            let mut p_sc = d_scales.handle;
+            let mut p_x = d_x_bf16.handle;
+            let mut p_o = d_out.handle;
+            let mut r_u = rows as u32;
+            let mut c_u = cols as u32;
+            let mut b_u = batch as u32;
+            let mut ap = u32::from(relu2);
+            let mut cl = 16.0f32;
+            let mut ob = u32::from(out_is_bf16);
+            let mut args = [
+                &mut p_c as *mut u64 as *mut c_void,
+                &mut p_sc as *mut u64 as *mut c_void,
+                &mut p_x as *mut u64 as *mut c_void,
+                &mut p_o as *mut u64 as *mut c_void,
+                &mut r_u as *mut u32 as *mut c_void,
+                &mut c_u as *mut u32 as *mut c_void,
+                &mut b_u as *mut u32 as *mut c_void,
+                &mut ap as *mut u32 as *mut c_void,
+                &mut cl as *mut f32 as *mut c_void,
+                &mut ob as *mut u32 as *mut c_void,
+            ];
+            // SAFETY: `cols % 64 == 0`, valid device buffers for `matmul_q8_wmma_128`.
+            unsafe { k_wmma.launch((b_u.div_ceil(128), r_u.div_ceil(128), 1), (256, 1, 1), &mut args) }.unwrap();
+
+            let got: Vec<f32> = if out_is_bf16 {
+                download_u16(&d_out, batch * rows).into_iter().map(bf16_to_f32).collect()
+            } else {
+                download_f32(&d_out, batch * rows)
+            };
+            let tol = if out_is_bf16 { 0.08 } else { 0.03 };
+            let mut ref_row = vec![0.0f32; rows];
+            for bi in [0usize, 17, 127, 128, 149] {
+                matvec_q8(&cpu_codes, &cpu_scales, rows, cols, &x_f32[bi * cols..(bi + 1) * cols], &mut ref_row);
+                if relu2 {
+                    clamped_relu2_inplace(&mut ref_row, cl);
+                }
+                for r in 0..rows {
+                    let g = got[bi * rows + r];
+                    let w = ref_row[r];
+                    assert!(
+                        (g - w).abs() <= tol * w.abs().max(1.0),
+                        "q8_wmma_128 out_bf16={out_is_bf16} relu2={relu2} ({bi},{r}): gpu={g} cpu={w}"
+                    );
+                }
+            }
+            dev.free(d_out).unwrap();
+        }
+        for buf in [d_w_bf16, d_codes, d_scales, d_x_bf16] {
+            dev.free(buf).unwrap();
+        }
+    }
+
+    // 2. End-to-end tiny NemoChonk with `NemoChonkLinearQuant::Q8`: speculative adaptive MTP +
+    //    `verify_batch_argmax` + `snapshot`/`restore` must match its own plain Q8 greedy sequence
+    //    token-for-token and stay close to the BF16 CPU oracle.
+    {
+        let dir = tiny_dir();
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+        let prompt: Vec<u32> =
+            golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+
+        let mut cpu = NemoChonkCpu::new(cfg.clone(), &weights, 64).unwrap();
+        let mut gpu_q8 = HipNemoChonk::from_ops(
+            HipNemoChonkOps::load_with_quant(&dev, &module, cfg, &weights, 64, NemoChonkLinearQuant::Q8).unwrap(),
+        );
+
+        let cpu_logits = cpu.step_batch(&prompt).unwrap();
+        let q8_logits = gpu_q8.step_batch(&prompt).unwrap();
+        let max_logit_err = cpu_logits.iter().zip(&q8_logits).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_logit_err < 0.15, "tiny Q8 prompt logits drifted too far from BF16 CPU: {max_logit_err}");
+
+        // Plain greedy sequence on Q8
+        let first =
+            q8_logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap();
+        let snap = gpu_q8.snapshot().unwrap();
+        let mut plain_seq = vec![first];
+        let mut tok = first;
+        for _ in 0..9 {
+            tok = gpu_q8.ops_mut().step_argmax(tok).unwrap();
+            plain_seq.push(tok);
+        }
+
+        // Restore snapshot and run speculative adaptive MTP + verify_batch_argmax on Q8
+        gpu_q8.restore(&snap).unwrap();
+        let mut spec_seq = vec![first];
+        let mut anchor = first;
+        while spec_seq.len() < plain_seq.len() {
+            let rem = plain_seq.len() - spec_seq.len();
+            let want = 5usize.min(rem.saturating_sub(1));
+            if want == 0 {
+                anchor = gpu_q8.ops_mut().step_argmax(anchor).unwrap();
+                spec_seq.push(anchor);
+                break;
+            }
+            let drafts = gpu_q8.ops_mut().draft_mtp_adaptive(anchor, want).unwrap();
+            let mut vb = Vec::with_capacity(1 + drafts.len());
+            vb.push(anchor);
+            vb.extend_from_slice(&drafts);
+            let res = gpu_q8.ops_mut().verify_batch_argmax(&vb).unwrap();
+            let mut acc = 0usize;
+            for (j, &d) in drafts.iter().enumerate() {
+                if res[j] == d {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            gpu_q8.ops_mut().commit_verified(acc).unwrap();
+            spec_seq.extend_from_slice(&drafts[..acc]);
+            anchor = res[acc];
+            spec_seq.push(anchor);
+        }
+        assert_eq!(spec_seq, plain_seq, "Q8 speculative MTP decode must match Q8 plain decode token for token");
+    }
 }

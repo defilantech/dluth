@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_q8_linears_match_cpu_oracle
+# needs: hip
+# Bug: nemochonk_matmul_q8_wmma_128 replaces the block-32 scale with 1.0 when dequantizing into LDS.
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -3286,7 +3286,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void nemochonk_matmul_q8_wmma_12
+             if (r0 + rn < rows) {
+                 uint64_t row_idx = static_cast<uint64_t>(r0 + rn);
+                 pb_q[i] = *reinterpret_cast<const uint2*>(codes + row_idx * cols + kb + a_k);
+-                pb_sc[i] = scales[row_idx * num_blocks + blk];
++                pb_sc[i] = 1.0f;
+             } else {
+                 pb_q[i] = make_uint2(0u, 0u);
+                 pb_sc[i] = 0.0f;

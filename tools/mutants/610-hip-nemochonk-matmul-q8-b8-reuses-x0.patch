@@ -1,0 +1,15 @@
+# test: cargo test --release -p dluth-hip --test nemochonk_parity nemochonk_gpu_q8_linears_match_cpu_oracle
+# needs: hip
+# Bug: nemochonk_matmul_q8_b8 reads x[0] for every token in the batch instead of x[bi].
+diff --git a/crates/dluth-hip/kernels/nemochonk.hip b/crates/dluth-hip/kernels/nemochonk.hip
+--- a/crates/dluth-hip/kernels/nemochonk.hip
++++ b/crates/dluth-hip/kernels/nemochonk.hip
+@@ -2606,7 +2606,7 @@ __device__ __forceinline__ void matmul_q8_b8_specialized(
+         float w7 = sbfe_i8_f32((pack_v).y, 24) * (sc_v); \
+         _Pragma("unroll") \
+         for (uint32_t bi = 0u; bi < NB; ++bi) { \
+-            const float4* xp = xbase + bi * stride4; \
++            const float4* xp = xbase; \
+             float4 xa = xp[(k2_off)]; \
+             float4 xb = xp[(k2_off) + 1u]; \
+             a[bi] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w \
