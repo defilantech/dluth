@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib mxfp8_hot_cache_and_bf16_gather_match_oracle_under_hits_and_evictions
+# Bug: dequant_mxfp8_to_bf16 ignores the E8M0 block scale.
+diff --git a/crates/dluth-model/src/deepseek_v41/engram_io.rs b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+--- a/crates/dluth-model/src/deepseek_v41/engram_io.rs
++++ b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+@@ -867,7 +867,7 @@ fn dequant_mxfp8_to_bf16(val_buf: &[u8], scale_buf: &[u8], dst: &mut [u16]) {
+         let scale = e8m0_to_f32(sb);
+         let base = g * 32;
+         for j in 0..32 {
+-            dst[base + j] = ((e4m3_to_f32(val_buf[base + j]) * scale).to_bits() >> 16) as u16;
++            dst[base + j] = (e4m3_to_f32(val_buf[base + j]).to_bits() >> 16) as u16;
+         }
+     }
+ }

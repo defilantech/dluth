@@ -4039,6 +4039,97 @@ extern "C" __global__ void ds_engram_inject(
     const float* qw = q_weight + (size_t)s * hidden;
     const float* kw = k_weight + (size_t)s * hidden;
 
+    // Fast path for `hidden <= 5120 && hidden % 4 == 0`: cache `h_stream` and `k_in` in
+    // `float4` registers once so pass 2 and pass 3 avoid re-reading them from DRAM.
+    if ((hidden & 3u) == 0u && hidden <= 5120u) {
+        unsigned int n4 = hidden >> 2;
+        float4* h4 = reinterpret_cast<float4*>(h_stream);
+        const float4* k4 = reinterpret_cast<const float4*>(k_in);
+        const float4* v4 = reinterpret_cast<const float4*>(v_in);
+        const float4* qw4 = reinterpret_cast<const float4*>(qw);
+        const float4* kw4 = reinterpret_cast<const float4*>(kw);
+
+        float4 qv_reg[5];
+        float4 kv_reg[5];
+        float sq_q = 0.0f;
+        float sq_k = 0.0f;
+        unsigned int slot = 0u;
+        for (unsigned int idx = tid; idx < n4; idx += 256u, ++slot) {
+            float4 qv = h4[idx];
+            float4 kv = __ldg(&k4[idx]);
+            qv_reg[slot] = qv;
+            kv_reg[slot] = kv;
+            sq_q = fmaf(qv.x, qv.x, sq_q);
+            sq_q = fmaf(qv.y, qv.y, sq_q);
+            sq_q = fmaf(qv.z, qv.z, sq_q);
+            sq_q = fmaf(qv.w, qv.w, sq_q);
+            sq_k = fmaf(kv.x, kv.x, sq_k);
+            sq_k = fmaf(kv.y, kv.y, sq_k);
+            sq_k = fmaf(kv.z, kv.z, sq_k);
+            sq_k = fmaf(kv.w, kv.w, sq_k);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sq_q += __shfl_xor_sync(0xffffffffu, sq_q, off);
+            sq_k += __shfl_xor_sync(0xffffffffu, sq_k, off);
+        }
+        if (lane == 0u) {
+            warp_q[warp] = sq_q;
+            warp_k[warp] = sq_k;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float tq = 0.0f, tk = 0.0f;
+            for (unsigned int w = 0u; w < 8u; ++w) {
+                tq += warp_q[w];
+                tk += warp_k[w];
+            }
+            warp_q[0] = rsqrtf(tq / (float)hidden + eps);
+            warp_k[0] = rsqrtf(tk / (float)hidden + eps);
+        }
+        __syncthreads();
+        float inv_q = warp_q[0];
+        float inv_k = warp_k[0];
+
+        float dot = 0.0f;
+        slot = 0u;
+        for (unsigned int idx = tid; idx < n4; idx += 256u, ++slot) {
+            float4 qv = qv_reg[slot];
+            float4 kv = kv_reg[slot];
+            float4 qwv = __ldg(&qw4[idx]);
+            float4 kwv = __ldg(&kw4[idx]);
+            dot = fmaf(qv.x * inv_q * qwv.x, kv.x * inv_k * kwv.x, dot);
+            dot = fmaf(qv.y * inv_q * qwv.y, kv.y * inv_k * kwv.y, dot);
+            dot = fmaf(qv.z * inv_q * qwv.z, kv.z * inv_k * kwv.z, dot);
+            dot = fmaf(qv.w * inv_q * qwv.w, kv.w * inv_k * kwv.w, dot);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        }
+        if (lane == 0u) warp_dot[warp] = dot;
+        __syncthreads();
+        if (tid == 0u) {
+            float d = 0.0f;
+            for (unsigned int w = 0u; w < 8u; ++w) d += warp_dot[w];
+            float scaled = d / sqrtf((float)hidden);
+            float signed_sqrt = copysignf(sqrtf(fmaxf(fabsf(scaled), 1e-6f)), scaled);
+            warp_dot[0] = 1.0f / (1.0f + expf(-signed_sqrt));
+        }
+        __syncthreads();
+        float gate = warp_dot[0];
+        slot = 0u;
+        for (unsigned int idx = tid; idx < n4; idx += 256u, ++slot) {
+            float4 qv = qv_reg[slot];
+            float4 vv = __ldg(&v4[idx]);
+            h4[idx] = make_float4(
+                fmaf(gate, vv.x, qv.x),
+                fmaf(gate, vv.y, qv.y),
+                fmaf(gate, vv.z, qv.z),
+                fmaf(gate, vv.w, qv.w)
+            );
+        }
+        return;
+    }
+
     float sq_q = 0.0f;
     float sq_k = 0.0f;
     for (unsigned int i = tid; i < hidden; i += 256u) {

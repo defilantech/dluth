@@ -571,6 +571,34 @@ struct PendingEngramPrefetch {
     rx: EngramPrefetchRx,
 }
 
+type EngramPrefetchReply = std::sync::mpsc::SyncSender<Result<(usize, usize, Vec<u16>), ModelError>>;
+type EngramPrefetchRequest = (Vec<(usize, Arc<EngramTable>, usize, Vec<usize>)>, usize, EngramPrefetchReply);
+
+struct EngramPrefetchWorker {
+    tx: std::sync::mpsc::Sender<EngramPrefetchRequest>,
+}
+
+impl EngramPrefetchWorker {
+    fn global() -> &'static Self {
+        static WORKER: std::sync::OnceLock<EngramPrefetchWorker> = std::sync::OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<EngramPrefetchRequest>();
+            std::thread::spawn(move || {
+                while let Ok((jobs, batch, reply_tx)) = rx.recv() {
+                    for (l, table, in_dim, all_ids) in jobs {
+                        let mut bf16 = vec![0u16; batch * in_dim];
+                        let res = table.gather_rows_bf16(&all_ids, &mut bf16).map(|()| (l, in_dim, bf16));
+                        if reply_tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            EngramPrefetchWorker { tx }
+        })
+    }
+}
+
 fn spawn_engram_prefetch(
     layers: &[DevLayer],
     e_dim: usize,
@@ -596,19 +624,7 @@ fn spawn_engram_prefetch(
     }
     let batch = per_tok_hashes.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(jobs.len());
-    std::thread::spawn(move || {
-        for (l, table, in_dim, all_ids) in jobs {
-            let mut g = vec![0.0f32; batch * in_dim];
-            // Engram rows are MXFP8 (`E4M3 * 2^e` <= 3 mantissa bits), so BF16 is bit-exact and halves H2D traffic.
-            let res = table.gather_rows(&all_ids, &mut g).map(|()| {
-                let bf16: Vec<u16> = g.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-                (l, in_dim, bf16)
-            });
-            if tx.send(res).is_err() {
-                break;
-            }
-        }
-    });
+    let _ = EngramPrefetchWorker::global().tx.send((jobs, batch, tx));
     Some(rx)
 }
 
