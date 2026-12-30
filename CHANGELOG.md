@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.14](https://github.com/defilantech/dluth/compare/v0.1.13...v0.1.14) (2026-12-30)
+
+
+### Performance Improvements
+
+* **cuda:** accelerate DeepSeek-V4.1 prefill FlashMQA, FP8 GEMMs, MoE epilogues, and BF16 post-mix ([#248](https://github.com/defilantech/dluth/issues/248)) ([335b15c](https://github.com/defilantech/dluth/commit/335b15ce6ecae22fa31f5fffc758d7532edf104d))
+* **cuda:** DeepSeek-V4.1 adaptive DSpark stopping, 15-token suffix verify, and near-logit filter ([#246](https://github.com/defilantech/dluth/issues/246)) ([4f6de53](https://github.com/defilantech/dluth/commit/4f6de53bfd223a3faa754913aa674eba988a0144))
+* **cuda:** DeepSeek-V4.1 Engram hot-row cache, float4 inject, and NEON/triangle RDMA ([#247](https://github.com/defilantech/dluth/issues/247)) ([e084fda](https://github.com/defilantech/dluth/commit/e084fda52f584df08b7d313591ac7410a82774ab))
+
 ## [0.1.13](https://github.com/defilantech/dluth/compare/v0.1.12...v0.1.13) (2026-12-29)
 
 
