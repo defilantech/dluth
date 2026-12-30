@@ -3,12 +3,14 @@
 diff --git a/crates/dluth-model/src/deepseek_v41/engram_io.rs b/crates/dluth-model/src/deepseek_v41/engram_io.rs
 --- a/crates/dluth-model/src/deepseek_v41/engram_io.rs
 +++ b/crates/dluth-model/src/deepseek_v41/engram_io.rs
-@@ -122,7 +122,7 @@ pub struct EngramOpts {
- 
- impl Default for EngramOpts {
-     fn default() -> Self {
--        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 512 << 20 }
-+        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 4 << 30 }
+@@ -135,7 +135,7 @@ impl Default for EngramOpts {
+         let cache_mb = std::env::var("DLUTH_ENGRAM_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+         Self {
+             mode: EngramMode::Auto,
+             mapped_below: 64 << 20,
+-            advise_every: 512 << 20,
++            advise_every: 4 << 30,
+             cache_bytes: cache_mb.saturating_mul(1 << 20),
+         }
      }
- }
  
