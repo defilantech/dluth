@@ -571,6 +571,34 @@ struct PendingEngramPrefetch {
     rx: EngramPrefetchRx,
 }
 
+type EngramPrefetchReply = std::sync::mpsc::SyncSender<Result<(usize, usize, Vec<u16>), ModelError>>;
+type EngramPrefetchRequest = (Vec<(usize, Arc<EngramTable>, usize, Vec<usize>)>, usize, EngramPrefetchReply);
+
+struct EngramPrefetchWorker {
+    tx: std::sync::mpsc::Sender<EngramPrefetchRequest>,
+}
+
+impl EngramPrefetchWorker {
+    fn global() -> &'static Self {
+        static WORKER: std::sync::OnceLock<EngramPrefetchWorker> = std::sync::OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<EngramPrefetchRequest>();
+            std::thread::spawn(move || {
+                while let Ok((jobs, batch, reply_tx)) = rx.recv() {
+                    for (l, table, in_dim, all_ids) in jobs {
+                        let mut bf16 = vec![0u16; batch * in_dim];
+                        let res = table.gather_rows_bf16(&all_ids, &mut bf16).map(|()| (l, in_dim, bf16));
+                        if reply_tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            EngramPrefetchWorker { tx }
+        })
+    }
+}
+
 fn spawn_engram_prefetch(
     layers: &[DevLayer],
     e_dim: usize,
@@ -596,19 +624,7 @@ fn spawn_engram_prefetch(
     }
     let batch = per_tok_hashes.len();
     let (tx, rx) = std::sync::mpsc::sync_channel(jobs.len());
-    std::thread::spawn(move || {
-        for (l, table, in_dim, all_ids) in jobs {
-            let mut g = vec![0.0f32; batch * in_dim];
-            // Engram rows are MXFP8 (`E4M3 * 2^e` <= 3 mantissa bits), so BF16 is bit-exact and halves H2D traffic.
-            let res = table.gather_rows(&all_ids, &mut g).map(|()| {
-                let bf16: Vec<u16> = g.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
-                (l, in_dim, bf16)
-            });
-            if tx.send(res).is_err() {
-                break;
-            }
-        }
-    });
+    let _ = EngramPrefetchWorker::global().tx.send((jobs, batch, tx));
     Some(rx)
 }
 
@@ -806,6 +822,10 @@ struct DevDspark {
     draft_ids_u32: Buffer,
     draft_logits: Buffer,
     verify_logits: Buffer,
+    near_best_v: Buffer,
+    near_pairs: Buffer,
+    near_counts: Buffer,
+    verify_batch_cap: usize,
     verify_win_backup: Vec<Buffer>,
     verify_comp_kv_backup: HashMap<usize, Buffer>,
     verify_comp_score_backup: HashMap<usize, Buffer>,
@@ -849,6 +869,8 @@ struct Kernels<'m> {
     mxfp4_fp8_tc_down_grouped: Kernel<'m>,
     mxfp4_fp8_tc_gate_up_silu_pack_b8: Kernel<'m>,
     mxfp4_fp8_tc_down_b8: Kernel<'m>,
+    mxfp4_fp8_tc_gate_up_silu_pack_b16: Kernel<'m>,
+    mxfp4_fp8_tc_down_b16: Kernel<'m>,
     moe_sum_partials: Kernel<'m>,
     bf16_gate_up_silu_routed: Kernel<'m>,
     bf16_down_routed: Kernel<'m>,
@@ -864,6 +886,7 @@ struct Kernels<'m> {
     bf16_matvec: Kernel<'m>,
     bf16_gemm: Kernel<'m>,
     bf16_small_batch: Kernel<'m>,
+    bf16_small_batch_b16: Kernel<'m>,
     bf16_tc_gemm_b64: Kernel<'m>,
     rmsnorm: Kernel<'m>,
     silu_mul_clamped_scale: Kernel<'m>,
@@ -902,8 +925,9 @@ struct Kernels<'m> {
     mean_streams: Kernel<'m>,
     dspark_fill_idxs: Kernel<'m>,
     bf16_embed_row: Kernel<'m>,
-    argmax_f32: Kernel<'m>,
+    argmax_f32_top2: Kernel<'m>,
     argmax_f32_batch_low_tie: Kernel<'m>,
+    filter_near_logits: Kernel<'m>,
     gumbel_softmax_batch: Kernel<'m>,
     gumbel_residual_sample: Kernel<'m>,
     f32_to_bf16_vec: Kernel<'m>,
@@ -949,6 +973,8 @@ impl<'m> Kernels<'m> {
             mxfp4_fp8_tc_down_grouped: k("ds_mxfp4_fp8_tc_down_grouped")?,
             mxfp4_fp8_tc_gate_up_silu_pack_b8: k("ds_mxfp4_fp8_tc_gate_up_silu_pack_b8")?,
             mxfp4_fp8_tc_down_b8: k("ds_mxfp4_fp8_tc_down_b8")?,
+            mxfp4_fp8_tc_gate_up_silu_pack_b16: k("ds_mxfp4_fp8_tc_gate_up_silu_pack_b16")?,
+            mxfp4_fp8_tc_down_b16: k("ds_mxfp4_fp8_tc_down_b16")?,
             moe_sum_partials: k("ds_moe_sum_partials")?,
             bf16_gate_up_silu_routed: k("ds_bf16_gate_up_silu_routed")?,
             bf16_down_routed: k("ds_bf16_down_routed")?,
@@ -964,6 +990,7 @@ impl<'m> Kernels<'m> {
             bf16_matvec: k("ds_bf16_matvec")?,
             bf16_gemm: k("ds_bf16_gemm")?,
             bf16_small_batch: k("ds_bf16_small_batch")?,
+            bf16_small_batch_b16: k("ds_bf16_small_batch_b16")?,
             bf16_tc_gemm_b64: k("ds_bf16_tc_gemm_b64")?,
             rmsnorm: k("ds_rmsnorm")?,
             silu_mul_clamped_scale: k("ds_silu_mul_clamped_scale")?,
@@ -1002,8 +1029,9 @@ impl<'m> Kernels<'m> {
             mean_streams: k("ds_mean_streams")?,
             dspark_fill_idxs: k("ds_dspark_fill_idxs")?,
             bf16_embed_row: k("ds_bf16_embed_row")?,
-            argmax_f32: k("ds_argmax_f32")?,
+            argmax_f32_top2: k("ds_argmax_f32_top2")?,
             argmax_f32_batch_low_tie: k("ds_argmax_f32_batch_low_tie")?,
+            filter_near_logits: k("ds_filter_near_logits")?,
             gumbel_softmax_batch: k("ds_gumbel_softmax_batch")?,
             gumbel_residual_sample: k("ds_gumbel_residual_sample")?,
             f32_to_bf16_vec: k("ds_f32_to_bf16_vec")?,
@@ -1146,6 +1174,8 @@ where
 
 /// Maximum batch size routed through the zero-copy FP32 mapped RDMA buffer (`step`, verify, DSpark draft).
 const MAX_MAPPED_F32_BATCH: usize = 16;
+/// Per-rank candidate buffer capacity for bit-exact GPU near-best logit filtering (`verify_tokens_near`).
+const NEAR_LOGITS_CAP: usize = 2048;
 
 /// Blackwell `sm_121a` CUDA implementation of DeepSeek-V4.1-Flash with disk-backed MXFP8 Engram
 /// and optional multi-node `EP=N` sharding via `Comm`.
@@ -1193,6 +1223,8 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     reduce_mapped_f32: Option<MappedBuffer>,
     reduce_mapped_bf16: Option<MappedBuffer>,
     graphs_enabled: bool,
+    dspark_stop_ratio_greedy: f32,
+    dspark_stop_ratio_sampled: f32,
     verify_graphs: HashMap<usize, LayerBatchGraphs>,
     dspark_graphs: Option<LayerBatchGraphs>,
     profile: SweepProfile,
@@ -1653,7 +1685,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             } else {
                 None
             };
-            let verify_batch = (cfg.dspark_block_size + 1).min(mb);
+            let verify_batch = (cfg.dspark_block_size + 1).max(MAX_MAPPED_F32_BATCH).min(mb);
             let mut verify_win_backup = Vec::with_capacity(cfg.num_hidden_layers);
             for _ in 0..cfg.num_hidden_layers {
                 verify_win_backup.push(alloc_zeroed(dev, verify_batch * d * 4)?);
@@ -1679,11 +1711,15 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 main_x_raw: alloc_zeroed(dev, mb * h * 4)?,
                 main_x: alloc_zeroed(dev, mb * h * 4)?,
                 markov_emb_tmp: alloc_zeroed(dev, mrank * 4)?,
-                argmax_pair: alloc_zeroed(dev, mb * 2 * 4)?,
+                argmax_pair: alloc_zeroed(dev, mb.max(3) * 2 * 4)?,
                 sample_stats: alloc_zeroed(dev, verify_batch.max(1) * 6 * 4)?,
                 draft_ids_u32: alloc_zeroed(dev, verify_batch.max(1) * 4)?,
                 draft_logits: alloc_zeroed(dev, cfg.dspark_block_size * vocab_count.max(1) * 4)?,
                 verify_logits: alloc_zeroed(dev, verify_batch * vocab_count.max(1) * 4)?,
+                near_best_v: alloc_zeroed(dev, verify_batch.max(1) * 4)?,
+                near_pairs: alloc_zeroed(dev, verify_batch.max(1) * NEAR_LOGITS_CAP * 8)?,
+                near_counts: alloc_zeroed(dev, verify_batch.max(1) * 4)?,
+                verify_batch_cap: verify_batch,
                 verify_win_backup,
                 verify_comp_kv_backup,
                 verify_comp_score_backup,
@@ -1793,6 +1829,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             pos_u32: alloc_zeroed(dev, 4)?,
         };
 
+        let sparse_moe = cfg.n_routed_experts >= 64;
         Ok(Self {
             dev,
             k,
@@ -1844,6 +1881,20 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             },
             reduce_host: vec![0.0f32; mb * h],
             graphs_enabled: std::env::var_os("DLUTH_NO_GRAPHS").is_none(),
+            // On large sparse MoE checkpoints (`n_routed_experts >= 64`), each extra draft token
+            // activates ~5.5 additional unique experts (~7 ms DRAM), so optimal stopping drops
+            // low-confidence DSpark tail slots early. Small dense/test fixtures stay unpruned
+            // unless `DLUTH_DSPARK_STOP_RATIO` is set explicitly.
+            dspark_stop_ratio_greedy: std::env::var("DLUTH_DSPARK_STOP_RATIO")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(if sparse_moe { 0.55 } else { 0.0 }),
+            dspark_stop_ratio_sampled: std::env::var("DLUTH_DSPARK_STOP_RATIO")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(if sparse_moe { 0.35 } else { 0.0 }),
             verify_graphs: HashMap::new(),
             dspark_graphs: None,
             profile: SweepProfile {
@@ -3580,6 +3631,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         // SAFETY: `w` holds `[rows, cols]` BF16, `x` holds `[batch, cols]` f32, `out` holds `[batch, rows]` f32.
         if batch <= 8 && cols.is_multiple_of(8) {
             unsafe { self.k.bf16_small_batch.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }.map_err(cuda_err)
+        } else if batch <= 16 && cols.is_multiple_of(8) {
+            unsafe { self.k.bf16_small_batch_b16.launch((r.div_ceil(4), 1, 1), (32, 4, 1), &mut args) }
+                .map_err(cuda_err)
         } else if batch >= 32 && cols.is_multiple_of(32) {
             unsafe { self.k.bf16_tc_gemm_b64.launch((r.div_ceil(64), b.div_ceil(64), 1), (128, 1, 1), &mut args) }
                 .map_err(cuda_err)
@@ -4035,8 +4089,14 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
                 .map_err(cuda_err);
             }
-        } else if use_mxf4_tc && batch <= 8 && h.is_multiple_of(256) && inter.is_multiple_of(256) {
-            // Wave 8 coalesced K=256 (128B full-cacheline) `B<=8` fused gate+up+SwiGLU+FP8-pack + down-projection.
+        } else if use_mxf4_tc && batch <= 16 && h.is_multiple_of(256) && inter.is_multiple_of(256) {
+            // Wave 8 coalesced K=256 (128B full-cacheline) `B<=8` / `B<=16` fused gate+up+SwiGLU+FP8-pack + down-projection.
+            let gu_kernel = if batch <= 8 {
+                &self.k.mxfp4_fp8_tc_gate_up_silu_pack_b8
+            } else {
+                &self.k.mxfp4_fp8_tc_gate_up_silu_pack_b16
+            };
+            let dn_kernel = if batch <= 8 { &self.k.mxfp4_fp8_tc_down_b8 } else { &self.k.mxfp4_fp8_tc_down_b16 };
             {
                 let mut p1c = w1_codes_ptrs.handle;
                 let mut p1s = w1_scales_ptrs.handle;
@@ -4072,15 +4132,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     &mut tk_u as *mut _ as *mut c_void,
                     &mut limit as *mut _ as *mut c_void,
                 ];
-                // SAFETY: `batch <= 8`, `hidden % 256 == 0`, `inter % 256 == 0`, `moe_act_{e4m3,scales}` cover `[batch, top_k, inter]`.
-                unsafe {
-                    self.k.mxfp4_fp8_tc_gate_up_silu_pack_b8.launch(
-                        (inter_u / 64, max_groups, 1),
-                        (128, 1, 1),
-                        &mut args,
-                    )
-                }
-                .map_err(cuda_err)?;
+                // SAFETY: `batch <= 16`, `hidden % 256 == 0`, `inter % 256 == 0`, `moe_act_{e4m3,scales}` cover `[batch, top_k, inter]`.
+                unsafe { gu_kernel.launch((inter_u / 64, max_groups, 1), (128, 1, 1), &mut args) }.map_err(cuda_err)?;
             }
             {
                 let mut p2c = w2_codes_ptrs.handle;
@@ -4108,9 +4161,8 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     &mut inter_u as *mut _ as *mut c_void,
                     &mut tk_u as *mut _ as *mut c_void,
                 ];
-                // SAFETY: `batch <= 8`, `hidden % 64 == 0`, `inter % 256 == 0`, `moe_partials` holds `[batch, top_k, h]`.
-                unsafe { self.k.mxfp4_fp8_tc_down_b8.launch((h_u / 64, max_groups, 1), (128, 1, 1), &mut args) }
-                    .map_err(cuda_err)?;
+                // SAFETY: `batch <= 16`, `hidden % 64 == 0`, `inter % 256 == 0`, `moe_partials` holds `[batch, top_k, h]`.
+                unsafe { dn_kernel.launch((h_u / 64, max_groups, 1), (128, 1, 1), &mut args) }.map_err(cuda_err)?;
             }
         } else if use_mxf4_tc {
             // 2. Hardware `sm_121a` block-scaled MXFP4 x FP8 TC gate+up+SwiGLU (streams each active expert ONCE).
@@ -5912,6 +5964,13 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         self.dspark_draft_inner(last_token, max_drafts, None)
     }
 
+    /// Overrides the optimal-stopping marginal-verify cost ratios for greedy and sampled DSpark
+    /// drafting (`0.0` disables early truncation).
+    pub fn set_dspark_stop_ratios(&mut self, greedy: f32, sampled: f32) {
+        self.dspark_stop_ratio_greedy = if greedy.is_finite() && greedy >= 0.0 { greedy } else { 0.0 };
+        self.dspark_stop_ratio_sampled = if sampled.is_finite() && sampled >= 0.0 { sampled } else { 0.0 };
+    }
+
     /// Runs the GPU 3-layer DSpark speculative draft stack and samples up to `max_drafts`
     /// probabilistic draft tokens at `temperature > 0` using `seed`, keeping the post-Markov
     /// draft logits on GPU for distributed exact rejection sampling in `verify_tokens_sampled`.
@@ -6647,12 +6706,16 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         let mrank = self.cfg.dspark_markov_rank;
         let mut drafts = Vec::with_capacity(keep);
         let mut prev_tok = last_token;
-        let mut pair_host = [0.0f32; 2];
-        let mut all_pairs = vec![0.0f32; world_size * 2];
+        let mut triple_host = [0.0f32; 3];
+        let mut all_triples = vec![0.0f32; world_size * 3];
         let mut all_g5 = vec![0.0f32; world_size * 5];
         let mut max_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
         let mut sum_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
         let mut prob_q = Vec::with_capacity(if sampled.is_some() { keep } else { 0 });
+        let stop_ratio =
+            if sampled.is_some() { self.dspark_stop_ratio_sampled } else { self.dspark_stop_ratio_greedy } as f64;
+        let mut surv_prob = 1.0f64;
+        let mut expected_toks = 1.0f64;
 
         for b in 0..keep {
             {
@@ -6678,7 +6741,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 self.launch_bf16_matvec(mh, &ds_markov_emb_tmp, &logits_b, self.vocab_count, mrank, true)?;
             }
 
-            let next_tok = if let Some((temp, base_seed)) = sampled {
+            let (next_tok, slot_conf, sampled_entry) = if let Some((temp, base_seed)) = sampled {
                 // Single-round Gumbel-Max draw + exact softmax stats (60 bytes inline RDMA for 3 ranks).
                 let mut local6 = [f32::MIN, 0.0f32, f32::MIN, 0.0f32, 0.0f32, 0.0f32];
                 if self.vocab_count > 0 {
@@ -6748,12 +6811,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
                 let prob =
                     if mq.is_finite() && zq > 0.0 { (((best_logit - mq) as f64) * inv_t_f64).exp() / zq } else { 1.0 };
-                max_q.push(mq);
-                sum_q.push(zq);
-                prob_q.push(prob);
-                best_tok
+                (best_tok, prob, Some((mq, zq, prob)))
             } else {
-                let (local_val, local_id) = if ds_markov_head.is_some() {
+                let (local_val, local_id, local_sec) = if ds_markov_head.is_some() {
                     {
                         let mut lptr = logits_b.handle;
                         let mut pptr = ds_argmax_pair.handle;
@@ -6765,37 +6825,76 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             &mut nu as *mut _ as *mut c_void,
                             &mut vs as *mut _ as *mut c_void,
                         ];
-                        // SAFETY: `logits_b` holds `vocab_count` f32s; `argmax_pair` holds 2 f32s.
-                        unsafe { self.k.argmax_f32.launch((1, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+                        // SAFETY: `logits_b` holds `vocab_count` f32s; `argmax_pair` holds at least 3 f32s.
+                        unsafe { self.k.argmax_f32_top2.launch((1, 1, 1), (256, 1, 1), &mut args) }
+                            .map_err(cuda_err)?;
                     }
-                    self.download_f32(&ds_argmax_pair, &mut pair_host)?;
-                    (pair_host[0], pair_host[1] as u32)
+                    self.download_f32(&ds_argmax_pair, &mut triple_host)?;
+                    (triple_host[0], triple_host[1] as u32, triple_host[2])
                 } else {
-                    (f32::NEG_INFINITY, 0u32)
+                    (f32::NEG_INFINITY, 0u32, f32::NEG_INFINITY)
                 };
 
-                if world_size > 1 {
-                    all_pairs.fill(0.0);
-                    all_pairs[2 * rank] = local_val;
-                    all_pairs[2 * rank + 1] = local_id as f32;
-                    self.comm.allreduce_sum_f32(&mut all_pairs)?;
+                let (best_id, margin) = if world_size > 1 {
+                    all_triples.fill(0.0);
+                    all_triples[3 * rank] = local_val;
+                    all_triples[3 * rank + 1] = local_id as f32;
+                    all_triples[3 * rank + 2] = local_sec;
+                    self.comm.allreduce_sum_f32(&mut all_triples)?;
                     let mut best_v = f32::NEG_INFINITY;
                     let mut best_id = 0u32;
+                    let mut sec_v = f32::NEG_INFINITY;
                     let mut has_any = false;
                     for r in 0..world_size {
-                        let v = all_pairs[2 * r];
-                        let id = all_pairs[2 * r + 1] as u32;
-                        if !has_any || v > best_v || (v == best_v && id > best_id) {
+                        let v = all_triples[3 * r];
+                        let id = all_triples[3 * r + 1] as u32;
+                        let sv = all_triples[3 * r + 2];
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        if !has_any {
                             best_v = v;
                             best_id = id;
+                            sec_v = sv;
                             has_any = true;
+                        } else if v > best_v || (v == best_v && id > best_id) {
+                            sec_v = sv.max(best_v);
+                            best_v = v;
+                            best_id = id;
+                        } else {
+                            sec_v = sec_v.max(v);
                         }
                     }
-                    best_id
+                    let m = if best_v.is_finite() && sec_v.is_finite() { (best_v - sec_v).max(0.0) } else { 10.0 };
+                    (best_id, m)
                 } else {
-                    local_id
-                }
+                    let m = if local_val.is_finite() && local_sec.is_finite() {
+                        (local_val - local_sec).max(0.0)
+                    } else {
+                        10.0
+                    };
+                    (local_id, m)
+                };
+                // Upper-bound top-1 softmax probability `1 / (1 + exp(-margin))`.
+                let p_est = 1.0 / (1.0 + (-(margin as f64)).exp());
+                (best_id, p_est, None)
             };
+
+            // Optional optimal-stopping truncation: drop slot `b >= 1` when its cumulative
+            // survival probability falls below the marginal-verify cost break-even rate.
+            surv_prob *= slot_conf;
+            if stop_ratio > 0.0 && b >= 1 {
+                let threshold = expected_toks / ((1.0 / stop_ratio) + (b as f64));
+                if surv_prob < threshold {
+                    break;
+                }
+            }
+            expected_toks += surv_prob;
+            if let Some((mq, zq, prob)) = sampled_entry {
+                max_q.push(mq);
+                sum_q.push(zq);
+                prob_q.push(prob);
+            }
             drafts.push(next_tok);
             prev_tok = next_tok;
         }
@@ -6816,7 +6915,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if tokens.is_empty() {
             return Err(ModelError::Format("verify_tokens called with empty slice".into()));
         }
-        let max_verify = (self.cfg.dspark_block_size + 1).min(self.max_prefill_batch);
+        let max_verify = self.dspark.as_ref().map_or(0, |ds| ds.verify_batch_cap);
         if self.dspark.is_none() || tokens.len() > max_verify {
             let mut out = Vec::with_capacity(tokens.len());
             for &tok in tokens {
@@ -6842,7 +6941,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         if tokens.is_empty() {
             return Err(ModelError::Format("verify_tokens_greedy called with empty slice".into()));
         }
-        let max_verify = (self.cfg.dspark_block_size + 1).min(self.max_prefill_batch);
+        let max_verify = self.dspark.as_ref().map_or(0, |ds| ds.verify_batch_cap);
         if self.dspark.is_none() || tokens.len() > max_verify {
             let logits = self.verify_tokens(tokens)?;
             return Ok(logits
@@ -6944,6 +7043,245 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             self.profile.maybe_report(rank);
         }
         Ok(picks)
+    }
+
+    /// Bit-exact GPU near-best candidate verification for filtered sampling (`top_p < 1`,
+    /// `top_k > 0`, `presence_penalty == 0`): computes sharded `lm_head` on GPU, exchanges global
+    /// row maxima in one tiny AllReduce, filters each shard on GPU to `logit >= best_v - delta`,
+    /// and gathers only the surviving `(token_id, logit)` pairs across ranks instead of 3+ MiB of
+    /// full vocabulary logits. Falls back per-row if any shard overflows `NEAR_LOGITS_CAP`.
+    #[allow(clippy::type_complexity)]
+    pub fn verify_tokens_near(
+        &mut self,
+        tokens: &[u32],
+        delta: f32,
+    ) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("verify_tokens_near called with empty slice".into()));
+        }
+        if !(delta >= 0.0 && delta.is_finite()) {
+            return Ok(None);
+        }
+        let max_verify = self.dspark.as_ref().map_or(0, |ds| ds.verify_batch_cap);
+        if self.dspark.is_none() || tokens.len() > max_verify {
+            return Ok(None);
+        }
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.pending_verify = None;
+        }
+        let base_pos = self.pos;
+        let batch = tokens.len();
+        let h = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let world_size = self.comm.world_size();
+        let rank = self.comm.rank();
+
+        self.prefill_batch_inner(tokens, None, LogitsMode::None, false, true, &[])?;
+
+        let prof = self.profile.enabled;
+        let t_head = if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            Instant::now()
+        } else {
+            Instant::now()
+        };
+
+        let (ds_verify_logits, ds_argmax_pair, ds_near_best_v, ds_near_pairs, ds_near_counts) = {
+            let ds = self.dspark.as_ref().expect("checked");
+            (ds.verify_logits, ds.argmax_pair, ds.near_best_v, ds.near_pairs, ds.near_counts)
+        };
+        self.launch_hc_pre_batch(&self.scratch.hc_pre_a, batch)?;
+        self.launch_rmsnorm_batch(&self.scratch.collapsed, &self.norm, &self.scratch.normed, h, eps, batch)?;
+
+        let mut local_pairs = vec![0.0f32; batch * 2];
+        if let Some(head) = &self.head {
+            self.launch_bf16_gemm(head, &self.scratch.normed, &ds_verify_logits, self.vocab_count, h, batch, false)?;
+            let mut lptr = ds_verify_logits.handle;
+            let mut pptr = ds_argmax_pair.handle;
+            let mut nu = self.vocab_count as u32;
+            let mut vsu = self.vocab_start as u32;
+            let mut args: [*mut c_void; 4] = [
+                &mut lptr as *mut _ as *mut c_void,
+                &mut pptr as *mut _ as *mut c_void,
+                &mut nu as *mut _ as *mut c_void,
+                &mut vsu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `ds_verify_logits` holds `[batch, vocab_count]`; `ds_argmax_pair` holds `[batch, 2]` f32s.
+            unsafe { self.k.argmax_f32_batch_low_tie.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }
+                .map_err(cuda_err)?;
+            self.download_f32(&ds_argmax_pair, &mut local_pairs)?;
+        } else {
+            for t in 0..batch {
+                local_pairs[t * 2] = f32::NEG_INFINITY;
+                local_pairs[t * 2 + 1] = 0.0;
+            }
+        }
+
+        let mut best_v = vec![f32::NEG_INFINITY; batch];
+        if world_size > 1 {
+            let mut gather = vec![0.0f32; world_size * batch * 2];
+            gather[rank * batch * 2..(rank + 1) * batch * 2].copy_from_slice(&local_pairs);
+            self.comm.allreduce_sum_f32(&mut gather)?;
+            for (t, bv) in best_v.iter_mut().enumerate().take(batch) {
+                let mut m = f32::NEG_INFINITY;
+                for r in 0..world_size {
+                    let rv = gather[(r * batch + t) * 2];
+                    if rv > m {
+                        m = rv;
+                    }
+                }
+                *bv = m;
+            }
+        } else {
+            for t in 0..batch {
+                best_v[t] = local_pairs[t * 2];
+            }
+        }
+
+        let mut local_counts = vec![0u32; batch];
+        if self.vocab_count > 0 {
+            self.dev.upload(&ds_near_best_v, f32_as_bytes(&best_v)).map_err(cuda_err)?;
+            self.dev.upload(&ds_near_counts, u32_as_bytes(&local_counts)).map_err(cuda_err)?;
+            let mut lptr = ds_verify_logits.handle;
+            let mut bptr = ds_near_best_v.handle;
+            let mut pptr = ds_near_pairs.handle;
+            let mut cptr = ds_near_counts.handle;
+            let mut bu = batch as u32;
+            let mut vc = self.vocab_count as u32;
+            let mut vs = self.vocab_start as u32;
+            let mut dlt = delta;
+            let mut cap = NEAR_LOGITS_CAP as u32;
+            let mut args: [*mut c_void; 9] = [
+                &mut lptr as *mut _ as *mut c_void,
+                &mut bptr as *mut _ as *mut c_void,
+                &mut pptr as *mut _ as *mut c_void,
+                &mut cptr as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut vc as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+                &mut dlt as *mut _ as *mut c_void,
+                &mut cap as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `ds_near_pairs` holds `[batch, NEAR_LOGITS_CAP]` uint2s; `ds_near_counts`/`ds_near_best_v` hold `batch`.
+            unsafe { self.k.filter_near_logits.launch((64, bu, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+            let mut cnt_bytes = vec![0u8; batch * 4];
+            self.dev.download(&ds_near_counts, &mut cnt_bytes).map_err(cuda_err)?;
+            for (t, c) in local_counts.iter_mut().enumerate().take(batch) {
+                *c = u32::from_le_bytes(cnt_bytes[t * 4..(t + 1) * 4].try_into().expect("4 bytes"));
+            }
+        }
+
+        // Exchange per-rank candidate counts (<= `NEAR_LOGITS_CAP + 1` clamped so exact in f32).
+        let mut all_counts = vec![0usize; world_size * batch];
+        if world_size > 1 {
+            let mut cf = vec![0.0f32; world_size * batch];
+            for t in 0..batch {
+                cf[rank * batch + t] = local_counts[t].min((NEAR_LOGITS_CAP + 1) as u32) as f32;
+            }
+            self.comm.allreduce_sum_f32(&mut cf)?;
+            for (dst, &v) in all_counts.iter_mut().zip(&cf) {
+                *dst = v as usize;
+            }
+        } else {
+            for t in 0..batch {
+                all_counts[t] = (local_counts[t] as usize).min(NEAR_LOGITS_CAP + 1);
+            }
+        }
+
+        let mut rows: Vec<Vec<(u32, f32)>> = vec![Vec::new(); batch];
+        let mut overflow = vec![false; batch];
+        for t in 0..batch {
+            if !best_v[t].is_finite() || (0..world_size).any(|r| all_counts[r * batch + t] > NEAR_LOGITS_CAP) {
+                overflow[t] = true;
+            }
+        }
+
+        // Download local non-overflow surviving pairs from GPU.
+        let mut local_packed: Vec<u32> = Vec::new();
+        for (t, &is_ov) in overflow.iter().enumerate().take(batch) {
+            if is_ov {
+                continue;
+            }
+            let cnt = all_counts[rank * batch + t];
+            if cnt == 0 {
+                continue;
+            }
+            let mut raw = vec![0u8; cnt * 8];
+            self.dev.download_offset(&ds_near_pairs, t * NEAR_LOGITS_CAP * 8, &mut raw).map_err(cuda_err)?;
+            local_packed.reserve(cnt * 2);
+            for &chunk in raw.as_chunks::<4>().0 {
+                local_packed.push(u32::from_le_bytes(chunk));
+            }
+        }
+
+        // Gather non-overflow candidates from all ranks.
+        for r in 0..world_size {
+            let total_r: usize = (0..batch).filter(|&t| !overflow[t]).map(|t| all_counts[r * batch + t]).sum();
+            if total_r == 0 {
+                continue;
+            }
+            let mut buf = if r == rank { local_packed.clone() } else { vec![0u32; total_r * 2] };
+            if world_size > 1 {
+                self.comm.broadcast_u32(r, &mut buf)?;
+            }
+            let mut off = 0usize;
+            for (t, &is_ov) in overflow.iter().enumerate().take(batch) {
+                if is_ov {
+                    continue;
+                }
+                let cnt = all_counts[r * batch + t];
+                if cnt == 0 {
+                    continue;
+                }
+                rows[t].reserve(cnt);
+                for i in 0..cnt {
+                    let tid = buf[off + i * 2];
+                    let val = f32::from_bits(buf[off + i * 2 + 1]);
+                    rows[t].push((tid, val));
+                }
+                off += cnt * 2;
+            }
+        }
+
+        // Per-row exact fallback if any shard overflowed `NEAR_LOGITS_CAP` or hit NaN/Inf.
+        for (t, &is_ov) in overflow.iter().enumerate().take(batch) {
+            if !is_ov {
+                continue;
+            }
+            rows[t].reserve(self.cfg.vocab_size);
+            for r in 0..world_size {
+                let (v_start, v_cnt) = balanced_partition(self.cfg.vocab_size, r, world_size);
+                if v_cnt == 0 {
+                    continue;
+                }
+                let mut bits = vec![0u32; v_cnt];
+                if r == rank {
+                    let mut raw = vec![0u8; v_cnt * 4];
+                    self.dev
+                        .download_offset(&ds_verify_logits, t * self.vocab_count * 4, &mut raw)
+                        .map_err(cuda_err)?;
+                    for (dst, &chunk) in bits.iter_mut().zip(raw.as_chunks::<4>().0) {
+                        *dst = u32::from_le_bytes(chunk);
+                    }
+                }
+                if world_size > 1 {
+                    self.comm.broadcast_u32(r, &mut bits)?;
+                }
+                for (i, b) in bits.into_iter().enumerate() {
+                    rows[t].push(((v_start + i) as u32, f32::from_bits(b)));
+                }
+            }
+        }
+
+        if let Some(ds) = self.dspark.as_mut() {
+            ds.pending_verify = Some(PendingVerifyGpu { base_pos, batch_len: batch });
+        }
+        if prof {
+            self.dev.synchronize().map_err(cuda_err)?;
+            self.profile.verify_head_sample_us += t_head.elapsed().as_micros() as u64;
+            self.profile.maybe_report(rank);
+        }
+        Ok(Some(rows))
     }
 
     /// Fast distributed lossless speculative rejection sampling for `temperature > 0`
@@ -7315,6 +7653,10 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
         }
     }
 
+    fn max_verify_guesses(&self) -> usize {
+        self.dspark.as_ref().map_or(0, |ds| ds.verify_batch_cap.saturating_sub(1))
+    }
+
     fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
         DeepseekV41Cuda::dspark_draft(self, last_token, max_drafts)
     }
@@ -7335,6 +7677,10 @@ impl DeepseekV41Model for DeepseekV41Cuda<'_, '_> {
 
     fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
         DeepseekV41Cuda::verify_tokens_greedy(self, tokens)
+    }
+
+    fn verify_tokens_near(&mut self, tokens: &[u32], delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        DeepseekV41Cuda::verify_tokens_near(self, tokens, delta)
     }
 
     fn verify_tokens_sampled(&mut self, tokens: &[u32], temperature: f32, seed: u64) -> Result<Vec<u32>, ModelError> {
@@ -7641,6 +7987,9 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
                 ds.draft_ids_u32,
                 ds.draft_logits,
                 ds.verify_logits,
+                ds.near_best_v,
+                ds.near_pairs,
+                ds.near_counts,
             ] {
                 let _ = self.dev.free(b);
             }

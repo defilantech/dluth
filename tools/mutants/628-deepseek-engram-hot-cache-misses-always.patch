@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib mxfp8_hot_cache_and_bf16_gather_match_oracle_under_hits_and_evictions
+# Bug: Mxfp8HotCache::get always reports a miss so warm lookups always re-read NVMe.
+diff --git a/crates/dluth-model/src/deepseek_v41/engram_io.rs b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+--- a/crates/dluth-model/src/deepseek_v41/engram_io.rs
++++ b/crates/dluth-model/src/deepseek_v41/engram_io.rs
+@@ -200,7 +200,7 @@ impl Mxfp8HotCache {
+         let g = self.shards[shard_idx].lock().expect("engram hot cache poisoned");
+         for w in 0..HOT_CACHE_WAYS {
+             let slot = base + w;
+-            if g.tags[slot] == tag {
++            if false && g.tags[slot] == tag {
+                 val_out.copy_from_slice(&g.vals[slot * self.dim..(slot + 1) * self.dim]);
+                 scale_out.copy_from_slice(&g.scales[slot * self.groups..(slot + 1) * self.groups]);
+                 return true;

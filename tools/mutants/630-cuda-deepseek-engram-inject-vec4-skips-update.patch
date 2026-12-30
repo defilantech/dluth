@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda tiny_deepseek_v41_cuda_matches_cpu_oracle_and_golden
+# Bug: ds_engram_inject float4 fast path drops the gated value injection into h_stream.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -4118,7 +4118,7 @@
+         slot = 0u;
+         for (unsigned int idx = tid; idx < n4; idx += 256u, ++slot) {
+             float4 qv = qv_reg[slot];
+-            float4 vv = __ldg(&v4[idx]);
++            float4 vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+             h4[idx] = make_float4(
+                 fmaf(gate, vv.x, qv.x),
+                 fmaf(gate, vv.y, qv.y),

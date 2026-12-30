@@ -4,7 +4,7 @@
 diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
 --- a/crates/dluth-cuda/kernels/deepseek_v41.cu
 +++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
-@@ -8513,7 +8513,7 @@
+@@ -9182,7 +9182,7 @@
          if (has_next) {
              store_tile_to_smem(nxt, p_a0, p_a1, p_b0, p_sa, p_sb0, p_sb1);
              __syncthreads();

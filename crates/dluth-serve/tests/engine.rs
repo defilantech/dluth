@@ -4208,3 +4208,179 @@ fn muse_glimmer_engine_reuses_prefix_when_turn_omits_reasoning_and_uses_topk_ver
     assert_eq!(fin3, Finish::Stop);
     assert!(*logits_calls.borrow() > 0, "presence_penalty != 0 must fall back to verify_batch_logits");
 }
+
+#[test]
+fn deepseek_v41_engine_uses_suffix_drafts_and_verify_tokens_near_bit_identically() {
+    use dluth_model::comm::{Comm, InProcessComm};
+    use dluth_model::deepseek_v41::{
+        load_config, run_deepseek_v41_worker, shutdown_deepseek_v41_workers, CoordinatedDeepseekV41, DeepseekV41Cpu,
+        DeepseekV41Model, DeepseekV41Snapshot,
+    };
+    use dluth_model::ModelError;
+    use dluth_serve::engine::DeepseekV41Engine;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct NearLog {
+        dspark_draft_calls: usize,
+        verify_near_calls: usize,
+        verify_logits_calls: usize,
+        verify_batch_lens: Vec<usize>,
+    }
+
+    struct NearSpyModel<'a> {
+        inner: DeepseekV41Cpu<'a>,
+        log: Rc<RefCell<NearLog>>,
+        enable_near: bool,
+    }
+
+    impl DeepseekV41Model for NearSpyModel<'_> {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn capacity(&self) -> usize {
+            self.inner.capacity()
+        }
+        fn next_position(&self) -> usize {
+            self.inner.next_position()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step_token(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
+            self.inner.step_token(token)
+        }
+        fn prefill_tokens(&mut self, tokens: &[u32], compute_logits: bool) -> Result<Vec<f32>, ModelError> {
+            self.inner.prefill_tokens(tokens, compute_logits)
+        }
+        fn dspark_block_size(&self) -> usize {
+            3
+        }
+        fn max_verify_guesses(&self) -> usize {
+            15
+        }
+        fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
+            self.log.borrow_mut().dspark_draft_calls += 1;
+            let n = max_drafts.min(3);
+            Ok(vec![last_token % (self.vocab_size() as u32); n])
+        }
+        fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
+            self.log.borrow_mut().verify_logits_calls += 1;
+            self.log.borrow_mut().verify_batch_lens.push(tokens.len());
+            self.inner.verify_tokens(tokens)
+        }
+        fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+            self.log.borrow_mut().verify_batch_lens.push(tokens.len());
+            self.inner.verify_tokens_greedy(tokens)
+        }
+        fn verify_tokens_near(
+            &mut self,
+            tokens: &[u32],
+            delta: f32,
+        ) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+            if !self.enable_near {
+                return Ok(None);
+            }
+            self.log.borrow_mut().verify_near_calls += 1;
+            self.log.borrow_mut().verify_batch_lens.push(tokens.len());
+            let logits = self.inner.verify_tokens(tokens)?;
+            let rows = logits
+                .into_iter()
+                .map(|row| {
+                    let best = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let floor = best - delta - 1e-3;
+                    row.iter().enumerate().filter(|&(_, &v)| v >= floor).map(|(i, &v)| (i as u32, v)).collect()
+                })
+                .collect();
+            Ok(Some(rows))
+        }
+        fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+            self.inner.commit_verified(keep)
+        }
+        fn snapshot(&self) -> Result<DeepseekV41Snapshot, ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snapshot: &DeepseekV41Snapshot) -> Result<(), ModelError> {
+            self.inner.restore(snapshot)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+    let cfg = load_config(&dir).unwrap();
+    let eos = cfg.eos_token_id;
+    let weights = Weights::open_dir(&dir).unwrap();
+    let tokenizer = Tokenizer::from_dir(&dir).unwrap();
+
+    // 1. Filtered sampling (`top_p = 0.9, top_k = 16, T = 0.8`) with `verify_tokens_near` must
+    //    produce bit-identical text to full-logit `verify_tokens` without calling `verify_tokens`.
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user("alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta")],
+        tools: Vec::new(),
+        max_tokens: Some(12),
+        temperature: Some(0.8),
+        top_p: Some(0.9),
+        top_k: Some(16),
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: Some(77),
+        stop: Vec::new(),
+        stream: false,
+        include_usage: false,
+        effort: Some(Effort::None),
+    };
+    let run_one = |enable_near: bool| {
+        let log = Rc::new(RefCell::new(NearLog::default()));
+        let spy = NearSpyModel {
+            inner: DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap(),
+            log: Rc::clone(&log),
+            enable_near,
+        };
+        let mut eng = DeepseekV41Engine::new(
+            spy,
+            &tokenizer,
+            eos,
+            Options { prompt_batch: 64, guesses: 3, cache_bytes: 0, ..Options::default() },
+        );
+        let mut out = String::new();
+        let (_, usage) = eng
+            .chat(&req, &mut |d| {
+                if let Delta::Content(s) = d {
+                    out.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        (out, usage, log)
+    };
+    let (out_full, _, log_full) = run_one(false);
+    let (out_near, _, log_near) = run_one(true);
+    assert_eq!(out_near, out_full, "verify_tokens_near must match full verify_tokens bit-for-bit");
+    assert!(log_full.borrow().verify_logits_calls > 0);
+    assert!(log_near.borrow().verify_near_calls > 0, "filtered sampling must dispatch to verify_tokens_near");
+    assert_eq!(log_near.borrow().verify_logits_calls, 0, "verify_tokens_near must avoid full-logit verify_tokens");
+
+    // 2. Multi-rank `CoordinatedDeepseekV41` + `run_deepseek_v41_worker` must handle `OP_VERIFY_NEAR`
+    //    for both inline (`len <= 9`) and non-inline (`len = 12 > 9`) verify batches in lockstep.
+    let comms = InProcessComm::new_group(2).unwrap();
+    let c0: Arc<dyn Comm> = comms[0].clone();
+    let c1: Arc<dyn Comm> = comms[1].clone();
+    let dir_w = dir.clone();
+    let worker = std::thread::spawn(move || {
+        let cfg_w = load_config(&dir_w).unwrap();
+        let weights_w = Weights::open_dir(&dir_w).unwrap();
+        let tok_w = Tokenizer::from_dir(&dir_w).unwrap();
+        let mut m1 = DeepseekV41Cpu::new_with_comm(cfg_w, &weights_w, &tok_w, 128, Arc::clone(&c1)).unwrap();
+        run_deepseek_v41_worker(&mut m1, c1.as_ref()).unwrap()
+    });
+    let m0 = DeepseekV41Cpu::new_with_comm(cfg.clone(), &weights, &tokenizer, 128, Arc::clone(&c0)).unwrap();
+    let mut coord = CoordinatedDeepseekV41::new(m0, Arc::clone(&c0));
+    let _ = coord.prefill_tokens(&[1, 2, 3, 4], true).unwrap();
+    assert!(coord.verify_tokens_near(&[5, 6, 7], 12.0).unwrap().is_none());
+    let long_batch: Vec<u32> = (5..17).collect();
+    assert!(coord.verify_tokens_near(&long_batch, 12.0).unwrap().is_none());
+    shutdown_deepseek_v41_workers(c0.as_ref());
+    let _ = worker.join().unwrap();
+}

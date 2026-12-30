@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda b16_decode_kernels_and_verify_tokens_near_match_oracle
+# Bug: ds_mxfp4_fp8_tc_gate_up_silu_pack_b16 skips the upper 8-token MMA tile (slots 8..15).
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -8494,7 +8494,7 @@
+             unsigned int sfa = (t_col & 1u) ? (unsigned int)smWS[warp][g + 8u][kb] : (unsigned int)smWS[warp][g][kb];
+             unsigned int sfb0 = (((kb < 4u) ? sx0_lo : sx0_hi) >> ((kb & 3u) << 3)) & 0xffu;
+             ds_mma_mxf4_fp8_m16n8k32(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, xv0[kb].x, xv0[kb].y, sfa, sfb0);
+-            if (has_hi) {
++            if (false && has_hi) {
+                 unsigned int sfb1 = (((kb < 4u) ? sx1_lo : sx1_hi) >> ((kb & 3u) << 3)) & 0xffu;
+                 ds_mma_mxf4_fp8_m16n8k32(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, xv1[kb].x, xv1[kb].y, sfa, sfb1);
+             }

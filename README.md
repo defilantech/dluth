@@ -165,7 +165,7 @@ only good for trying the interface). It answers `POST /v1/chat/completions`, str
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
 | `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5, NemoChonk) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 with DeepSeek-V4.1 DSpark head, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 adaptive with DeepSeek-V4.1 DSpark head (+15 n-gram suffix), 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |

@@ -257,6 +257,12 @@ pub trait DeepseekV41Model {
     fn dspark_block_size(&self) -> usize {
         0
     }
+    /// Maximum number of speculative draft tokens `verify_tokens*` can verify in a single
+    /// batched forward pass (for example, up to 15 n-gram suffix drafts). Defaults to
+    /// [`dspark_block_size`](Self::dspark_block_size).
+    fn max_verify_guesses(&self) -> usize {
+        self.dspark_block_size()
+    }
     /// Proposes up to `max_drafts` greedy draft tokens from the DSpark MTP stack conditioned on
     /// `last_token` and the already-seeded DSpark window KV cache.
     fn dspark_draft(&mut self, _last_token: u32, _max_drafts: usize) -> Result<Vec<u32>, ModelError> {
@@ -300,6 +306,16 @@ pub trait DeepseekV41Model {
                 best as u32
             })
             .collect())
+    }
+    /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` in one pass and returns, for each
+    /// token, every `(token_id, logit)` pair within `delta` of that row's maximum logit so
+    /// [`Sampler::pick_from_top`](crate::inkling::sample::Sampler::pick_from_top) reproduces
+    /// `Sampler::pick` bit-for-bit without transferring full vocab logits. Returns `Ok(None)` when
+    /// the backend prefers falling back to [`verify_tokens`](Self::verify_tokens).
+    /// When `Ok(Some(_))` is returned, it must be followed by `commit_verified(keep)`.
+    #[allow(clippy::type_complexity)]
+    fn verify_tokens_near(&mut self, _tokens: &[u32], _delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        Ok(None)
     }
     /// Verifies `tokens = [last_token, draft_1, ..., draft_k]` using exact lossless speculative
     /// rejection sampling against the draft distributions saved by `dspark_draft_sampled` at
@@ -1847,6 +1863,14 @@ impl DeepseekV41Model for DeepseekV41Cpu<'_> {
     fn dspark_block_size(&self) -> usize {
         if self.dspark.is_some() {
             self.cfg.dspark_block_size
+        } else {
+            0
+        }
+    }
+
+    fn max_verify_guesses(&self) -> usize {
+        if self.dspark.is_some() {
+            self.cfg.dspark_block_size.max(15)
         } else {
             0
         }

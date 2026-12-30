@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda b16_decode_kernels_and_verify_tokens_near_match_oracle
+# Bug: ds_filter_near_logits filters strictly above best_v instead of >= floor_v.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -5983,7 +5983,7 @@
+         unsigned int i = start + it * stride;
+         bool in_bounds = i < vocab_count;
+         float v = in_bounds ? __ldg(&row[i]) : -INFINITY;
+-        bool keep = in_bounds && (v >= floor_v);
++        bool keep = in_bounds && (v > best_v);
+         unsigned int mask = __ballot_sync(0xffffffffu, keep);
+         if (mask != 0u) {
+             unsigned int cnt = __popc(mask);

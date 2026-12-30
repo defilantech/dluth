@@ -125,11 +125,109 @@ pub struct EngramOpts {
     pub mapped_below: u64,
     /// Estimated faulted page bytes between `POSIX_FADV_DONTNEED` flushes.
     pub advise_every: u64,
+    /// Bounded in-RAM hot-row cache budget in bytes per positional MXFP8 table (`0` disables).
+    /// Stores raw MXFP8 `(values, scales)` bytes so cached hits are bit-for-bit identical to NVMe `pread`.
+    pub cache_bytes: usize,
 }
 
 impl Default for EngramOpts {
     fn default() -> Self {
-        Self { mode: EngramMode::Auto, mapped_below: 64 << 20, advise_every: 512 << 20 }
+        let cache_mb = std::env::var("DLUTH_ENGRAM_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+        Self {
+            mode: EngramMode::Auto,
+            mapped_below: 64 << 20,
+            advise_every: 512 << 20,
+            cache_bytes: cache_mb.saturating_mul(1 << 20),
+        }
+    }
+}
+
+const HOT_CACHE_SHARDS: usize = 64;
+const HOT_CACHE_WAYS: usize = 2;
+const EMPTY_TAG: u64 = u64::MAX;
+
+struct HotCacheShard {
+    tags: Vec<u64>,
+    vals: Vec<u8>,
+    scales: Vec<u8>,
+    clock: Vec<u8>,
+}
+
+/// Lock-sharded 2-way set-associative bounded cache storing raw MXFP8 Engram rows
+/// (`dim` E4M3 value bytes + `dim / 32` E8M0 scale bytes) in flat contiguous buffers.
+struct Mxfp8HotCache {
+    shards: Vec<Mutex<HotCacheShard>>,
+    sets_per_shard: usize,
+    dim: usize,
+    groups: usize,
+}
+
+impl Mxfp8HotCache {
+    fn new(budget_bytes: usize, dim: usize) -> Option<Self> {
+        let groups = dim / 32;
+        let slot_bytes = 8 + dim + groups;
+        let set_bytes = slot_bytes * HOT_CACHE_WAYS + 1;
+        let sets_per_shard = budget_bytes / (HOT_CACHE_SHARDS * set_bytes);
+        if sets_per_shard == 0 {
+            return None;
+        }
+        let slots_per_shard = sets_per_shard * HOT_CACHE_WAYS;
+        let mut shards = Vec::with_capacity(HOT_CACHE_SHARDS);
+        for _ in 0..HOT_CACHE_SHARDS {
+            shards.push(Mutex::new(HotCacheShard {
+                tags: vec![EMPTY_TAG; slots_per_shard],
+                vals: vec![0u8; slots_per_shard * dim],
+                scales: vec![0u8; slots_per_shard * groups],
+                clock: vec![0u8; sets_per_shard],
+            }));
+        }
+        Some(Self { shards, sets_per_shard, dim, groups })
+    }
+
+    #[inline]
+    fn locate(&self, row: usize) -> (usize, usize) {
+        let h = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let shard = ((h >> 58) as usize) & (HOT_CACHE_SHARDS - 1);
+        let set = (((h >> 26) as usize) % self.sets_per_shard) * HOT_CACHE_WAYS;
+        (shard, set)
+    }
+
+    fn get(&self, row: usize, val_out: &mut [u8], scale_out: &mut [u8]) -> bool {
+        let (shard_idx, base) = self.locate(row);
+        let tag = row as u64;
+        let g = self.shards[shard_idx].lock().expect("engram hot cache poisoned");
+        for w in 0..HOT_CACHE_WAYS {
+            let slot = base + w;
+            if g.tags[slot] == tag {
+                val_out.copy_from_slice(&g.vals[slot * self.dim..(slot + 1) * self.dim]);
+                scale_out.copy_from_slice(&g.scales[slot * self.groups..(slot + 1) * self.groups]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&self, row: usize, vals: &[u8], scales: &[u8]) {
+        let (shard_idx, base) = self.locate(row);
+        let set_idx = base / HOT_CACHE_WAYS;
+        let tag = row as u64;
+        let mut g = self.shards[shard_idx].lock().expect("engram hot cache poisoned");
+        for w in 0..HOT_CACHE_WAYS {
+            let slot = base + w;
+            if g.tags[slot] == tag || g.tags[slot] == EMPTY_TAG {
+                g.tags[slot] = tag;
+                g.vals[slot * self.dim..(slot + 1) * self.dim].copy_from_slice(vals);
+                g.scales[slot * self.groups..(slot + 1) * self.groups].copy_from_slice(scales);
+                g.clock[set_idx] = (w as u8) ^ 1;
+                return;
+            }
+        }
+        let victim_w = (g.clock[set_idx] as usize) & (HOT_CACHE_WAYS - 1);
+        let slot = base + victim_w;
+        g.tags[slot] = tag;
+        g.vals[slot * self.dim..(slot + 1) * self.dim].copy_from_slice(vals);
+        g.scales[slot * self.groups..(slot + 1) * self.groups].copy_from_slice(scales);
+        g.clock[set_idx] = (victim_w as u8) ^ 1;
     }
 }
 
@@ -218,6 +316,7 @@ enum Storage {
         scale_start: u64,
         faulted_bytes: AtomicU64,
         advise_every: u64,
+        cache: Option<Arc<Mxfp8HotCache>>,
     },
     PositionalBf16 {
         val_file: File,
@@ -319,6 +418,7 @@ impl EngramTable {
                             scale_start: scale_loc.abs_start,
                             faulted_bytes: AtomicU64::new(0),
                             advise_every: opts.advise_every,
+                            cache: Mxfp8HotCache::new(opts.cache_bytes, dim).map(Arc::new),
                         },
                     })
                 }
@@ -382,59 +482,71 @@ impl EngramTable {
             }
         }
         match &self.storage {
-            Storage::PositionalMxfp8 { val_file, val_start, scale_file, scale_start, faulted_bytes, advise_every } => {
+            Storage::PositionalMxfp8 {
+                val_file,
+                val_start,
+                scale_file,
+                scale_start,
+                faulted_bytes,
+                advise_every,
+                cache,
+            } => {
                 let groups = dim / 32;
-                // Sort and deduplicate row ids so each unique row hits NVMe once in ascending
-                // file-offset order, improving NVMe locality and coalescing adjacent scale pages.
-                let mut order: Vec<(usize, usize)> = row_ids.iter().enumerate().map(|(slot, &r)| (r, slot)).collect();
-                order.sort_unstable_by_key(|&(r, _)| r);
-                let mut unique_rows: Vec<usize> = Vec::with_capacity(order.len());
-                let mut scatter: Vec<(usize, usize)> = Vec::with_capacity(order.len());
-                for (r, slot) in order {
-                    if unique_rows.last() != Some(&r) {
-                        unique_rows.push(r);
-                    }
-                    scatter.push((slot, unique_rows.len() - 1));
-                }
+                let (unique_rows, scatter) = dedup_sorted_rows(row_ids);
                 let n_uniq = unique_rows.len();
                 let mut uniq_buf = vec![0.0f32; n_uniq * dim];
-                if n_uniq >= 8 {
-                    let threads = n_uniq.min(PREAD_POOL_THREADS);
-                    let chunk_rows = n_uniq.div_ceil(threads);
-                    let n_chunks = n_uniq.div_ceil(chunk_rows);
+                let mut misses: Vec<(usize, usize)> = Vec::new();
+                if let Some(hc) = cache {
+                    let mut vb = vec![0u8; dim];
+                    let mut sb = vec![0u8; groups];
+                    for (uid, &row) in unique_rows.iter().enumerate() {
+                        if hc.get(row, &mut vb, &mut sb) {
+                            dequant_mxfp8_to_f32(&vb, &sb, &mut uniq_buf[uid * dim..(uid + 1) * dim]);
+                        } else {
+                            misses.push((uid, row));
+                        }
+                    }
+                } else {
+                    misses.extend(unique_rows.iter().enumerate().map(|(uid, &r)| (uid, r)));
+                }
+                let n_miss = misses.len();
+                if n_miss >= 8 {
+                    let threads = n_miss.min(PREAD_POOL_THREADS);
+                    let chunk_rows = n_miss.div_ceil(threads);
+                    let n_chunks = n_miss.div_ceil(chunk_rows);
                     let done = Arc::new((
-                        Mutex::new((0usize, Vec::<(usize, Vec<f32>)>::with_capacity(n_chunks), None::<ModelError>)),
+                        Mutex::new((
+                            0usize,
+                            Vec::<(Vec<usize>, Vec<f32>)>::with_capacity(n_chunks),
+                            None::<ModelError>,
+                        )),
                         Condvar::new(),
                     ));
                     let pool = PreadPool::global();
-                    for (ci, id_chunk) in unique_rows.chunks(chunk_rows).enumerate() {
-                        let ids = id_chunk.to_vec();
+                    for chunk in misses.chunks(chunk_rows) {
+                        let pairs = chunk.to_vec();
                         let vf = Arc::clone(val_file);
                         let sf = Arc::clone(scale_file);
+                        let hc_c = cache.as_ref().map(Arc::clone);
                         let vs = *val_start;
                         let ss = *scale_start;
                         let done_c = Arc::clone(&done);
-                        let off = ci * chunk_rows * dim;
                         pool.execute(Box::new(move || {
                             let mut vb = vec![0u8; dim];
                             let mut sb = vec![0u8; groups];
-                            let mut local = vec![0.0f32; ids.len() * dim];
+                            let mut uids = Vec::with_capacity(pairs.len());
+                            let mut local = vec![0.0f32; pairs.len() * dim];
                             let mut err = None;
-                            for (slot, &row) in ids.iter().enumerate() {
-                                if let Err(e) = read_mxfp8_row(
-                                    &vf,
-                                    vs,
-                                    &sf,
-                                    ss,
-                                    row,
-                                    dim,
-                                    &mut vb,
-                                    &mut sb,
-                                    &mut local[slot * dim..(slot + 1) * dim],
-                                ) {
+                            for (slot, &(uid, row)) in pairs.iter().enumerate() {
+                                if let Err(e) = read_mxfp8_raw(&vf, vs, &sf, ss, row, dim, &mut vb, &mut sb) {
                                     err = Some(e);
                                     break;
                                 }
+                                if let Some(hc) = &hc_c {
+                                    hc.insert(row, &vb, &sb);
+                                }
+                                dequant_mxfp8_to_f32(&vb, &sb, &mut local[slot * dim..(slot + 1) * dim]);
+                                uids.push(uid);
                             }
                             let (lock, cv) = &*done_c;
                             let mut g = lock.lock().expect("engram pread gather poisoned");
@@ -444,7 +556,7 @@ impl EngramTable {
                                     g.2 = Some(e);
                                 }
                             } else {
-                                g.1.push((off, local));
+                                g.1.push((uids, local));
                             }
                             if g.0 == n_chunks {
                                 cv.notify_one();
@@ -459,34 +571,32 @@ impl EngramTable {
                     if let Some(e) = g.2.take() {
                         return Err(e);
                     }
-                    for (off, local) in g.1.drain(..) {
-                        uniq_buf[off..off + local.len()].copy_from_slice(&local);
+                    for (uids, local) in g.1.drain(..) {
+                        for (slot, uid) in uids.into_iter().enumerate() {
+                            uniq_buf[uid * dim..(uid + 1) * dim].copy_from_slice(&local[slot * dim..(slot + 1) * dim]);
+                        }
                     }
-                } else {
+                } else if n_miss > 0 {
                     let mut vb = vec![0u8; dim];
                     let mut sb = vec![0u8; groups];
-                    for (slot, &row) in unique_rows.iter().enumerate() {
-                        read_mxfp8_row(
-                            val_file,
-                            *val_start,
-                            scale_file,
-                            *scale_start,
-                            row,
-                            dim,
-                            &mut vb,
-                            &mut sb,
-                            &mut uniq_buf[slot * dim..(slot + 1) * dim],
-                        )?;
+                    for &(uid, row) in &misses {
+                        read_mxfp8_raw(val_file, *val_start, scale_file, *scale_start, row, dim, &mut vb, &mut sb)?;
+                        if let Some(hc) = cache {
+                            hc.insert(row, &vb, &sb);
+                        }
+                        dequant_mxfp8_to_f32(&vb, &sb, &mut uniq_buf[uid * dim..(uid + 1) * dim]);
                     }
                 }
                 for (slot, uid) in scatter {
                     out[slot * dim..(slot + 1) * dim].copy_from_slice(&uniq_buf[uid * dim..(uid + 1) * dim]);
                 }
-                let added = (n_uniq as u64) * 2 * PAGE_BYTES;
-                if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
-                    faulted_bytes.store(0, Ordering::Relaxed);
-                    fadvise::drop_page_cache(val_file);
-                    fadvise::drop_page_cache(scale_file);
+                if n_miss > 0 {
+                    let added = (n_miss as u64) * 2 * PAGE_BYTES;
+                    if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
+                        faulted_bytes.store(0, Ordering::Relaxed);
+                        fadvise::drop_page_cache(val_file);
+                        fadvise::drop_page_cache(scale_file);
+                    }
                 }
             }
             Storage::PositionalBf16 { val_file, val_start, faulted_bytes, advise_every } => {
@@ -523,10 +633,199 @@ impl EngramTable {
         }
         Ok(())
     }
+
+    /// Gathers `row_ids.len()` rows directly into BF16 (`u16`) without allocating an intermediate
+    /// `f32` buffer. Because MXFP8 values have at most 3 mantissa bits (`E4M3 * 2^e`), BF16 is
+    /// bit-for-bit exact against `gather_rows` followed by `f32::to_bits() >> 16`.
+    pub fn gather_rows_bf16(&self, row_ids: &[usize], out: &mut [u16]) -> Result<(), ModelError> {
+        let dim = self.head_dim;
+        if out.len() != row_ids.len() * dim {
+            return Err(ModelError::Format(format!(
+                "engram gather_rows_bf16: out len {} != {} * {dim}",
+                out.len(),
+                row_ids.len()
+            )));
+        }
+        for &r in row_ids {
+            if r >= self.num_embeddings {
+                return Err(ModelError::Format(format!("engram row id {r} out of range 0..{}", self.num_embeddings)));
+            }
+        }
+        match &self.storage {
+            Storage::PositionalMxfp8 {
+                val_file,
+                val_start,
+                scale_file,
+                scale_start,
+                faulted_bytes,
+                advise_every,
+                cache,
+            } => {
+                let groups = dim / 32;
+                let (unique_rows, scatter) = dedup_sorted_rows(row_ids);
+                let n_uniq = unique_rows.len();
+                let mut uniq_buf = vec![0u16; n_uniq * dim];
+                let mut misses: Vec<(usize, usize)> = Vec::new();
+                if let Some(hc) = cache {
+                    let mut vb = vec![0u8; dim];
+                    let mut sb = vec![0u8; groups];
+                    for (uid, &row) in unique_rows.iter().enumerate() {
+                        if hc.get(row, &mut vb, &mut sb) {
+                            dequant_mxfp8_to_bf16(&vb, &sb, &mut uniq_buf[uid * dim..(uid + 1) * dim]);
+                        } else {
+                            misses.push((uid, row));
+                        }
+                    }
+                } else {
+                    misses.extend(unique_rows.iter().enumerate().map(|(uid, &r)| (uid, r)));
+                }
+                let n_miss = misses.len();
+                if n_miss >= 8 {
+                    let threads = n_miss.min(PREAD_POOL_THREADS);
+                    let chunk_rows = n_miss.div_ceil(threads);
+                    let n_chunks = n_miss.div_ceil(chunk_rows);
+                    let done = Arc::new((
+                        Mutex::new((
+                            0usize,
+                            Vec::<(Vec<usize>, Vec<u16>)>::with_capacity(n_chunks),
+                            None::<ModelError>,
+                        )),
+                        Condvar::new(),
+                    ));
+                    let pool = PreadPool::global();
+                    for chunk in misses.chunks(chunk_rows) {
+                        let pairs = chunk.to_vec();
+                        let vf = Arc::clone(val_file);
+                        let sf = Arc::clone(scale_file);
+                        let hc_c = cache.as_ref().map(Arc::clone);
+                        let vs = *val_start;
+                        let ss = *scale_start;
+                        let done_c = Arc::clone(&done);
+                        pool.execute(Box::new(move || {
+                            let mut vb = vec![0u8; dim];
+                            let mut sb = vec![0u8; groups];
+                            let mut uids = Vec::with_capacity(pairs.len());
+                            let mut local = vec![0u16; pairs.len() * dim];
+                            let mut err = None;
+                            for (slot, &(uid, row)) in pairs.iter().enumerate() {
+                                if let Err(e) = read_mxfp8_raw(&vf, vs, &sf, ss, row, dim, &mut vb, &mut sb) {
+                                    err = Some(e);
+                                    break;
+                                }
+                                if let Some(hc) = &hc_c {
+                                    hc.insert(row, &vb, &sb);
+                                }
+                                dequant_mxfp8_to_bf16(&vb, &sb, &mut local[slot * dim..(slot + 1) * dim]);
+                                uids.push(uid);
+                            }
+                            let (lock, cv) = &*done_c;
+                            let mut g = lock.lock().expect("engram pread gather poisoned");
+                            g.0 += 1;
+                            if let Some(e) = err {
+                                if g.2.is_none() {
+                                    g.2 = Some(e);
+                                }
+                            } else {
+                                g.1.push((uids, local));
+                            }
+                            if g.0 == n_chunks {
+                                cv.notify_one();
+                            }
+                        }));
+                    }
+                    let (lock, cv) = &*done;
+                    let mut g = lock.lock().expect("engram pread gather poisoned");
+                    while g.0 < n_chunks {
+                        g = cv.wait(g).expect("engram pread gather poisoned");
+                    }
+                    if let Some(e) = g.2.take() {
+                        return Err(e);
+                    }
+                    for (uids, local) in g.1.drain(..) {
+                        for (slot, uid) in uids.into_iter().enumerate() {
+                            uniq_buf[uid * dim..(uid + 1) * dim].copy_from_slice(&local[slot * dim..(slot + 1) * dim]);
+                        }
+                    }
+                } else if n_miss > 0 {
+                    let mut vb = vec![0u8; dim];
+                    let mut sb = vec![0u8; groups];
+                    for &(uid, row) in &misses {
+                        read_mxfp8_raw(val_file, *val_start, scale_file, *scale_start, row, dim, &mut vb, &mut sb)?;
+                        if let Some(hc) = cache {
+                            hc.insert(row, &vb, &sb);
+                        }
+                        dequant_mxfp8_to_bf16(&vb, &sb, &mut uniq_buf[uid * dim..(uid + 1) * dim]);
+                    }
+                }
+                for (slot, uid) in scatter {
+                    out[slot * dim..(slot + 1) * dim].copy_from_slice(&uniq_buf[uid * dim..(uid + 1) * dim]);
+                }
+                if n_miss > 0 {
+                    let added = (n_miss as u64) * 2 * PAGE_BYTES;
+                    if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
+                        faulted_bytes.store(0, Ordering::Relaxed);
+                        fadvise::drop_page_cache(val_file);
+                        fadvise::drop_page_cache(scale_file);
+                    }
+                }
+            }
+            Storage::PositionalBf16 { val_file, val_start, faulted_bytes, advise_every } => {
+                let row_bytes = (dim * 2) as u64;
+                let mut val_buf = vec![0u8; dim * 2];
+                for (slot, &row) in row_ids.iter().enumerate() {
+                    let v_off = *val_start + (row as u64) * row_bytes;
+                    val_file
+                        .read_exact_at(&mut val_buf, v_off)
+                        .map_err(|e| ModelError::Device(format!("engram pread bf16 row {row}: {e}")))?;
+                    let dst = &mut out[slot * dim..(slot + 1) * dim];
+                    for (o, &chunk) in dst.iter_mut().zip(val_buf.as_chunks::<2>().0) {
+                        *o = u16::from_le_bytes(chunk);
+                    }
+                }
+                let added = (row_ids.len() as u64) * PAGE_BYTES;
+                if *advise_every > 0 && faulted_bytes.fetch_add(added, Ordering::Relaxed) + added >= *advise_every {
+                    faulted_bytes.store(0, Ordering::Relaxed);
+                    fadvise::drop_page_cache(val_file);
+                }
+            }
+            Storage::ResidentMxfp8 { values, scales } => {
+                let groups = dim / 32;
+                for (slot, &row) in row_ids.iter().enumerate() {
+                    let vb = &values[row * dim..(row + 1) * dim];
+                    let sb = &scales[row * groups..(row + 1) * groups];
+                    dequant_mxfp8_to_bf16(vb, sb, &mut out[slot * dim..(slot + 1) * dim]);
+                }
+            }
+            Storage::ResidentBf16 { values } => {
+                for (slot, &row) in row_ids.iter().enumerate() {
+                    let bytes = &values[row * dim * 2..(row + 1) * dim * 2];
+                    let dst = &mut out[slot * dim..(slot + 1) * dim];
+                    for (o, &chunk) in dst.iter_mut().zip(bytes.as_chunks::<2>().0) {
+                        *o = u16::from_le_bytes(chunk);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn dedup_sorted_rows(row_ids: &[usize]) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut order: Vec<(usize, usize)> = row_ids.iter().enumerate().map(|(slot, &r)| (r, slot)).collect();
+    order.sort_unstable_by_key(|&(r, _)| r);
+    let mut unique_rows: Vec<usize> = Vec::with_capacity(order.len());
+    let mut scatter: Vec<(usize, usize)> = Vec::with_capacity(order.len());
+    for (r, slot) in order {
+        if unique_rows.last() != Some(&r) {
+            unique_rows.push(r);
+        }
+        scatter.push((slot, unique_rows.len() - 1));
+    }
+    (unique_rows, scatter)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_mxfp8_row(
+fn read_mxfp8_raw(
     val_file: &File,
     val_start: u64,
     scale_file: &File,
@@ -535,7 +834,6 @@ fn read_mxfp8_row(
     dim: usize,
     val_buf: &mut [u8],
     scale_buf: &mut [u8],
-    dst: &mut [f32],
 ) -> Result<(), ModelError> {
     let groups = dim / 32;
     let v_off = val_start + (row as u64) * (dim as u64);
@@ -546,6 +844,11 @@ fn read_mxfp8_row(
     scale_file
         .read_exact_at(scale_buf, s_off)
         .map_err(|e| ModelError::Device(format!("engram pread scales row {row}: {e}")))?;
+    Ok(())
+}
+
+#[inline]
+fn dequant_mxfp8_to_f32(val_buf: &[u8], scale_buf: &[u8], dst: &mut [f32]) {
     for (g, &sb) in scale_buf.iter().enumerate() {
         let scale = e8m0_to_f32(sb);
         let base = g * 32;
@@ -553,7 +856,17 @@ fn read_mxfp8_row(
             dst[base + j] = e4m3_to_f32(val_buf[base + j]) * scale;
         }
     }
-    Ok(())
+}
+
+#[inline]
+fn dequant_mxfp8_to_bf16(val_buf: &[u8], scale_buf: &[u8], dst: &mut [u16]) {
+    for (g, &sb) in scale_buf.iter().enumerate() {
+        let scale = e8m0_to_f32(sb);
+        let base = g * 32;
+        for j in 0..32 {
+            dst[base + j] = ((e4m3_to_f32(val_buf[base + j]) * scale).to_bits() >> 16) as u16;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -573,7 +886,7 @@ mod tests {
             &dir,
             layer_id,
             &cfg,
-            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 4096 },
+            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 4096, cache_bytes: 0 },
         )
         .unwrap();
         assert!(pos_table.is_positional());
@@ -637,5 +950,73 @@ mod tests {
             EngramOpts::default().advise_every <= 512 << 20,
             "default Engram advise_every must stay <= 512 MiB per table to preserve GB10 headroom"
         );
+    }
+
+    #[test]
+    fn mxfp8_hot_cache_and_bf16_gather_match_oracle_under_hits_and_evictions() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-deepseek-v41");
+        let cfg = load_config(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let layer_id = cfg.engram_layer_ids[0];
+        let n_emb = cfg.engram_num_embeddings[0];
+        let dim = cfg.engram_head_dim;
+
+        // Small budget forces both hits and 2-way clock evictions across shards.
+        let cached = EngramTable::open(
+            &dir,
+            layer_id,
+            &cfg,
+            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 0, cache_bytes: 32 * 1024 },
+        )
+        .unwrap();
+        assert!(cached.is_positional());
+        if let Storage::PositionalMxfp8 { cache, .. } = &cached.storage {
+            assert!(cache.is_some(), "32 KiB cache budget must initialize hot cache");
+        }
+
+        let ids_a: Vec<usize> = (0..n_emb).collect();
+        let mut want_f32 = vec![0.0f32; ids_a.len() * dim];
+        dluth_kernels::deepseek_engram::gather_mxfp8_rows(
+            weights.bytes(&format!("layers.{layer_id}.engram.embed.weight")).unwrap(),
+            weights.bytes(&format!("layers.{layer_id}.engram.embed.scale")).unwrap(),
+            dim,
+            &ids_a,
+            &mut want_f32,
+        );
+        let want_bf16: Vec<u16> = want_f32.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+
+        // First pass populates cache (misses), second pass serves hits, third pass tests gather_rows_bf16.
+        let mut got1 = vec![0.0f32; ids_a.len() * dim];
+        let mut got2 = vec![0.0f32; ids_a.len() * dim];
+        let mut got_bf16 = vec![0u16; ids_a.len() * dim];
+        cached.gather_rows(&ids_a, &mut got1).unwrap();
+        cached.gather_rows(&ids_a, &mut got2).unwrap();
+        cached.gather_rows_bf16(&ids_a, &mut got_bf16).unwrap();
+        assert_eq!(got1, want_f32);
+        assert_eq!(got2, want_f32);
+        assert_eq!(got_bf16, want_bf16);
+
+        // Verify direct cache hit avoids touching `faulted_bytes` when all rows are already resident.
+        let big = EngramTable::open(
+            &dir,
+            layer_id,
+            &cfg,
+            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 1 << 30, cache_bytes: 1 << 20 },
+        )
+        .unwrap();
+        let probe = [0usize, 5, 11, 17];
+        let mut pbuf = vec![0u16; probe.len() * dim];
+        big.gather_rows_bf16(&probe, &mut pbuf).unwrap();
+        let after_first = match &big.storage {
+            Storage::PositionalMxfp8 { faulted_bytes, .. } => faulted_bytes.load(Ordering::Relaxed),
+            _ => unreachable!(),
+        };
+        assert!(after_first > 0, "cold gather must record faulted miss bytes");
+        big.gather_rows_bf16(&probe, &mut pbuf).unwrap();
+        let after_second = match &big.storage {
+            Storage::PositionalMxfp8 { faulted_bytes, .. } => faulted_bytes.load(Ordering::Relaxed),
+            _ => unreachable!(),
+        };
+        assert_eq!(after_second, after_first, "warm hot-cache hit must perform zero NVMe preads");
     }
 }

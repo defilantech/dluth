@@ -188,6 +188,63 @@ unsafe impl Sync for PoolShared {}
 #[cfg(target_arch = "aarch64")]
 #[cfg_attr(not(has_ibverbs), allow(dead_code))]
 #[inline]
+unsafe fn sum_f32_three_slice(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    out_local: *mut f32,
+    out_reply: *mut f32,
+    start: usize,
+    end: usize,
+) {
+    use std::arch::aarch64::{vaddq_f32, vld1q_f32, vst1q_f32};
+    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all 5 caller-owned slices and
+    // disjoint across worker threads. Computes exact IEEE-754 `((a + b) + c)` lane-by-lane.
+    unsafe {
+        let mut i = start;
+        while i + 4 <= end {
+            let va = vld1q_f32(a.add(i));
+            let vb = vld1q_f32(b.add(i));
+            let vc = vld1q_f32(c.add(i));
+            let sum = vaddq_f32(vaddq_f32(va, vb), vc);
+            vst1q_f32(out_local.add(i), sum);
+            vst1q_f32(out_reply.add(i), sum);
+            i += 4;
+        }
+        while i < end {
+            let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
+            *out_local.add(i) = sum;
+            *out_reply.add(i) = sum;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
+unsafe fn sum_f32_three_slice(
+    a: *const f32,
+    b: *const f32,
+    c: *const f32,
+    out_local: *mut f32,
+    out_reply: *mut f32,
+    start: usize,
+    end: usize,
+) {
+    for i in start..end {
+        // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
+        unsafe {
+            let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
+            *out_local.add(i) = sum;
+            *out_reply.add(i) = sum;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(has_ibverbs), allow(dead_code))]
+#[inline]
 unsafe fn sum_bf16_three_slice(
     a: *const u16,
     b: *const u16,
@@ -274,13 +331,9 @@ fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
             let part = len.div_ceil(total);
             let start = (tid * part).min(len);
             let end = (start + part).min(len);
-            for i in start..end {
-                // SAFETY: `i < len` is within all 4 slices and disjoint across `tid`.
-                unsafe {
-                    let sum = (*dst.add(i) + *r0.add(i)) + *r1.add(i);
-                    *dst.add(i) = sum;
-                    *reply.add(i) = sum;
-                }
+            // SAFETY: `[start, end)` is within all 4 caller-owned slices and disjoint across `tid`.
+            unsafe {
+                sum_f32_three_slice(dst, r0, r1, dst, reply, start, end);
             }
         }
         PoolJob::SumBf16TwoPeers { dst, r0, r1, reply, len } => {
@@ -296,13 +349,9 @@ fn run_pool_slice(job: PoolJob, tid: usize, total: usize) {
             let part = len.div_ceil(total);
             let start = (tid * part).min(len);
             let end = (start + part).min(len);
-            for i in start..end {
-                // SAFETY: `i < len` is within all 5 slices and disjoint across `tid`.
-                unsafe {
-                    let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
-                    *out_local.add(i) = sum;
-                    *out_reply.add(i) = sum;
-                }
+            // SAFETY: `[start, end)` is within all 5 caller-owned slices and disjoint across `tid`.
+            unsafe {
+                sum_f32_three_slice(a, b, c, out_local, out_reply, start, end);
             }
         }
         PoolJob::SumBf16Three { a, b, c, out_local, out_reply, len } => {
@@ -1458,18 +1507,24 @@ mod imp {
             if buf.is_empty() {
                 return Ok(());
             }
-            if root != 0 {
-                return self.bootstrap.broadcast_u32(root, buf);
-            }
             let mut inner = self.inner.lock().expect("rdma comm poisoned");
             let max_elems = (inner.max_bytes / 4).max(1);
             let max_bytes = inner.max_bytes;
             match inner.topo {
                 Topology::Triangle { rank, n_rails } => {
+                    if root >= 3 {
+                        return Err(ModelError::Format(format!("broadcast root {root} >= world_size 3")));
+                    }
+                    let others = other_ranks_3(rank);
+                    let src_peer_idx = if rank != root {
+                        others.iter().position(|&r| r == root).expect("triangle mesh connects all 3 ranks") * n_rails
+                    } else {
+                        0
+                    };
                     for chunk in buf.chunks_mut(max_elems) {
                         let n = chunk.len();
                         let byte_len = n * 4;
-                        if rank == 0 {
+                        if rank == root {
                             inner.reply_bufs[0][..n].copy_from_slice(chunk);
                             let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
                             for pi in 0..2 {
@@ -1480,19 +1535,22 @@ mod imp {
                                 poll_completions(inner.peers[pi * n_rails].send_cq, 1)?;
                             }
                         } else {
-                            // On ranks 1 and 2, `others[0]` is always rank 0 (`peers[0]` = rail 0 to rank 0).
-                            let peer = &mut inner.peers[0];
+                            let peer = &mut inner.peers[src_peer_idx];
                             poll_completions(peer.recv_cq, 1)?;
                             let slot = peer.recv_idx;
                             for (dst, &src) in chunk.iter_mut().zip(&peer.recv_bufs[slot].data[..n]) {
                                 *dst = src.to_bits();
                             }
-                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, slot as u64)?;
+                            post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((src_peer_idx << 5) | slot) as u64)?;
                             peer.recv_idx = (slot + 1) % RECV_RING;
                         }
                     }
                 }
                 Topology::Star { is_master } => {
+                    if root != 0 {
+                        drop(inner);
+                        return self.bootstrap.broadcast_u32(root, buf);
+                    }
                     for chunk in buf.chunks_mut(max_elems) {
                         let n = chunk.len();
                         let byte_len = n * 4;
@@ -1607,13 +1665,9 @@ mod imp {
                             len: rn,
                         });
                     } else {
-                        for i in 0..rn {
-                            // SAFETY: `i < rn` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
-                            unsafe {
-                                let sum = (*a.add(i) + *b.add(i)) + *c_ptr.add(i);
-                                *local_ptr.add(i) = sum;
-                                *reply_ptr.add(i) = sum;
-                            }
+                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
+                        unsafe {
+                            sum_f32_three_slice(a, b, c_ptr, local_ptr, reply_ptr, 0, rn);
                         }
                     }
                     post_recv(
