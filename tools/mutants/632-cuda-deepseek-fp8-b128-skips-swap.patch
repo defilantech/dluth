@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda prefill_fp8_b128_coalesced_moe_and_hc_post_bf16_match_oracle
+# Bug: ds_fp8_tc_gemm_b128 forgets to swap double-buffer index cur = nxt after loading the next tile.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -9182,7 +9182,7 @@
+         if (has_next) {
+             store_tile_to_smem(nxt, p_a0, p_a1, p_b0, p_sa, p_sb0, p_sb1);
+             __syncthreads();
+-            cur = nxt;
++            cur = 0u;
+         }
+     }
+ 

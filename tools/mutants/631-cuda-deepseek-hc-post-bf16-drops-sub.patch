@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda prefill_fp8_b128_coalesced_moe_and_hc_post_bf16_match_oracle
+# Bug: ds_hc_post_bf16 zeroes the BF16 residual term instead of decoding it.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -1564,7 +1564,7 @@
+     post += (size_t)tok * hc_mult;
+     comb += (size_t)tok * hc_mult * hc_mult;
+     next_streams += (size_t)tok * hc_mult * hidden;
+-    float sub = __uint_as_float((unsigned int)__ldg(&sub_out_bf16[j]) << 16);
++    float sub = 0.0f;
+     float acc = post[dst] * sub;
+     for (unsigned int src = 0; src < hc_mult; ++src) {
+         acc = fmaf(comb[src * hc_mult + dst], streams[(size_t)src * hidden + j], acc);

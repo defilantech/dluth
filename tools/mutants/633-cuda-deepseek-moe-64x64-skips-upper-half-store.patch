@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda prefill_fp8_b128_coalesced_moe_and_hc_post_bf16_match_oracle
+# Bug: ds_mxfp4_fp8_tc_gate_up_silu_smem_64x64_pack skips storing the second 16-byte half of each 32-element FP8 block.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -10866,7 +10866,7 @@
+             }
+         }
+         __syncwarp();
+-        if (lane < 16u) {
++        if (lane < 16u && (lane & 1u) == 0u) {
+             unsigned int s = lane >> 1;
+             unsigned int q = lane & 1u;
+             unsigned int tok = smTok[m_base + s];

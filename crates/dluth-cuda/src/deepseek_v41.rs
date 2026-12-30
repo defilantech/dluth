@@ -878,6 +878,7 @@ struct Kernels<'m> {
     fp8_tc_gemm_b8: Kernel<'m>,
     fp8_tc_gemm_b16: Kernel<'m>,
     fp8_tc_gemm_b64: Kernel<'m>,
+    fp8_tc_gemm_b128: Kernel<'m>,
     fp8_tc_gate_up_silu_b8: Kernel<'m>,
     fp8_tc_gate_up_silu_b16: Kernel<'m>,
     fp8_tc_gate_up_silu_b64: Kernel<'m>,
@@ -895,6 +896,7 @@ struct Kernels<'m> {
     rope_interleaved_pos_ptr: Kernel<'m>,
     hc_pre: Kernel<'m>,
     hc_post: Kernel<'m>,
+    hc_post_bf16: Kernel<'m>,
     fill_window_idxs: Kernel<'m>,
     fill_window_idxs_batch: Kernel<'m>,
     kv_scatter_batch: Kernel<'m>,
@@ -980,6 +982,7 @@ impl<'m> Kernels<'m> {
             fp8_tc_gemm_b8: k("ds_fp8_tc_gemm_b8")?,
             fp8_tc_gemm_b16: k("ds_fp8_tc_gemm_b16")?,
             fp8_tc_gemm_b64: k("ds_fp8_tc_gemm_b64")?,
+            fp8_tc_gemm_b128: k("ds_fp8_tc_gemm_b128")?,
             fp8_tc_gate_up_silu_b8: k("ds_fp8_tc_gate_up_silu_b8")?,
             fp8_tc_gate_up_silu_b16: k("ds_fp8_tc_gate_up_silu_b16")?,
             fp8_tc_gate_up_silu_b64: k("ds_fp8_tc_gate_up_silu_b64")?,
@@ -997,6 +1000,7 @@ impl<'m> Kernels<'m> {
             rope_interleaved_pos_ptr: k("ds_rope_interleaved_pos_ptr")?,
             hc_pre: k("ds_hc_pre")?,
             hc_post: k("ds_hc_post")?,
+            hc_post_bf16: k("ds_hc_post_bf16")?,
             fill_window_idxs: k("ds_fill_window_idxs")?,
             fill_window_idxs_batch: k("ds_fill_window_idxs_batch")?,
             kv_scatter_batch: k("ds_kv_scatter_batch")?,
@@ -2952,6 +2956,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 if batch <= 8 {
                     unsafe { self.k.fp8_tc_gemm_b8.launch((r.div_ceil(16), 1, 1), (128, 1, 1), &mut args) }
                         .map_err(cuda_err)
+                } else if batch > 64 && rows >= 4096 && rows.is_multiple_of(32) && cols.is_multiple_of(64) {
+                    unsafe {
+                        self.k.fp8_tc_gemm_b128.launch((r.div_ceil(128), b.div_ceil(64), 1), (256, 1, 1), &mut args)
+                    }
+                    .map_err(cuda_err)
                 } else if batch > 64 && rows.is_multiple_of(32) && cols.is_multiple_of(64) {
                     unsafe {
                         self.k.fp8_tc_gemm_b64.launch((r.div_ceil(64), b.div_ceil(64), 1), (128, 1, 1), &mut args)
@@ -3854,6 +3863,40 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         Ok(())
     }
 
+    fn launch_hc_post_batch_bf16_to(
+        &self,
+        sub_out_bf16: &Buffer,
+        streams_in: &Buffer,
+        streams_out: &Buffer,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        let mut sub_ptr = sub_out_bf16.handle;
+        let mut sptr = streams_in.handle;
+        let mut post_ptr = self.scratch.hc_post_w.handle;
+        let mut comb_ptr = self.scratch.hc_comb_w.handle;
+        let mut nptr = streams_out.handle;
+        let mut hc = self.cfg.hc_mult as u32;
+        let mut h = self.cfg.hidden_size as u32;
+        let mut args: [*mut c_void; 7] = [
+            &mut sub_ptr as *mut _ as *mut c_void,
+            &mut sptr as *mut _ as *mut c_void,
+            &mut post_ptr as *mut _ as *mut c_void,
+            &mut comb_ptr as *mut _ as *mut c_void,
+            &mut nptr as *mut _ as *mut c_void,
+            &mut hc as *mut _ as *mut c_void,
+            &mut h as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `sub_out_bf16` holds `[batch, h]` u16 BF16s, `streams_in`/`streams_out` hold `[batch, hc, h]` f32s.
+        unsafe { self.k.hc_post_bf16.launch((h.div_ceil(256), hc, batch as u32), (256, 1, 1), &mut args) }
+            .map_err(cuda_err)
+    }
+
+    fn launch_hc_post_batch_bf16(&mut self, sub_out_bf16: &Buffer, batch: usize) -> Result<(), ModelError> {
+        self.launch_hc_post_batch_bf16_to(sub_out_bf16, &self.scratch.streams, &self.scratch.next_streams, batch)?;
+        std::mem::swap(&mut self.scratch.streams, &mut self.scratch.next_streams);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_mxfp4_moe_grouped(
         &self,
@@ -3910,8 +3953,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         }
 
         if use_mxf4_tc && batch > 16 {
-            // Wave 6 SMEM-tiled `32x64` fused-FP8-pack gate+up+SwiGLU + `64x64` atomic down-projection
-            // using flat 32/64-token tile tables (zero host sync, zero `moe_act`/`moe_partials` traffic).
+            // Prefill SMEM-tiled MXFP4 x FP8 TC MoE with coalesced `uint4` FP8 pack and 32-lane `atomicAdd`:
+            // - `batch > 256`: `64x64` tiles
+            // - `17..=256`: `32x64` gate+up + `64x64` down
             let max_t32 = (local_experts + (batch * top_k) / 32).max(1) as u32;
             let max_t64 = (local_experts + (batch * top_k) / 64).max(1) as u32;
             {
@@ -5364,16 +5408,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                             slice.fill(0);
                         }
                         self.comm.allreduce_sum_bf16(slice)?;
-                        let mut in_p = rb.handle;
-                        let mut out_p = self.scratch.attn_out.handle;
-                        let mut cargs: [*mut c_void; 3] = [
-                            &mut in_p as *mut _ as *mut c_void,
-                            &mut out_p as *mut _ as *mut c_void,
-                            &mut tot as *mut _ as *mut c_void,
-                        ];
-                        // SAFETY: `reduce_mapped_bf16` and `attn_out` hold `batch * h` elements.
-                        unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
-                            .map_err(cuda_err)?;
                     } else if use_mapped_f32 {
                         self.dev.synchronize().map_err(cuda_err)?;
                         let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(batch * h);
@@ -5399,12 +5433,21 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                 }
                 let moe_slot = batch_graphs.as_mut().map_or(&mut dummy_slot, |g| &mut g.moe[l]);
                 run_or_capture_graph(dev, moe_slot, use_graphs, || {
-                    self.launch_hc_post_batch_to(
-                        &attn_out_buf,
-                        &self.scratch.streams,
-                        &self.scratch.next_streams,
-                        batch,
-                    )?;
+                    if use_bf16_ar {
+                        self.launch_hc_post_batch_bf16_to(
+                            &red_bf16_buf.expect("world_size > 1"),
+                            &self.scratch.streams,
+                            &self.scratch.next_streams,
+                            batch,
+                        )?;
+                    } else {
+                        self.launch_hc_post_batch_to(
+                            &attn_out_buf,
+                            &self.scratch.streams,
+                            &self.scratch.next_streams,
+                            batch,
+                        )?;
+                    }
 
                     // 3. Batched FFN / MoE sub-block (consumes `hc_pre_b`, writes next to `hc_pre_a`).
                     self.launch_hc_mixes_batch_from(
@@ -5790,16 +5833,6 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                         self.dev.synchronize().map_err(cuda_err)?;
                         let slice = self.reduce_mapped_bf16.as_mut().expect("world_size > 1").as_u16_mut(batch * h);
                         self.comm.allreduce_sum_bf16(slice)?;
-                        let mut in_p = rb.handle;
-                        let mut out_p = self.scratch.moe_out.handle;
-                        let mut cargs: [*mut c_void; 3] = [
-                            &mut in_p as *mut _ as *mut c_void,
-                            &mut out_p as *mut _ as *mut c_void,
-                            &mut tot as *mut _ as *mut c_void,
-                        ];
-                        // SAFETY: `reduce_mapped_bf16` and `moe_out` hold `batch * h` elements.
-                        unsafe { self.k.bf16_to_f32_vec.launch((tot.div_ceil(1024), 1, 1), (256, 1, 1), &mut cargs) }
-                            .map_err(cuda_err)?;
                     } else if use_mapped_f32 {
                         self.dev.synchronize().map_err(cuda_err)?;
                         let slice = self.reduce_mapped_f32.as_mut().expect("world_size > 1").as_f32_mut(batch * h);
@@ -5816,7 +5849,11 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                     self.profile.verify_moe_rdma_us += t_mark.elapsed().as_micros() as u64;
                     t_mark = Instant::now();
                 }
-                self.launch_hc_post_batch(&moe_out_buf, batch)?;
+                if use_bf16_ar {
+                    self.launch_hc_post_batch_bf16(&red_bf16_buf.expect("world_size > 1"), batch)?;
+                } else {
+                    self.launch_hc_post_batch(&moe_out_buf, batch)?;
+                }
             }
             Ok(())
         })();

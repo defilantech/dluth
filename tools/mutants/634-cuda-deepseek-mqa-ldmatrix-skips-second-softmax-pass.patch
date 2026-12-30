@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda wave6_smem_moe_hc_proj_flash_mqa_24h_and_bf16_vec_match_oracle
+# Bug: ds_sparse_flash_mqa_tc_d512_24h_impl omits warp-xor offset 8 in online softmax l_tile reduction.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -11283,7 +11283,7 @@
+                 float w = valid_j ? expf(sc - m_new) : 0.0f;
+                 smP[h][sw_j] = ds_f32_to_bf16_rne(w);
+                 float l_tile = w;
+-                l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 8);
++                l_tile += 0.0f;
+                 l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 4);
+                 l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 2);
+                 l_tile += __shfl_xor_sync(0xffffffffu, l_tile, 1);
