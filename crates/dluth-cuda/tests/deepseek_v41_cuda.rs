@@ -3562,3 +3562,555 @@ fn gpu_vit_tc_linear_and_d64_flash_attn_match_scalar_oracles() {
     let max_diff = o_ref.iter().zip(&o_tc).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(max_diff < 5e-3, "ds_vit_attn_tc_d64 max_diff {max_diff}");
 }
+
+/// Verifies PR 1 decode kernels on GB10:
+/// 1. `ds_bf16_small_batch_b16` vs `ds_bf16_gemm` at `batch=13` (non-multiple of 8).
+/// 2. `ds_mxfp4_fp8_tc_gate_up_silu_pack_b16` + `ds_mxfp4_fp8_tc_down_b16` vs grouped TC oracle at
+///    `batch=14`, covering both `cnt > 8` (`cnt=11`) and `cnt <= 8` (`cnt=3`) experts in one launch.
+/// 3. `ds_argmax_f32_top2` exact top-1 / tie-break / top-2 across `n=1`, `n=17`, and `n=43094`.
+/// 4. `ds_filter_near_logits` at `vocab_count=43094` (non-multiple of 32) and end-to-end
+///    `DeepseekV41Cuda::verify_tokens_near` + `batch=12` suffix verification with rollback on single-rank and EP=3.
+#[test]
+fn b16_decode_kernels_and_verify_tokens_near_match_oracle() {
+    use dluth_core::f32_to_bf16;
+    use dluth_model::deepseek_v41::EngramOpts;
+    use dluth_model::inkling::sample::{Sampler, Sampling};
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    let mut rng_u = 0xB16_1214_u64;
+    let mut next_u32 = || -> u32 {
+        rng_u = rng_u.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng_u >> 32) as u32
+    };
+    let mut rng_f = 0xF32_1214_u64;
+    let mut next_f32 = |scale: f32| -> f32 {
+        rng_f = rng_f.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((((rng_f >> 32) as u32 as f64) / (u32::MAX as f64)) * 2.0 - 1.0) as f32 * scale
+    };
+    let upload = |bytes: &[u8]| {
+        let b = dev.alloc(bytes.len().max(4)).unwrap();
+        dev.upload(&b, bytes).unwrap();
+        b
+    };
+    let upload_f32 = |v: &[f32]| {
+        // SAFETY: `f32` has no padding bytes.
+        upload(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) })
+    };
+    let upload_u32 = |v: &[u32]| {
+        // SAFETY: `u32` has no padding bytes.
+        upload(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) })
+    };
+    let upload_u64 = |v: &[u64]| {
+        // SAFETY: `u64` has no padding bytes.
+        upload(unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) })
+    };
+    let download_f32 = |b: &dluth_core::Buffer, n: usize| -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        dev.download(b, &mut raw).unwrap();
+        raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
+    };
+
+    // 1. `ds_bf16_small_batch_b16` vs `ds_bf16_gemm` at batch=13.
+    {
+        let (rows, cols, batch) = (257usize, 512usize, 13usize);
+        let w_bytes: Vec<u8> = (0..rows * cols).flat_map(|_| f32_to_bf16(next_f32(0.5)).to_le_bytes()).collect();
+        let x_h: Vec<f32> = (0..batch * cols).map(|_| next_f32(0.5)).collect();
+        let d_w = upload(&w_bytes);
+        let d_x = upload_f32(&x_h);
+        let d_ref = dev.alloc(batch * rows * 4).unwrap();
+        let d_new = dev.alloc(batch * rows * 4).unwrap();
+        let (mut wp, mut xp, mut rp, mut np) = (d_w.handle, d_x.handle, d_ref.handle, d_new.handle);
+        let (mut ru, mut cu, mut bu, mut acc) = (rows as u32, cols as u32, batch as u32, 0u32);
+        let mut a_ref: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut rp as *mut _ as *mut c_void,
+            &mut ru as *mut _ as *mut c_void,
+            &mut cu as *mut _ as *mut c_void,
+            &mut bu as *mut _ as *mut c_void,
+            &mut acc as *mut _ as *mut c_void,
+        ];
+        let mut a_new: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut np as *mut _ as *mut c_void,
+            &mut ru as *mut _ as *mut c_void,
+            &mut cu as *mut _ as *mut c_void,
+            &mut bu as *mut _ as *mut c_void,
+            &mut acc as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `[rows, cols]`, `[batch, cols]`, `[batch, rows]`.
+        unsafe {
+            module.kernel("ds_bf16_gemm").unwrap().launch(
+                (ru.div_ceil(32), bu.div_ceil(16), 1),
+                (16, 16, 1),
+                &mut a_ref,
+            )
+        }
+        .unwrap();
+        // SAFETY: `batch = 13 <= 16`, `cols = 512 % 8 == 0`.
+        unsafe {
+            module.kernel("ds_bf16_small_batch_b16").unwrap().launch((ru.div_ceil(4), 1, 1), (32, 4, 1), &mut a_new)
+        }
+        .unwrap();
+        let v_ref = download_f32(&d_ref, batch * rows);
+        let v_new = download_f32(&d_new, batch * rows);
+        let max_diff = v_ref.iter().zip(&v_new).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "ds_bf16_small_batch_b16 max_diff {max_diff}");
+    }
+
+    // 2. `ds_mxfp4_fp8_tc_gate_up_silu_pack_b16` + `ds_mxfp4_fp8_tc_down_b16` at batch=14
+    //    with expert 0 receiving 11 tokens (`> 8`, exercises `has_hi`) and expert 3 receiving 3 (`<= 8`).
+    {
+        let (h, inter, batch, top_k, n_exp) = (512usize, 256usize, 14usize, 4usize, 6usize);
+        let mut w1c_b = Vec::new();
+        let mut w1s_b = Vec::new();
+        let mut w3c_b = Vec::new();
+        let mut w3s_b = Vec::new();
+        let mut w2c_b = Vec::new();
+        let mut w2s_b = Vec::new();
+        for _ in 0..n_exp {
+            let mk_codes = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
+                (0..n).map(|_| (next() & 0xff) as u8).collect()
+            };
+            let mk_scales = |n: usize, next: &mut dyn FnMut() -> u32| -> Vec<u8> {
+                (0..n).map(|_| 124 + (next() % 4) as u8).collect()
+            };
+            w1c_b.push(upload(&mk_codes(inter * h / 2, &mut next_u32)));
+            w1s_b.push(upload(&mk_scales(inter * h / 32, &mut next_u32)));
+            w3c_b.push(upload(&mk_codes(inter * h / 2, &mut next_u32)));
+            w3s_b.push(upload(&mk_scales(inter * h / 32, &mut next_u32)));
+            w2c_b.push(upload(&mk_codes(h * inter / 2, &mut next_u32)));
+            w2s_b.push(upload(&mk_scales(h * inter / 32, &mut next_u32)));
+        }
+        let p1c = upload_u64(&w1c_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p1s = upload_u64(&w1s_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p3c = upload_u64(&w3c_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p3s = upload_u64(&w3s_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p2c = upload_u64(&w2c_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+        let p2s = upload_u64(&w2s_b.iter().map(|b| b.handle).collect::<Vec<_>>());
+
+        let x_e4m3: Vec<u8> =
+            (0..batch * h).map(|_| ((next_u32() & 0x3f) as u8) | (((next_u32() & 1) as u8) << 7)).collect();
+        let x_scales: Vec<f32> = (0..batch * (h / 32)).map(|_| 0.125f32 * (1u32 << (next_u32() % 3)) as f32).collect();
+        let mut chosen_ids = Vec::with_capacity(batch * top_k);
+        for t in 0..batch {
+            // Expert 0 gets tokens 0..11 (cnt=11 > 8); expert 1 gets 0..9 (cnt=9 > 8);
+            // expert 2 gets 0..8 (cnt=8); expert 3 gets 11..14 (cnt=3 <= 8).
+            chosen_ids.push(if t < 11 { 0 } else { 3 });
+            chosen_ids.push(if t < 9 { 1 } else { 4 });
+            chosen_ids.push(if t < 8 { 2 } else { 5 });
+            chosen_ids.push(99);
+        }
+        let chosen_wts: Vec<f32> = (0..batch * top_k).map(|i| 0.15 + 0.04 * (i % 5) as f32).collect();
+
+        let d_xe = upload(&x_e4m3);
+        let d_xs = upload_f32(&x_scales);
+        let d_ids = upload_u32(&chosen_ids);
+        let d_wts = upload_f32(&chosen_wts);
+        let d_ge = dev.alloc(64 * 4).unwrap();
+        let d_gs = dev.alloc(64 * 4).unwrap();
+        let d_gc = dev.alloc(64 * 4).unwrap();
+        let d_gsl = dev.alloc(64 * 4).unwrap();
+        let d_gn = dev.alloc(4).unwrap();
+        let d_act = dev.alloc(batch * top_k * inter * 4).unwrap();
+        let d_ae_ref = dev.alloc(batch * top_k * inter).unwrap();
+        let d_as_ref = dev.alloc(batch * top_k * inter / 32).unwrap();
+        let d_ae_new = dev.alloc(batch * top_k * inter).unwrap();
+        let d_as_new = dev.alloc(batch * top_k * inter / 32).unwrap();
+        let d_part_ref = dev.alloc(batch * top_k * h * 4).unwrap();
+        let d_part_new = dev.alloc(batch * top_k * h * 4).unwrap();
+        let d_out_ref = dev.alloc(batch * h * 4).unwrap();
+        let d_out_new = dev.alloc(batch * h * 4).unwrap();
+
+        let (mut bu, mut tku, mut offu, mut locu) = (batch as u32, top_k as u32, 0u32, n_exp as u32);
+        let (mut hu, mut iu, mut lim) = (h as u32, inter as u32, 7.0f32);
+        let max_groups = (batch * top_k).min(n_exp) as u32;
+        {
+            let (mut ids, mut ge, mut gs, mut gc, mut gsl, mut gn) =
+                (d_ids.handle, d_ge.handle, d_gs.handle, d_gc.handle, d_gsl.handle, d_gn.handle);
+            let mut gargs: [*mut c_void; 10] = [
+                &mut ids as *mut _ as *mut c_void,
+                &mut bu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `batch * top_k = 56 <= 64`.
+            unsafe { module.kernel("ds_moe_group_tokens_par").unwrap().launch((1, 1, 1), (512, 1, 1), &mut gargs) }
+                .unwrap();
+        }
+        // Reference grouped path.
+        {
+            let (mut a1c, mut a1s, mut a3c, mut a3s) = (p1c.handle, p1s.handle, p3c.handle, p3s.handle);
+            let (mut xe, mut xs, mut wts) = (d_xe.handle, d_xs.handle, d_wts.handle);
+            let (mut ge, mut gs, mut gc, mut gsl, mut gn) =
+                (d_ge.handle, d_gs.handle, d_gc.handle, d_gsl.handle, d_gn.handle);
+            let mut act = d_act.handle;
+            let mut args: [*mut c_void; 17] = [
+                &mut a1c as *mut _ as *mut c_void,
+                &mut a1s as *mut _ as *mut c_void,
+                &mut a3c as *mut _ as *mut c_void,
+                &mut a3s as *mut _ as *mut c_void,
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut wts as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut act as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut lim as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 4, 256]`.
+            unsafe {
+                module.kernel("ds_mxfp4_fp8_tc_gate_up_silu_grouped").unwrap().launch(
+                    (iu / 64, max_groups, 1),
+                    (128, 1, 1),
+                    &mut args,
+                )
+            }
+            .unwrap();
+            let (mut ids, mut ae, mut asc) = (d_ids.handle, d_ae_ref.handle, d_as_ref.handle);
+            let mut pargs: [*mut c_void; 8] = [
+                &mut act as *mut _ as *mut c_void,
+                &mut ids as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 4, 256]`.
+            unsafe {
+                module.kernel("ds_act_quant_fp8_pack_routed").unwrap().launch(
+                    (iu / 32, tku, bu),
+                    (32, 1, 1),
+                    &mut pargs,
+                )
+            }
+            .unwrap();
+            let (mut a2c, mut a2s, mut part) = (p2c.handle, p2s.handle, d_part_ref.handle);
+            let mut dargs: [*mut c_void; 13] = [
+                &mut a2c as *mut _ as *mut c_void,
+                &mut a2s as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut part as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 4, 512]`.
+            unsafe {
+                module.kernel("ds_mxfp4_fp8_tc_down_grouped").unwrap().launch(
+                    (hu / 64, max_groups, 1),
+                    (128, 1, 1),
+                    &mut dargs,
+                )
+            }
+            .unwrap();
+            let mut out = d_out_ref.handle;
+            let mut sargs: [*mut c_void; 7] = [
+                &mut part as *mut _ as *mut c_void,
+                &mut ids as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 512]`.
+            unsafe { module.kernel("ds_moe_sum_partials").unwrap().launch((hu / 256, bu, 1), (256, 1, 1), &mut sargs) }
+                .unwrap();
+        }
+        // New coalesced `b16` path.
+        {
+            let (mut a1c, mut a1s, mut a3c, mut a3s) = (p1c.handle, p1s.handle, p3c.handle, p3s.handle);
+            let (mut xe, mut xs, mut wts) = (d_xe.handle, d_xs.handle, d_wts.handle);
+            let (mut ge, mut gs, mut gc, mut gsl, mut gn) =
+                (d_ge.handle, d_gs.handle, d_gc.handle, d_gsl.handle, d_gn.handle);
+            let (mut ae, mut asc) = (d_ae_new.handle, d_as_new.handle);
+            let mut args: [*mut c_void; 18] = [
+                &mut a1c as *mut _ as *mut c_void,
+                &mut a1s as *mut _ as *mut c_void,
+                &mut a3c as *mut _ as *mut c_void,
+                &mut a3s as *mut _ as *mut c_void,
+                &mut xe as *mut _ as *mut c_void,
+                &mut xs as *mut _ as *mut c_void,
+                &mut wts as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut lim as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 4, 256]`, `h=512`, `inter=256`.
+            unsafe {
+                module.kernel("ds_mxfp4_fp8_tc_gate_up_silu_pack_b16").unwrap().launch(
+                    (iu / 64, max_groups, 1),
+                    (128, 1, 1),
+                    &mut args,
+                )
+            }
+            .unwrap();
+            let (mut a2c, mut a2s, mut part) = (p2c.handle, p2s.handle, d_part_new.handle);
+            let mut dargs: [*mut c_void; 13] = [
+                &mut a2c as *mut _ as *mut c_void,
+                &mut a2s as *mut _ as *mut c_void,
+                &mut ae as *mut _ as *mut c_void,
+                &mut asc as *mut _ as *mut c_void,
+                &mut ge as *mut _ as *mut c_void,
+                &mut gs as *mut _ as *mut c_void,
+                &mut gc as *mut _ as *mut c_void,
+                &mut gsl as *mut _ as *mut c_void,
+                &mut gn as *mut _ as *mut c_void,
+                &mut part as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut iu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 4, 512]`.
+            unsafe {
+                module.kernel("ds_mxfp4_fp8_tc_down_b16").unwrap().launch(
+                    (hu / 64, max_groups, 1),
+                    (128, 1, 1),
+                    &mut dargs,
+                )
+            }
+            .unwrap();
+            let (mut ids, mut out) = (d_ids.handle, d_out_new.handle);
+            let mut sargs: [*mut c_void; 7] = [
+                &mut part as *mut _ as *mut c_void,
+                &mut ids as *mut _ as *mut c_void,
+                &mut out as *mut _ as *mut c_void,
+                &mut hu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut locu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[14, 512]`.
+            unsafe { module.kernel("ds_moe_sum_partials").unwrap().launch((hu / 256, bu, 1), (256, 1, 1), &mut sargs) }
+                .unwrap();
+        }
+        let v_ref = download_f32(&d_out_ref, batch * h);
+        let v_new = download_f32(&d_out_new, batch * h);
+        let max_diff = v_ref.iter().zip(&v_new).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "b16 MXFP4 MoE max_diff {max_diff}");
+    }
+
+    // 3. `ds_argmax_f32_top2` exact top-1 / tie-break / top-2 across small and real shard sizes.
+    for (n, vstart, tie) in [(1usize, 100u32, false), (17, 200, true), (43094, 43094, false), (43094, 0, true)] {
+        let mut logits: Vec<f32> = (0..n).map(|_| next_f32(5.0)).collect();
+        if tie && n >= 10 {
+            logits[3] = 9.5;
+            logits[n - 2] = 9.5;
+        } else if n >= 10 {
+            logits[7] = 11.25;
+            // Place runner-up on the same thread (`7 + 256`) when `n > 263` to exercise intra-thread `sec_v`.
+            if n > 263 {
+                logits[7 + 256] = 10.75;
+            } else {
+                logits[n - 1] = 10.5;
+            }
+        }
+        let d_l = upload_f32(&logits);
+        let d_out = dev.alloc(12).unwrap();
+        let (mut lp, mut op, mut nu, mut vs) = (d_l.handle, d_out.handle, n as u32, vstart);
+        let mut args: [*mut c_void; 4] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nu as *mut _ as *mut c_void,
+            &mut vs as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_l` holds `n` f32s; `d_out` holds 3 f32s.
+        unsafe { module.kernel("ds_argmax_f32_top2").unwrap().launch((1, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+        let got = download_f32(&d_out, 3);
+        let mut exp_v = f32::NEG_INFINITY;
+        let mut exp_i = 0usize;
+        let mut exp_s = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if v > exp_v || (v == exp_v && i > exp_i) {
+                if i > 0 || exp_v.is_finite() {
+                    exp_s = exp_s.max(exp_v);
+                }
+                exp_v = v;
+                exp_i = i;
+            } else if v > exp_s {
+                exp_s = v;
+            }
+        }
+        assert_eq!(got[0], exp_v, "top2 best_v mismatch n={n} tie={tie}");
+        assert_eq!(got[1] as u32, vstart + exp_i as u32, "top2 best_id mismatch n={n} tie={tie}");
+        if n > 1 {
+            assert_eq!(got[2], exp_s, "top2 second_v mismatch n={n} tie={tie}");
+        }
+    }
+
+    // 4. `ds_filter_near_logits` at `vocab_count=43094` (non-multiple of 32) matches `Sampler::pick`.
+    {
+        let (batch, vc, vstart, cap) = (3usize, 43094usize, 43094u32, 2048usize);
+        let mut logits = vec![0.0f32; batch * vc];
+        for b in 0..batch {
+            for i in 0..vc {
+                logits[b * vc + i] = -20.0 + next_f32(5.0);
+            }
+            // Plant a handful of hot tokens including the tail index `vc - 1`.
+            logits[b * vc + 13] = 6.0;
+            logits[b * vc + 1024] = 5.2;
+            logits[b * vc + vc - 1] = 4.9;
+        }
+        let best_v = vec![6.0f32; batch];
+        let delta = 2.0f32;
+        let d_l = upload_f32(&logits);
+        let d_bv = upload_f32(&best_v);
+        let d_pairs = dev.alloc(batch * cap * 8).unwrap();
+        let d_cnt = upload_u32(&vec![0u32; batch]);
+        let (mut lp, mut bp, mut pp, mut cp) = (d_l.handle, d_bv.handle, d_pairs.handle, d_cnt.handle);
+        let (mut bu, mut vcu, mut vsu, mut dlt, mut capu) = (batch as u32, vc as u32, vstart, delta, cap as u32);
+        let mut args: [*mut c_void; 9] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut bp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut bu as *mut _ as *mut c_void,
+            &mut vcu as *mut _ as *mut c_void,
+            &mut vsu as *mut _ as *mut c_void,
+            &mut dlt as *mut _ as *mut c_void,
+            &mut capu as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `d_pairs` holds `[batch, cap]` uint2s; `d_cnt`/`d_bv` hold `batch`.
+        unsafe { module.kernel("ds_filter_near_logits").unwrap().launch((64, bu, 1), (256, 1, 1), &mut args) }.unwrap();
+        let mut cnt_raw = vec![0u8; batch * 4];
+        dev.download(&d_cnt, &mut cnt_raw).unwrap();
+        for b in 0..batch {
+            let cnt = u32::from_le_bytes(cnt_raw[b * 4..(b + 1) * 4].try_into().unwrap()) as usize;
+            assert_eq!(cnt, 3, "row {b}: expected exactly the 3 planted hot tokens");
+            let mut raw = vec![0u8; cnt * 8];
+            dev.download_offset(&d_pairs, b * cap * 8, &mut raw).unwrap();
+            let mut got: Vec<(u32, f32)> = raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| {
+                    (
+                        u32::from_le_bytes(c[0..4].try_into().unwrap()),
+                        f32::from_bits(u32::from_le_bytes(c[4..8].try_into().unwrap())),
+                    )
+                })
+                .collect();
+            got.sort_by_key(|&(id, _)| id);
+            assert_eq!(got, vec![(vstart + 13, 6.0), (vstart + 1024, 5.2), (vstart + vc as u32 - 1, 4.9)]);
+        }
+    }
+
+    // 5. End-to-end `DeepseekV41Cuda::verify_tokens_near` + 12-token verify rollback on single-rank and EP=3.
+    let dir = make_gpu_dspark_fixture("b16-near");
+    let cfg = load_config(dir.path()).unwrap();
+    let weights = Weights::open_dir(dir.path()).unwrap();
+    let tokenizer = Tokenizer::from_dir(dir.path()).unwrap();
+    let prompt = [1u32, 3, 5, 7, 9, 11];
+    let cand12: Vec<u32> = (12..24).collect();
+    let sampling = Sampling { temperature: 0.8, top_p: 0.9, top_k: 16, presence_penalty: 0.0, seed: 123 };
+
+    let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tokenizer, 128).unwrap();
+    let _ = cpu.prefill_tokens(&prompt, true).unwrap();
+    let cpu_logits = cpu.verify_tokens(&cand12).unwrap();
+    cpu.commit_verified(4).unwrap();
+    let cpu_after = cpu.step_token(25).unwrap();
+    let mut s_cpu = Sampler::new(sampling);
+    let want_picks: Vec<u32> = cpu_logits.iter().map(|r| s_cpu.pick(r)).collect();
+    let delta = s_cpu.near_reach_delta().unwrap();
+
+    // Single-rank GPU: `max_verify_guesses() == 15`, 12-token `verify_tokens_near` + rollback.
+    let mut gpu = DeepseekV41Cuda::load(&dev, &module, dir.path(), cfg.clone(), &weights, &tokenizer, 128).unwrap();
+    assert_eq!(gpu.max_verify_guesses(), 15);
+    let _ = gpu.prefill_tokens(&prompt, true).unwrap();
+    let near_rows = gpu.verify_tokens_near(&cand12, delta).unwrap().expect("GPU must return Some");
+    assert_eq!(near_rows.len(), cand12.len());
+    gpu.commit_verified(4).unwrap();
+    let gpu_after = gpu.step_token(25).unwrap();
+    let mut s_gpu = Sampler::new(sampling);
+    let got_picks: Vec<u32> = near_rows.iter().map(|r| s_gpu.pick_from_top(r)).collect();
+    assert_eq!(got_picks, want_picks, "single-rank verify_tokens_near picks != CPU full verify_tokens");
+    let after_diff = cpu_after.iter().zip(&gpu_after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(after_diff < 5e-3, "post-12-token-rollback step diff {after_diff}");
+
+    // Verify adaptive DSpark stopping truncates low-margin random-weight drafts cleanly and stays prefix-exact.
+    let full_drafts = gpu.dspark_draft(25, 3).unwrap();
+    assert_eq!(full_drafts.len(), 3);
+    gpu.set_dspark_stop_ratios(0.95, 0.95);
+    let pruned_drafts = gpu.dspark_draft(25, 3).unwrap();
+    assert!(
+        !pruned_drafts.is_empty() && pruned_drafts.len() < full_drafts.len(),
+        "adaptive stop ratio 0.95 must prune low-margin drafts (got {:?} vs {:?})",
+        pruned_drafts,
+        full_drafts
+    );
+    assert_eq!(pruned_drafts[..], full_drafts[..pruned_drafts.len()]);
+    gpu.set_dspark_stop_ratios(0.0, 0.0);
+
+    // EP=3+TP=3 GPU: 12-token `verify_tokens_near` + rollback across 3 ranks.
+    let comms = InProcessComm::new_group(3).unwrap();
+    let mut handles = Vec::new();
+    for comm in comms {
+        let dir_p = dir.path().to_path_buf();
+        let cfg_r = cfg.clone();
+        let cand_r = cand12.clone();
+        handles.push(std::thread::spawn(move || {
+            let dev_r = CudaDevice::open(0).unwrap();
+            let mod_r = Module::load_embedded(&dev_r).unwrap();
+            let w_r = Weights::open_dir(&dir_p).unwrap();
+            let t_r = Tokenizer::from_dir(&dir_p).unwrap();
+            let mut g = DeepseekV41Cuda::load_with_comm(
+                &dev_r,
+                &mod_r,
+                &dir_p,
+                cfg_r.clone(),
+                &w_r,
+                &t_r,
+                128,
+                comm,
+                EngramOpts::default(),
+            )
+            .unwrap();
+            assert_eq!(g.max_verify_guesses(), 15);
+            let _ = g.prefill_tokens(&prompt, true).unwrap();
+            let rows = g.verify_tokens_near(&cand_r, delta).unwrap().expect("EP=3 GPU must return Some");
+            g.commit_verified(4).unwrap();
+            let after = g.step_token(25).unwrap();
+            let mut sr = Sampler::new(sampling);
+            let picks: Vec<u32> = rows.iter().map(|r| sr.pick_from_top(r)).collect();
+            (picks, after)
+        }));
+    }
+    for (r, h) in handles.into_iter().enumerate() {
+        let (picks, after) = h.join().unwrap();
+        assert_eq!(picks, want_picks, "EP=3 rank {r} verify_tokens_near picks != CPU");
+        let diff = cpu_after.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(diff < 5e-3, "EP=3 rank {r} post-rollback step diff {diff}");
+    }
+}

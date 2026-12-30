@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
 --- a/crates/dluth-cuda/src/deepseek_v41.rs
 +++ b/crates/dluth-cuda/src/deepseek_v41.rs
-@@ -6321,7 +6321,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
+@@ -6685,7 +6685,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
                  bytes: self.vocab_count * 4,
              };
              if let Some(mh) = &ds_markov_head {
@@ -11,4 +11,4 @@ diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deeps
 +                let _ = mh;
              }
  
-             let next_tok = if let Some((temp, base_seed)) = sampled {
+             let (next_tok, slot_conf, sampled_entry) = if let Some((temp, base_seed)) = sampled {

@@ -1,0 +1,21 @@
+# test: cargo test -p dluth-serve --test engine deepseek_v41_engine_uses_suffix_drafts_and_verify_tokens_near_bit_identically
+# Bug: DeepseekV41Engine skips verify_tokens_near and always pulls full logits for filtered sampling.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -3011,14 +3011,7 @@
+             } else {
+                 None
+             };
+-            let near_rows = if greedy_picks.is_none() {
+-                match sampler.near_reach_delta() {
+-                    Some(delta) => self.model.verify_tokens_near(&batch, delta).map_err(refused)?,
+-                    None => None,
+-                }
+-            } else {
+-                None
+-            };
++            let near_rows: Option<Vec<Vec<(u32, f32)>>> = None;
+             let v_logits = if greedy_picks.is_none() && near_rows.is_none() {
+                 Some(self.model.verify_tokens(&batch).map_err(refused)?)
+             } else {

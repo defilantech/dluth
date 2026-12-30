@@ -2820,6 +2820,9 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let mut listener_gone = false;
         let mut hit_eos = false;
         let max_guesses = self.options.guesses.min(self.model.dspark_block_size());
+        let max_verify = self.model.max_verify_guesses();
+        let suffix_depth = if self.options.guesses > 0 { max_verify } else { 0 };
+        let mut suffix_cooldown = 0usize;
 
         let gen_started = Instant::now();
         let mut emit_deltas = |deltas: &mut Vec<Delta>,
@@ -2894,14 +2897,34 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                 usize::MAX
             };
             let room_left = capacity.saturating_sub(self.model.next_position() + 1);
-            let want_drafts = if forced_think_end {
-                0
-            } else {
-                max_guesses.min(max_new.saturating_sub(generated + 1)).min(room_left).min(rem_think.saturating_sub(1))
-            };
+            let max_rem = max_new.saturating_sub(generated + 1).min(room_left).min(rem_think.saturating_sub(1));
+            let want_drafts = if forced_think_end { 0 } else { max_guesses.min(max_rem) };
+            let suffix_want = if forced_think_end { 0 } else { suffix_depth.min(max_rem) };
 
-            let use_prob_dspark = want_drafts > 0 && sampler.is_unfiltered_sampled();
-            let (drafts, prob_verify) = if use_prob_dspark {
+            // Zero-cost lossless n-gram suffix lookup over prompt + generated history: because
+            // DeepSeek-V4.1 activates 6 of 384 experts per token, each mispredicted draft adds
+            // unique expert DRAM traffic (~7 ms/token). Require an exact 6-gram match yielding
+            // >= 6 continuation tokens when DSpark is active so fresh code/prose never suffers
+            // spurious misfires, while verbatim edits and repeated blocks bypass DSpark at up to
+            // `max_verify` tokens per sweep.
+            let min_ngram = 6;
+            let suffix_min_len = if want_drafts > 0 { 6 } else { 2 };
+            let suffix_drafts = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 1 {
+                let hist = &all_tokens[..all_tokens.len() - 1];
+                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, min_ngram);
+                if cand.len() >= suffix_min_len {
+                    cand
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let used_suffix = !suffix_drafts.is_empty();
+            let use_prob_dspark = !used_suffix && want_drafts > 0 && sampler.is_unfiltered_sampled();
+            let (drafts, prob_verify) = if used_suffix {
+                (suffix_drafts, None)
+            } else if use_prob_dspark {
                 let draft_seed = sampler.next_seed();
                 let verify_seed = sampler.next_seed();
                 let temp = sampler.temperature();
@@ -2977,6 +3000,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                     }
                 }
                 self.model.commit_verified(keep).map_err(refused)?;
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
                 if hit_eos && self.model.next_position() < all_tokens.len() && self.model.next_position() < capacity {
                     let _ = self.model.step_token(self.eos);
                 }
@@ -2987,14 +3011,28 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             } else {
                 None
             };
-            let v_logits =
-                if greedy_picks.is_none() { Some(self.model.verify_tokens(&batch).map_err(refused)?) } else { None };
+            let near_rows = if greedy_picks.is_none() {
+                match sampler.near_reach_delta() {
+                    Some(delta) => self.model.verify_tokens_near(&batch, delta).map_err(refused)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let v_logits = if greedy_picks.is_none() && near_rows.is_none() {
+                Some(self.model.verify_tokens(&batch).map_err(refused)?)
+            } else {
+                None
+            };
             sweeps += 1;
             guessed += drafts.len();
 
             let mut keep = 1usize;
+            let mut accepted_here = 0usize;
             let mut next_tok = if let Some(picks) = &greedy_picks {
                 picks[0]
+            } else if let Some(rows) = &near_rows {
+                sampler.pick_from_top(&rows[0])
             } else {
                 sampler.pick(&v_logits.as_ref().expect("checked")[0])
             };
@@ -3016,6 +3054,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                 }
                 if next_tok == d {
                     guessed_right += 1;
+                    accepted_here += 1;
                     keep = i + 2;
                     if hit_eos || stopped || listener_gone || generated >= max_new {
                         all_accepted = false;
@@ -3023,6 +3062,8 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                     }
                     next_tok = if let Some(picks) = &greedy_picks {
                         picks[i + 1]
+                    } else if let Some(rows) = &near_rows {
+                        sampler.pick_from_top(&rows[i + 1])
                     } else {
                         sampler.pick(&v_logits.as_ref().expect("checked")[i + 1])
                     };
@@ -3031,6 +3072,17 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                     last_tok = next_tok;
                     break;
                 }
+            }
+            if used_suffix {
+                if accepted_here >= 2 {
+                    suffix_cooldown = 0;
+                } else if accepted_here == 0 {
+                    suffix_cooldown = 4;
+                } else {
+                    suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                }
+            } else {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
             }
             if all_accepted {
                 generated += 1;
