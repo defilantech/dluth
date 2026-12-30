@@ -107,7 +107,7 @@ fn the_released_checkpoint_passes_validation() {
             &dir,
             layer_id,
             &cfg,
-            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 4 << 30 },
+            EngramOpts { mode: EngramMode::Positional, mapped_below: 0, advise_every: 4 << 30, cache_bytes: 0 },
         )
         .unwrap();
         assert!(table.is_positional());
