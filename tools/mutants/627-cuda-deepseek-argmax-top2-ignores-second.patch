@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test deepseek_v41_cuda b16_decode_kernels_and_verify_tokens_near_match_oracle
+# Bug: ds_argmax_f32_top2 skips updating sec_v when a lane sees a new runner-up.
+diff --git a/crates/dluth-cuda/kernels/deepseek_v41.cu b/crates/dluth-cuda/kernels/deepseek_v41.cu
+--- a/crates/dluth-cuda/kernels/deepseek_v41.cu
++++ b/crates/dluth-cuda/kernels/deepseek_v41.cu
+@@ -5883,7 +5883,7 @@
+             best_i = i;
+             has_any = 1;
+         } else if (v > sec_v) {
+-            sec_v = v;
++            sec_v = -3.402823466e+38f;
+         }
+     }
+ 

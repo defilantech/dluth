@@ -28,6 +28,7 @@ const OP_SNAPSHOT: u32 = 12;
 const OP_RESTORE: u32 = 13;
 const OP_EVICT_SNAPSHOT: u32 = 14;
 const OP_PREFILL_LOOKAHEAD: u32 = 15;
+const OP_VERIFY_NEAR: u32 = 16;
 const CMD_LEN: usize = 12; // 48 bytes -> single inline RoCE v2 RDMA send (<= 64 B)
 const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
 
@@ -181,6 +182,10 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
         self.inner.dspark_block_size()
     }
 
+    fn max_verify_guesses(&self) -> usize {
+        self.inner.max_verify_guesses()
+    }
+
     fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<Vec<u32>, ModelError> {
         if self.comm.world_size() > 1 {
             let mut cmd = [0u32; CMD_LEN];
@@ -243,6 +248,25 @@ impl<M: DeepseekV41Model> DeepseekV41Model for CoordinatedDeepseekV41<M> {
             }
         }
         self.inner.verify_tokens_greedy(tokens)
+    }
+
+    fn verify_tokens_near(&mut self, tokens: &[u32], delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_VERIFY_NEAR;
+            cmd[1] = tokens.len() as u32;
+            cmd[2] = delta.to_bits();
+            let inline_cap = CMD_LEN - 3;
+            if tokens.len() <= inline_cap {
+                cmd[3..3 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
+        }
+        self.inner.verify_tokens_near(tokens, delta)
     }
 
     fn verify_tokens_sampled(&mut self, tokens: &[u32], temperature: f32, seed: u64) -> Result<Vec<u32>, ModelError> {
@@ -375,6 +399,18 @@ pub fn run_deepseek_v41_worker<M: DeepseekV41Model>(model: &mut M, comm: &dyn Co
                     let mut buf = vec![0u32; count];
                     comm.broadcast_u32(0, &mut buf)?;
                     let _ = model.verify_tokens_greedy(&buf)?;
+                }
+            }
+            OP_VERIFY_NEAR => {
+                let count = cmd[1] as usize;
+                let delta = f32::from_bits(cmd[2]);
+                let inline_cap = CMD_LEN - 3;
+                if count <= inline_cap {
+                    let _ = model.verify_tokens_near(&cmd[3..3 + count], delta)?;
+                } else {
+                    let mut buf = vec![0u32; count];
+                    comm.broadcast_u32(0, &mut buf)?;
+                    let _ = model.verify_tokens_near(&buf, delta)?;
                 }
             }
             OP_VERIFY_SAMPLED => {
