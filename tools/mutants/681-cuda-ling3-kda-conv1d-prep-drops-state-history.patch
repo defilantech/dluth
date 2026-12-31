@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7c_splitk_mla_fused_kda_and_epilogues_match_oracles
+# Bug: Fused KDA conv1d+prep drops the s0 conv state history at chunk boundary t < 3.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6773,7 +6773,7 @@
+         float xt = __ldg(&x[base]);
+         float s2 = (t >= 1u) ? __ldg(&x[(size_t)(t - 1u) * channels + c]) : __ldg(&st[(size_t)c * 3u + 2u]);
+         float s1 = (t >= 2u) ? __ldg(&x[(size_t)(t - 2u) * channels + c]) : __ldg(&st[(size_t)c * 3u + (1u + t)]);
+-        float s0 = (t >= 3u) ? __ldg(&x[(size_t)(t - 3u) * channels + c]) : __ldg(&st[(size_t)c * 3u + t]);
++        float s0 = (t >= 3u) ? __ldg(&x[(size_t)(t - 3u) * channels + c]) : 0.0f;
+         return l3_silu(fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, xt * w3))));
+     };
+ 
