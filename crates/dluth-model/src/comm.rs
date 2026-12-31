@@ -98,6 +98,10 @@ struct InProcessState {
     world_size: usize,
     phase: u64,
     arrived: usize,
+    /// Number of non-last ranks from the previous phase that have not yet copied its output.
+    /// New collectives wait until `draining == 0` so back-to-back broadcasts cannot overwrite
+    /// `bcast_u32` or `reduced` before slower threads wake up and read them.
+    draining: usize,
     expected_len: Option<usize>,
     partials: Vec<Vec<f32>>,
     reduced: Vec<f32>,
@@ -127,6 +131,7 @@ impl InProcessComm {
                 world_size,
                 phase: 0,
                 arrived: 0,
+                draining: 0,
                 expected_len: None,
                 partials: vec![Vec::new(); world_size],
                 reduced: Vec::new(),
@@ -150,6 +155,9 @@ impl Comm for InProcessComm {
 
     fn allreduce_sum_f32(&self, buf: &mut [f32]) -> Result<(), ModelError> {
         let mut st = self.group.state.lock().expect("in-process comm poisoned");
+        while st.draining > 0 {
+            st = self.group.cv.wait(st).expect("in-process comm poisoned");
+        }
         let my_phase = st.phase;
         if let Some(len) = st.expected_len {
             if len != buf.len() {
@@ -163,7 +171,8 @@ impl Comm for InProcessComm {
         st.partials[self.rank].extend_from_slice(buf);
         st.arrived += 1;
 
-        if st.arrived == st.world_size {
+        let is_last = st.arrived == st.world_size;
+        if is_last {
             if st.error.is_none() {
                 let len = buf.len();
                 let ws = st.world_size;
@@ -178,6 +187,7 @@ impl Comm for InProcessComm {
             }
             st.arrived = 0;
             st.expected_len = None;
+            st.draining = st.world_size - 1;
             st.phase += 1;
             self.group.cv.notify_all();
         } else {
@@ -186,17 +196,29 @@ impl Comm for InProcessComm {
             }
         }
 
-        if let Some(err) = &st.error {
-            return Err(ModelError::Format(err.clone()));
+        let res = match &st.error {
+            Some(err) => Err(ModelError::Format(err.clone())),
+            None => {
+                buf.copy_from_slice(&st.reduced);
+                Ok(())
+            }
+        };
+        if !is_last {
+            st.draining -= 1;
+            if st.draining == 0 {
+                self.group.cv.notify_all();
+            }
         }
-        buf.copy_from_slice(&st.reduced);
-        Ok(())
+        res
     }
 
     fn broadcast_u32(&self, root: usize, buf: &mut [u32]) -> Result<(), ModelError> {
         let mut st = self.group.state.lock().expect("in-process comm poisoned");
         if root >= st.world_size {
             return Err(ModelError::Format(format!("broadcast root {root} >= world_size {}", st.world_size)));
+        }
+        while st.draining > 0 {
+            st = self.group.cv.wait(st).expect("in-process comm poisoned");
         }
         let my_phase = st.phase;
         if let Some(len) = st.expected_len {
@@ -213,9 +235,11 @@ impl Comm for InProcessComm {
         }
         st.arrived += 1;
 
-        if st.arrived == st.world_size {
+        let is_last = st.arrived == st.world_size;
+        if is_last {
             st.arrived = 0;
             st.expected_len = None;
+            st.draining = st.world_size - 1;
             st.phase += 1;
             self.group.cv.notify_all();
         } else {
@@ -224,17 +248,29 @@ impl Comm for InProcessComm {
             }
         }
 
-        if let Some(err) = &st.error {
-            return Err(ModelError::Format(err.clone()));
+        let res = match &st.error {
+            Some(err) => Err(ModelError::Format(err.clone())),
+            None => {
+                if self.rank != root {
+                    buf.copy_from_slice(&st.bcast_u32);
+                }
+                Ok(())
+            }
+        };
+        if !is_last {
+            st.draining -= 1;
+            if st.draining == 0 {
+                self.group.cv.notify_all();
+            }
         }
-        if self.rank != root {
-            buf.copy_from_slice(&st.bcast_u32);
-        }
-        Ok(())
+        res
     }
 
     fn barrier(&self) -> Result<(), ModelError> {
         let mut st = self.group.state.lock().expect("in-process comm poisoned");
+        while st.draining > 0 {
+            st = self.group.cv.wait(st).expect("in-process comm poisoned");
+        }
         let my_phase = st.phase;
         st.arrived += 1;
         if st.arrived == st.world_size {
@@ -497,8 +533,8 @@ impl Comm for TcpBootstrap {
     }
 
     fn barrier(&self) -> Result<(), ModelError> {
-        let mut dummy = [0u32; 1];
-        self.broadcast_u32(0, &mut dummy)
+        let mut dummy = [0.0f32; 1];
+        self.allreduce_sum_f32(&mut dummy)
     }
 }
 
