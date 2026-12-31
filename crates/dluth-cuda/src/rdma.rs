@@ -37,7 +37,7 @@ pub struct RdmaConfig {
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 4 * 1024 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 6 * 1024 * 1024 }
     }
 }
 
@@ -198,24 +198,39 @@ unsafe fn sum_f32_three_slice(
     end: usize,
 ) {
     use std::arch::aarch64::{vaddq_f32, vld1q_f32, vst1q_f32};
-    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all 5 caller-owned slices and
+    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all active caller-owned slices and
     // disjoint across worker threads. Computes exact IEEE-754 `((a + b) + c)` lane-by-lane.
     unsafe {
         let mut i = start;
-        while i + 4 <= end {
-            let va = vld1q_f32(a.add(i));
-            let vb = vld1q_f32(b.add(i));
-            let vc = vld1q_f32(c.add(i));
-            let sum = vaddq_f32(vaddq_f32(va, vb), vc);
-            vst1q_f32(out_local.add(i), sum);
-            vst1q_f32(out_reply.add(i), sum);
-            i += 4;
-        }
-        while i < end {
-            let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
-            *out_local.add(i) = sum;
-            *out_reply.add(i) = sum;
-            i += 1;
+        if out_reply.is_null() {
+            while i + 4 <= end {
+                let va = vld1q_f32(a.add(i));
+                let vb = vld1q_f32(b.add(i));
+                let vc = vld1q_f32(c.add(i));
+                let sum = vaddq_f32(vaddq_f32(va, vb), vc);
+                vst1q_f32(out_local.add(i), sum);
+                i += 4;
+            }
+            while i < end {
+                *out_local.add(i) = (*a.add(i) + *b.add(i)) + *c.add(i);
+                i += 1;
+            }
+        } else {
+            while i + 4 <= end {
+                let va = vld1q_f32(a.add(i));
+                let vb = vld1q_f32(b.add(i));
+                let vc = vld1q_f32(c.add(i));
+                let sum = vaddq_f32(vaddq_f32(va, vb), vc);
+                vst1q_f32(out_local.add(i), sum);
+                vst1q_f32(out_reply.add(i), sum);
+                i += 4;
+            }
+            while i < end {
+                let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
+                *out_local.add(i) = sum;
+                *out_reply.add(i) = sum;
+                i += 1;
+            }
         }
     }
 }
@@ -232,12 +247,21 @@ unsafe fn sum_f32_three_slice(
     start: usize,
     end: usize,
 ) {
-    for i in start..end {
-        // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
-        unsafe {
-            let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
-            *out_local.add(i) = sum;
-            *out_reply.add(i) = sum;
+    if out_reply.is_null() {
+        for i in start..end {
+            // SAFETY: `i < end <= len` is within all 4 slices and disjoint across worker threads.
+            unsafe {
+                *out_local.add(i) = (*a.add(i) + *b.add(i)) + *c.add(i);
+            }
+        }
+    } else {
+        for i in start..end {
+            // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
+            unsafe {
+                let sum = (*a.add(i) + *b.add(i)) + *c.add(i);
+                *out_local.add(i) = sum;
+                *out_reply.add(i) = sum;
+            }
         }
     }
 }
@@ -258,7 +282,7 @@ unsafe fn sum_bf16_three_slice(
         vaddq_f32, vaddq_u32, vandq_u32, vbslq_u32, vcgtq_u32, vdupq_n_u32, vld1_u16, vmovn_u32, vorrq_u32,
         vreinterpretq_f32_u32, vreinterpretq_u32_f32, vshll_n_u16, vshrq_n_u32, vst1_u16,
     };
-    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all 5 caller-owned slices and
+    // SAFETY: NEON is mandatory on AArch64; `start..end` is within all active caller-owned slices and
     // disjoint across worker threads (`out_local` may alias one of `a`/`b`/`c` at the same index).
     // Matches `f32_to_bf16_rne((bf16(a) + bf16(b)) + bf16(c))` bit-for-bit including NaN quietening
     // and ties-to-even rounding.
@@ -270,32 +294,59 @@ unsafe fn sum_bf16_three_slice(
         let qnan_bit = vdupq_n_u32(0x0040);
 
         let mut i = start;
-        while i + 4 <= end {
-            let d16 = vld1_u16(a.add(i));
-            let a16 = vld1_u16(b.add(i));
-            let b16 = vld1_u16(c.add(i));
-            let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
-            let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
-            let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
-            let sum = vaddq_f32(vaddq_f32(df, af), bf);
-            let bits = vreinterpretq_u32_f32(sum);
-            let hi = vshrq_n_u32::<16>(bits);
-            let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);
-            let lsb = vandq_u32(hi, one);
-            let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, vaddq_u32(round_base, lsb)));
-            let nan_res = vorrq_u32(hi, qnan_bit);
-            let out32 = vbslq_u32(is_nan, nan_res, rounded);
-            let out16 = vmovn_u32(out32);
-            vst1_u16(out_local.add(i), out16);
-            vst1_u16(out_reply.add(i), out16);
-            i += 4;
-        }
-        while i < end {
-            let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
-            let out = f32_to_bf16_rne(sum);
-            *out_local.add(i) = out;
-            *out_reply.add(i) = out;
-            i += 1;
+        if out_reply.is_null() {
+            while i + 4 <= end {
+                let d16 = vld1_u16(a.add(i));
+                let a16 = vld1_u16(b.add(i));
+                let b16 = vld1_u16(c.add(i));
+                let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
+                let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
+                let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
+                let sum = vaddq_f32(vaddq_f32(df, af), bf);
+                let bits = vreinterpretq_u32_f32(sum);
+                let hi = vshrq_n_u32::<16>(bits);
+                let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);
+                let lsb = vandq_u32(hi, one);
+                let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, vaddq_u32(round_base, lsb)));
+                let nan_res = vorrq_u32(hi, qnan_bit);
+                let out32 = vbslq_u32(is_nan, nan_res, rounded);
+                let out16 = vmovn_u32(out32);
+                vst1_u16(out_local.add(i), out16);
+                i += 4;
+            }
+            while i < end {
+                let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+                *out_local.add(i) = f32_to_bf16_rne(sum);
+                i += 1;
+            }
+        } else {
+            while i + 4 <= end {
+                let d16 = vld1_u16(a.add(i));
+                let a16 = vld1_u16(b.add(i));
+                let b16 = vld1_u16(c.add(i));
+                let df = vreinterpretq_f32_u32(vshll_n_u16::<16>(d16));
+                let af = vreinterpretq_f32_u32(vshll_n_u16::<16>(a16));
+                let bf = vreinterpretq_f32_u32(vshll_n_u16::<16>(b16));
+                let sum = vaddq_f32(vaddq_f32(df, af), bf);
+                let bits = vreinterpretq_u32_f32(sum);
+                let hi = vshrq_n_u32::<16>(bits);
+                let is_nan = vcgtq_u32(vandq_u32(bits, abs_mask), inf_bits);
+                let lsb = vandq_u32(hi, one);
+                let rounded = vshrq_n_u32::<16>(vaddq_u32(bits, vaddq_u32(round_base, lsb)));
+                let nan_res = vorrq_u32(hi, qnan_bit);
+                let out32 = vbslq_u32(is_nan, nan_res, rounded);
+                let out16 = vmovn_u32(out32);
+                vst1_u16(out_local.add(i), out16);
+                vst1_u16(out_reply.add(i), out16);
+                i += 4;
+            }
+            while i < end {
+                let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+                let out = f32_to_bf16_rne(sum);
+                *out_local.add(i) = out;
+                *out_reply.add(i) = out;
+                i += 1;
+            }
         }
     }
 }
@@ -312,13 +363,23 @@ unsafe fn sum_bf16_three_slice(
     start: usize,
     end: usize,
 ) {
-    for i in start..end {
-        // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
-        unsafe {
-            let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
-            let out = f32_to_bf16_rne(sum);
-            *out_local.add(i) = out;
-            *out_reply.add(i) = out;
+    if out_reply.is_null() {
+        for i in start..end {
+            // SAFETY: `i < end <= len` is within all 4 slices and disjoint across worker threads.
+            unsafe {
+                let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+                *out_local.add(i) = f32_to_bf16_rne(sum);
+            }
+        }
+    } else {
+        for i in start..end {
+            // SAFETY: `i < end <= len` is within all 5 slices and disjoint across worker threads.
+            unsafe {
+                let sum = (bf16_to_f32(*a.add(i)) + bf16_to_f32(*b.add(i))) + bf16_to_f32(*c.add(i));
+                let out = f32_to_bf16_rne(sum);
+                *out_local.add(i) = out;
+                *out_reply.add(i) = out;
+            }
         }
     }
 }
@@ -499,6 +560,7 @@ mod imp {
     const PIPE_DEPTH: usize = 4;
     const SEND_RING: usize = PIPE_DEPTH;
     const RECV_RING: usize = 16;
+    const TRIANGLE_RECV_RING: usize = 4;
     const DUAL_RAIL_MIN_BYTES: usize = 65_536;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -630,6 +692,12 @@ mod imp {
         gid: [u8; 16],
     }
 
+    struct DirectMr {
+        addr: usize,
+        len: usize,
+        mr: *mut ibv::ibv_mr,
+    }
+
     /// Self-contained RC Queue Pair bound to the exact HCA facing one remote peer.
     struct PeerLink {
         hca_name: String,
@@ -642,6 +710,8 @@ mod imp {
         send_bufs: Vec<RegisteredBuf>,
         /// Master-owned MRs registering `RdmaInner::reply_bufs` on this peer's PD (empty on workers).
         reply_mrs: Vec<*mut ibv::ibv_mr>,
+        /// Caller-pinned Direct MRs (e.g. mapped CUDA buffers) enabling zero-copy RDMA sends.
+        direct_mrs: Vec<DirectMr>,
         recv_bufs: Vec<RegisteredBuf>,
         recv_idx: usize,
         local_ep: QpEndpoint,
@@ -653,7 +723,8 @@ mod imp {
             hca: &ActiveHca,
             psn: u32,
             max_bytes: usize,
-            need_send_bufs: bool,
+            send_ring: usize,
+            recv_ring: usize,
             shared_replies: Option<&[Box<[u32]>]>,
         ) -> Result<Self, ModelError> {
             let mut count = 0i32;
@@ -757,14 +828,14 @@ mod imp {
                     reply_mrs.push(mr);
                 }
             }
-            if need_send_bufs {
-                send_bufs.reserve(SEND_RING);
-                for _ in 0..SEND_RING {
+            if send_ring > 0 {
+                send_bufs.reserve(send_ring);
+                for _ in 0..send_ring {
                     send_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
                 }
             }
-            let mut recv_bufs = Vec::with_capacity(RECV_RING);
-            for _ in 0..RECV_RING {
+            let mut recv_bufs = Vec::with_capacity(recv_ring);
+            for _ in 0..recv_ring {
                 recv_bufs.push(RegisteredBuf::new(pd, max_bytes)?);
             }
             // SAFETY: `qp` is non-null and holds its assigned `qp_num`.
@@ -779,6 +850,7 @@ mod imp {
                 qp,
                 send_bufs,
                 reply_mrs,
+                direct_mrs: Vec::new(),
                 recv_bufs,
                 recv_idx: 0,
                 local_ep,
@@ -790,6 +862,18 @@ mod imp {
             // SAFETY: `self.reply_mrs[slot]` is non-null and valid until `Drop`.
             unsafe { (*self.reply_mrs[slot]).lkey }
         }
+
+        fn find_direct_lkey(&self, ptr: *const u8, byte_len: usize) -> Option<u32> {
+            let start = ptr as usize;
+            let end = start.checked_add(byte_len)?;
+            for d in &self.direct_mrs {
+                if start >= d.addr && end <= d.addr + d.len {
+                    // SAFETY: `d.mr` is non-null and valid until unregistered or `PeerLink::drop`.
+                    return Some(unsafe { (*d.mr).lkey });
+                }
+            }
+            None
+        }
     }
 
     impl Drop for PeerLink {
@@ -800,6 +884,14 @@ mod imp {
                     ibv::ibv_destroy_qp(self.qp);
                 }
                 self.qp = std::ptr::null_mut();
+            }
+            for d in self.direct_mrs.drain(..) {
+                if !d.mr.is_null() {
+                    // SAFETY: deregister Direct MR before deallocating PD.
+                    unsafe {
+                        ibv::ibv_dereg_mr(d.mr);
+                    }
+                }
             }
             for sb in &mut self.send_bufs {
                 if !sb.mr.is_null() {
@@ -1150,7 +1242,14 @@ mod imp {
                     };
                     for (rl, &local_idx) in pair_list.iter().enumerate() {
                         let psn = ((rank as u32 + 1) * 1009 + (pi * 4 + rl) as u32) & 0x00ff_ffff;
-                        peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, true, Some(&reply_bufs))?);
+                        peers.push(PeerLink::create(
+                            &hcas[local_idx],
+                            psn,
+                            cfg.max_bytes,
+                            1,
+                            TRIANGLE_RECV_RING,
+                            Some(&reply_bufs),
+                        )?);
                     }
                 }
 
@@ -1191,12 +1290,19 @@ mod imp {
                     for (worker, wgids) in all_gids.iter().enumerate().skip(1) {
                         let (local_idx, _) = match_hca_pair(rank0_gids, wgids);
                         let psn = ((rank as u32 + 1) * 1009 + (worker - 1) as u32) & 0x00ff_ffff;
-                        peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, false, Some(&reply_bufs))?);
+                        peers.push(PeerLink::create(
+                            &hcas[local_idx],
+                            psn,
+                            cfg.max_bytes,
+                            0,
+                            RECV_RING,
+                            Some(&reply_bufs),
+                        )?);
                     }
                 } else {
                     let (_, local_idx) = match_hca_pair(rank0_gids, &all_gids[rank]);
                     let psn = ((rank as u32 + 1) * 1009) & 0x00ff_ffff;
-                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, true, None)?);
+                    peers.push(PeerLink::create(&hcas[local_idx], psn, cfg.max_bytes, SEND_RING, RECV_RING, None)?);
                 }
 
                 // Phase 2 (star): exchange per-peer QP endpoints (`lid`, `qpn`, `psn`, `gid`).
@@ -1542,7 +1648,7 @@ mod imp {
                                 *dst = src.to_bits();
                             }
                             post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((src_peer_idx << 5) | slot) as u64)?;
-                            peer.recv_idx = (slot + 1) % RECV_RING;
+                            peer.recv_idx = (slot + 1) % peer.recv_bufs.len();
                         }
                     }
                 }
@@ -1582,6 +1688,51 @@ mod imp {
         fn barrier(&self) -> Result<(), ModelError> {
             self.bootstrap.barrier()
         }
+
+        unsafe fn register_direct_buf(&self, ptr: *const u8, len: usize) {
+            if ptr.is_null() || len == 0 {
+                return;
+            }
+            let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            let addr = ptr as usize;
+            let access =
+                (ibv::IBV_ACCESS_LOCAL_WRITE | ibv::IBV_ACCESS_REMOTE_WRITE | ibv::IBV_ACCESS_REMOTE_READ) as i32;
+            for peer in &mut inner.peers {
+                if peer.direct_mrs.iter().any(|d| d.addr == addr && d.len == len) {
+                    continue;
+                }
+                // SAFETY: caller upholds the `Comm::register_direct_buf` contract that `[ptr, ptr + len)`
+                // remains valid and unmoved until `unregister_direct_buf(ptr)` is called.
+                let mr = unsafe { ibv::dluth_ibv_reg_mr(peer.pd, ptr as *mut c_void, len, access) };
+                if !mr.is_null() {
+                    peer.direct_mrs.push(DirectMr { addr, len, mr });
+                }
+            }
+        }
+
+        fn unregister_direct_buf(&self, ptr: *const u8) {
+            if ptr.is_null() {
+                return;
+            }
+            let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            let addr = ptr as usize;
+            for peer in &mut inner.peers {
+                peer.direct_mrs.retain(|d| {
+                    if d.addr == addr {
+                        if !d.mr.is_null() {
+                            // SAFETY: `d.mr` was registered on `peer.pd` and caller is unregistering
+                            // before freeing the backing memory.
+                            unsafe {
+                                ibv::ibv_dereg_mr(d.mr);
+                            }
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
     }
 
     /// 1-hop direct-mesh 3-node ReduceScatter + AllGather for F32 preserving exact `(r0 + r1) + r2` order.
@@ -1618,12 +1769,15 @@ mod imp {
                     }
                     let byte_len = (r_hi - r_lo) * 4;
                     let link = &mut peers[pi * n_rails + rl];
-                    // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
-                    let src = unsafe {
-                        std::slice::from_raw_parts(buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8, byte_len)
-                    };
-                    pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
-                    post_send(link.qp, &link.send_bufs[0], byte_len, 100 + (pi * 4 + rl) as u64)?;
+                    let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
+                    if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
+                        post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 100 + (pi * 4 + rl) as u64)?;
+                    } else {
+                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                        let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
+                        pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                        post_send(link.qp, &link.send_bufs[0], byte_len, 100 + (pi * 4 + rl) as u64)?;
+                    }
                     rs_sent[pi][rl] = true;
                 }
             }
@@ -1648,7 +1802,14 @@ mod imp {
                     let p0_ptr = peers[idx0].recv_bufs[rslot0].data.as_ptr();
                     let p1_ptr = peers[idx1].recv_bufs[rslot1].data.as_ptr();
                     let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
-                    let reply_ptr = reply_bufs[rl].as_mut_ptr() as *mut f32;
+                    let direct_ag = peers[idx0]
+                        .find_direct_lkey(local_ptr as *const u8, byte_len)
+                        .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len));
+                    let reply_ptr = if direct_ag.is_some() {
+                        std::ptr::null_mut()
+                    } else {
+                        reply_bufs[rl].as_mut_ptr() as *mut f32
+                    };
                     let (a, b, c_ptr) = match rank {
                         0 => (local_ptr as *const f32, p0_ptr, p1_ptr),
                         1 => (p0_ptr, local_ptr as *const f32, p1_ptr),
@@ -1665,7 +1826,7 @@ mod imp {
                             len: rn,
                         });
                     } else {
-                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
+                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and (if non-null) `reply_ptr`.
                         unsafe {
                             sum_f32_three_slice(a, b, c_ptr, local_ptr, reply_ptr, 0, rn);
                         }
@@ -1676,18 +1837,36 @@ mod imp {
                         max_bytes,
                         ((idx0 << 5) | rslot0) as u64,
                     )?;
-                    peers[idx0].recv_idx = (rslot0 + 1) % RECV_RING;
+                    peers[idx0].recv_idx = (rslot0 + 1) % peers[idx0].recv_bufs.len();
                     post_recv(
                         peers[idx1].qp,
                         &peers[idx1].recv_bufs[rslot1],
                         max_bytes,
                         ((idx1 << 5) | rslot1) as u64,
                     )?;
-                    peers[idx1].recv_idx = (rslot1 + 1) % RECV_RING;
+                    peers[idx1].recv_idx = (rslot1 + 1) % peers[idx1].recv_bufs.len();
 
-                    let reply_addr = reply_bufs[rl].as_ptr() as u64;
-                    post_send_raw(peers[idx0].qp, reply_addr, peers[idx0].reply_lkey(rl), byte_len, 200 + rl as u64)?;
-                    post_send_raw(peers[idx1].qp, reply_addr, peers[idx1].reply_lkey(rl), byte_len, 210 + rl as u64)?;
+                    if let Some((lkey0, lkey1)) = direct_ag {
+                        let local_addr = local_ptr as u64;
+                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 200 + rl as u64)?;
+                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 210 + rl as u64)?;
+                    } else {
+                        let reply_addr = reply_bufs[rl].as_ptr() as u64;
+                        post_send_raw(
+                            peers[idx0].qp,
+                            reply_addr,
+                            peers[idx0].reply_lkey(rl),
+                            byte_len,
+                            200 + rl as u64,
+                        )?;
+                        post_send_raw(
+                            peers[idx1].qp,
+                            reply_addr,
+                            peers[idx1].reply_lkey(rl),
+                            byte_len,
+                            210 + rl as u64,
+                        )?;
+                    }
                     ag_sent[rl] = true;
                 }
             }
@@ -1713,7 +1892,7 @@ mod imp {
                         };
                         pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
                         post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
-                        link.recv_idx = (rslot + 1) % RECV_RING;
+                        link.recv_idx = (rslot + 1) % link.recv_bufs.len();
                     }
                 }
                 for rl in 0..active_rails {
@@ -1761,12 +1940,15 @@ mod imp {
                     }
                     let byte_len = (r_hi - r_lo) * 2;
                     let link = &mut peers[pi * n_rails + rl];
-                    // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
-                    let src = unsafe {
-                        std::slice::from_raw_parts(buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8, byte_len)
-                    };
-                    pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
-                    post_send(link.qp, &link.send_bufs[0], byte_len, 300 + (pi * 4 + rl) as u64)?;
+                    let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
+                    if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
+                        post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 300 + (pi * 4 + rl) as u64)?;
+                    } else {
+                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                        let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
+                        pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                        post_send(link.qp, &link.send_bufs[0], byte_len, 300 + (pi * 4 + rl) as u64)?;
+                    }
                     rs_sent[pi][rl] = true;
                 }
             }
@@ -1791,7 +1973,14 @@ mod imp {
                     let p0_ptr = peers[idx0].recv_bufs[rslot0].as_u16_slice().as_ptr();
                     let p1_ptr = peers[idx1].recv_bufs[rslot1].as_u16_slice().as_ptr();
                     let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
-                    let reply_ptr = reply_bufs[rl].as_mut_ptr() as *mut u16;
+                    let direct_ag = peers[idx0]
+                        .find_direct_lkey(local_ptr as *const u8, byte_len)
+                        .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len));
+                    let reply_ptr = if direct_ag.is_some() {
+                        std::ptr::null_mut()
+                    } else {
+                        reply_bufs[rl].as_mut_ptr() as *mut u16
+                    };
                     let (a, b, c_ptr) = match rank {
                         0 => (local_ptr as *const u16, p0_ptr, p1_ptr),
                         1 => (p0_ptr, local_ptr as *const u16, p1_ptr),
@@ -1808,7 +1997,7 @@ mod imp {
                             len: rn,
                         });
                     } else {
-                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and `reply_ptr`.
+                        // SAFETY: `[0, rn)` is within `a`, `b`, `c_ptr`, `local_ptr`, and (if non-null) `reply_ptr`.
                         unsafe {
                             sum_bf16_three_slice(a, b, c_ptr, local_ptr, reply_ptr, 0, rn);
                         }
@@ -1819,18 +2008,36 @@ mod imp {
                         max_bytes,
                         ((idx0 << 5) | rslot0) as u64,
                     )?;
-                    peers[idx0].recv_idx = (rslot0 + 1) % RECV_RING;
+                    peers[idx0].recv_idx = (rslot0 + 1) % peers[idx0].recv_bufs.len();
                     post_recv(
                         peers[idx1].qp,
                         &peers[idx1].recv_bufs[rslot1],
                         max_bytes,
                         ((idx1 << 5) | rslot1) as u64,
                     )?;
-                    peers[idx1].recv_idx = (rslot1 + 1) % RECV_RING;
+                    peers[idx1].recv_idx = (rslot1 + 1) % peers[idx1].recv_bufs.len();
 
-                    let reply_addr = reply_bufs[rl].as_ptr() as u64;
-                    post_send_raw(peers[idx0].qp, reply_addr, peers[idx0].reply_lkey(rl), byte_len, 400 + rl as u64)?;
-                    post_send_raw(peers[idx1].qp, reply_addr, peers[idx1].reply_lkey(rl), byte_len, 410 + rl as u64)?;
+                    if let Some((lkey0, lkey1)) = direct_ag {
+                        let local_addr = local_ptr as u64;
+                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 400 + rl as u64)?;
+                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 410 + rl as u64)?;
+                    } else {
+                        let reply_addr = reply_bufs[rl].as_ptr() as u64;
+                        post_send_raw(
+                            peers[idx0].qp,
+                            reply_addr,
+                            peers[idx0].reply_lkey(rl),
+                            byte_len,
+                            400 + rl as u64,
+                        )?;
+                        post_send_raw(
+                            peers[idx1].qp,
+                            reply_addr,
+                            peers[idx1].reply_lkey(rl),
+                            byte_len,
+                            410 + rl as u64,
+                        )?;
+                    }
                     ag_sent[rl] = true;
                 }
             }
@@ -1856,7 +2063,7 @@ mod imp {
                         };
                         pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
                         post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
-                        link.recv_idx = (rslot + 1) % RECV_RING;
+                        link.recv_idx = (rslot + 1) % link.recv_bufs.len();
                     }
                 }
                 for rl in 0..active_rails {
@@ -2021,6 +2228,33 @@ mod tests {
             let want = f32_to_bf16_rne((bf16_to_f32(b0[i]) + bf16_to_f32(br0[i])) + bf16_to_f32(br1[i]));
             assert_eq!(b_local[i], want);
             assert_eq!(b_reply[i], want);
+        }
+
+        // Direct-MR in-place mode (`out_reply = null`): must match scalar order without writing a reply buffer.
+        let mut f_inplace = a_init.clone();
+        pool.execute(PoolJob::SumF32Three {
+            a: f_inplace.as_ptr(),
+            b: r0.as_ptr(),
+            c: r1.as_ptr(),
+            out_local: f_inplace.as_mut_ptr(),
+            out_reply: std::ptr::null_mut(),
+            len: n,
+        });
+        for i in 0..n {
+            assert_eq!(f_inplace[i].to_bits(), ((a_init[i] + r0[i]) + r1[i]).to_bits());
+        }
+        let mut b_inplace = b0.clone();
+        pool.execute(PoolJob::SumBf16Three {
+            a: b_inplace.as_ptr(),
+            b: br0.as_ptr(),
+            c: br1.as_ptr(),
+            out_local: b_inplace.as_mut_ptr(),
+            out_reply: std::ptr::null_mut(),
+            len: n,
+        });
+        for i in 0..n {
+            let want = f32_to_bf16_rne((bf16_to_f32(b0[i]) + bf16_to_f32(br0[i])) + bf16_to_f32(br1[i]));
+            assert_eq!(b_inplace[i], want);
         }
 
         let src_bytes: Vec<u8> = (0..300_000usize).map(|i| (i * 31 + 7) as u8).collect();

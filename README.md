@@ -174,7 +174,14 @@ or sequence errors. With Blackwell BF16 Tensor Core ViT linear and `head_dim=64`
 rank 0 and a bounded host-memory BF16 image-embedding LRU cache keyed by SHA-256, the same 3-node GB10 cluster
 prefills a cold full-resolution screenshot (1,012 prompt tokens) in 4.35 s (down from 22.65 s with scalar ViT
 kernels), re-prefills the same screenshot across a system-prompt switch (0 KV reuse) in 1.43 s with zero ViT
-re-encoding, and answers warm KV-cached follow-ups in 0.05 s.
+re-encoding, and answers warm KV-cached follow-ups in 0.05 s. On the same 3-node GB10 cluster (200GbE
+dual-rail direct-mesh RoCE v2 with Direct-MR zero-copy collectives), Ling-3.3-flash (560B total / 25B active,
+63 KDA + 9 CSA layers, NVFP4 routed experts, FP8 CSA KV cache at `--context 524288`, DSpark NVFP4 drafter,
+and rank-0 vision encoder) boots from pre-sharded `.dluth` shards in 112 s (`104.57 GiB` estimated device
+footprint per node), prefills cold prompts at 1,099 to 1,143 prompt tokens per second from 5.8K to 22.9K
+tokens, 1,111.6 tokens per second at 72.1K tokens, and 1,072.3 tokens per second at 144.1K tokens with exact
+needle recall, and decodes at 48.8 generated tokens per second on Rust code, 61.9 on suffix-15 edits, 31.6 at
+144.1K context, and 0.22 s on cached multimodal follow-up turns.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
