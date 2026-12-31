@@ -571,6 +571,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
         ModelKind::MuseGlimmer => serve_muse_glimmer(args),
         ModelKind::NemoChonk => Err("serve does not support NemoChonk on CUDA yet".into()),
+        ModelKind::Ling3 => Err("serve does not support Ling-3.3 on CUDA yet".into()),
     }
 }
 

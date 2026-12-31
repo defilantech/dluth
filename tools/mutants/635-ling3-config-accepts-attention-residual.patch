@@ -1,0 +1,15 @@
+# test: cargo test -p dluth-model --lib ling3::config::tests::rejects_unsupported_config_options
+# Bug: Ling-3.3 config loader accepts use_attention_residual=true instead of refusing it.
+diff --git a/crates/dluth-model/src/ling3/config.rs b/crates/dluth-model/src/ling3/config.rs
+--- a/crates/dluth-model/src/ling3/config.rs
++++ b/crates/dluth-model/src/ling3/config.rs
+@@ -507,9 +507,6 @@
+     if t.use_bias {
+         return Err(unsupported("use_bias=true is not supported"));
+     }
+-    if t.use_attention_residual {
+-        return Err(unsupported("use_attention_residual=true is not supported"));
+-    }
+     if t.use_power_adaptive_activation {
+         return Err(unsupported("use_power_adaptive_activation=true is not supported"));
+     }

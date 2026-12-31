@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-model/src/inkling/config.rs b/crates/dluth-model/src/inkling/config.rs
 --- a/crates/dluth-model/src/inkling/config.rs
 +++ b/crates/dluth-model/src/inkling/config.rs
-@@ -40,7 +40,7 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
+@@ -42,7 +42,7 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
              match kind.model_type.as_str() {
                  "qwen3" => Ok(ModelKind::Qwen3),
                  "inkling2_loop" => Ok(ModelKind::Inkling2Loop),
@@ -11,4 +11,4 @@ diff --git a/crates/dluth-model/src/inkling/config.rs b/crates/dluth-model/src/i
 +                "qwen4_moe" => Ok(ModelKind::Qwen3),
                  "deepseek_v41" => Ok(ModelKind::DeepseekV41),
                  "muse_glimmer" | "muse_glimmer_text" => Ok(ModelKind::MuseGlimmer),
-                 other => Err(ModelError::Unsupported(format!(
+                 "bailing_moe_v3_vl" | "bailing_hybrid" => Ok(ModelKind::Ling3),

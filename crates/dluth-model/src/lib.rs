@@ -5,6 +5,7 @@ pub mod config;
 pub mod deepseek_v41;
 pub mod error;
 pub mod inkling;
+pub mod ling3;
 pub mod muse_glimmer;
 pub mod nemochonk;
 pub mod qwen3;

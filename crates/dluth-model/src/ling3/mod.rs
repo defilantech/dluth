@@ -1,0 +1,15 @@
+//! Ling-3.3-flash (`model_type = "bailing_moe_v3_vl"` / `"bailing_hybrid"`) hybrid KDA + CSA MoE model.
+
+pub mod config;
+pub mod prompt;
+
+pub use config::{
+    load_config, validate_vision_weights, validate_weights, Ling3Config, Ling3LayerKind, Ling3VisionConfig,
+    Ling3WeightFormat,
+};
+pub use prompt::{
+    conversation_segments, encode_chat, encode_more_turns_after, parse_ling3_reply, render_chat, Ling3ChatOptions,
+    ParsedLing3Reply, ASSISTANT_ROLE, BOS_TOKEN, EOS_TOKEN, HUMAN_ROLE, IMAGE_PAD_TOKEN, OBSERVATION_ROLE, PAD_TOKEN,
+    ROLE_END, ROLE_OPEN, SYSTEM_ROLE, THINK_END, THINK_START, VIDEO_END_TOKEN, VIDEO_PAD_TOKEN, VIDEO_START_TOKEN,
+    VISION_END_TOKEN, VISION_START_TOKEN,
+};
