@@ -892,7 +892,7 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
     }
 
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 2048;
+        args.options.prompt_batch = 4096;
     }
     if has_dspark && !args.guesses_given {
         args.options.guesses = 5;
