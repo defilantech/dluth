@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_ling3_golden tiny_ling3_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: CSA sparse indexer sorts block scores ascending instead of descending.
+diff --git a/crates/dluth-kernels/src/ling3.rs b/crates/dluth-kernels/src/ling3.rs
+--- a/crates/dluth-kernels/src/ling3.rs
++++ b/crates/dluth-kernels/src/ling3.rs
+@@ -452,7 +452,7 @@
+         scores.push((s, b));
+     }
+     // Descending score, ascending block index on ties.
+-    scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
++    scores.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+     let mut chosen_blocks: Vec<usize> = scores[..budget].iter().map(|&(_, b)| b).collect();
+     chosen_blocks.sort_unstable();
+ 

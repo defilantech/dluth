@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_ling3_golden tiny_ling3_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: KDA Delta-rule update omits subtracting the predicted value pred[j].
+diff --git a/crates/dluth-kernels/src/ling3.rs b/crates/dluth-kernels/src/ling3.rs
+--- a/crates/dluth-kernels/src/ling3.rs
++++ b/crates/dluth-kernels/src/ling3.rs
+@@ -302,7 +302,7 @@
+             let bki = bh * k_norm[i];
+             let row = &mut s[i * d..(i + 1) * d];
+             for j in 0..d {
+-                row[j] += bki * (vh[j] - pred[j]);
++                row[j] += bki * vh[j];
+             }
+         }
+ 
