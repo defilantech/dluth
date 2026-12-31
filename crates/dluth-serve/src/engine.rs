@@ -25,8 +25,10 @@ use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
 use dluth_model::ling3::{
-    encode_chat as encode_ling3_chat, encode_more_turns_after as encode_ling3_more_turns_after, Ling3ChatOptions,
-    Ling3Ops, Ling3Snapshot,
+    compute_ling3_mrope_positions, encode_chat as encode_ling3_chat,
+    encode_chat_multimodal as encode_ling3_chat_multimodal, encode_more_turns_after as encode_ling3_more_turns_after,
+    encode_more_turns_after_multimodal as encode_ling3_more_turns_after_multimodal, Ling3ChatOptions, Ling3Ops,
+    Ling3Snapshot,
 };
 use dluth_model::muse_glimmer::{
     encode_chat as encode_muse_glimmer_chat, encode_chat_multimodal as encode_muse_glimmer_chat_multimodal,
@@ -4984,6 +4986,7 @@ struct Ling3Served {
     tools: Vec<Tool>,
     thinking: bool,
     text: Vec<u32>,
+    media: Vec<MediaKey>,
     content: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
@@ -4991,6 +4994,7 @@ struct Ling3Served {
 
 struct Ling3Live {
     tokens: Vec<u32>,
+    media: Vec<MediaKey>,
     served: Option<Ling3Served>,
 }
 
@@ -4999,16 +5003,86 @@ struct Ling3Cached {
     served: Option<Ling3Served>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Ling3VisCacheKey {
+    sha256: [u8; 32],
+    max_pixels: usize,
+    max_frames: usize,
+}
+
+struct Ling3VisCacheEntry {
+    key: Ling3VisCacheKey,
+    grid: GridThw,
+    embeds_bf16: Vec<u16>,
+    bytes: usize,
+}
+
+struct Ling3VisCache {
+    budget: usize,
+    used: usize,
+    entries: Vec<Ling3VisCacheEntry>,
+}
+
+impl Ling3VisCache {
+    fn new(budget: usize) -> Self {
+        Self { budget, used: 0, entries: Vec::new() }
+    }
+
+    fn get_f32(&mut self, key: &Ling3VisCacheKey) -> Option<(GridThw, Vec<f32>)> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let entry = self.entries.remove(pos);
+            self.entries.push(entry);
+        }
+        let e = self.entries.last().expect("non-empty");
+        Some((e.grid, e.embeds_bf16.iter().map(|&b| bf16_to_f32(b)).collect()))
+    }
+
+    fn insert(&mut self, key: Ling3VisCacheKey, grid: GridThw, embeds_f32: &[f32]) {
+        if self.budget == 0 || embeds_f32.is_empty() {
+            return;
+        }
+        let bytes = embeds_f32.len() * std::mem::size_of::<u16>();
+        if bytes > self.budget {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
+            let old = self.entries.remove(pos);
+            self.used = self.used.saturating_sub(old.bytes);
+        }
+        while self.used.saturating_add(bytes) > self.budget && !self.entries.is_empty() {
+            let old = self.entries.remove(0);
+            self.used = self.used.saturating_sub(old.bytes);
+        }
+        let embeds_bf16: Vec<u16> = embeds_f32.iter().map(|&v| f32_to_bf16_rne(v)).collect();
+        self.used += bytes;
+        self.entries.push(Ling3VisCacheEntry { key, grid, embeds_bf16, bytes });
+    }
+}
+
+struct Ling3PreparedPrompt {
+    tokens: Vec<u32>,
+    media: Vec<MediaKey>,
+    images: Vec<(MediaKey, PreprocessedImage)>,
+    videos: Vec<(MediaKey, PreprocessedVideo)>,
+}
+
 /// A Ling-3.3-flash model answering OpenAI-compatible chat requests, with prefix caching over
-/// KDA recurrent/conv states and CSA MLA/indexer caches plus lossless n-gram suffix speculation.
+/// KDA recurrent/conv states and CSA MLA/indexer caches, multimodal image/video encoding with
+/// 3D interleaved mRoPE, and lossless DSpark / n-gram suffix speculation.
 pub struct Ling3Engine<'t, M: Ling3Ops> {
     model: M,
     tokenizer: &'t Tokenizer,
+    vision: Option<Box<dyn VisionEncoder + 't>>,
+    image_prep: Option<Qwen4ImagePreprocessorConfig>,
+    video_prep: Option<Qwen4VideoPreprocessorConfig>,
     markers: Ling3Markers,
     eos: u32,
     options: Options,
     live: Option<Ling3Live>,
     cache: PrefixCache<Ling3Cached>,
+    vis_cache: Ling3VisCache,
     requests: u64,
 }
 
@@ -5017,7 +5091,43 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
         let eos = model.config().eos_token_id;
         let markers = Ling3Markers::of(tokenizer);
         let cache = PrefixCache::new(options.cache_bytes);
-        Self { model, tokenizer, markers, eos, options, live: None, cache, requests: 0 }
+        let vis_budget = (options.cache_bytes / 4).min(MAX_IMAGE_EMBED_CACHE_BYTES);
+        Self {
+            model,
+            tokenizer,
+            vision: None,
+            image_prep: None,
+            video_prep: None,
+            markers,
+            eos,
+            options,
+            live: None,
+            cache,
+            vis_cache: Ling3VisCache::new(vis_budget),
+            requests: 0,
+        }
+    }
+
+    /// Attaches a vision encoder and image preprocessor so the engine accepts inline
+    /// `image_url`, `input_image`, `video_url`, and `video` content parts.
+    pub fn with_vision(
+        mut self,
+        vision: Box<dyn VisionEncoder + 't>,
+        image_prep: Qwen4ImagePreprocessorConfig,
+    ) -> Self {
+        let vis_cfg = vision.config();
+        self.vision = Some(vision);
+        self.image_prep = Some(image_prep);
+        if self.video_prep.is_none() {
+            self.video_prep = Some(Qwen4VideoPreprocessorConfig::default_for(&vis_cfg));
+        }
+        self
+    }
+
+    /// Overrides the video preprocessor configuration (e.g. `--max-video-frames`).
+    pub fn with_video_prep(mut self, video_prep: Qwen4VideoPreprocessorConfig) -> Self {
+        self.video_prep = Some(video_prep);
+        self
     }
 
     pub fn cached_prefixes(&self) -> usize {
@@ -5052,22 +5162,36 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
         }
     }
 
-    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<Ling3Served>, reserved_bytes: usize) {
+    fn save_snapshot(
+        &mut self,
+        tokens: Vec<u32>,
+        media: Vec<MediaKey>,
+        served: Option<Ling3Served>,
+        reserved_bytes: usize,
+    ) {
         let budget = self.cache.budget_bytes();
         if budget == 0 || tokens.is_empty() {
             return;
         }
+        let est_bytes = self.model.estimate_snapshot_bytes() + tokens.len() * std::mem::size_of::<u32>();
+        if est_bytes > budget {
+            return;
+        }
+        let pre_evicted = self.cache.evict_to_fit(est_bytes, reserved_bytes);
+        self.evict_entries(pre_evicted);
         if let Ok(snapshot) = self.model.snapshot() {
             let snap_id = snapshot.id;
             let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
             if bytes > budget {
+                drop(snapshot);
+                trim_host_heap();
                 let _ = self.model.evict_snapshot(snap_id);
                 return;
             }
             let pre_evicted = self.cache.evict_to_fit(bytes, reserved_bytes);
             self.evict_entries(pre_evicted);
             let (stored, evicted) =
-                self.cache.insert_with_media_evicting(tokens, Vec::new(), Ling3Cached { snapshot, served }, bytes);
+                self.cache.insert_with_media_evicting(tokens, media, Ling3Cached { snapshot, served }, bytes);
             if !stored {
                 trim_host_heap();
                 let _ = self.model.evict_snapshot(snap_id);
@@ -5079,14 +5203,15 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
     fn flush_live(&mut self, reserved_bytes: usize) {
         if let Some(live) = self.live.take() {
             if self.model.pos() == live.tokens.len() {
-                self.save_snapshot(live.tokens, live.served, reserved_bytes);
+                self.save_snapshot(live.tokens, live.media, live.served, reserved_bytes);
             }
         }
     }
 
-    fn prepare_prompt(&self, request: &ChatRequest, thinking: bool) -> Result<Vec<u32>, EngineError> {
-        if request.messages.iter().any(Message::has_media) {
-            return Err(EngineError::Refused("Ling-3.3 vision serving is not implemented yet".into()));
+    fn prepare_prompt(&self, request: &ChatRequest, thinking: bool) -> Result<Ling3PreparedPrompt, EngineError> {
+        let has_media = request.messages.iter().any(Message::has_media);
+        if has_media && (self.vision.is_none() || self.image_prep.is_none()) {
+            return Err(EngineError::Refused("this Ling-3.3 model has no vision encoder".into()));
         }
         let opts = Ling3ChatOptions { enable_thinking: thinking, ..Default::default() };
         let live_served =
@@ -5105,25 +5230,148 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
         };
         if let Some(served) = matched {
             let n = served.messages.len();
-            let more = encode_ling3_more_turns_after(self.tokenizer, &request.messages, n + 1, &request.tools, opts)
-                .map_err(refused)?;
+            let tail_msgs = &request.messages[n + 1..];
+            if !tail_msgs.iter().any(Message::has_media) {
+                let more =
+                    encode_ling3_more_turns_after(self.tokenizer, &request.messages, n + 1, &request.tools, opts)
+                        .map_err(refused)?;
+                let mut tokens = served.text.clone();
+                tokens.extend(more);
+                return Ok(Ling3PreparedPrompt {
+                    tokens,
+                    media: served.media.clone(),
+                    images: Vec::new(),
+                    videos: Vec::new(),
+                });
+            }
+            let prep_cfg = self.image_prep.as_ref().expect("checked above");
+            let video_cfg = self.video_prep.as_ref().expect("video_prep initialized with vision");
+            let mut decoded_images = Vec::new();
+            let mut decoded_videos = Vec::new();
+            let encoded = encode_ling3_more_turns_after_multimodal(
+                self.tokenizer,
+                &request.messages,
+                n + 1,
+                opts,
+                served.text.len(),
+                |bytes, _sha| {
+                    let prep = preprocess_image_bytes(bytes, prep_cfg)?;
+                    let n_tok = prep.num_tokens;
+                    decoded_images.push(prep);
+                    Ok(n_tok)
+                },
+                |source, _sha| {
+                    let prep = match source {
+                        VideoSource::Container { bytes, extension } => {
+                            preprocess_video_container_bytes(bytes, extension, video_cfg)?
+                        }
+                        VideoSource::Frames { frames, fps_bits } => {
+                            let fps = fps_bits.map(f64::from_bits);
+                            let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                            preprocess_video_frame_bytes(&slices, fps, video_cfg)?
+                        }
+                    };
+                    let layout = VideoPromptLayout {
+                        tokens_per_group: prep.tokens_per_group,
+                        timestamps: prep.timestamps.clone(),
+                    };
+                    decoded_videos.push(prep);
+                    Ok(layout)
+                },
+            )
+            .map_err(refused)?;
             let mut tokens = served.text.clone();
-            tokens.extend(more);
-            return Ok(tokens);
+            tokens.extend(encoded.tokens);
+            let mut media = served.media.clone();
+            let mut images = Vec::with_capacity(decoded_images.len());
+            for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                images.push((key, prep));
+            }
+            let mut videos = Vec::with_capacity(decoded_videos.len());
+            for (span, prep) in encoded.video_spans.into_iter().zip(decoded_videos) {
+                let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+                media.push(key);
+                videos.push((key, prep));
+            }
+            media.sort_by_key(|k| k.start);
+            return Ok(Ling3PreparedPrompt { tokens, media, images, videos });
         }
-        encode_ling3_chat(self.tokenizer, &request.messages, &request.tools, opts).map_err(refused)
+
+        if !has_media {
+            let tokens = encode_ling3_chat(self.tokenizer, &request.messages, &request.tools, opts).map_err(refused)?;
+            return Ok(Ling3PreparedPrompt { tokens, media: Vec::new(), images: Vec::new(), videos: Vec::new() });
+        }
+
+        let prep_cfg = self.image_prep.as_ref().expect("checked above");
+        let video_cfg = self.video_prep.as_ref().expect("video_prep initialized with vision");
+        let mut decoded_images = Vec::new();
+        let mut decoded_videos = Vec::new();
+        let encoded = encode_ling3_chat_multimodal(
+            self.tokenizer,
+            &request.messages,
+            &request.tools,
+            opts,
+            0,
+            |bytes, _sha| {
+                let prep = preprocess_image_bytes(bytes, prep_cfg)?;
+                let n_tok = prep.num_tokens;
+                decoded_images.push(prep);
+                Ok(n_tok)
+            },
+            |source, _sha| {
+                let prep = match source {
+                    VideoSource::Container { bytes, extension } => {
+                        preprocess_video_container_bytes(bytes, extension, video_cfg)?
+                    }
+                    VideoSource::Frames { frames, fps_bits } => {
+                        let fps = fps_bits.map(f64::from_bits);
+                        let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                        preprocess_video_frame_bytes(&slices, fps, video_cfg)?
+                    }
+                };
+                let layout =
+                    VideoPromptLayout { tokens_per_group: prep.tokens_per_group, timestamps: prep.timestamps.clone() };
+                decoded_videos.push(prep);
+                Ok(layout)
+            },
+        )
+        .map_err(refused)?;
+        let mut media = Vec::with_capacity(decoded_images.len() + decoded_videos.len());
+        let mut images = Vec::with_capacity(decoded_images.len());
+        for (span, prep) in encoded.image_spans.into_iter().zip(decoded_images) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            images.push((key, prep));
+        }
+        let mut videos = Vec::with_capacity(decoded_videos.len());
+        for (span, prep) in encoded.video_spans.into_iter().zip(decoded_videos) {
+            let key = MediaKey { start: span.start, end: span.end, sha256: span.sha256 };
+            media.push(key);
+            videos.push((key, prep));
+        }
+        media.sort_by_key(|k| k.start);
+        Ok(Ling3PreparedPrompt { tokens: encoded.tokens, media, images, videos })
     }
 
     fn feed(
         &mut self,
-        tokens: &[u32],
+        prompt: &Ling3PreparedPrompt,
         on_progress: &mut dyn FnMut() -> bool,
     ) -> Result<(Vec<f32>, usize, bool), ModelError> {
+        let tokens = &prompt.tokens;
         let live_exact = self.live.as_ref().is_some_and(|l| {
-            self.model.pos() == l.tokens.len() && l.tokens.len() < tokens.len() && tokens.starts_with(&l.tokens)
+            self.model.pos() == l.tokens.len()
+                && l.tokens.len() < tokens.len()
+                && tokens.starts_with(&l.tokens)
+                && media_prefix_matches(l.tokens.len(), &l.media, &prompt.media)
         });
-        let best_cached =
-            self.cache.find_best(|entry| entry.tokens.len() < tokens.len() && tokens.starts_with(&entry.tokens));
+        let best_cached = self.cache.find_best(|entry| {
+            entry.tokens.len() < tokens.len()
+                && tokens.starts_with(&entry.tokens)
+                && media_prefix_matches(entry.tokens.len(), &entry.media, &prompt.media)
+        });
         let live_len = if live_exact { self.live.as_ref().map_or(0, |l| l.tokens.len()) } else { 0 };
         let cache_len = best_cached.and_then(|i| self.cache.get(i)).map_or(0, |e| e.tokens.len());
 
@@ -5148,14 +5396,93 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
         let mut logits = Vec::new();
         while cursor < tokens.len() {
             if !on_progress() {
-                self.live = Some(Ling3Live { tokens: tokens[..cursor].to_vec(), served: None });
+                let live_media = prompt.media.iter().copied().filter(|m| m.end <= cursor).collect();
+                self.live = Some(Ling3Live { tokens: tokens[..cursor].to_vec(), media: live_media, served: None });
                 return Ok((Vec::new(), start, true));
             }
-            let end = (cursor + chunk_sz).min(tokens.len());
-            if end < tokens.len() {
-                self.model.prefill_chunk(&tokens[cursor..end])?;
+            let mut end = (cursor + chunk_sz).min(tokens.len());
+            // Never split a chunk inside an image or video span so `prefill_multimodal` sees complete spans.
+            if let Some(span) = prompt
+                .images
+                .iter()
+                .map(|(m, _)| *m)
+                .chain(prompt.videos.iter().map(|(m, _)| *m))
+                .find(|m| m.start < end && m.end > end)
+            {
+                end = if span.start > cursor { span.start } else { span.end };
+            }
+
+            let chunk_toks = &tokens[cursor..end];
+            let chunk_imgs: Vec<&(MediaKey, PreprocessedImage)> =
+                prompt.images.iter().filter(|(m, _)| m.start >= cursor && m.end <= end).collect();
+            let chunk_vids: Vec<&(MediaKey, PreprocessedVideo)> =
+                prompt.videos.iter().filter(|(m, _)| m.start >= cursor && m.end <= end).collect();
+
+            if !chunk_imgs.is_empty() || !chunk_vids.is_empty() {
+                let vision = self
+                    .vision
+                    .as_deref()
+                    .ok_or_else(|| ModelError::Unsupported("this Ling-3.3 model has no vision encoder".into()))?;
+                let max_px = self.image_prep.as_ref().map_or(0, |p| p.max_pixels);
+                let max_fr = self.video_prep.as_ref().map_or(0, |p| p.max_frames);
+                let cfg = self.model.config().clone();
+                let mut ordered: Vec<(usize, bool, usize)> = Vec::with_capacity(chunk_imgs.len() + chunk_vids.len());
+                for (i, (m, _)) in chunk_imgs.iter().enumerate() {
+                    ordered.push((m.start, false, i));
+                }
+                for (i, (m, _)) in chunk_vids.iter().enumerate() {
+                    ordered.push((m.start, true, i));
+                }
+                ordered.sort_by_key(|&(pos, _, _)| pos);
+
+                let mut visual_embeds = Vec::new();
+                let mut img_grids = Vec::new();
+                let mut vid_grids = Vec::new();
+                for &(_, is_vid, idx) in &ordered {
+                    if !is_vid {
+                        let (m, prep) = chunk_imgs[idx];
+                        let key = Ling3VisCacheKey { sha256: m.sha256, max_pixels: max_px, max_frames: 0 };
+                        let emb = if let Some((g, cached)) = self.vis_cache.get_f32(&key) {
+                            img_grids.push(g);
+                            cached
+                        } else {
+                            let emb = vision.encode(&prep.patches, &[prep.grid])?;
+                            self.vis_cache.insert(key, prep.grid, &emb);
+                            img_grids.push(prep.grid);
+                            emb
+                        };
+                        visual_embeds.extend_from_slice(&emb);
+                    } else {
+                        let (m, prep) = chunk_vids[idx];
+                        let key = Ling3VisCacheKey { sha256: m.sha256, max_pixels: max_px, max_frames: max_fr };
+                        let emb = if let Some((g, cached)) = self.vis_cache.get_f32(&key) {
+                            vid_grids.push(g);
+                            cached
+                        } else {
+                            let emb = vision.encode(&prep.patches, &[prep.grid])?;
+                            self.vis_cache.insert(key, prep.grid, &emb);
+                            vid_grids.push(prep.grid);
+                            emb
+                        };
+                        visual_embeds.extend_from_slice(&emb);
+                    }
+                }
+                let (rope_positions, _) = compute_ling3_mrope_positions(
+                    chunk_toks,
+                    &cfg,
+                    &img_grids,
+                    &vid_grids,
+                    self.model.rope_pos() as usize,
+                )?;
+                let want_logits = end == tokens.len();
+                let out = self.model.prefill_multimodal(chunk_toks, &visual_embeds, &rope_positions, want_logits)?;
+                if want_logits {
+                    logits = out;
+                }
+            } else if end < tokens.len() {
+                self.model.prefill_chunk(chunk_toks)?;
             } else {
-                logits = self.model.prefill(&tokens[cursor..end])?;
+                logits = self.model.prefill(chunk_toks)?;
             }
             cursor = end;
         }
@@ -5191,13 +5518,13 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let thinking = !matches!(effort, Effort::None);
         let prompt = self.prepare_prompt(request, thinking)?;
         let capacity = self.model.max_seq();
-        if prompt.len() >= capacity {
+        if prompt.tokens.len() >= capacity {
             return Err(EngineError::Refused(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
-                prompt.len()
+                prompt.tokens.len()
             )));
         }
-        let room = capacity - prompt.len();
+        let room = capacity - prompt.tokens.len();
         let max_new = request.max_tokens.unwrap_or(room).min(room);
         if max_new == 0 {
             return Err(EngineError::Refused("no new tokens were asked for".into()));
@@ -5210,7 +5537,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             return Ok((
                 Finish::Stop,
                 Usage {
-                    prompt_tokens: prompt.len(),
+                    prompt_tokens: prompt.tokens.len(),
                     completion_tokens: 0,
                     reused_tokens: reused,
                     prompt_seconds,
@@ -5219,8 +5546,8 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             ));
         }
         let min_prompt_snap = if self.model.config().num_hidden_layers >= 32 { 128 } else { 1 };
-        if reused < prompt.len() && prompt.len() >= min_prompt_snap {
-            self.save_snapshot(prompt.clone(), None, 0);
+        if reused < prompt.tokens.len() && prompt.tokens.len() >= min_prompt_snap {
+            self.save_snapshot(prompt.tokens.clone(), prompt.media.clone(), None, 0);
         }
 
         let mut sampler = Sampler::new(Sampling {
@@ -5245,7 +5572,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let mut reader = Ling3ReplyReader::new(self.tokenizer, self.markers, thinking, tools_enabled, call_prefix);
         let mut stops = StopFilter::new(&request.stop);
 
-        let mut all_tokens = prompt.clone();
+        let mut all_tokens = prompt.tokens.clone();
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
@@ -5257,7 +5584,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let mut stopped = false;
         let mut listener_gone = false;
         let mut hit_eos = false;
-        let suffix_depth = if self.options.guesses > 0 { self.options.guesses.min(15) } else { 0 };
+        let suffix_depth = if self.options.guesses > 0 { 15 } else { 0 };
         let mut suffix_cooldown = 0usize;
 
         let gen_started = Instant::now();
@@ -5342,11 +5669,14 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 dspark_block.min(self.options.guesses).min(max_rem)
             };
 
-            let suffix_min_len = if dspark_want > 0 { 6 } else { 3 };
-            let (drafts, from_suffix) = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 4
+            let suffix_min_match = if dspark_want > 0 { 6 } else { 4 };
+            let suffix_min_len = if dspark_want > 0 { 8 } else { 3 };
+            let (drafts, from_suffix) = if suffix_cooldown == 0
+                && suffix_want >= suffix_min_len
+                && all_tokens.len() > suffix_min_match
             {
                 let hist = &all_tokens[..all_tokens.len() - 1];
-                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, 4);
+                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, suffix_min_match);
                 if cand.len() >= suffix_min_len {
                     (cand, true)
                 } else if dspark_want > 0 {
@@ -5431,9 +5761,9 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 continue;
             }
 
-            // Lossless speculative verification with O(1) `commit_verified` when supported, or
-            // snapshot + verify_tokens + exact rollback on mismatch otherwise.
-            let can_commit = self.model.supports_commit_verified();
+            // Lossless speculative verification with O(1) `commit_verified` when supported and within
+            // `verify_cap`, or snapshot + verify_tokens + exact rollback on mismatch otherwise.
+            let can_commit = self.model.supports_commit_verified() && (1 + drafts.len()) <= self.model.verify_cap();
             let pre_snap = if can_commit { None } else { Some(self.model.snapshot().map_err(refused)?) };
             let mut verify_seq = Vec::with_capacity(1 + drafts.len());
             verify_seq.push(last_tok);
@@ -5472,18 +5802,27 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             let mut accepted = 0usize;
             let mut bonus_tok = None;
             let mut mismatched = false;
+            let mut draft_hit_eos = false;
             for (i, &draft_tok) in drafts.iter().enumerate() {
+                if generated + accepted >= max_new {
+                    mismatched = true;
+                    break;
+                }
                 let target_tok = pick_at(i);
                 if target_tok == draft_tok {
                     accepted += 1;
                     guessed_right += 1;
+                    if draft_tok == self.eos {
+                        draft_hit_eos = true;
+                        break;
+                    }
                 } else {
                     bonus_tok = Some(target_tok);
                     mismatched = true;
                     break;
                 }
             }
-            if !mismatched {
+            if !mismatched && !draft_hit_eos && generated + accepted < max_new {
                 bonus_tok = Some(pick_at(drafts.len()));
             }
             if from_suffix && accepted == 0 {
@@ -5533,8 +5872,10 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 last_tok = tok;
                 if tok == self.eos {
                     hit_eos = true;
-                    if self.model.pos() < capacity {
-                        let _ = self.model.step(tok);
+                    // Only step `eos` when it came from the uncommitted `bonus_tok`; a drafted
+                    // `eos` was already committed by `commit_verified(1 + accepted)`.
+                    if self.model.pos() < all_tokens.len() && self.model.pos() < capacity {
+                        let _ = self.model.step_greedy(tok);
                     }
                     break;
                 }
@@ -5574,6 +5915,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 tools: request.tools.clone(),
                 thinking,
                 text: all_tokens.clone(),
+                media: prompt.media.clone(),
                 content,
                 reasoning,
                 tool_calls,
@@ -5582,13 +5924,15 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             None
         };
         if live_pos > 0 && live_pos <= all_tokens.len() {
-            self.live = Some(Ling3Live { tokens: all_tokens[..live_pos].to_vec(), served: live_served });
+            let live_media = prompt.media.iter().copied().filter(|m| m.end <= live_pos).collect();
+            self.live =
+                Some(Ling3Live { tokens: all_tokens[..live_pos].to_vec(), media: live_media, served: live_served });
         } else {
             self.live = None;
         }
 
         let usage = Usage {
-            prompt_tokens: prompt.len(),
+            prompt_tokens: prompt.tokens.len(),
             completion_tokens: generated,
             reasoning_tokens: reader.reasoning_tokens(),
             reused_tokens: reused,
@@ -6407,5 +6751,81 @@ mod tests {
             e_plain.into_model().pos(),
             "suffix speculation rollback must leave model position identical to plain decode"
         );
+    }
+
+    #[test]
+    fn ling3_engine_skips_snapshot_when_estimated_bytes_exceed_cache_budget() {
+        use super::*;
+        use dluth_model::ling3::{Ling3Config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingLing3 {
+            inner: Ling3Cpu,
+            snaps: Arc<AtomicUsize>,
+        }
+        impl Ling3Ops for CountingLing3 {
+            fn config(&self) -> &Ling3Config {
+                self.inner.config()
+            }
+            fn pos(&self) -> usize {
+                self.inner.pos()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+                self.inner.step(token)
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+                self.inner.prefill(tokens)
+            }
+            fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+                self.inner.verify_tokens(tokens)
+            }
+            fn estimate_snapshot_bytes(&self) -> usize {
+                self.inner.estimate_snapshot_bytes()
+            }
+            fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+                self.snaps.fetch_add(1, Ordering::Relaxed);
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let cpu = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+        let snaps = Arc::new(AtomicUsize::new(0));
+        // Budget of 64 bytes is smaller than any Ling-3.3 snapshot, so `save_snapshot` must skip
+        // allocating a host snapshot before calling `model.snapshot()`.
+        let opts = Options { guesses: 0, cache_bytes: 64, ..Options::default() };
+        let mut engine = Ling3Engine::new(CountingLing3 { inner: cpu, snaps: Arc::clone(&snaps) }, &tok, opts);
+        let mk_req = |msg: &str| ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, msg)],
+            tools: Vec::new(),
+            max_tokens: Some(2),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::None),
+        };
+        engine.chat(&mk_req("first turn"), &mut |_| true).unwrap();
+        // A second distinct request flushes `live` through `save_snapshot`.
+        engine.chat(&mk_req("second turn"), &mut |_| true).unwrap();
+        assert_eq!(snaps.load(Ordering::Relaxed), 0, "must not allocate snapshot when estimate exceeds cache_bytes");
     }
 }

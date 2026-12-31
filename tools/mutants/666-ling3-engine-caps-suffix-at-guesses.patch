@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine ling3_engine_decouples_15_token_suffix_speculation_from_dspark_guesses_5
+# Bug: Ling-3.3 engine clamps suffix speculation depth to guesses (5), disabling suffix speculation when DSpark is enabled.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5576,7 +5576,7 @@
+         let mut stopped = false;
+         let mut listener_gone = false;
+         let mut hit_eos = false;
+-        let suffix_depth = if self.options.guesses > 0 { 15 } else { 0 };
++        let suffix_depth = if self.options.guesses > 0 { self.options.guesses.min(15) } else { 0 };
+         let mut suffix_cooldown = 0usize;
+ 
+         let gen_started = Instant::now();

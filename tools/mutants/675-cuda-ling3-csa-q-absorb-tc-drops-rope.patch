@@ -1,0 +1,14 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7a_csa_tc_prefill_matches_scalar_oracles
+# Bug: CSA Tensor Core Q-absorption skips RoPE rotation on the rotary tail.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -5846,7 +5846,6 @@
+             float e = qbh[NOPE + 2u * pair];
+             float o = qbh[NOPE + 2u * pair + 1u];
+             unsigned int rp = l3_mrope_coord(rope_pos_3d, t_abs, rope_pos_base + t_abs, pair, mrope_hw_len);
+-            l3_rope_pair(e, o, rp, pair, ROPE, rope_theta);
+             float* dst = q_abs_rot + ((size_t)t_abs * local_nh + h) * Q_STRIDE;
+             dst[KVL + 2u * pair] = e;
+             dst[KVL + 2u * pair + 1u] = o;

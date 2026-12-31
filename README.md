@@ -98,27 +98,39 @@ checked against.
   tokens/s at 8K to 85K context with `1,958.0` server prompt tokens/s (`1,861.5` HTTP TTFT) at 4K, `1,736.8`
   at 8K, `1,708.5` at 32K, `1,660.3` at 64K, and `1,625.6` at 85.1K (exact needle recall).
 
-- **Ling-3.3-flash** (`bailing_moe_v3_vl` / `bailing_hybrid`, text backbone + official DSpark speculative
-  drafter): a 560B-parameter (25B active), 72-layer hybrid mixture-of-experts model combining 60 KDA
-  (Gated DeltaNet) linear-attention layers and 12 CSA (Compressed Sparse Attention) absorbed MLA layers
-  with head-wise sigmoid gating, 256 routed experts (`top_k = 8`, group-limited sigmoid routing with expert
-  bias) plus shared experts, 2D block-128 FP8 linear weights, `<think>`/`</think>` reasoning, and XML
-  `<tool_call>` tool calling. Runs on the CPU reference oracle (`dluth generate` and `dluth serve`, verified
-  against a seeded tiny BF16/FP8/NVFP4/MXFP4 fixture and CPU DSpark oracle) and across NVIDIA GB10 clusters
-  via `dluth-cuda serve` (`--world-size`, `EP=3`/`TP=3` over direct-mesh `libibverbs` RoCE v2 or TCP) using
-  offline NVFP4 expert pre-sharding (`dluth-cuda shard-ling3`), deterministic token-grouped NVFP4 MoE,
-  `sm_121a` FP8 Tensor Core prefill, 8-head shared-KV tiled MLA (`l3_csa_mla_attn_gate_d512`), 4-pass
-  256-bucket IEEE-754 radix top-k CSA block selection, BF16 prefill AllReduce, per-segment CUDA Graph replay,
-  and an optional GPU-resident 3-layer bidirectional SWA-2048 MLA + NVFP4 routed-expert DSpark speculative
-  drafter (`--draft`, O(1) GPU verify rollback, lossless exact greedy match against `--guesses 0`). On a
-  3-node NVIDIA GB10 cluster (200GbE dual-rail RoCE v2, `--context 32768`, `--prompt-batch 256`, `--guesses 5`,
-  `~103 GiB` device footprint per node), it boots from pre-sharded NVFP4 + DSpark in `115 s`, decodes Rust
-  code at `35.1` server tokens/s (`34.95` HTTP, `134.7 ms/sweep`, `4.74` tokens/sweep) and `<think>` + XML
-  tool calling at `33.2` server tokens/s (`141.1 ms/sweep`), prefills cold prompts at a flat `151.3` to
-  `156.0` server prompt tokens/s from 4.2K to 16.7K context (`143.4` to `150.2` HTTP TTFT tokens/s) with
-  exact needle recall, reuses 4.2K multi-turn host prefix snapshots in `1.10 s` prompt time (`34.5` tokens/s
-  decode), and holds `32.2` tokens/s at 4.2K context, `23.4` tokens/s at 8.4K (`157.1 ms/sweep`), and `28.6`
-  tokens/s at 16.7K (`150.0 ms/sweep`).
+- **Ling-3.3-flash** (`bailing_moe_v3_vl` / `bailing_hybrid`, multimodal vision + video + text backbone +
+  official DSpark speculative drafter): a 560B-parameter (25B active), 72-layer hybrid mixture-of-experts
+  model combining 63 KDA (Gated DeltaNet) linear-attention layers and 9 CSA (Compressed Sparse Attention)
+  absorbed MLA layers with head-wise sigmoid gating, 512 routed experts (`top_k = 8`, group-limited sigmoid
+  routing with expert bias) plus shared experts, 2D block-128 FP8 linear weights, `<think>`/`</think>`
+  reasoning, XML `<tool_call>` tool calling, and a 27-layer `qwen3_moe_vit` vision encoder (`linear_proj`
+  projector, 3D interleaved video/image mRoPE across CSA MLA and indexer, inline images and video frames or
+  `ffmpeg`-decoded video containers). Runs on the CPU reference oracle (`dluth generate` with `--image` /
+  `--video` and `dluth serve`, verified against seeded tiny BF16/FP8/NVFP4/MXFP4 fixtures and CPU DSpark +
+  vision oracles) and across NVIDIA GB10 clusters via `dluth-cuda serve` (`--world-size`, `EP=3`/`TP=3` over
+  direct-mesh `libibverbs` RoCE v2 or TCP) using offline NVFP4 expert pre-sharding (`dluth-cuda shard-ling3`),
+  full-cacheline `K=256` Blackwell `m16n8k64` NVFP4 Tensor Core MoE, 2-row-per-warp FP8 and BF16 tiled GEMMs,
+  2-stage `cp.async` XOR-swizzled `128x64 K=128` `sm_121a` FP8 Tensor Core prefill, `64x64` `m16n8k16` BF16
+  Tensor Core prefill (MoE routers, CSA indexer, DSpark KV injection), 3-stage split-KDA prefill, 8-head
+  shared-KV tiled MLA (`l3_csa_mla_attn_gate_d512`), 4-pass 256-bucket IEEE-754 radix top-k CSA block
+  selection with 64-query tiled scoring, vocab-sharded `embed_tokens`, disjoint `work_arena` scratch aliasing,
+  compact BF16 or FP8 (`--kv-cache bf16|fp8`) CSA KV cache, BF16 prefill AllReduce, per-segment CUDA Graph
+  replay, rank-0-only GPU vision encoding (`vision.safetensors` or `DLUTH_LING3_VISION`, BF16 broadcast to
+  workers, SHA-256 visual-embedding and prefix cache isolation), and an optional GPU-resident 3-layer
+  bidirectional SWA-2048 MLA + NVFP4 routed-expert DSpark speculative drafter (`--draft`, O(1) GPU verify
+  rollback, lossless exact greedy match against `--guesses 0`). On a 3-node NVIDIA GB10 cluster (200GbE
+  dual-rail RoCE v2, `--context 524288`, `--kv-cache fp8`, `--prompt-batch 2048`, `--guesses 5`,
+  `--cache-mb 256`, `~104.6 GiB` estimated device footprint per node plus `862 MiB` rank-0 vision shard,
+  leaving `~3.2 GiB` free headroom per node), it boots from pre-sharded NVFP4 + DSpark + vision in `115.4 s`,
+  prefills cold prompts at `586.0` server prompt tokens/s at 5.8K (`9.88 s`), `573.3` tokens/s at 11.5K
+  (`20.04 s`), `550.7` tokens/s at 22.9K (`41.56 s`), `469.2` tokens/s at 72.1K (`153.66 s`), and `384.5`
+  tokens/s at 144.1K (`374.79 s`) with exact needle recall at every depth (a `3.9x` prefill speedup over the
+  initial `151` tokens/s baseline), decodes Rust code at `37.0` to `44.4` server tokens/s, code edits at
+  `55.9` to `81.6` tokens/s with lossless 15-token suffix verification (GPU pre-verify checkpointing),
+  `<tool_call>` JSON at `43.0` tokens/s (`77%` acceptance), multimodal image replies at `53.5` tokens/s
+  (`90%` acceptance, cached multi-turn image reuse in `0.25 s`), and flat long-context decode at 72K (`21.4`
+  tokens/s) and 144K (`19.3` tokens/s) vs 5.8K (`21.7` tokens/s), with end-to-end image and 8-frame temporal
+  video recognition under `1 s` multimodal prompt time.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
@@ -162,7 +174,14 @@ or sequence errors. With Blackwell BF16 Tensor Core ViT linear and `head_dim=64`
 rank 0 and a bounded host-memory BF16 image-embedding LRU cache keyed by SHA-256, the same 3-node GB10 cluster
 prefills a cold full-resolution screenshot (1,012 prompt tokens) in 4.35 s (down from 22.65 s with scalar ViT
 kernels), re-prefills the same screenshot across a system-prompt switch (0 KV reuse) in 1.43 s with zero ViT
-re-encoding, and answers warm KV-cached follow-ups in 0.05 s.
+re-encoding, and answers warm KV-cached follow-ups in 0.05 s. On the same 3-node GB10 cluster (200GbE
+dual-rail direct-mesh RoCE v2 with Direct-MR zero-copy collectives), Ling-3.3-flash (560B total / 25B active,
+63 KDA + 9 CSA layers, NVFP4 routed experts, FP8 CSA KV cache at `--context 524288`, DSpark NVFP4 drafter,
+and rank-0 vision encoder) boots from pre-sharded `.dluth` shards in 112 s (`104.57 GiB` estimated device
+footprint per node), prefills cold prompts at 1,099 to 1,143 prompt tokens per second from 5.8K to 22.9K
+tokens, 1,111.6 tokens per second at 72.1K tokens, and 1,072.3 tokens per second at 144.1K tokens with exact
+needle recall, and decodes at 48.8 generated tokens per second on Rust code, 61.9 on suffix-15 edits, 31.6 at
+144.1K context, and 0.22 s on cached multimodal follow-up turns.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -191,10 +210,10 @@ which is only good for trying the interface). It answers `POST /v1/chat/completi
 | `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 adaptive with DeepSeek-V4.1 DSpark head (+15 n-gram suffix), 5 with Ling-3.3 `--draft`, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
 | `--draft <directory>` | optional external DFlash2 (Qwen4, Muse-Glimmer-1.5) or DSpark (Ling-3.3) draft model directory | none |
-| `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
+| `--kv-cache bf16\|fp8\|fp4` | KV cache precision override (`fp4` enables unit-global-scale NVFP4 on Muse-Glimmer-1.5 global layers; `fp8` enables E4M3 latent + BF16 RoPE CSA KV on Ling-3.3 for 512K context on 3x GB10) | bf16 |
 | `--linear-quant bf16\|q8` | target linear weight precision for NemoChonk on Strix Halo HIP (`q8` quantizes eligible BF16 projections on-load to block-32 `Q8_0`, saving ~3.7 GB unified memory) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1/NemoChonk HIP on the GPU | 16; 256 (Inkling, Ling-3.3), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, NemoChonk HIP) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1, Ling-3.3, and NemoChonk HIP on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, Ling-3.3, NemoChonk HIP) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
@@ -204,8 +223,8 @@ which is only good for trying the interface). It answers `POST /v1/chat/completi
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
 | `--cache-mb <MiB>` | host memory budget for recent Qwen4, DeepSeek-V4.1, NemoChonk, and Ling-3.3 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 (512 on full-scale Ling-3.3) |
-| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, and NemoChonk models | 4194304 |
-| `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 and Muse-Glimmer-1.5 models | 64 |
+| `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, NemoChonk, and Ling-3.3 models | 4194304 |
+| `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4, Muse-Glimmer-1.5, and Ling-3.3 models | 64 |
 | `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 and Ling-3.3 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
 | `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 and Ling-3.3 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
 | `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` (falls back to `DLUTH_MASTER_ADDR`, or `MASTER_ADDR` with `MASTER_PORT`, default 29500) | none |

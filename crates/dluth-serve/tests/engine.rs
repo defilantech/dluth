@@ -4500,3 +4500,553 @@ fn ling3_engine_and_coordinated_engine_match_with_prefix_cache_and_suffix_spec()
     assert!(stats.snapshots_saved >= 1);
     assert!(stats.snapshots_restored >= 1);
 }
+
+#[test]
+fn ling3_engine_multimodal_images_video_mrope_and_media_cache_isolation() {
+    use dluth_model::comm::{Comm, InProcessComm};
+    use dluth_model::inkling::prompt::{ContentPart, VideoSource};
+    use dluth_model::ling3::coord::{run_ling3_worker, CoordinatedLing3};
+    use dluth_model::ling3::{Ling3Cpu, Ling3ExpertQuant, Ling3Ops};
+    use dluth_model::qwen4::{
+        GridThw, Qwen4ImagePreprocessorConfig, Qwen4VideoPreprocessorConfig, Qwen4VisionConfig, VisionEncoder,
+    };
+    use dluth_serve::engine::Ling3Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Deterministic synthetic vision encoder matching tiny-ling3 hidden_size=64.
+    struct SyntheticLing3Vision {
+        cfg: Qwen4VisionConfig,
+        calls: Arc<AtomicUsize>,
+    }
+    impl VisionEncoder for SyntheticLing3Vision {
+        fn config(&self) -> Qwen4VisionConfig {
+            self.cfg
+        }
+        fn encode(&self, patches: &[f32], grids: &[GridThw]) -> Result<Vec<f32>, dluth_model::ModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let h = self.cfg.out_hidden_size;
+            let merge2 = self.cfg.spatial_merge_size * self.cfg.spatial_merge_size;
+            let total_tokens: usize = grids.iter().map(|g| (g.t * g.h * g.w) / merge2).sum();
+            let mut out = vec![0.0f32; total_tokens * h];
+            let psum: f32 = patches.iter().enumerate().map(|(i, &v)| v * (((i % 7) as f32) * 0.1 + 0.2)).sum();
+            let scale = 1.0 / (patches.len().max(1) as f32);
+            for t in 0..total_tokens {
+                for d in 0..h {
+                    out[t * h + d] = ((psum * scale) * ((d + 1) as f32) + (t as f32) * 0.05).sin() * 0.6;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+    let dir = std::env::temp_dir().join(format!("dluth_tiny_ling3_mm_serve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(src_dir.join("model.safetensors"), dir.join("model.safetensors")).unwrap();
+    {
+        let mut cj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(src_dir.join("config.json")).unwrap()).unwrap();
+        let obj = cj.as_object_mut().unwrap();
+        obj.insert("image_token_id".into(), serde_json::json!(265));
+        obj.insert("video_token_id".into(), serde_json::json!(266));
+        obj.insert("vision_start_token_id".into(), serde_json::json!(267));
+        obj.insert("vision_end_token_id".into(), serde_json::json!(268));
+        obj.insert("video_start_token_id".into(), serde_json::json!(269));
+        obj.insert("video_end_token_id".into(), serde_json::json!(270));
+        std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cj).unwrap()).unwrap();
+
+        let mut tj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(src_dir.join("tokenizer.json")).unwrap()).unwrap();
+        let specials = [
+            ("<tool_response>", "<|image_pad|>", 265u32),
+            ("</tool_response>", "<|video_pad|>", 266u32),
+            ("<arg_key>", "<|vision_start|>", 267u32),
+            ("</arg_key>", "<|vision_end|>", 268u32),
+            ("<arg_value>", "<|video_start|>", 269u32),
+            ("</arg_value>", "<|video_end|>", 270u32),
+        ];
+        {
+            let vocab = tj["model"]["vocab"].as_object_mut().unwrap();
+            for (old_k, new_k, id) in specials {
+                vocab.remove(old_k);
+                vocab.insert(new_k.into(), serde_json::json!(id));
+            }
+        }
+        {
+            let added = tj["added_tokens"].as_array_mut().unwrap();
+            for entry in added.iter_mut() {
+                if let Some(id) = entry["id"].as_u64() {
+                    if let Some(&(_, new_k, _)) = specials.iter().find(|&&(_, _, sid)| u64::from(sid) == id) {
+                        entry["content"] = serde_json::json!(new_k);
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tj).unwrap()).unwrap();
+    }
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let cfg = dluth_model::ling3::load_config(&dir).unwrap();
+    let vis_cfg = Qwen4VisionConfig {
+        depth: 1,
+        hidden_size: 32,
+        num_heads: 2,
+        intermediate_size: 64,
+        in_channels: 3,
+        patch_size: 4,
+        temporal_patch_size: 2,
+        spatial_merge_size: 2,
+        out_hidden_size: cfg.hidden_size,
+        num_position_embeddings: 16,
+        rope_theta: 10_000.0,
+        image_token_id: cfg.image_token_id.unwrap(),
+        video_token_id: cfg.video_token_id.unwrap(),
+        vision_start_token_id: cfg.vision_start_token_id.unwrap(),
+        vision_end_token_id: cfg.vision_end_token_id.unwrap(),
+    };
+    let img_prep = Qwen4ImagePreprocessorConfig {
+        patch_size: 4,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        min_pixels: 64,
+        max_pixels: 256,
+        rescale_factor: 1.0 / 255.0,
+        image_mean: [0.5, 0.5, 0.5],
+        image_std: [0.5, 0.5, 0.5],
+    };
+    let vid_prep = Qwen4VideoPreprocessorConfig {
+        patch_size: 4,
+        temporal_patch_size: 2,
+        merge_size: 2,
+        min_pixels: 64,
+        max_pixels: 256,
+        rescale_factor: 1.0 / 255.0,
+        image_mean: [0.5, 0.5, 0.5],
+        image_std: [0.5, 0.5, 0.5],
+        target_fps: 2.0,
+        min_frames: 2,
+        max_frames: 4,
+    };
+
+    // Single-rank baseline + 2-rank CoordinatedLing3 engine (tests OP_PREFILL_MULTIMODAL BF16 broadcast).
+    let base_calls = Arc::new(AtomicUsize::new(0));
+    let mut eng_base = Ling3Engine::new(
+        Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(),
+        &tok,
+        Options { prompt_batch: 64, guesses: 0, cache_bytes: 0, ..Options::default() },
+    )
+    .with_vision(Box::new(SyntheticLing3Vision { cfg: vis_cfg, calls: Arc::clone(&base_calls) }), img_prep)
+    .with_video_prep(vid_prep);
+
+    let comms = InProcessComm::new_group(2).unwrap();
+    let c0: Arc<dyn Comm> = comms[0].clone();
+    let c1: Arc<dyn Comm> = comms[1].clone();
+    let dir_w = dir.clone();
+    let worker = std::thread::spawn(move || {
+        let mut mw = Ling3Cpu::load(&dir_w, 256, Ling3ExpertQuant::Native).unwrap();
+        run_ling3_worker(&mut mw, c1.as_ref()).unwrap()
+    });
+    let coord_calls = Arc::new(AtomicUsize::new(0));
+    let mut eng_coord = Ling3Engine::new(
+        CoordinatedLing3::new(Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(), c0),
+        &tok,
+        Options { prompt_batch: 64, guesses: 0, cache_bytes: 8 * 1024 * 1024, ..Options::default() },
+    )
+    .with_vision(Box::new(SyntheticLing3Vision { cfg: vis_cfg, calls: Arc::clone(&coord_calls) }), img_prep)
+    .with_video_prep(vid_prep);
+
+    let img_a = make_bmp(8, 8, |x, y| [(x * 31) as u8, (y * 29) as u8, 220]);
+    let img_b = make_bmp(8, 8, |x, y| if (x + y) % 2 == 0 { [250, 10, 10] } else { [5, 240, 20] });
+    let make_req = |messages: Vec<Message>, max_tokens: usize| ChatRequest {
+        model: None,
+        messages,
+        tools: Vec::new(),
+        max_tokens: Some(max_tokens),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: None,
+        stop: Vec::new(),
+        stream: true,
+        include_usage: true,
+        effort: Some(Effort::None),
+    };
+
+    // 1. Image A on both single-rank and 2-rank coordinated engine: identical reply.
+    let req_a = make_req(vec![user_with_image("describe", img_a.clone())], 6);
+    let mut out_base_a = String::new();
+    let _ = eng_base
+        .chat(&req_a, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_base_a.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    let mut out_coord_a = String::new();
+    let (_, u_a) = eng_coord
+        .chat(&req_a, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_coord_a.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(out_coord_a, out_base_a);
+    assert_eq!(u_a.reused_tokens, 0);
+    assert_eq!(coord_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Follow-up turn on image A reuses cached prefix and never re-encodes image A.
+    let req_a2 = make_req(
+        vec![
+            user_with_image("describe", img_a.clone()),
+            Message {
+                role: Role::Assistant,
+                content: out_coord_a.clone(),
+                parts: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            user("more"),
+        ],
+        5,
+    );
+    let mut out_coord_a2 = String::new();
+    let (_, u_a2) = eng_coord
+        .chat(&req_a2, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_coord_a2.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert!(u_a2.reused_tokens > 0, "expected prefix reuse on follow-up turn");
+    assert_eq!(coord_calls.load(Ordering::SeqCst), 1, "image A must not be re-encoded on follow-up");
+
+    // 3. Same-size different image B with identical prompt must NOT collide in prefix cache.
+    let req_b = make_req(vec![user_with_image("describe", img_b.clone())], 6);
+    let (_, u_b) = eng_coord.chat(&req_b, &mut |_| true).unwrap();
+    assert_eq!(u_b.reused_tokens, 0, "different image with same size must not hit image A prefix");
+    assert_eq!(coord_calls.load(Ordering::SeqCst), 2);
+
+    // 4. Re-sending image A with a different text prompt hits `vis_cache` (zero extra vision encode calls!).
+    let req_a_new_text = make_req(vec![user_with_image("different question", img_a.clone())], 4);
+    let _ = eng_coord.chat(&req_a_new_text, &mut |_| true).unwrap();
+    assert_eq!(coord_calls.load(Ordering::SeqCst), 2, "image A should hit vis_cache even on text divergence");
+
+    // 5. Inline video (`VideoSource::Frames`, 2 frames) runs end-to-end with interleaved timestamps + 3D mRoPE.
+    let vid_sha = dluth_serve::media::sha256(&img_a);
+    let vid_msg = Message::with_parts(
+        Role::User,
+        vec![
+            ContentPart::Video {
+                source: VideoSource::Frames { frames: vec![img_a, img_b], fps_bits: Some(2.0f64.to_bits()) },
+                sha256: vid_sha,
+            },
+            ContentPart::Text("what happened?".into()),
+        ],
+    );
+    let req_vid = make_req(vec![vid_msg], 4);
+    let (_, u_vid) = eng_coord.chat(&req_vid, &mut |_| true).unwrap();
+    assert!(u_vid.prompt_tokens > 10);
+    assert_eq!(coord_calls.load(Ordering::SeqCst), 3);
+
+    // 6. Verify 3D mRoPE actually affects CSA logits (distinct from 1D `[p, p, p]`).
+    let mut cpu_a = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+    let mut cpu_b = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+    let img_tok = cfg.image_token_id.unwrap();
+    let toks = vec![1u32, cfg.vision_start_token_id.unwrap(), img_tok, img_tok, cfg.vision_end_token_id.unwrap(), 5];
+    let vis_emb: Vec<f32> = (0..2 * cfg.hidden_size).map(|i| ((i as f32) * 0.13).sin() * 0.4).collect();
+    let rope_1d: Vec<[u32; 3]> = (0..toks.len() as u32).map(|p| [p, p, p]).collect();
+    let rope_3d = vec![[0, 0, 0], [1, 1, 1], [2, 2, 2], [2, 2, 3], [4, 4, 4], [5, 5, 5]];
+    let la = cpu_a.prefill_multimodal(&toks, &vis_emb, &rope_1d, true).unwrap();
+    let lb = cpu_b.prefill_multimodal(&toks, &vis_emb, &rope_3d, true).unwrap();
+    let diff = la.iter().zip(&lb).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff > 1e-4, "3D mRoPE coordinates must change CSA logits vs 1D (diff={diff})");
+
+    let coord_back = eng_coord.into_model();
+    coord_back.shutdown();
+    let stats = worker.join().unwrap();
+    assert!(stats.snapshots_saved >= 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ling3_engine_preserves_live_prefix_when_drafted_eos_is_accepted() {
+    use dluth_model::ling3::{Ling3Config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+    use dluth_serve::engine::Ling3Engine;
+
+    struct DraftEosWrapper {
+        inner: Ling3Cpu,
+        eos: u32,
+    }
+    impl Ling3Ops for DraftEosWrapper {
+        fn config(&self) -> &Ling3Config {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn max_seq(&self) -> usize {
+            self.inner.max_seq()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+            self.inner.step(token)
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+            self.inner.prefill(tokens)
+        }
+        fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+            self.inner.verify_tokens(tokens)
+        }
+        fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, dluth_model::ModelError> {
+            let _ = self.inner.verify_tokens(tokens)?;
+            // Confirm the drafted EOS token at index 0, plus a trailing token that must not be committed.
+            Ok(vec![self.eos; tokens.len()])
+        }
+        fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+            self.inner.restore(snap)
+        }
+        fn dspark_block_size(&self) -> usize {
+            2
+        }
+        fn dspark_draft(
+            &mut self,
+            _last_token: u32,
+            _max_drafts: usize,
+        ) -> Result<(Vec<u32>, Vec<f32>), dluth_model::ModelError> {
+            Ok((vec![self.eos, 65], vec![0.99, 0.99]))
+        }
+        fn supports_commit_verified(&self) -> bool {
+            true
+        }
+        fn commit_verified(&mut self, keep: usize) -> Result<(), dluth_model::ModelError> {
+            self.inner.commit_verified(keep)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let inner = Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap();
+    let eos = inner.config().eos_token_id;
+    let mut eng = Ling3Engine::new(
+        DraftEosWrapper { inner, eos },
+        &tok,
+        Options { prompt_batch: 64, guesses: 2, cache_bytes: 0, ..Options::default() },
+    );
+
+    let req1 = ChatRequest {
+        model: None,
+        messages: vec![user("hello")],
+        tools: Vec::new(),
+        max_tokens: Some(8),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: None,
+        stop: Vec::new(),
+        stream: true,
+        include_usage: true,
+        effort: Some(Effort::None),
+    };
+    let mut reply1 = String::new();
+    let (finish1, u1) = eng
+        .chat(&req1, &mut |d| {
+            if let Delta::Content(s) = d {
+                reply1.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(finish1, Finish::Stop);
+    assert_eq!(u1.reused_tokens, 0);
+
+    // Follow-up turn must reuse the full live prefix (including the drafted EOS token) without
+    // double-stepping EOS or discarding `live_served`.
+    let req2 = ChatRequest {
+        messages: vec![
+            user("hello"),
+            Message {
+                role: Role::Assistant,
+                content: reply1,
+                parts: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            user("follow up"),
+        ],
+        ..req1
+    };
+    let (_, u2) = eng.chat(&req2, &mut |_| true).unwrap();
+    assert_eq!(
+        u2.reused_tokens,
+        u1.prompt_tokens + u1.completion_tokens,
+        "follow-up turn must reuse the live prefix after a drafted EOS"
+    );
+}
+
+#[test]
+fn ling3_engine_decouples_15_token_suffix_speculation_from_dspark_guesses_5() {
+    use dluth_model::ling3::{Ling3Config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+    use dluth_serve::engine::Ling3Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct GuidedSuffixWithDspark {
+        inner: Ling3Cpu,
+        guide: Vec<u32>,
+        prompt_len: usize,
+        max_verify_len: Arc<AtomicUsize>,
+    }
+    impl GuidedSuffixWithDspark {
+        fn steer(&self, logits: &mut [f32], pos_after: usize) {
+            let step = pos_after.saturating_sub(self.prompt_len);
+            if let Some(&tok) = self.guide.get(step) {
+                if (tok as usize) < logits.len() {
+                    logits[tok as usize] = 1e6;
+                }
+            }
+        }
+    }
+    impl Ling3Ops for GuidedSuffixWithDspark {
+        fn config(&self) -> &Ling3Config {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn max_seq(&self) -> usize {
+            self.inner.max_seq()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+            let mut l = self.inner.step(token)?;
+            self.steer(&mut l, self.inner.pos());
+            Ok(l)
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+            let mut l = self.inner.prefill(tokens)?;
+            self.prompt_len = self.inner.pos();
+            self.steer(&mut l, self.inner.pos());
+            Ok(l)
+        }
+        fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+            self.max_verify_len.fetch_max(tokens.len(), Ordering::SeqCst);
+            let start = self.inner.pos();
+            let mut rows = self.inner.verify_tokens(tokens)?;
+            for (i, r) in rows.iter_mut().enumerate() {
+                self.steer(r, start + i + 1);
+            }
+            Ok(rows)
+        }
+        fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+            self.inner.restore(snap)
+        }
+        fn dspark_block_size(&self) -> usize {
+            5
+        }
+        fn dspark_draft(
+            &mut self,
+            _last_token: u32,
+            _max_drafts: usize,
+        ) -> Result<(Vec<u32>, Vec<f32>), dluth_model::ModelError> {
+            Ok((vec![65, 66, 67, 68, 69], vec![0.9; 5]))
+        }
+        fn supports_commit_verified(&self) -> bool {
+            true
+        }
+        fn verify_cap(&self) -> usize {
+            6
+        }
+        fn commit_verified(&mut self, keep: usize) -> Result<(), dluth_model::ModelError> {
+            self.inner.commit_verified(keep)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let phrase = "alpha_beta_gamma_delta_epsilon";
+    let guide = tok.encode(phrase).unwrap();
+    assert!(guide.len() >= 18);
+
+    let max_v = Arc::new(AtomicUsize::new(0));
+    let mut eng_spec = Ling3Engine::new(
+        GuidedSuffixWithDspark {
+            inner: Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(),
+            guide: guide.clone(),
+            prompt_len: 0,
+            max_verify_len: Arc::clone(&max_v),
+        },
+        &tok,
+        Options { prompt_batch: 64, guesses: 5, cache_bytes: 0, ..Options::default() },
+    );
+    let mut eng_plain = Ling3Engine::new(
+        GuidedSuffixWithDspark {
+            inner: Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(),
+            guide,
+            prompt_len: 0,
+            max_verify_len: Arc::new(AtomicUsize::new(0)),
+        },
+        &tok,
+        Options { prompt_batch: 64, guesses: 0, cache_bytes: 0, ..Options::default() },
+    );
+
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user(&format!("Repeat verbatim: {phrase}"))],
+        tools: Vec::new(),
+        max_tokens: Some(18),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: None,
+        stop: Vec::new(),
+        stream: true,
+        include_usage: true,
+        effort: Some(Effort::None),
+    };
+    let mut out_plain = String::new();
+    let _ = eng_plain
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_plain.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    let mut out_spec = String::new();
+    let _ = eng_spec
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_spec.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(out_spec, out_plain, "15-token suffix verify must remain lossless vs plain decode");
+    assert!(
+        max_v.load(Ordering::SeqCst) > 6,
+        "15-token suffix speculation must fire beyond DSpark guesses=5 (max_verify_len={})",
+        max_v.load(Ordering::SeqCst)
+    );
+}

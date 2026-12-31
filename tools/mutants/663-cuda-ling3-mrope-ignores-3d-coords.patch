@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase5b_vision_encoder_and_multimodal_mrope_match_cpu
+# Bug: GPU Ling-3.3 3D mRoPE helper ignores 3D coordinates and falls back to 1D position.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -762,7 +762,7 @@
+     unsigned int pair,
+     unsigned int hw_len
+ ) {
+-    if (rope_pos_3d == nullptr) return fallback_pos;
++    return fallback_pos;
+     const unsigned int* rp = rope_pos_3d + (size_t)t * 3u;
+     if (pair < hw_len) return ((pair & 1u) == 0u) ? rp[1] : rp[2];
+     return rp[0];

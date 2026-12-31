@@ -29,7 +29,7 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] [--max-batch <requests>] \
-[--head on|off] [--draft <directory>] [--kv-cache bf16|fp4] [--linear-quant bf16|q8] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
+[--head on|off] [--draft <directory>] [--kv-cache bf16|fp8|fp4] [--linear-quant bf16|q8] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
 [--max-video-frames <frames>] [--rank <rank>] [--world-size <ranks>] [--master-addr <host:port>] \
 [--comm auto|rdma|tcp]";
 
@@ -37,6 +37,7 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvCacheKind {
     Bf16,
+    Fp8,
     Fp4,
 }
 
@@ -258,8 +259,9 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
             "--kv-cache" => {
                 out.kv_cache = match value.as_str() {
                     "bf16" => KvCacheKind::Bf16,
+                    "fp8" => KvCacheKind::Fp8,
                     "fp4" => KvCacheKind::Fp4,
-                    other => return Err(format!("--kv-cache {other}: bf16 or fp4 is needed")),
+                    other => return Err(format!("--kv-cache {other}: bf16, fp8 or fp4 is needed")),
                 };
                 out.kv_cache_given = true;
             }
@@ -513,11 +515,23 @@ mod tests {
             ("--model m --rank 2 --world-size 2 --master-addr 127.0.0.1:29500", "less than --world-size"),
             ("--model m --world-size 3", "--master-addr is needed"),
             ("--model m --comm nccl", "auto, rdma or tcp"),
+            ("--model m --kv-cache int4", "bf16, fp8 or fp4"),
             ("--model m --linear-quant q4", "bf16 or q8"),
         ] {
             let e = parse(&args(text)).unwrap_err();
             assert!(e.contains(word), "{text}: {e}");
         }
+    }
+
+    #[test]
+    fn kv_cache_flag_parses_bf16_fp8_and_fp4() {
+        let a = parse(&args("--model m --kv-cache fp8")).unwrap();
+        assert_eq!(a.kv_cache, KvCacheKind::Fp8);
+        assert!(a.kv_cache_given);
+        let b = parse(&args("--model m --kv-cache bf16")).unwrap();
+        assert_eq!(b.kv_cache, KvCacheKind::Bf16);
+        let c = parse(&args("--model m --kv-cache fp4")).unwrap();
+        assert_eq!(c.kv_cache, KvCacheKind::Fp4);
     }
 
     #[test]

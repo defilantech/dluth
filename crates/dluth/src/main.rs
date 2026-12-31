@@ -753,9 +753,6 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
         }
         ModelKind::Ling3 => {
-            if !args.images.is_empty() || !args.videos.is_empty() {
-                return Err(Failure::Refused("Ling-3.3 vision input is not implemented yet".into()));
-            }
             let enable_thinking = match args.effort.as_deref() {
                 None => true,
                 Some("off" | "none") => false,
@@ -768,35 +765,148 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             };
             let cfg = dluth_model::ling3::load_config(&args.model).map_err(refused)?;
             let eos = cfg.eos_token_id;
-            let messages = [Message::text(Role::User, &args.prompt)];
-            let prompt_ids = dluth_model::ling3::encode_chat(
-                &tokenizer,
-                &messages,
-                &[],
-                dluth_model::ling3::Ling3ChatOptions { enable_thinking, ..Default::default() },
-            )
-            .map_err(refused)?;
-            let model = dluth_model::ling3::Ling3Cpu::new(
-                cfg,
-                &weights,
-                args.max_seq,
-                dluth_model::ling3::Ling3ExpertQuant::Native,
-            )
-            .map_err(refused)?;
-            let stops = vec![eos];
-            struct Ling3Gen(dluth_model::ling3::Ling3Cpu);
-            impl Generator for Ling3Gen {
-                fn generate(
-                    &mut self,
-                    prompt: &[u32],
-                    max_new: usize,
-                    eos: u32,
-                    on_token: &mut dyn FnMut(u32),
-                ) -> Result<Vec<u32>, ModelError> {
-                    self.0.generate(prompt, max_new, eos, on_token)
+            let opts = dluth_model::ling3::Ling3ChatOptions { enable_thinking, ..Default::default() };
+            if args.images.is_empty() && args.videos.is_empty() {
+                let messages = [Message::text(Role::User, &args.prompt)];
+                let prompt_ids = dluth_model::ling3::encode_chat(&tokenizer, &messages, &[], opts).map_err(refused)?;
+                let model = dluth_model::ling3::Ling3Cpu::new(
+                    cfg,
+                    &weights,
+                    args.max_seq,
+                    dluth_model::ling3::Ling3ExpertQuant::Native,
+                )
+                .map_err(refused)?;
+                let stops = vec![eos];
+                struct Ling3Gen(dluth_model::ling3::Ling3Cpu);
+                impl Generator for Ling3Gen {
+                    fn generate(
+                        &mut self,
+                        prompt: &[u32],
+                        max_new: usize,
+                        eos: u32,
+                        on_token: &mut dyn FnMut(u32),
+                    ) -> Result<Vec<u32>, ModelError> {
+                        self.0.generate(prompt, max_new, eos, on_token)
+                    }
                 }
+                (Box::new(Ling3Gen(model)), eos, prompt_ids, stops)
+            } else {
+                let vis_cfg =
+                    cfg.vision.ok_or_else(|| Failure::Refused("this Ling-3.3 model has no vision encoder".into()))?;
+                let vision = dluth_model::ling3::Ling3Vision::load(&cfg, &weights).map_err(refused)?;
+                let img_prep = dluth_model::ling3::load_ling3_image_preprocessor(&args.model, vis_cfg, 4_194_304)
+                    .map_err(refused)?;
+                let vid_prep = dluth_model::ling3::load_ling3_video_preprocessor(&args.model, vis_cfg, 4_194_304, 32)
+                    .map_err(refused)?;
+                let mut parts = Vec::new();
+                for path in &args.images {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| Failure::Refused(format!("{}: {e}", path.display())))?;
+                    parts.push(ContentPart::Image { bytes, sha256: [0; 32] });
+                }
+                for path in &args.videos {
+                    let bytes =
+                        std::fs::read(path).map_err(|e| Failure::Refused(format!("{}: {e}", path.display())))?;
+                    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4").to_string();
+                    parts.push(ContentPart::Video {
+                        source: dluth_model::inkling::prompt::VideoSource::Container { bytes, extension: ext },
+                        sha256: [0; 32],
+                    });
+                }
+                parts.push(dluth_model::inkling::prompt::ContentPart::Text(args.prompt.clone()));
+                let messages = [Message::with_parts(Role::User, parts)];
+                let mut img_embeds = Vec::new();
+                let mut img_grids = Vec::new();
+                let mut vid_embeds = Vec::new();
+                let mut vid_grids = Vec::new();
+                let encoded = dluth_model::ling3::encode_chat_multimodal(
+                    &tokenizer,
+                    &messages,
+                    &[],
+                    opts,
+                    0,
+                    |bytes, _| {
+                        let prep = dluth_model::qwen4::preprocess_image_bytes(bytes, &img_prep)?;
+                        let n = prep.num_tokens;
+                        let emb = vision.encode(&prep.patches, &[prep.grid])?;
+                        img_embeds.extend_from_slice(&emb);
+                        img_grids.push(prep.grid);
+                        Ok(n)
+                    },
+                    |source, _| {
+                        let prep = match source {
+                            dluth_model::inkling::prompt::VideoSource::Container { bytes, extension } => {
+                                dluth_model::qwen4::preprocess_video_container_bytes(bytes, extension, &vid_prep)?
+                            }
+                            dluth_model::inkling::prompt::VideoSource::Frames { frames, fps_bits } => {
+                                let slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                                dluth_model::qwen4::preprocess_video_frame_bytes(
+                                    &slices,
+                                    fps_bits.map(f64::from_bits),
+                                    &vid_prep,
+                                )?
+                            }
+                        };
+                        let layout = dluth_model::qwen4::prompt::VideoPromptLayout {
+                            tokens_per_group: prep.tokens_per_group,
+                            timestamps: prep.timestamps.clone(),
+                        };
+                        let emb = vision.encode(&prep.patches, &[prep.grid])?;
+                        vid_embeds.extend_from_slice(&emb);
+                        vid_grids.push(prep.grid);
+                        Ok(layout)
+                    },
+                )
+                .map_err(refused)?;
+                let mut all_vis = img_embeds;
+                all_vis.extend_from_slice(&vid_embeds);
+                let (rope_pos, _) =
+                    dluth_model::ling3::compute_ling3_mrope_positions(&encoded.tokens, &cfg, &img_grids, &vid_grids, 0)
+                        .map_err(refused)?;
+                let model = dluth_model::ling3::Ling3Cpu::new(
+                    cfg,
+                    &weights,
+                    args.max_seq,
+                    dluth_model::ling3::Ling3ExpertQuant::Native,
+                )
+                .map_err(refused)?;
+                let stops = vec![eos];
+                struct Ling3MmGen {
+                    model: dluth_model::ling3::Ling3Cpu,
+                    vis: Vec<f32>,
+                    rope: Vec<dluth_model::ling3::Ling3RopePos>,
+                }
+                impl Generator for Ling3MmGen {
+                    fn generate(
+                        &mut self,
+                        prompt: &[u32],
+                        max_new: usize,
+                        eos: u32,
+                        on_token: &mut dyn FnMut(u32),
+                    ) -> Result<Vec<u32>, ModelError> {
+                        use dluth_model::ling3::Ling3Ops;
+                        let mut logits = self.model.prefill_multimodal(prompt, &self.vis, &self.rope, true)?;
+                        let mut generated = Vec::with_capacity(max_new);
+                        for _ in 0..max_new {
+                            let next = logits
+                                .iter()
+                                .enumerate()
+                                .max_by(|a, b| a.1.total_cmp(b.1))
+                                .map_or(0, |(i, _)| i as u32);
+                            generated.push(next);
+                            on_token(next);
+                            if next == eos {
+                                break;
+                            }
+                            if generated.len() < max_new {
+                                logits = self.model.step(next)?;
+                            }
+                        }
+                        Ok(generated)
+                    }
+                }
+                (Box::new(Ling3MmGen { model, vis: all_vis, rope: rope_pos }), eos, encoded.tokens, stops)
             }
-            (Box::new(Ling3Gen(model)), eos, prompt_ids, stops)
         }
     };
 
@@ -1069,6 +1179,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             let kv_mode = match args.kv_cache {
                 dluth_serve::cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
                 dluth_serve::cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+                dluth_serve::cli::KvCacheKind::Fp8 => {
+                    return Err(Failure::Refused("--kv-cache fp8 is not supported with Muse-Glimmer models".into()));
+                }
             };
             let mut ops = muse_glimmer::CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, context, kv_mode)
                 .map_err(refused)?;
@@ -1180,11 +1293,39 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             };
             let weights = Weights::open_dir(&args.model).map_err(refused)?;
             let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let vision_pack = if let Some(vis_cfg) = cfg.vision {
+                if weights.info("model.visual.patch_embed.proj.weight").is_ok() {
+                    let vis = dluth_model::ling3::Ling3Vision::load(&cfg, &weights).map_err(refused)?;
+                    let img_prep =
+                        dluth_model::ling3::load_ling3_image_preprocessor(&args.model, vis_cfg, args.max_image_pixels)
+                            .map_err(refused)?;
+                    let vid_prep = dluth_model::ling3::load_ling3_video_preprocessor(
+                        &args.model,
+                        vis_cfg,
+                        args.max_image_pixels,
+                        args.max_video_frames,
+                    )
+                    .map_err(refused)?;
+                    Some((vis, img_prep, vid_prep))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let has_vision = vision_pack.is_some();
             let model =
                 dluth_model::ling3::Ling3Cpu::new(cfg, &weights, context, dluth_model::ling3::Ling3ExpertQuant::Native)
                     .map_err(refused)?;
             let mut engine = dluth_serve::engine::Ling3Engine::new(model, &tokenizer, args.options.clone());
-            let summary = format!("context {context} tokens");
+            if let Some((vis, img_prep, vid_prep)) = vision_pack {
+                engine = engine.with_vision(Box::new(vis), img_prep).with_video_prep(vid_prep);
+            }
+            let summary = if has_vision {
+                format!("context {context} tokens, vision")
+            } else {
+                format!("context {context} tokens")
+            };
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
     }

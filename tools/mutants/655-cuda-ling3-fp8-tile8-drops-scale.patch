@@ -1,14 +1,16 @@
 # test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_matches_cpu_golden_native_nvfp4_and_mxfp4
 # needs: gpu
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
 --- a/crates/dluth-cuda/kernels/ling3.cu
 +++ b/crates/dluth-cuda/kernels/ling3.cu
-@@ -2707,7 +2707,7 @@ extern "C" __global__ void l3_fp8_b2d_gemm_tile8(
-         uint4 wb = __ldg(&wv[i]);
-         float2 p0, p1;
- 
-         l3_decode_e4m3x4(wb.x, p0, p1);
--        float p0x = p0.x * sc, p0y = p0.y * sc, p1x = p1.x * sc, p1y = p1.y * sc;
-+        float p0x = p0.x, p0y = p0.y, p1x = p1.x, p1y = p1.y;
-         for (unsigned int t = 0; t < bn; ++t) {
-             float4 x0 = __ldg(reinterpret_cast<const float4*>(x + (size_t)(b0 + t) * cols) + i * 4u + 0u);
-             acc[t] = fmaf(p0x, x0.x, fmaf(p0y, x0.y, fmaf(p1x, x0.z, fmaf(p1y, x0.w, acc[t]))));
+@@ -2868,8 +2868,8 @@
+             float2 p0, p1, q0, q1;
+             l3_decode_e4m3x4(w0a[sub], p0, p1);
+             l3_decode_e4m3x4(w1a[sub], q0, q1);
+-            float u0 = p0.x * sc0, u1 = p0.y * sc0, u2 = p1.x * sc0, u3 = p1.y * sc0;
+-            float v0 = q0.x * sc1, v1 = q0.y * sc1, v2 = q1.x * sc1, v3 = q1.y * sc1;
++            float u0 = p0.x, u1 = p0.y, u2 = p1.x, u3 = p1.y;
++            float v0 = q0.x, v1 = q0.y, v2 = q1.x, v3 = q1.y;
+             #pragma unroll
+             for (unsigned int t = 0u; t < 8u; ++t) {
+                 if (t < bn) {

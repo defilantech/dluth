@@ -17,6 +17,13 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// Opens a single safetensors file directly (e.g. a standalone vision shard).
+    pub fn open_file(path: &Path) -> Result<Self, ModelError> {
+        let shard = SafetensorsFile::open(path)?;
+        let map = shard.tensors().keys().map(|name| (name.clone(), 0)).collect();
+        Ok(Self { shards: vec![shard], map })
+    }
+
     /// Opens a model directory: the shards listed in an index file (`model.safetensors.index.json`
     /// or `consolidated.safetensors.index.json`) if present, otherwise a single `model.safetensors`
     /// or `consolidated.safetensors`.
