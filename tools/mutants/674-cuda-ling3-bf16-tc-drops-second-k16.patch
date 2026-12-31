@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles
+# Bug: 64x64 BF16 Tensor Core GEMM drops the second K=16 subtile in each K=32 iteration.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -5669,7 +5669,7 @@
+         __syncthreads();
+ 
+         #pragma unroll
+-        for (unsigned int sub = 0u; sub < 2u; ++sub) {
++        for (unsigned int sub = 0u; sub < 1u; ++sub) {
+             unsigned int ks = sub * 16u + k_p;
+             unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smem_w[r0_sm][ks]);
+             unsigned int a1 = *reinterpret_cast<const unsigned int*>(&smem_w[r1_sm][ks]);

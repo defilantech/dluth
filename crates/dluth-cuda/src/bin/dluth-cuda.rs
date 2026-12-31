@@ -10,7 +10,7 @@ use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes,
 use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
-use dluth_cuda::ling3::Ling3Cuda;
+use dluth_cuda::ling3::{Ling3Cuda, Ling3KvQuant};
 use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
 use dluth_cuda::muse_glimmer_vision::CudaMuseGlimmerVision;
 use dluth_cuda::ops::CudaOps;
@@ -40,7 +40,7 @@ fn serve_inkling(mut args: cli::ServeArgs) -> Result<(), String> {
         return Err("--draft is only supported with Qwen4 and Muse-Glimmer models".into());
     }
     if args.kv_cache_given {
-        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
+        return Err("--kv-cache is only supported with Muse-Glimmer and Ling-3.3 models".into());
     }
     if args.max_image_pixels_given {
         return Err("--max-image-pixels is only supported with Qwen4 vision models".into());
@@ -132,7 +132,7 @@ fn serve_qwen4(mut args: cli::ServeArgs) -> Result<(), String> {
         return Err("--world-size > 1 is only supported with DeepSeek-V4.1 models".into());
     }
     if args.kv_cache_given {
-        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
+        return Err("--kv-cache is only supported with Muse-Glimmer and Ling-3.3 models".into());
     }
     let text = |e: &dyn std::fmt::Display| e.to_string();
     if !args.prompt_batch_given {
@@ -307,7 +307,7 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
         return Err("--draft is not supported for DeepSeek-V4.1 models".into());
     }
     if args.kv_cache_given {
-        return Err("--kv-cache is only supported with Muse-Glimmer models".into());
+        return Err("--kv-cache is only supported with Muse-Glimmer and Ling-3.3 models".into());
     }
     if args.max_video_frames_given {
         return Err("--max-video-frames is only supported with Qwen4 vision models".into());
@@ -494,6 +494,7 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
     let kv_mode = match args.kv_cache {
         cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
         cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+        cli::KvCacheKind::Fp8 => return Err("--kv-cache fp8 is only supported with Ling-3.3 models".into()),
     };
     let started = Instant::now();
     let mut ops = CudaMuseGlimmerOps::with_kv_mode(&dev, &module, cfg.clone(), &weights, context, kv_mode)
@@ -604,6 +605,7 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
     let mut master_addr: Option<String> = None;
     let mut comm_kind = cli::CommKind::Auto;
     let mut quant = dluth_model::ling3::Ling3ExpertQuant::Nvfp4;
+    let mut kv_quant = Ling3KvQuant::Bf16;
     let mut thinking = false;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -627,6 +629,14 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
                 };
             }
             "--expert-quant" => quant = parse_ling3_quant(val()?)?,
+            "--kv-cache" => {
+                kv_quant = match val()?.as_str() {
+                    "fp32" => Ling3KvQuant::Fp32,
+                    "bf16" => Ling3KvQuant::Bf16,
+                    "fp8" => Ling3KvQuant::Fp8,
+                    other => return Err(format!("--kv-cache must be fp32, bf16, or fp8; got {other:?}")),
+                };
+            }
             "--thinking" => thinking = true,
             other => return Err(format!("unknown flag for generate-ling3: {other}")),
         }
@@ -669,11 +679,12 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
     let module = Module::load_embedded(&dev).map_err(|e| e.to_string())?;
     let load_t0 = Instant::now();
     let mut ling = if let Some(shard_path) = &shard {
-        Ling3Cuda::load_shard(&dev, &module, shard_path, context, Arc::clone(&comm)).map_err(|e| e.to_string())?
+        Ling3Cuda::load_shard_with_kv(&dev, &module, shard_path, context, kv_quant, Arc::clone(&comm))
+            .map_err(|e| e.to_string())?
     } else {
         let cfg = dluth_model::ling3::load_config(&model_dir).map_err(|e| e.to_string())?;
         let weights = Weights::open_dir(&model_dir).map_err(|e| e.to_string())?;
-        Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
+        Ling3Cuda::new_with_comm_kv(&dev, &module, cfg, &weights, context, quant, kv_quant, Arc::clone(&comm))
             .map_err(|e| e.to_string())?
     };
     if let Some(ds_dir) = &dspark {
@@ -765,10 +776,18 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
             }
         }
     };
-    let est_gib = dluth_cuda::ling3::estimate_device_bytes(&cfg, context, args.world_size, quant) as f64
+    let kv_quant = match args.kv_cache {
+        cli::KvCacheKind::Bf16 => Ling3KvQuant::Bf16,
+        cli::KvCacheKind::Fp8 => Ling3KvQuant::Fp8,
+        cli::KvCacheKind::Fp4 => {
+            return Err("--kv-cache fp4 is not supported for Ling-3.3 models; use bf16 or fp8".into())
+        }
+    };
+    let est_gib = dluth_cuda::ling3::estimate_device_bytes_with_kv(&cfg, context, args.world_size, quant, kv_quant)
+        as f64
         / (1024.0 * 1024.0 * 1024.0);
     eprintln!(
-        "rank {}/{}: Ling-3.3 estimated device footprint {:.2} GiB (quant={quant:?}, context={context})",
+        "rank {}/{}: Ling-3.3 estimated device footprint {:.2} GiB (quant={quant:?}, kv_cache={kv_quant:?}, context={context})",
         args.rank, args.world_size, est_gib
     );
 
@@ -780,11 +799,18 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
 
     let shard_env = std::env::var("DLUTH_LING3_SHARD").ok().filter(|s| !s.trim().is_empty());
     let mut model = if let Some(shard_path) = shard_env {
-        Ling3Cuda::load_shard(&dev, &module, std::path::Path::new(&shard_path), context, Arc::clone(&comm))
-            .map_err(|e| text(&e))?
+        Ling3Cuda::load_shard_with_kv(
+            &dev,
+            &module,
+            std::path::Path::new(&shard_path),
+            context,
+            kv_quant,
+            Arc::clone(&comm),
+        )
+        .map_err(|e| text(&e))?
     } else {
         let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
-        Ling3Cuda::new_with_comm(&dev, &module, cfg.clone(), &weights, context, quant, Arc::clone(&comm))
+        Ling3Cuda::new_with_comm_kv(&dev, &module, cfg.clone(), &weights, context, quant, kv_quant, Arc::clone(&comm))
             .map_err(|e| text(&e))?
     };
     let dspark_path = args.draft.clone().or_else(|| {
@@ -880,7 +906,7 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
         engine = engine.with_vision(Box::new(vis), img_prep).with_video_prep(vid_prep);
     }
     let summary = format!(
-        "context {context} tokens, {comm_desc}, expert_quant={quant:?}, dspark={has_dspark}, vision={has_vision}"
+        "context {context} tokens, {comm_desc}, expert_quant={quant:?}, kv_cache={kv_quant:?}, dspark={has_dspark}, vision={has_vision}"
     );
     let res = cli::serve_engine(&mut engine, &args, &summary);
     dluth_model::ling3::shutdown_ling3_workers(comm.as_ref());

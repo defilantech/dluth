@@ -349,6 +349,25 @@ pub trait Ling3Ops {
         Err(ModelError::Unsupported("multimodal prefill not supported by this backend".into()))
     }
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError>;
+    /// Estimates the host byte footprint of `snapshot()` at the current `pos()` without allocating.
+    fn estimate_snapshot_bytes(&self) -> usize {
+        let cfg = self.config();
+        let pos = self.pos();
+        let n_kda = cfg.layer_kinds.iter().filter(|&&k| k == Ling3LayerKind::Kda).count();
+        let n_csa = cfg.layer_kinds.iter().filter(|&&k| k == Ling3LayerKind::Csa).count();
+        let kda_bytes = n_kda
+            * cfg.num_attention_heads
+            * (cfg.head_dim * cfg.head_dim + 3 * cfg.head_dim * (cfg.short_conv_kernel_size - 1))
+            * 4;
+        let kv_stride = cfg.kv_lora_rank + cfg.qk_rope_head_dim;
+        let complete = pos / cfg.index_compress_ratio;
+        let csa_bytes = n_csa
+            * (pos * kv_stride
+                + complete * cfg.index_head_dim
+                + cfg.index_compress_ratio * (2 * cfg.index_head_dim + cfg.qk_rope_head_dim))
+            * 4;
+        kda_bytes + csa_bytes
+    }
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError>;
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError>;
     /// Releases a previously saved snapshot on worker ranks (no-op for single-rank backends).

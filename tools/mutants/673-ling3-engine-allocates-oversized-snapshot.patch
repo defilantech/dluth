@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-serve --lib engine::tests::ling3_engine_skips_snapshot_when_estimated_bytes_exceed_cache_budget
+# Bug: Ling3Engine::save_snapshot skips the estimate_snapshot_bytes() pre-check and allocates a full snapshot before comparing with cache_bytes.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5173,9 +5173,6 @@
+         if budget == 0 || tokens.is_empty() {
+             return;
+         }
+-        let est_bytes = self.model.estimate_snapshot_bytes() + tokens.len() * std::mem::size_of::<u32>();
+-        if est_bytes > budget {
+-            return;
+-        }
++        let est_bytes = 0usize;
+         let pre_evicted = self.cache.evict_to_fit(est_bytes, reserved_bytes);
+         self.evict_entries(pre_evicted);
+         if let Ok(snapshot) = self.model.snapshot() {

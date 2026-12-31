@@ -5173,10 +5173,18 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
         if budget == 0 || tokens.is_empty() {
             return;
         }
+        let est_bytes = self.model.estimate_snapshot_bytes() + tokens.len() * std::mem::size_of::<u32>();
+        if est_bytes > budget {
+            return;
+        }
+        let pre_evicted = self.cache.evict_to_fit(est_bytes, reserved_bytes);
+        self.evict_entries(pre_evicted);
         if let Ok(snapshot) = self.model.snapshot() {
             let snap_id = snapshot.id;
             let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
             if bytes > budget {
+                drop(snapshot);
+                trim_host_heap();
                 let _ = self.model.evict_snapshot(snap_id);
                 return;
             }
@@ -6743,5 +6751,81 @@ mod tests {
             e_plain.into_model().pos(),
             "suffix speculation rollback must leave model position identical to plain decode"
         );
+    }
+
+    #[test]
+    fn ling3_engine_skips_snapshot_when_estimated_bytes_exceed_cache_budget() {
+        use super::*;
+        use dluth_model::ling3::{Ling3Config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingLing3 {
+            inner: Ling3Cpu,
+            snaps: Arc<AtomicUsize>,
+        }
+        impl Ling3Ops for CountingLing3 {
+            fn config(&self) -> &Ling3Config {
+                self.inner.config()
+            }
+            fn pos(&self) -> usize {
+                self.inner.pos()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+                self.inner.step(token)
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+                self.inner.prefill(tokens)
+            }
+            fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+                self.inner.verify_tokens(tokens)
+            }
+            fn estimate_snapshot_bytes(&self) -> usize {
+                self.inner.estimate_snapshot_bytes()
+            }
+            fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+                self.snaps.fetch_add(1, Ordering::Relaxed);
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let cpu = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+        let snaps = Arc::new(AtomicUsize::new(0));
+        // Budget of 64 bytes is smaller than any Ling-3.3 snapshot, so `save_snapshot` must skip
+        // allocating a host snapshot before calling `model.snapshot()`.
+        let opts = Options { guesses: 0, cache_bytes: 64, ..Options::default() };
+        let mut engine = Ling3Engine::new(CountingLing3 { inner: cpu, snaps: Arc::clone(&snaps) }, &tok, opts);
+        let mk_req = |msg: &str| ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, msg)],
+            tools: Vec::new(),
+            max_tokens: Some(2),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::None),
+        };
+        engine.chat(&mk_req("first turn"), &mut |_| true).unwrap();
+        // A second distinct request flushes `live` through `save_snapshot`.
+        engine.chat(&mk_req("second turn"), &mut |_| true).unwrap();
+        assert_eq!(snaps.load(Ordering::Relaxed), 0, "must not allocate snapshot when estimate exceeds cache_bytes");
     }
 }

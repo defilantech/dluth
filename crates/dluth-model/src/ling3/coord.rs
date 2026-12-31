@@ -236,6 +236,10 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
         self.inner.verify_tokens(tokens)
     }
 
+    fn estimate_snapshot_bytes(&self) -> usize {
+        self.inner.estimate_snapshot_bytes()
+    }
+
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError> {
         let id = if self.comm.world_size() > 1 {
             let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);

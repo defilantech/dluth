@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles
+# Bug: Vocab-sharded embedding lookup zeros out tokens in non-zero ranks by omitting local shard indexing.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -194,7 +194,7 @@
+     unsigned int b = blockIdx.y;
+     if (c >= hidden) return;
+     unsigned int tok = token_ids[b];
+-    if (tok >= vocab_start && tok < vocab_start + vocab_count) {
++    if (vocab_start == 0u && tok < vocab_count) {
+         out[(size_t)b * hidden + c] = l3_bf16_to_f32(embed[(size_t)(tok - vocab_start) * hidden + c]);
+     } else {
+         out[(size_t)b * hidden + c] = 0.0f;

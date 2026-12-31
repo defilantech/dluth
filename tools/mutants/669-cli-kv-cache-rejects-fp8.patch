@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --lib cli::tests::kv_cache_flag_parses_bf16_fp8_and_fp4
+# Bug: CLI parser rejects --kv-cache fp8.
+diff --git a/crates/dluth-serve/src/cli.rs b/crates/dluth-serve/src/cli.rs
+--- a/crates/dluth-serve/src/cli.rs
++++ b/crates/dluth-serve/src/cli.rs
+@@ -260,7 +260,6 @@
+             "--kv-cache" => {
+                 out.kv_cache = match value.as_str() {
+                     "bf16" => KvCacheKind::Bf16,
+-                    "fp8" => KvCacheKind::Fp8,
+                     "fp4" => KvCacheKind::Fp4,
+                     other => return Err(format!("--kv-cache {other}: bf16, fp8 or fp4 is needed")),
+                 };

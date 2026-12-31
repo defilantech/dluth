@@ -9,15 +9,18 @@
 //! 4. 3x GB10 (`121 GiB` unified RAM/node) memory estimates and `(22, 22, 20)` head sharding math.
 
 use dluth_core::{f32_to_bf16, Backend};
-use dluth_cuda::ling3::{estimate_device_bytes, head_partition, Ling3Cuda};
+use dluth_cuda::ling3::{
+    estimate_device_bytes, estimate_device_bytes_with_kv, head_partition, Ling3Cuda, Ling3KvQuant,
+};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_kernels::ling3::kda_recurrent_step;
-use dluth_model::comm::InProcessComm;
+use dluth_model::comm::{InProcessComm, SingleRankComm};
 use dluth_model::ling3::{load_config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops};
 use dluth_model::weights::Weights;
 use serde_json::Value;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3")
@@ -889,7 +892,8 @@ fn ling3_cuda_mla_d512_8head_matches_generic_and_cpu() {
     let mut ms_u = 32u32;
     let mut us_u = 0u32;
     let mut sc_a = scale;
-    let mut args_gen: [*mut c_void; 15] = [
+    let mut km_u = 0u32;
+    let mut args_gen: [*mut c_void; 16] = [
         &mut qp as *mut _ as *mut c_void,
         &mut kvp as *mut _ as *mut c_void,
         &mut wvp as *mut _ as *mut c_void,
@@ -905,11 +909,12 @@ fn ling3_cuda_mla_d512_8head_matches_generic_and_cpu() {
         &mut ms_u as *mut _ as *mut c_void,
         &mut us_u as *mut _ as *mut c_void,
         &mut sc_a as *mut _ as *mut c_void,
+        &mut km_u as *mut _ as *mut c_void,
     ];
     // SAFETY: buffers sized for `(batch=5, local_nh=22, kvl=512, rope=64, vd=128)`.
     unsafe { k_csa_gen.launch((nh_u, batch as u32, 1), (128, 1, 1), &mut args_gen) }.unwrap();
 
-    let mut args_d512: [*mut c_void; 12] = [
+    let mut args_d512: [*mut c_void; 13] = [
         &mut qp as *mut _ as *mut c_void,
         &mut kvp as *mut _ as *mut c_void,
         &mut wvp as *mut _ as *mut c_void,
@@ -922,6 +927,7 @@ fn ling3_cuda_mla_d512_8head_matches_generic_and_cpu() {
         &mut ms_u as *mut _ as *mut c_void,
         &mut us_u as *mut _ as *mut c_void,
         &mut sc_a as *mut _ as *mut c_void,
+        &mut km_u as *mut _ as *mut c_void,
     ];
     // SAFETY: 8-head shared-KV CSA MLA covers `local_nh = 22` (3 CTAs/token).
     unsafe { k_csa_d512.launch((nh_u.div_ceil(8), batch as u32, 1), (256, 1, 1), &mut args_d512) }.unwrap();
@@ -2048,4 +2054,311 @@ fn ling3_cuda_phase6a_qkvfg_fused_matches_separate_tile8() {
         "GPU 10-token suffix full commit (keep=10) drift vs CPU: {}",
         max_abs_diff(&cpu_keep10, &gpu_keep10)
     );
+}
+
+#[test]
+fn ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles() {
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // 1. `l3_fp8_b128_tc_gemm_128x64` (2-stage cp.async XOR-swizzled, 49,664 B dyn smem) vs
+    //    `l3_fp8_b128_tc_gemm_64x64` parity on `rows=256, cols=256, batch=130` (non-multiple-of-64 tail).
+    let k_quant = module.kernel("l3_act_quant_fp8_g128").unwrap();
+    let k_64 = module.kernel("l3_fp8_b128_tc_gemm_64x64").unwrap();
+    let k_128 = module.kernel("l3_fp8_b128_tc_gemm_128x64").unwrap();
+    k_128.set_max_dynamic_shared_bytes(49_664).unwrap();
+    k_128.set_preferred_smem_carveout_max().unwrap();
+
+    let (rows, cols, batch) = (256usize, 256usize, 130usize);
+    let mut rng1 = 0x6B6B_2026_u64;
+    let mut rng2 = 0x6B6B_9999_u64;
+    let mut next_u8 = || -> u8 {
+        rng1 = rng1.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let b = (rng1 >> 56) as u8;
+        if (b & 0x7f) == 0x7f {
+            0x38
+        } else {
+            b
+        }
+    };
+    let mut next_f = |scale: f32| -> f32 {
+        rng2 = rng2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((rng2 >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale
+    };
+    let w_h: Vec<u8> = (0..rows * cols).map(|_| next_u8()).collect();
+    let ws_h: Vec<f32> = (0..(rows / 128) * (cols / 128)).map(|_| 0.08 + next_f(0.04).abs()).collect();
+    let x_h: Vec<f32> = (0..batch * cols).map(|_| next_f(0.5)).collect();
+
+    let dw = dev.alloc(w_h.len()).unwrap();
+    let dws = dev.alloc(ws_h.len() * 4).unwrap();
+    let dx = dev.alloc(x_h.len() * 4).unwrap();
+    let dxq = dev.alloc(batch * cols).unwrap();
+    let dxs = dev.alloc(batch * (cols / 128) * 4).unwrap();
+    let do64 = dev.alloc(batch * rows * 4).unwrap();
+    let do128 = dev.alloc(batch * rows * 4).unwrap();
+    dev.upload(&dw, &w_h).unwrap();
+    // SAFETY: `f32` slices have no padding bytes.
+    unsafe {
+        dev.upload(&dws, std::slice::from_raw_parts(ws_h.as_ptr() as *const u8, ws_h.len() * 4)).unwrap();
+        dev.upload(&dx, std::slice::from_raw_parts(x_h.as_ptr() as *const u8, x_h.len() * 4)).unwrap();
+    }
+
+    let (mut r_u, mut c_u, mut b_u) = (rows as u32, cols as u32, batch as u32);
+    let (mut xp, mut xqp, mut xsp) = (dx.handle, dxq.handle, dxs.handle);
+    let mut qargs: [*mut c_void; 4] = [
+        &mut xp as *mut _ as *mut c_void,
+        &mut xqp as *mut _ as *mut c_void,
+        &mut xsp as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: buffers sized for `(batch=130, cols=256)`.
+    unsafe { k_quant.launch((c_u / 128, b_u, 1), (32, 1, 1), &mut qargs) }.unwrap();
+
+    let (mut wp, mut wsp, mut o64p, mut o128p) = (dw.handle, dws.handle, do64.handle, do128.handle);
+    let mut args64: [*mut c_void; 8] = [
+        &mut wp as *mut _ as *mut c_void,
+        &mut wsp as *mut _ as *mut c_void,
+        &mut xqp as *mut _ as *mut c_void,
+        &mut xsp as *mut _ as *mut c_void,
+        &mut o64p as *mut _ as *mut c_void,
+        &mut r_u as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+        &mut b_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: `rows=256, cols=256, batch=130`.
+    unsafe { k_64.launch((r_u / 64, b_u.div_ceil(64), 1), (128, 1, 1), &mut args64) }.unwrap();
+
+    let mut args128: [*mut c_void; 8] = [
+        &mut wp as *mut _ as *mut c_void,
+        &mut wsp as *mut _ as *mut c_void,
+        &mut xqp as *mut _ as *mut c_void,
+        &mut xsp as *mut _ as *mut c_void,
+        &mut o128p as *mut _ as *mut c_void,
+        &mut r_u as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+        &mut b_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: `rows=256, cols=256, batch=130`, dynamic shared memory is `49,664` bytes.
+    unsafe { k_128.launch_with_smem((r_u / 128, b_u.div_ceil(64), 1), (256, 1, 1), 49_664, &mut args128) }.unwrap();
+    dev.synchronize().unwrap();
+
+    let mut out64 = vec![0.0f32; batch * rows];
+    let mut out128 = vec![0.0f32; batch * rows];
+    // SAFETY: `f32` slices have no padding bytes and are exclusively borrowed.
+    unsafe {
+        dev.download(&do64, std::slice::from_raw_parts_mut(out64.as_mut_ptr() as *mut u8, out64.len() * 4)).unwrap();
+        dev.download(&do128, std::slice::from_raw_parts_mut(out128.as_mut_ptr() as *mut u8, out128.len() * 4)).unwrap();
+    }
+    let tc_diff = max_abs_diff(&out64, &out128);
+    assert!(tc_diff < 1e-4, "FP8 TC 128x64 drift vs 64x64: {tc_diff}");
+
+    // 1b. `l3_bf16_tc_gemm_64x64` (`m16n8k16` BF16 TC) vs `l3_bf16_gemm_tile8` parity (`batch = 130`).
+    let k_bf16_ref = module.kernel("l3_bf16_gemm_tile8").unwrap();
+    let k_bf16_tc = module.kernel("l3_bf16_tc_gemm_64x64").unwrap();
+    let w_bf16: Vec<u16> = (0..rows * cols).map(|_| f32_to_bf16(next_f(0.4))).collect();
+    let dw_bf16 = dev.alloc(w_bf16.len() * 2).unwrap();
+    // SAFETY: `u16` slice has no padding bytes.
+    unsafe {
+        dev.upload(&dw_bf16, std::slice::from_raw_parts(w_bf16.as_ptr() as *const u8, w_bf16.len() * 2)).unwrap();
+    }
+    let (mut wbp, mut xfp, mut ob_ref, mut ob_tc) = (dw_bf16.handle, dx.handle, do64.handle, do128.handle);
+    let mut b_ref_args: [*mut c_void; 6] = [
+        &mut wbp as *mut _ as *mut c_void,
+        &mut xfp as *mut _ as *mut c_void,
+        &mut ob_ref as *mut _ as *mut c_void,
+        &mut r_u as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+        &mut b_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: `rows=256, cols=256, batch=130`.
+    unsafe { k_bf16_ref.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut b_ref_args) }.unwrap();
+    let mut b_tc_args: [*mut c_void; 6] = [
+        &mut wbp as *mut _ as *mut c_void,
+        &mut xfp as *mut _ as *mut c_void,
+        &mut ob_tc as *mut _ as *mut c_void,
+        &mut r_u as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+        &mut b_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: `rows=256, cols=256, batch=130`.
+    unsafe { k_bf16_tc.launch((r_u / 64, b_u.div_ceil(64), 1), (128, 1, 1), &mut b_tc_args) }.unwrap();
+    dev.synchronize().unwrap();
+    // SAFETY: `f32` slices have no padding bytes and are exclusively borrowed.
+    unsafe {
+        dev.download(&do64, std::slice::from_raw_parts_mut(out64.as_mut_ptr() as *mut u8, out64.len() * 4)).unwrap();
+        dev.download(&do128, std::slice::from_raw_parts_mut(out128.as_mut_ptr() as *mut u8, out128.len() * 4)).unwrap();
+    }
+    let bf16_tc_diff = max_abs_diff(&out64, &out128);
+    assert!(bf16_tc_diff < 5e-2, "BF16 TC 64x64 drift vs tile8: {bf16_tc_diff}");
+    for b in [dw, dws, dw_bf16, dx, dxq, dxs, do64, do128] {
+        dev.free(b).unwrap();
+    }
+
+    // 2. Compact CSA KV cache (`Bf16` and `Fp8`), 64-query tiled CSA scoring (`batch = 72 > 64`),
+    //    `snapshot`/`restore`, and 3-rank vocab-sharded `embed_tokens` vs `Ling3Cpu` oracle.
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let prompt72: Vec<u32> = (0..72u32).map(|i| (i * 7 + 3) % (cfg.vocab_size as u32)).collect();
+    let next_tok = 11u32 % (cfg.vocab_size as u32);
+    let verify_seq =
+        [17u32 % (cfg.vocab_size as u32), 23u32 % (cfg.vocab_size as u32), 29u32 % (cfg.vocab_size as u32)];
+
+    let mut cpu = Ling3Cpu::load(&dir, 128, Ling3ExpertQuant::Native).unwrap();
+    let cpu_pre = cpu.prefill(&prompt72).unwrap();
+    let cpu_snap_logits = cpu.step(next_tok).unwrap();
+    let cpu_after_keep2 = {
+        let mut c = Ling3Cpu::load(&dir, 128, Ling3ExpertQuant::Native).unwrap();
+        let _ = c.prefill(&prompt72).unwrap();
+        let _ = c.prefill(&verify_seq[..2]).unwrap();
+        c.step(next_tok).unwrap()
+    };
+
+    for (kv_q, tol) in [(Ling3KvQuant::Bf16, 2e-2f32), (Ling3KvQuant::Fp8, 8e-2f32)] {
+        let mut gpu = Ling3Cuda::new_with_comm_kv(
+            &dev,
+            &module,
+            cfg.clone(),
+            &weights,
+            128,
+            Ling3ExpertQuant::Native,
+            kv_q,
+            Arc::new(SingleRankComm),
+        )
+        .unwrap();
+        let g_pre = gpu.prefill(&prompt72).unwrap();
+        let pre_diff = max_abs_diff(&cpu_pre, &g_pre);
+        assert!(pre_diff < tol, "Ling3KvQuant::{kv_q:?} prefill(72) drift vs CPU: {pre_diff}");
+
+        let snap = gpu.snapshot().unwrap();
+        let g_step1 = gpu.step(next_tok).unwrap();
+        assert!(
+            max_abs_diff(&cpu_snap_logits, &g_step1) < tol,
+            "Ling3KvQuant::{kv_q:?} step drift vs CPU: {}",
+            max_abs_diff(&cpu_snap_logits, &g_step1)
+        );
+
+        // Restore snapshot and verify rollback (`keep = 2`) produces matching logits.
+        gpu.restore(&snap).unwrap();
+        let g_step_restored = gpu.step(next_tok).unwrap();
+        assert!(
+            max_abs_diff(&g_step1, &g_step_restored) < 2e-2,
+            "Ling3KvQuant::{kv_q:?} snapshot/restore drift: {}",
+            max_abs_diff(&g_step1, &g_step_restored)
+        );
+
+        gpu.restore(&snap).unwrap();
+        let _ = gpu.verify_tokens_greedy(&verify_seq).unwrap();
+        gpu.commit_verified(2).unwrap();
+        let g_keep2 = gpu.step(next_tok).unwrap();
+        assert!(
+            max_abs_diff(&cpu_after_keep2, &g_keep2) < tol,
+            "Ling3KvQuant::{kv_q:?} verify+commit(2) drift vs CPU: {}",
+            max_abs_diff(&cpu_after_keep2, &g_keep2)
+        );
+    }
+
+    // 3. 3-rank vocab-sharded `embed_tokens` + `Ling3KvQuant::Fp8` + `Nvfp4` (`batch=24` exercises
+    //    grouped NVFP4 down projection across the `17..=31` pre-TC range inside `work_arena`).
+    let mut cpu_nv24 = Ling3Cpu::load(&dir, 128, Ling3ExpertQuant::Nvfp4).unwrap();
+    let cpu_nv24_pre = cpu_nv24.prefill(&prompt72[..24]).unwrap();
+    let mut gpu_nv24 = Ling3Cuda::new_with_comm_kv(
+        &dev,
+        &module,
+        cfg.clone(),
+        &weights,
+        128,
+        Ling3ExpertQuant::Nvfp4,
+        Ling3KvQuant::Fp8,
+        Arc::new(SingleRankComm),
+    )
+    .unwrap();
+    let g_nv24_pre = gpu_nv24.prefill(&prompt72[..24]).unwrap();
+    assert!(
+        max_abs_diff(&cpu_nv24_pre, &g_nv24_pre) < 0.25,
+        "NVFP4 batch=24 grouped down projection drift vs CPU: {}",
+        max_abs_diff(&cpu_nv24_pre, &g_nv24_pre)
+    );
+
+    let comms = InProcessComm::new_group(3).unwrap();
+    let results: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let handles: Vec<_> = comms
+            .into_iter()
+            .map(|c| {
+                let d = &dir;
+                let p = &prompt72;
+                s.spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let cfg = load_config(d).unwrap();
+                    let weights = Weights::open_dir(d).unwrap();
+                    let mut g = Ling3Cuda::new_with_comm_kv(
+                        &dev,
+                        &module,
+                        cfg,
+                        &weights,
+                        128,
+                        Ling3ExpertQuant::Native,
+                        Ling3KvQuant::Fp8,
+                        c,
+                    )
+                    .unwrap();
+                    let _ = g.prefill(p).unwrap();
+                    g.step(next_tok).unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(
+        max_abs_diff(&cpu_snap_logits, &results[0]) < 8e-2,
+        "3-rank sharded-embed + FP8 KV drift vs CPU: {}",
+        max_abs_diff(&cpu_snap_logits, &results[0])
+    );
+
+    // 4. Verify 512K BF16 and 512K/768K/1M FP8 memory budgets on 3x GB10 (121 GiB/node).
+    let mut full_cfg = cfg.clone();
+    full_cfg.num_hidden_layers = 72;
+    full_cfg.hidden_size = 4096;
+    full_cfg.intermediate_size = 10240;
+    full_cfg.vocab_size = 157184;
+    full_cfg.max_position_embeddings = 1_048_576;
+    full_cfg.first_k_dense_replace = 4;
+    full_cfg.num_attention_heads = 64;
+    full_cfg.head_dim = 128;
+    full_cfg.q_lora_rank = 1536;
+    full_cfg.kv_lora_rank = 512;
+    full_cfg.qk_nope_head_dim = 128;
+    full_cfg.qk_rope_head_dim = 64;
+    full_cfg.v_head_dim = 128;
+    full_cfg.index_n_heads = 32;
+    full_cfg.index_head_dim = 128;
+    full_cfg.index_topk = 2048;
+    full_cfg.index_compress_ratio = 4;
+    full_cfg.num_experts = 512;
+    full_cfg.num_experts_per_tok = 8;
+    full_cfg.moe_intermediate_size = 1280;
+    full_cfg.moe_shared_expert_intermediate_size = 1280;
+    full_cfg.fp8_block_rows = 128;
+    full_cfg.fp8_block_cols = 128;
+    full_cfg.layer_kinds = (0..72)
+        .map(|l| {
+            if (l + 1) % 8 == 0 {
+                dluth_model::ling3::Ling3LayerKind::Csa
+            } else {
+                dluth_model::ling3::Ling3LayerKind::Kda
+            }
+        })
+        .collect();
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let bf16_512k =
+        estimate_device_bytes_with_kv(&full_cfg, 524_288, 3, Ling3ExpertQuant::Nvfp4, Ling3KvQuant::Bf16) as f64 / gib;
+    let fp8_512k =
+        estimate_device_bytes_with_kv(&full_cfg, 524_288, 3, Ling3ExpertQuant::Nvfp4, Ling3KvQuant::Fp8) as f64 / gib;
+    let fp8_1m =
+        estimate_device_bytes_with_kv(&full_cfg, 1_048_576, 3, Ling3ExpertQuant::Nvfp4, Ling3KvQuant::Fp8) as f64 / gib;
+    assert!(bf16_512k < 109.0, "512K BF16 should fit comfortably on 3x GB10: {bf16_512k:.2} GiB");
+    assert!(fp8_512k < 107.0, "512K FP8 should fit comfortably on 3x GB10: {fp8_512k:.2} GiB");
+    assert!(fp8_1m < 110.0, "1M FP8 should fit on 3x GB10: {fp8_1m:.2} GiB");
+    assert!(fp8_512k < bf16_512k - 2.0, "FP8 512K ({fp8_512k:.2}) should save >2 GiB vs BF16 ({bf16_512k:.2})");
 }

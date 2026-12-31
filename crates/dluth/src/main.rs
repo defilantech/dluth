@@ -1179,6 +1179,9 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             let kv_mode = match args.kv_cache {
                 dluth_serve::cli::KvCacheKind::Bf16 => muse_glimmer::MuseGlimmerKvMode::Bf16,
                 dluth_serve::cli::KvCacheKind::Fp4 => muse_glimmer::MuseGlimmerKvMode::Nvfp4Global,
+                dluth_serve::cli::KvCacheKind::Fp8 => {
+                    return Err(Failure::Refused("--kv-cache fp8 is not supported with Muse-Glimmer models".into()));
+                }
             };
             let mut ops = muse_glimmer::CpuMuseGlimmerOps::with_kv_mode(cfg.clone(), &weights, context, kv_mode)
                 .map_err(refused)?;

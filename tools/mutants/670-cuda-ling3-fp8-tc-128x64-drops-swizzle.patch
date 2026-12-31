@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles
+# Bug: 128x64 K=128 FP8 TC GEMM drops the XOR shared-memory swizzle on the MMA operand read.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -5526,7 +5526,7 @@
+ 
+         #pragma unroll
+         for (unsigned int sub = 0u; sub < 4u; ++sub) {
+-            unsigned int off0 = (((sub << 1) ^ g) << 4) + k_q;
++            unsigned int off0 = ((sub << 1) << 4) + k_q;
+             unsigned int off1 = ((((sub << 1) | 1u) ^ g) << 4) + k_q;
+ 
+             unsigned int a0_0 = *reinterpret_cast<const unsigned int*>(w_cur + (size_t)r_sm0 * 128u + off0);

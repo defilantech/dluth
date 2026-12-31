@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles
+# Bug: CSA MLA attention drops the per-row FP8 E4M3 dequantization scale in kv_mode == 2.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -1396,7 +1396,7 @@
+     for (unsigned int idx = 0; idx < n_tok; ++idx) {
+         unsigned int tok_pos = use_sparse ? sel[idx] : idx;
+         const unsigned char* krow = kv_cache + (size_t)tok_pos * kv_rb;
+-        float ksc = (kv_mode == 2u) ? *reinterpret_cast<const float*>(krow + kv_lora_rank + qk_rope_head_dim * 2u) : 1.0f;
++        float ksc = 1.0f;
+ 
+         float partial = 0.0f;
+         for (unsigned int i = tid; i < kv_stride; i += 128u) {
