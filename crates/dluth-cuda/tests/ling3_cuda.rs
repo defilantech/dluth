@@ -2513,7 +2513,7 @@ fn ling3_cuda_phase7a_csa_tc_prefill_matches_scalar_oracles() {
 
         // Pack BF16 and FP8 variants of `kv_f32`.
         let kv_bf16: Vec<u8> = kv_f32.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
-        let fp8_rb = KVL + ROPE * 2 + 4;
+        let fp8_rb = (KVL + ROPE * 2 + 4 + 15) & !15;
         let mut kv_fp8 = vec![0u8; total_kv * fp8_rb];
         for r in 0..total_kv {
             let srow = &kv_f32[r * KV_STRIDE..(r + 1) * KV_STRIDE];
@@ -2611,5 +2611,171 @@ fn ling3_cuda_phase7a_csa_tc_prefill_matches_scalar_oracles() {
         for b in [dq, dkv0, dkv1, dkv2, dwvc, dgh, dst, dsc, dctx, dout_ref, dout_tc] {
             dev.free(b).unwrap();
         }
+    }
+}
+
+#[test]
+fn ling3_cuda_phase7b_csa_indexer_tc_and_bf16_unpack_match_oracles() {
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    let mut rng = 0x7B00_1D3Cu64;
+    let mut next_f = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+    let upload_f32 = |v: &[f32]| {
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |v: &[u16]| {
+        // SAFETY: `u16` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u8 = |v: &[u8]| {
+        let buf = dev.alloc(v.len()).unwrap();
+        dev.upload(&buf, v).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &_, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+        dev.download(buf, bytes).unwrap();
+        out
+    };
+
+    // 1. `l3_bf16_to_f32_buf` exact unpack check.
+    {
+        let n = 1031usize;
+        let bf16_in: Vec<u16> = (0..n).map(|_| f32_to_bf16(next_f(5.0))).collect();
+        let expected: Vec<f32> = bf16_in.iter().map(|&b| dluth_core::bf16_to_f32(b)).collect();
+        let d_in = upload_u16(&bf16_in);
+        let d_out = dev.alloc(n * 4).unwrap();
+        let mut sp = d_in.handle;
+        let mut dp = d_out.handle;
+        let mut n_u = n as u32;
+        let mut args: [*mut c_void; 3] =
+            [&mut sp as *mut _ as *mut c_void, &mut dp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+        // SAFETY: buffers hold `n` u16/f32 elements.
+        unsafe {
+            module.kernel("l3_bf16_to_f32_buf").unwrap().launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut args)
+        }
+        .unwrap();
+        dev.synchronize().unwrap();
+        let got = download_f32(&d_out, n);
+        assert_eq!(got, expected, "l3_bf16_to_f32_buf must unpack BF16 bit-for-bit");
+        dev.free(d_in).unwrap();
+        dev.free(d_out).unwrap();
+    }
+
+    // 2. `l3_csa_indexer_score_blocks_tc` vs `l3_csa_indexer_score_blocks_batch` across
+    //    F32/BF16/FP8 pooled keys, crossing the 256-block CTA boundary and partial causal tail.
+    const INH: usize = 32;
+    const IDIM: usize = 128;
+    const RATIO: usize = 4;
+    const QB: usize = 64;
+    const MAX_BLOCKS: usize = 340;
+    const POS: usize = 1136; // complete ranges from 284 to 300 across the 64 queries
+    const ACTIVE_BLOCKS: usize = (POS + QB) / RATIO; // 300 blocks (1 full 256-block CTA + 44-block tail)
+
+    let iq: Vec<f32> = (0..QB * INH * IDIM).map(|_| next_f(0.6)).collect();
+    let iw: Vec<f32> = (0..QB * INH).map(|_| next_f(0.5) + 0.3).collect();
+    let pk_f32: Vec<f32> = (0..ACTIVE_BLOCKS * IDIM).map(|_| next_f(0.6)).collect();
+    let pk_bf16: Vec<u8> = pk_f32.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+    let fp8_rb = (IDIM + 4 + 15) & !15;
+    let mut pk_fp8 = vec![0u8; ACTIVE_BLOCKS * fp8_rb];
+    for b in 0..ACTIVE_BLOCKS {
+        let srow = &pk_f32[b * IDIM..(b + 1) * IDIM];
+        let drow = &mut pk_fp8[b * fp8_rb..(b + 1) * fp8_rb];
+        let amax = srow.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let sc = (amax / 448.0).max(1e-12);
+        let inv = 1.0 / sc;
+        for i in 0..IDIM {
+            drow[i] = dluth_core::f32_to_e4m3((srow[i] * inv).clamp(-448.0, 448.0));
+        }
+        drow[IDIM..IDIM + 4].copy_from_slice(&sc.to_le_bytes());
+    }
+
+    let diq = upload_f32(&iq);
+    let diw = upload_f32(&iw);
+    let dpk0 = upload_f32(&pk_f32);
+    let dpk1 = upload_u8(&pk_bf16);
+    let dpk2 = upload_u8(&pk_fp8);
+    let dout_ref = dev.alloc(QB * MAX_BLOCKS * 4).unwrap();
+    let dout_tc = dev.alloc(QB * MAX_BLOCKS * 4).unwrap();
+
+    let k_ref = module.kernel("l3_csa_indexer_score_blocks_batch").unwrap();
+    let k_tc = module.kernel("l3_csa_indexer_score_blocks_tc").unwrap();
+
+    for (kv_mode, &pk_h) in [dpk0.handle, dpk1.handle, dpk2.handle].iter().enumerate() {
+        let (mut iqp, mut iwp, mut pkp) = (diq.handle, diw.handle, pk_h);
+        let (mut oref, mut otc) = (dout_ref.handle, dout_tc.handle);
+        let (mut p_u, mut r_u, mut mb_u, mut act_u, mut inh_u, mut id_u, mut km_u) = (
+            POS as u32,
+            RATIO as u32,
+            MAX_BLOCKS as u32,
+            ACTIVE_BLOCKS as u32,
+            INH as u32,
+            IDIM as u32,
+            kv_mode as u32,
+        );
+        let mut a_ref: [*mut c_void; 10] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut pkp as *mut _ as *mut c_void,
+            &mut oref as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut mb_u as *mut _ as *mut c_void,
+            &mut inh_u as *mut _ as *mut c_void,
+            &mut id_u as *mut _ as *mut c_void,
+            &mut km_u as *mut _ as *mut c_void,
+        ];
+        let mut a_tc: [*mut c_void; 9] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut pkp as *mut _ as *mut c_void,
+            &mut otc as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut mb_u as *mut _ as *mut c_void,
+            &mut act_u as *mut _ as *mut c_void,
+            &mut km_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: all buffers match `(QB=64, INH=32, IDIM=128, ACTIVE_BLOCKS=300, MAX_BLOCKS=340)`.
+        unsafe {
+            k_ref.launch((act_u.div_ceil(4), QB as u32, 1), (128, 1, 1), &mut a_ref).unwrap();
+            k_tc.launch((act_u.div_ceil(256), QB as u32, 1), (128, 1, 1), &mut a_tc).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let r_ref = download_f32(&dout_ref, QB * MAX_BLOCKS);
+        let r_tc = download_f32(&dout_tc, QB * MAX_BLOCKS);
+        let mut max_err = 0.0f32;
+        for t in 0..QB {
+            let complete = (POS + t + 1) / RATIO;
+            for blk in 0..ACTIVE_BLOCKS {
+                let a = r_ref[t * MAX_BLOCKS + blk];
+                let b = r_tc[t * MAX_BLOCKS + blk];
+                if blk >= complete {
+                    assert!(a < -1e30 && b < -1e30, "masked block ({t}, {blk}) mismatch: ref={a} tc={b}");
+                } else {
+                    max_err = max_err.max((a - b).abs());
+                }
+            }
+        }
+        assert!(max_err < 0.25, "l3_csa_indexer_score_blocks_tc (kv_mode={kv_mode}) drift vs scalar: {max_err}");
+    }
+    for b in [diq, diw, dpk0, dpk1, dpk2, dout_ref, dout_tc] {
+        dev.free(b).unwrap();
     }
 }
