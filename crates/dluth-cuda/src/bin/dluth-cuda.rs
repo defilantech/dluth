@@ -10,6 +10,7 @@ use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes,
 use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
+use dluth_cuda::ling3::Ling3Cuda;
 use dluth_cuda::muse_glimmer::CudaMuseGlimmerOps;
 use dluth_cuda::muse_glimmer_vision::CudaMuseGlimmerVision;
 use dluth_cuda::ops::CudaOps;
@@ -548,6 +549,176 @@ fn serve_muse_glimmer(mut args: cli::ServeArgs) -> Result<(), String> {
     cli::serve_engine(&mut engine, &args, &summary)
 }
 
+fn parse_ling3_quant(s: &str) -> Result<dluth_model::ling3::Ling3ExpertQuant, String> {
+    match s {
+        "nvfp4" => Ok(dluth_model::ling3::Ling3ExpertQuant::Nvfp4),
+        "mxfp4" => Ok(dluth_model::ling3::Ling3ExpertQuant::Mxfp4),
+        "native" => Ok(dluth_model::ling3::Ling3ExpertQuant::Native),
+        other => Err(format!("--expert-quant must be nvfp4, mxfp4, or native; got {other:?}")),
+    }
+}
+
+fn shard_ling3(args: &[String]) -> Result<(), String> {
+    let mut model = None;
+    let mut out = None;
+    let mut rank = 0usize;
+    let mut world_size = 1usize;
+    let mut quant = dluth_model::ling3::Ling3ExpertQuant::Nvfp4;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--model" => model = Some(std::path::PathBuf::from(val()?)),
+            "--out" => out = Some(std::path::PathBuf::from(val()?)),
+            "--rank" => rank = val()?.parse().map_err(|_| "--rank must be an integer".to_string())?,
+            "--world-size" => world_size = val()?.parse().map_err(|_| "--world-size must be an integer".to_string())?,
+            "--expert-quant" => quant = parse_ling3_quant(val()?)?,
+            other => return Err(format!("unknown flag for shard-ling3: {other}")),
+        }
+    }
+    let model = model.ok_or_else(|| "shard-ling3 requires --model <dir>".to_string())?;
+    let out = out.ok_or_else(|| "shard-ling3 requires --out <file>".to_string())?;
+    let dev = CudaDevice::open(0).map_err(|e| e.to_string())?;
+    let module = Module::load_embedded(&dev).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let bytes =
+        Ling3Cuda::save_shard(&dev, &module, &model, &out, rank, world_size, quant).map_err(|e| e.to_string())?;
+    eprintln!(
+        "wrote Ling-3.3 shard rank {rank}/{world_size} ({quant:?}): {:.2} GiB to {} in {:.1}s",
+        bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        out.display(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn generate_ling3(args: &[String]) -> Result<(), String> {
+    let mut model = None;
+    let mut shard = None;
+    let mut prompt = String::from("Hello! Briefly introduce yourself in two sentences.");
+    let mut max_new = 64usize;
+    let mut context = 8192usize;
+    let mut rank = 0usize;
+    let mut world_size = 1usize;
+    let mut master_addr: Option<String> = None;
+    let mut comm_kind = cli::CommKind::Auto;
+    let mut quant = dluth_model::ling3::Ling3ExpertQuant::Nvfp4;
+    let mut thinking = false;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--model" => model = Some(std::path::PathBuf::from(val()?)),
+            "--shard" => shard = Some(std::path::PathBuf::from(val()?)),
+            "--prompt" => prompt = val()?.clone(),
+            "--max-new" => max_new = val()?.parse().map_err(|_| "--max-new must be an integer".to_string())?,
+            "--context" => context = val()?.parse().map_err(|_| "--context must be an integer".to_string())?,
+            "--rank" => rank = val()?.parse().map_err(|_| "--rank must be an integer".to_string())?,
+            "--world-size" => world_size = val()?.parse().map_err(|_| "--world-size must be an integer".to_string())?,
+            "--master-addr" => master_addr = Some(val()?.clone()),
+            "--comm" => {
+                comm_kind = match val()?.as_str() {
+                    "auto" => cli::CommKind::Auto,
+                    "rdma" => cli::CommKind::Rdma,
+                    "tcp" => cli::CommKind::Tcp,
+                    other => return Err(format!("--comm must be auto, rdma, or tcp; got {other:?}")),
+                };
+            }
+            "--expert-quant" => quant = parse_ling3_quant(val()?)?,
+            "--thinking" => thinking = true,
+            other => return Err(format!("unknown flag for generate-ling3: {other}")),
+        }
+    }
+    let model_dir = model.ok_or_else(|| "generate-ling3 requires --model <dir>".to_string())?;
+    let tokenizer = Tokenizer::from_dir(&model_dir).map_err(|e| e.to_string())?;
+    let comm: Arc<dyn Comm> = if world_size <= 1 {
+        Arc::new(SingleRankComm)
+    } else {
+        let master =
+            master_addr.as_deref().ok_or_else(|| "--master-addr is required when --world-size > 1".to_string())?;
+        let timeout = Duration::from_secs(300);
+        match comm_kind {
+            cli::CommKind::Tcp => {
+                Arc::new(TcpComm::connect(rank, world_size, master, timeout).map_err(|e| e.to_string())?)
+            }
+            cli::CommKind::Rdma => {
+                let rcfg = RdmaConfig::from_env().map_err(|e| e.to_string())?;
+                let rdma = RdmaComm::connect(rank, world_size, master, timeout, rcfg).map_err(|e| e.to_string())?;
+                eprintln!("rank {rank}/{world_size}: RoCE v2 RDMA connected ({})", rdma.hca_name());
+                Arc::new(rdma)
+            }
+            cli::CommKind::Auto => {
+                let rcfg = RdmaConfig::from_env().map_err(|e| e.to_string())?;
+                match RdmaComm::connect(rank, world_size, master, timeout, rcfg) {
+                    Ok(rdma) => {
+                        eprintln!("rank {rank}/{world_size}: RoCE v2 RDMA connected ({})", rdma.hca_name());
+                        Arc::new(rdma)
+                    }
+                    Err(e) => {
+                        eprintln!("rank {rank}: RoCE RDMA unavailable ({e}); falling back to TCP");
+                        Arc::new(TcpComm::connect(rank, world_size, master, timeout).map_err(|e| e.to_string())?)
+                    }
+                }
+            }
+        }
+    };
+
+    let dev = CudaDevice::open(0).map_err(|e| e.to_string())?;
+    let module = Module::load_embedded(&dev).map_err(|e| e.to_string())?;
+    let load_t0 = Instant::now();
+    let mut ling = if let Some(shard_path) = &shard {
+        Ling3Cuda::load_shard(&dev, &module, shard_path, context, Arc::clone(&comm)).map_err(|e| e.to_string())?
+    } else {
+        let cfg = dluth_model::ling3::load_config(&model_dir).map_err(|e| e.to_string())?;
+        let weights = Weights::open_dir(&model_dir).map_err(|e| e.to_string())?;
+        Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
+            .map_err(|e| e.to_string())?
+    };
+    eprintln!("rank {rank}/{world_size}: loaded in {:.1}s", load_t0.elapsed().as_secs_f64());
+
+    let eos = dluth_model::ling3::Ling3Ops::config(&ling).eos_token_id;
+    let msgs = [dluth_model::inkling::prompt::Message::text(dluth_model::inkling::prompt::Role::User, &prompt)];
+    let prompt_ids = dluth_model::ling3::encode_chat(
+        &tokenizer,
+        &msgs,
+        &[],
+        dluth_model::ling3::Ling3ChatOptions { enable_thinking: thinking, ..Default::default() },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut shown = String::new();
+    let mut text_ids: Vec<u32> = Vec::new();
+    let (generated, prefill_s, decode_s) = ling
+        .generate(&prompt_ids, max_new, eos, &mut |tok| {
+            if tok == eos {
+                return;
+            }
+            text_ids.push(tok);
+            let txt = tokenizer.decode(&text_ids);
+            if !txt.ends_with('\u{FFFD}') && txt.len() > shown.len() && txt.starts_with(&shown) {
+                print!("{}", &txt[shown.len()..]);
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                shown = txt;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    if rank == 0 {
+        let txt = tokenizer.decode(&text_ids);
+        println!("{}", txt.strip_prefix(shown.as_str()).unwrap_or(""));
+        let decoded = generated.len().saturating_sub(1);
+        eprintln!(
+            "prompt: {} tokens in {:.3}s ({:.1} tok/s); decode: {} tokens in {:.3}s ({:.2} tok/s)",
+            prompt_ids.len(),
+            prefill_s,
+            prompt_ids.len() as f64 / prefill_s.max(1e-9),
+            generated.len(),
+            decode_s,
+            if decoded > 0 { decoded as f64 / decode_s.max(1e-9) } else { 0.0 }
+        );
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -558,6 +729,8 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", cli::version_line("dluth-cuda"));
             return Ok(());
         }
+        Some("shard-ling3") => return shard_ling3(&args[1..]),
+        Some("generate-ling3") => return generate_ling3(&args[1..]),
         Some("serve") => {}
         _ => return Err(format!("usage: dluth-cuda {}", cli::USAGE)),
     }

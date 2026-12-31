@@ -465,7 +465,12 @@ fn parse_swiglu_limits(name: &str, raw: Option<Vec<f32>>, num_hidden_layers: usi
 pub fn load_config(dir: &Path) -> Result<Ling3Config, ModelError> {
     let path = dir.join("config.json");
     let bytes = std::fs::read(&path).map_err(|e| ModelError::io(&path, e))?;
-    let root: RawRoot = serde_json::from_slice(&bytes).map_err(|e| format_err(e.to_string()))?;
+    parse_config_bytes(&bytes)
+}
+
+/// Parses and validates a Ling-3.3-flash `config.json` byte slice.
+pub fn parse_config_bytes(bytes: &[u8]) -> Result<Ling3Config, ModelError> {
+    let root: RawRoot = serde_json::from_slice(bytes).map_err(|e| format_err(e.to_string()))?;
 
     let is_vl = match root.model_type.as_str() {
         "bailing_moe_v3_vl" => true,

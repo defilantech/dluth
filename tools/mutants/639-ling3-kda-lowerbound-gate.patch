@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_ling3_golden tiny_ling3_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: KDA decay gate uses -a_exp * softplus instead of lower_bound * sigmoid(exp(A_log) * (f + dt_bias)).
+diff --git a/crates/dluth-kernels/src/ling3.rs b/crates/dluth-kernels/src/ling3.rs
+--- a/crates/dluth-kernels/src/ling3.rs
++++ b/crates/dluth-kernels/src/ling3.rs
+@@ -282,7 +282,7 @@
+         let s = &mut state[h * d * d..(h + 1) * d * d];
+         // 1. Decay each row i of S[K, V] by exp(lower_bound * sigmoid(exp(A_log[h]) * (f[i] + dt_bias[i]))).
+         for i in 0..d {
+-            let gk = lower_bound * sigmoid(a_exp * (fh[i] + dt_h[i]));
++            let gk = -a_exp * (1.0 + (fh[i] + dt_h[i]).exp()).ln();
+             let dec = gk.exp();
+             let row = &mut s[i * d..(i + 1) * d];
+             for val in row.iter_mut() {

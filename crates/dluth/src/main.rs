@@ -753,7 +753,50 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
             return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
         }
         ModelKind::Ling3 => {
-            return Err(Failure::Refused("Ling-3.3 forward pass is not implemented yet".into()));
+            if !args.images.is_empty() || !args.videos.is_empty() {
+                return Err(Failure::Refused("Ling-3.3 vision input is not implemented yet".into()));
+            }
+            let enable_thinking = match args.effort.as_deref() {
+                None => true,
+                Some("off" | "none") => false,
+                Some("low" | "medium" | "high" | "on") => true,
+                Some(other) => {
+                    return Err(Failure::Refused(format!(
+                        "--effort for Ling-3.3 must be off, none, on, low, medium, or high; got {other:?}"
+                    )));
+                }
+            };
+            let cfg = dluth_model::ling3::load_config(&args.model).map_err(refused)?;
+            let eos = cfg.eos_token_id;
+            let messages = [Message::text(Role::User, &args.prompt)];
+            let prompt_ids = dluth_model::ling3::encode_chat(
+                &tokenizer,
+                &messages,
+                &[],
+                dluth_model::ling3::Ling3ChatOptions { enable_thinking, ..Default::default() },
+            )
+            .map_err(refused)?;
+            let model = dluth_model::ling3::Ling3Cpu::new(
+                cfg,
+                &weights,
+                args.max_seq,
+                dluth_model::ling3::Ling3ExpertQuant::Native,
+            )
+            .map_err(refused)?;
+            let stops = vec![eos];
+            struct Ling3Gen(dluth_model::ling3::Ling3Cpu);
+            impl Generator for Ling3Gen {
+                fn generate(
+                    &mut self,
+                    prompt: &[u32],
+                    max_new: usize,
+                    eos: u32,
+                    on_token: &mut dyn FnMut(u32),
+                ) -> Result<Vec<u32>, ModelError> {
+                    self.0.generate(prompt, max_new, eos, on_token)
+                }
+            }
+            (Box::new(Ling3Gen(model)), eos, prompt_ids, stops)
         }
     };
 

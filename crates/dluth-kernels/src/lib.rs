@@ -9,6 +9,7 @@ pub mod depthmix;
 pub mod dflash2;
 pub mod gdn;
 pub mod hyperconn;
+pub mod ling3;
 pub mod moe;
 pub mod nemochonk;
 pub mod ple;

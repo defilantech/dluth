@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_ling3_golden tiny_ling3_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: swiglu_clamped ignores positive clamp limit and leaves gate/up unclamped.
+diff --git a/crates/dluth-kernels/src/ling3.rs b/crates/dluth-kernels/src/ling3.rs
+--- a/crates/dluth-kernels/src/ling3.rs
++++ b/crates/dluth-kernels/src/ling3.rs
+@@ -634,7 +634,7 @@
+ pub fn swiglu_clamped(gate: &[f32], up: &[f32], limit: f32, out: &mut [f32]) {
+     debug_assert_eq!(gate.len(), up.len());
+     debug_assert_eq!(gate.len(), out.len());
+-    if limit > 0.0 {
++    if false && limit > 0.0 {
+         for i in 0..gate.len() {
+             let g = silu(gate[i]).min(limit);
+             let u = up[i].clamp(-limit, limit);

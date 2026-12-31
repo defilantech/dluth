@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --test tiny_ling3_golden tiny_ling3_cpu_matches_reference_top5_logprobs_and_tokens
+# Bug: Group-limited MoE routing skips the topk_group mask and allows all groups.
+diff --git a/crates/dluth-kernels/src/ling3.rs b/crates/dluth-kernels/src/ling3.rs
+--- a/crates/dluth-kernels/src/ling3.rs
++++ b/crates/dluth-kernels/src/ling3.rs
+@@ -589,7 +589,7 @@
+     let routing: Vec<f32> = scores.iter().zip(expert_bias).map(|(&s, &b)| s + b).collect();
+ 
+     let mut allowed = vec![true; n_exp];
+-    if n_group > 0 && topk_group > 0 && topk_group < n_group {
++    if false && n_group > 0 && topk_group > 0 && topk_group < n_group {
+         let mut grp_scores: Vec<(f32, usize)> = Vec::with_capacity(n_group);
+         for g in 0..n_group {
+             let slice = &routing[g * grp_size..(g + 1) * grp_size];

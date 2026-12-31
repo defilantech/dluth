@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_matches_cpu_golden_native_nvfp4_and_mxfp4
+# Bug: l3_moe_nvfp4_gate_up_swiglu_batch drops the per-expert tensor scale factor gate_factors[le].
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -1315,7 +1315,7 @@
+         ga = fmaf(gs, l3_e4m3_to_f32(__ldg(&gsv[b])), ga);
+         ua = fmaf(us, l3_e4m3_to_f32(__ldg(&usv[b])), ua);
+     }
+-    ga = l3_warp_sum(ga) * gate_factors[le];
++    ga = l3_warp_sum(ga);
+     ua = l3_warp_sum(ua) * up_factors[le];
+     if (lane == 0u) {
+         float g = l3_silu(ga);
