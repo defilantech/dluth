@@ -271,9 +271,45 @@ pub struct CsaLayerState {
 /// Point-in-time snapshot of all Ling-3.3-flash recurrent, KV, and indexer state.
 #[derive(Clone)]
 pub struct Ling3Snapshot {
+    /// Coordinator-assigned snapshot identifier (used by multi-rank workers to restore local state).
+    pub id: u64,
     pub pos: usize,
     pub kda: Vec<KdaLayerState>,
     pub csa: Vec<CsaLayerState>,
+}
+
+impl Ling3Snapshot {
+    /// Approximate host memory occupied by this snapshot, in bytes.
+    pub fn byte_size(&self) -> usize {
+        let kda_b: usize =
+            self.kda.iter().map(|s| (s.q_conv.len() + s.k_conv.len() + s.v_conv.len() + s.recurrent.len()) * 4).sum();
+        let csa_b: usize = self
+            .csa
+            .iter()
+            .map(|s| {
+                (s.kv_cache.len()
+                    + s.raw_cos.len()
+                    + s.raw_sin.len()
+                    + s.raw_wk.len()
+                    + s.raw_wk_gate.len()
+                    + s.pooled_keys.len())
+                    * 4
+            })
+            .sum();
+        kda_b + csa_b
+    }
+}
+
+fn argmax_f32(logits: &[f32]) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i as u32;
+        }
+    }
+    best_i
 }
 
 /// Backend-agnostic interface shared by CPU (`Ling3Cpu`) and CUDA (`Ling3Cuda`).
@@ -287,6 +323,32 @@ pub trait Ling3Ops {
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError>;
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError>;
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError>;
+    /// Releases a previously saved snapshot on worker ranks (no-op for single-rank backends).
+    fn evict_snapshot(&mut self, _id: u64) -> Result<(), ModelError> {
+        Ok(())
+    }
+    /// Fast path for greedy decoding (`T == 0`): returns the winning token ID directly.
+    fn step_greedy(&mut self, token: u32) -> Result<u32, ModelError> {
+        Ok(argmax_f32(&self.step(token)?))
+    }
+    /// Fast path for greedy prefill (`T == 0`): returns the winning token ID for the last token.
+    fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32, ModelError> {
+        Ok(argmax_f32(&self.prefill(tokens)?))
+    }
+    /// Fast path for greedy speculative verification (`T == 0`).
+    fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        Ok(self.verify_tokens(tokens)?.iter().map(|r| argmax_f32(r)).collect())
+    }
+    /// Optional fast path for filtered sampling (`T > 0`, no presence penalty): returns `(id, logit)`
+    /// candidates within `delta` of the row maximum, or `Ok(None)` to fall back to full `step`.
+    fn step_near(&mut self, _token: u32, _delta: f32) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
+        Ok(None)
+    }
+    /// Optional fast path for filtered speculative verification (`T > 0`, no presence penalty).
+    #[allow(clippy::type_complexity)]
+    fn verify_tokens_near(&mut self, _tokens: &[u32], _delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        Ok(None)
+    }
 }
 
 /// Pure-Rust CPU reference implementation of Ling-3.3-flash.
@@ -864,7 +926,7 @@ impl Ling3Ops for Ling3Cpu {
     }
 
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError> {
-        Ok(Ling3Snapshot { pos: self.pos, kda: self.kda_states.clone(), csa: self.csa_states.clone() })
+        Ok(Ling3Snapshot { id: 0, pos: self.pos, kda: self.kda_states.clone(), csa: self.csa_states.clone() })
     }
 
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError> {

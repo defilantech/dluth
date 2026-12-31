@@ -4384,3 +4384,119 @@ fn deepseek_v41_engine_uses_suffix_drafts_and_verify_tokens_near_bit_identically
     shutdown_deepseek_v41_workers(c0.as_ref());
     let _ = worker.join().unwrap();
 }
+
+#[test]
+fn ling3_engine_and_coordinated_engine_match_with_prefix_cache_and_suffix_spec() {
+    use dluth_model::comm::{Comm, InProcessComm};
+    use dluth_model::ling3::coord::{run_ling3_worker, CoordinatedLing3};
+    use dluth_model::ling3::{Ling3Cpu, Ling3ExpertQuant};
+    use dluth_serve::engine::Ling3Engine;
+    use std::sync::Arc;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+
+    // Baseline single-rank engine without suffix speculation.
+    let m_base = Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap();
+    let mut eng_base =
+        Ling3Engine::new(m_base, &tok, Options { prompt_batch: 64, guesses: 0, cache_bytes: 0, ..Options::default() });
+
+    // 2-rank CoordinatedLing3 engine with prefix cache and lossless suffix speculation enabled.
+    let comms = InProcessComm::new_group(2).unwrap();
+    let c0: Arc<dyn Comm> = comms[0].clone();
+    let c1: Arc<dyn Comm> = comms[1].clone();
+    let dir_w = dir.clone();
+    let worker = std::thread::spawn(move || {
+        let mut mw = Ling3Cpu::load(&dir_w, 256, Ling3ExpertQuant::Native).unwrap();
+        run_ling3_worker(&mut mw, c1.as_ref()).unwrap()
+    });
+    let m0 = Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap();
+    let coord = CoordinatedLing3::new(m0, c0);
+    let mut eng_coord = Ling3Engine::new(
+        coord,
+        &tok,
+        Options { prompt_batch: 64, guesses: 6, cache_bytes: 4 * 1024 * 1024, ..Options::default() },
+    );
+
+    let req1 = ChatRequest {
+        model: None,
+        messages: vec![user("a b a b a b a b")],
+        tools: Vec::new(),
+        max_tokens: Some(10),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: None,
+        stop: Vec::new(),
+        stream: true,
+        include_usage: true,
+        effort: Some(Effort::None),
+    };
+    let mut base1 = String::new();
+    let (_, _) = eng_base
+        .chat(&req1, &mut |d| {
+            if let Delta::Content(s) = d {
+                base1.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    let mut streamed = String::new();
+    let (_, u1) = eng_coord
+        .chat(&req1, &mut |d| {
+            if let Delta::Content(s) = d {
+                streamed.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(streamed, base1);
+    assert_eq!(u1.reused_tokens, 0);
+
+    // Follow-up turn reuses cached prefix and still matches baseline bit-for-bit.
+    let req2 = ChatRequest {
+        messages: vec![
+            user("a b a b a b a b"),
+            Message {
+                role: Role::Assistant,
+                content: streamed.clone(),
+                parts: Vec::new(),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            user("continue"),
+        ],
+        max_tokens: Some(6),
+        ..req1
+    };
+    let mut base2 = String::new();
+    let (_, _) = eng_base
+        .chat(&req2, &mut |d| {
+            if let Delta::Content(s) = d {
+                base2.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    let mut coord2 = String::new();
+    let (_, u2) = eng_coord
+        .chat(&req2, &mut |d| {
+            if let Delta::Content(s) = d {
+                coord2.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(coord2, base2);
+    assert!(u2.reused_tokens > 0, "expected prefix cache hit on turn 2");
+
+    // Shut down worker cleanly via explicit shutdown on inner CoordinatedLing3.
+    let coord_back = eng_coord.into_model();
+    coord_back.shutdown();
+    let stats = worker.join().unwrap();
+    assert!(stats.snapshots_saved >= 1);
+    assert!(stats.snapshots_restored >= 1);
+}

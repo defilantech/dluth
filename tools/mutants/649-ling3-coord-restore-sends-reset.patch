@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model coordinated_ling3_drives_workers_through_prefill_verify_snapshot_and_shutdown
+diff --git a/crates/dluth-model/src/ling3/coord.rs b/crates/dluth-model/src/ling3/coord.rs
+--- a/crates/dluth-model/src/ling3/coord.rs
++++ b/crates/dluth-model/src/ling3/coord.rs
+@@ -155,7 +155,7 @@
+     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError> {
+         if self.comm.world_size() > 1 {
+             let mut cmd = [0u32; CMD_LEN];
+-            cmd[0] = OP_RESTORE;
++            cmd[0] = OP_RESET;
+             pack_u64(&mut cmd, 1, snap.id);
+             self.comm.broadcast_u32(0, &mut cmd)?;
+         }

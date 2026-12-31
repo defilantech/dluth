@@ -1,0 +1,14 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_greedy_and_near_logits_match_full_logits_1rank_and_3rank
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -2091,7 +2091,7 @@
+     }
+     if (tid == 0u) {
+         out_vals[b] = sm_v[0];
+-        out_ids[b] = vocab_start + sm_j[0];
++        out_ids[b] = sm_j[0];
+     }
+ }
+ 

@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve ling3_engine_answers_chat_reuses_prefix_and_speculates_losslessly
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5394,7 +5394,7 @@
+ 
+             // If we rejected any draft token, roll back cleanly and advance through only the accepted prefix.
+             let total_emit = accepted + usize::from(bonus_tok.is_some());
+-            if accepted < drafts.len() {
++            if false && accepted < drafts.len() {
+                 self.model.restore(&pre_snap).map_err(refused)?;
+                 let mut replay = Vec::with_capacity(1 + accepted);
+                 replay.push(last_tok);

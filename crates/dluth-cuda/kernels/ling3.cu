@@ -2047,3 +2047,91 @@ extern "C" __global__ void l3_add_residual_bf16(
     unsigned int i = blockIdx.x * 256u + threadIdx.x;
     if (i < n) dst[i] += l3_bf16_to_f32(src_bf16[i]);
 }
+
+// Per-row GPU argmax over local vocab shard (`[batch, vocab_local]`).
+// Breaks exact ties deterministically toward the lowest token ID.
+// Grid: (batch, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void l3_argmax_f32_batch(
+    const float* __restrict__ logits,
+    float* __restrict__ out_vals,
+    unsigned int* __restrict__ out_ids,
+    unsigned int vocab_local,
+    unsigned int vocab_start
+) {
+    unsigned int b = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    const float* row = logits + (size_t)b * vocab_local;
+
+    float best_v = -3.402823466e+38f;
+    unsigned int best_j = 0u;
+    for (unsigned int j = tid; j < vocab_local; j += 256u) {
+        float v = row[j];
+        if (v > best_v || (v == best_v && j < best_j)) {
+            best_v = v;
+            best_j = j;
+        }
+    }
+
+    __shared__ float sm_v[256];
+    __shared__ unsigned int sm_j[256];
+    sm_v[tid] = best_v;
+    sm_j[tid] = best_j;
+    __syncthreads();
+
+    for (unsigned int stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            float ov = sm_v[tid + stride];
+            unsigned int oj = sm_j[tid + stride];
+            if (ov > sm_v[tid] || (ov == sm_v[tid] && oj < sm_j[tid])) {
+                sm_v[tid] = ov;
+                sm_j[tid] = oj;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        out_vals[b] = sm_v[0];
+        out_ids[b] = vocab_start + sm_j[0];
+    }
+}
+
+// Per-row GPU filter collecting `(global_id, logit)` pairs where `logit >= thresholds[b]`.
+// If more than `max_out` elements qualify, `out_counts[b]` records the true count (> max_out)
+// so host can fall back cleanly to full logits.
+// Grid: (batch, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void l3_filter_near_logits_batch(
+    const float* __restrict__ logits,
+    const float* __restrict__ thresholds,
+    unsigned int* __restrict__ out_ids,
+    float* __restrict__ out_vals,
+    unsigned int* __restrict__ out_counts,
+    unsigned int vocab_local,
+    unsigned int vocab_start,
+    unsigned int max_out
+) {
+    unsigned int b = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    const float* row = logits + (size_t)b * vocab_local;
+    float thr = thresholds[b];
+
+    __shared__ unsigned int s_count;
+    if (tid == 0u) s_count = 0u;
+    __syncthreads();
+
+    unsigned int* dst_ids = out_ids + (size_t)b * max_out;
+    float* dst_vals = out_vals + (size_t)b * max_out;
+    for (unsigned int j = tid; j < vocab_local; j += 256u) {
+        float v = row[j];
+        if (v >= thr) {
+            unsigned int slot = atomicAdd(&s_count, 1u);
+            if (slot < max_out) {
+                dst_ids[slot] = vocab_start + j;
+                dst_vals[slot] = v;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        out_counts[b] = s_count;
+    }
+}

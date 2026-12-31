@@ -109,6 +109,12 @@ impl<'d> DevMapped<'d> {
         self.buf.as_mut().expect("live DevMapped").as_f32_mut(len)
     }
 
+    fn as_u32_mut(&mut self, len: usize) -> &mut [u32] {
+        let f = self.as_f32_mut(len);
+        // SAFETY: `f32` and `u32` have identical size (4) and alignment (4); `f` is uniquely borrowed.
+        unsafe { std::slice::from_raw_parts_mut(f.as_mut_ptr() as *mut u32, len) }
+    }
+
     fn zero_bytes(&mut self, bytes: usize) {
         let n = bytes.div_ceil(4);
         self.as_f32_mut(n).fill(0.0);
@@ -499,6 +505,8 @@ struct Ling3Kernels<'m> {
     quant_fp8_to_mxfp4: Kernel<'m>,
     act_quant_fp8_g128: Kernel<'m>,
     fp8_b128_tc_gemm: Kernel<'m>,
+    argmax_f32: Kernel<'m>,
+    filter_near_logits: Kernel<'m>,
 }
 
 impl<'m> Ling3Kernels<'m> {
@@ -536,6 +544,8 @@ impl<'m> Ling3Kernels<'m> {
             quant_fp8_to_mxfp4: k("l3_quant_fp8_to_mxfp4")?,
             act_quant_fp8_g128: k("l3_act_quant_fp8_g128")?,
             fp8_b128_tc_gemm: k("l3_fp8_b128_tc_gemm")?,
+            argmax_f32: k("l3_argmax_f32_batch")?,
+            filter_near_logits: k("l3_filter_near_logits_batch")?,
         })
     }
 }
@@ -585,9 +595,16 @@ struct Scratch<'d> {
     expert_weights: DevBuf<'d>,
     moe_act: DevBuf<'d>,
     logits_local: DevBuf<'d>,
+    lm_max_vals: DevMapped<'d>,
+    lm_max_ids: DevMapped<'d>,
+    lm_thresholds: DevMapped<'d>,
+    lm_near_ids: DevMapped<'d>,
+    lm_near_vals: DevMapped<'d>,
+    lm_near_counts: DevMapped<'d>,
 }
 
 const PREFILL_CHUNK: usize = 64;
+const L3_NEAR_CAP: usize = 512;
 
 /// Blackwell `sm_121a` CUDA backend for Ling-3.3-flash.
 pub struct Ling3Cuda<'d, 'm> {
@@ -1370,6 +1387,12 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             expert_weights: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
             moe_act: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4)?,
             logits_local: DevBuf::alloc(dev, mb * local_vocab_count.max(1) * 4)?,
+            lm_max_vals: DevMapped::alloc(dev, mb * 4)?,
+            lm_max_ids: DevMapped::alloc(dev, mb * 4)?,
+            lm_thresholds: DevMapped::alloc(dev, mb * 4)?,
+            lm_near_ids: DevMapped::alloc(dev, mb * L3_NEAR_CAP * 4)?,
+            lm_near_vals: DevMapped::alloc(dev, mb * L3_NEAR_CAP * 4)?,
+            lm_near_counts: DevMapped::alloc(dev, mb * 4)?,
         };
 
         if world_size > 1 {
@@ -1525,17 +1548,17 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             .map_err(cuda_err)
     }
 
-    fn launch_rmsnorm(
+    fn launch_rmsnorm_ptr(
         &self,
-        x: &DevBuf<'d>,
+        x_ptr: u64,
         w: &DevBuf<'d>,
-        out: &DevBuf<'d>,
+        out_ptr: u64,
         dim: usize,
         batch: usize,
     ) -> Result<(), ModelError> {
-        let mut xp = x.ptr();
+        let mut xp = x_ptr;
         let mut wp = w.ptr();
-        let mut op = out.ptr();
+        let mut op = out_ptr;
         let mut d_u = dim as u32;
         let mut eps = self.cfg.rms_norm_eps;
         let mut args: [*mut c_void; 5] = [
@@ -1545,8 +1568,19 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             &mut d_u as *mut _ as *mut c_void,
             &mut eps as *mut _ as *mut c_void,
         ];
-        // SAFETY: `x`, `w`, `out` are sized for `[batch, dim]`.
+        // SAFETY: `x_ptr`, `w`, `out_ptr` are sized for `[batch, dim]`.
         unsafe { self.k.rmsnorm.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)
+    }
+
+    fn launch_rmsnorm(
+        &self,
+        x: &DevBuf<'d>,
+        w: &DevBuf<'d>,
+        out: &DevBuf<'d>,
+        dim: usize,
+        batch: usize,
+    ) -> Result<(), ModelError> {
+        self.launch_rmsnorm_ptr(x.ptr(), w, out.ptr(), dim, batch)
     }
 
     fn launch_add_residual_ptr(&self, dst_ptr: u64, src_ptr: u64, elems: usize) -> Result<(), ModelError> {
@@ -1660,12 +1694,9 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         self.launch_add_residual_ptr(self.scratch.hidden.ptr(), src_ptr, elems)
     }
 
-    fn forward_chunk(
-        &mut self,
-        tokens: &[u32],
-        need_logits_last: bool,
-        need_all_logits: bool,
-    ) -> Result<Vec<Vec<f32>>, ModelError> {
+    /// Runs embedding + all transformer layers for `tokens` (`1..=max_batch`), leaving final hidden
+    /// states in `self.scratch.hidden[0..batch, hidden_size]` and advancing `self.pos += batch`.
+    fn forward_chunk_body(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         let batch = tokens.len();
         debug_assert!(batch > 0 && batch <= self.scratch.max_batch);
         for &t in tokens {
@@ -2453,27 +2484,38 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         }
 
         self.pos += batch;
-        if !need_logits_last && !need_all_logits {
-            return Ok(Vec::new());
-        }
+        Ok(())
+    }
 
-        self.launch_rmsnorm(&self.scratch.hidden, &self.final_norm, &self.scratch.normed, h, batch)?;
+    /// Runs `final_norm` + sharded `lm_head` on either the last row (`last_only == true`, 1 row)
+    /// or all `batch` rows, leaving `[lm_rows, local_vocab_count]` in `self.scratch.logits_local`.
+    fn launch_lm_head_rows(&mut self, last_only: bool, batch: usize) -> Result<usize, ModelError> {
+        let h = self.cfg.hidden_size;
+        let (hidden_ptr, lm_rows) = if last_only {
+            (self.scratch.hidden.ptr() + ((batch - 1) * h * 4) as u64, 1)
+        } else {
+            (self.scratch.hidden.ptr(), batch)
+        };
+        self.launch_rmsnorm_ptr(hidden_ptr, &self.final_norm, self.scratch.normed.ptr(), h, lm_rows)?;
         self.launch_bf16_matvec(
             &self.lm_head,
             &self.scratch.normed,
             &self.scratch.logits_local,
             self.local_vocab_count,
             h,
-            batch,
+            lm_rows,
         )?;
-        self.dev.synchronize().map_err(cuda_err)?;
+        Ok(lm_rows)
+    }
 
-        let mut local_all = vec![0.0f32; batch * self.local_vocab_count];
+    /// Downloads and allreduces full `[lm_rows, vocab_size]` logits from `self.scratch.logits_local`.
+    fn download_full_logits_rows(&mut self, lm_rows: usize) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.dev.synchronize().map_err(cuda_err)?;
+        let mut local_all = vec![0.0f32; lm_rows * self.local_vocab_count];
         self.dev.download(&self.scratch.logits_local.buf, f32_as_bytes_mut(&mut local_all)).map_err(cuda_err)?;
 
-        let range = if need_all_logits { 0..batch } else { (batch - 1)..batch };
-        let mut results = Vec::with_capacity(range.len());
-        for t in range {
+        let mut results = Vec::with_capacity(lm_rows);
+        for t in 0..lm_rows {
             let local_row = &local_all[t * self.local_vocab_count..(t + 1) * self.local_vocab_count];
             if self.world_size <= 1 {
                 results.push(local_row.to_vec());
@@ -2488,12 +2530,251 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         Ok(results)
     }
 
+    /// Distributed GPU argmax over `self.scratch.logits_local[0..lm_rows]`.
+    /// Ships only `2 * world_size * lm_rows` floats across ranks instead of `vocab_size * lm_rows`.
+    fn compute_greedy_rows(&mut self, last_only: bool, batch: usize) -> Result<Vec<u32>, ModelError> {
+        let lm_rows = self.launch_lm_head_rows(last_only, batch)?;
+        let mut lp = self.scratch.logits_local.ptr();
+        let mut vp = self.scratch.lm_max_vals.ptr();
+        let mut ip = self.scratch.lm_max_ids.ptr();
+        let mut vl_u = self.local_vocab_count as u32;
+        let mut vs_u = self.local_vocab_start as u32;
+        let mut args: [*mut c_void; 5] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut vl_u as *mut _ as *mut c_void,
+            &mut vs_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `logits_local`, `lm_max_vals`, and `lm_max_ids` cover `lm_rows` rows.
+        unsafe { self.k.argmax_f32.launch((lm_rows as u32, 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)?;
+        self.dev.synchronize().map_err(cuda_err)?;
+
+        let local_vals = self.scratch.lm_max_vals.as_f32_mut(lm_rows).to_vec();
+        let local_ids = self.scratch.lm_max_ids.as_u32_mut(lm_rows).to_vec();
+        if self.world_size <= 1 {
+            return Ok(local_ids);
+        }
+
+        // Pack each rank's `(val, id)` into its own non-overlapping slot and sum-reduce.
+        // `vocab_size <= 2^24` so every `u32` token ID is represented exactly as `f32`.
+        debug_assert!(self.cfg.vocab_size < (1 << 24));
+        let mut packed = vec![0.0f32; self.world_size * lm_rows * 2];
+        for t in 0..lm_rows {
+            let slot = (self.rank * lm_rows + t) * 2;
+            packed[slot] = local_vals[t];
+            packed[slot + 1] = local_ids[t] as f32;
+        }
+        self.comm.allreduce_sum_f32(&mut packed)?;
+
+        let mut winners = Vec::with_capacity(lm_rows);
+        for t in 0..lm_rows {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_id = 0u32;
+            for r in 0..self.world_size {
+                let slot = (r * lm_rows + t) * 2;
+                let v = packed[slot];
+                let id = packed[slot + 1] as u32;
+                if v > best_v || (v == best_v && id < best_id) {
+                    best_v = v;
+                    best_id = id;
+                }
+            }
+            winners.push(best_id);
+        }
+        Ok(winners)
+    }
+
+    /// Distributed GPU near-max logit filter over `self.scratch.logits_local[0..lm_rows]`.
+    /// Returns exact `(token_id, logit)` pairs within `delta` of each row's global maximum,
+    /// falling back internally to full logits if any rank exceeds `L3_NEAR_CAP` candidates.
+    #[allow(clippy::type_complexity)]
+    fn compute_near_rows(
+        &mut self,
+        last_only: bool,
+        batch: usize,
+        delta: f32,
+    ) -> Result<Vec<Vec<(u32, f32)>>, ModelError> {
+        let lm_rows = self.launch_lm_head_rows(last_only, batch)?;
+        let mut lp = self.scratch.logits_local.ptr();
+        let mut vp = self.scratch.lm_max_vals.ptr();
+        let mut ip = self.scratch.lm_max_ids.ptr();
+        let mut vl_u = self.local_vocab_count as u32;
+        let mut vs_u = self.local_vocab_start as u32;
+        let mut max_args: [*mut c_void; 5] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut vl_u as *mut _ as *mut c_void,
+            &mut vs_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `logits_local`, `lm_max_vals`, `lm_max_ids` cover `lm_rows` rows.
+        unsafe { self.k.argmax_f32.launch((lm_rows as u32, 1, 1), (256, 1, 1), &mut max_args) }.map_err(cuda_err)?;
+        self.dev.synchronize().map_err(cuda_err)?;
+
+        let mut global_max = self.scratch.lm_max_vals.as_f32_mut(lm_rows).to_vec();
+        if self.world_size > 1 {
+            let mut packed_max = vec![0.0f32; self.world_size * lm_rows];
+            for t in 0..lm_rows {
+                packed_max[self.rank * lm_rows + t] = global_max[t];
+            }
+            self.comm.allreduce_sum_f32(&mut packed_max)?;
+            for t in 0..lm_rows {
+                let mut m = f32::NEG_INFINITY;
+                for r in 0..self.world_size {
+                    let v = packed_max[r * lm_rows + t];
+                    if v > m {
+                        m = v;
+                    }
+                }
+                global_max[t] = m;
+            }
+        }
+
+        // Write `global_max[t] - delta - 1e-3` into mapped `lm_thresholds` and filter on GPU.
+        {
+            let thrs = self.scratch.lm_thresholds.as_f32_mut(lm_rows);
+            for t in 0..lm_rows {
+                thrs[t] = global_max[t] - delta - 1e-3;
+            }
+        }
+        let mut tp = self.scratch.lm_thresholds.ptr();
+        let mut nip = self.scratch.lm_near_ids.ptr();
+        let mut nvp = self.scratch.lm_near_vals.ptr();
+        let mut ncp = self.scratch.lm_near_counts.ptr();
+        let mut cap_u = L3_NEAR_CAP as u32;
+        let mut f_args: [*mut c_void; 8] = [
+            &mut lp as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut nip as *mut _ as *mut c_void,
+            &mut nvp as *mut _ as *mut c_void,
+            &mut ncp as *mut _ as *mut c_void,
+            &mut vl_u as *mut _ as *mut c_void,
+            &mut vs_u as *mut _ as *mut c_void,
+            &mut cap_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `lm_near_ids`, `lm_near_vals` hold `[lm_rows, L3_NEAR_CAP]` and `lm_near_counts` holds `lm_rows`.
+        unsafe { self.k.filter_near_logits.launch((lm_rows as u32, 1, 1), (256, 1, 1), &mut f_args) }
+            .map_err(cuda_err)?;
+        self.dev.synchronize().map_err(cuda_err)?;
+
+        let local_counts = self.scratch.lm_near_counts.as_u32_mut(lm_rows).to_vec();
+        let local_overflow = local_counts.iter().any(|&c| (c as usize) > L3_NEAR_CAP);
+
+        if self.world_size <= 1 {
+            if local_overflow {
+                let full = self.download_full_logits_rows(lm_rows)?;
+                return Ok(full
+                    .into_iter()
+                    .enumerate()
+                    .map(|(t, row)| {
+                        let thr = global_max[t] - delta - 1e-3;
+                        row.into_iter().enumerate().filter(|&(_, v)| v >= thr).map(|(i, v)| (i as u32, v)).collect()
+                    })
+                    .collect());
+            }
+            let ids = self.scratch.lm_near_ids.as_u32_mut(lm_rows * L3_NEAR_CAP);
+            let vals = self.scratch.lm_near_vals.as_f32_mut(lm_rows * L3_NEAR_CAP);
+            let mut out = Vec::with_capacity(lm_rows);
+            for (t, &lc) in local_counts.iter().enumerate().take(lm_rows) {
+                let c = lc as usize;
+                let base = t * L3_NEAR_CAP;
+                let mut row = Vec::with_capacity(c);
+                for k in 0..c {
+                    row.push((ids[base + k], vals[base + k]));
+                }
+                out.push(row);
+            }
+            return Ok(out);
+        }
+
+        // Gather per-rank counts and overflow flag with one tiny collective.
+        let mut meta = vec![0.0f32; self.world_size * (lm_rows + 1)];
+        meta[self.rank * (lm_rows + 1)] = if local_overflow { 1.0 } else { 0.0 };
+        for (t, &lc) in local_counts.iter().enumerate().take(lm_rows) {
+            meta[self.rank * (lm_rows + 1) + 1 + t] = lc as f32;
+        }
+        self.comm.allreduce_sum_f32(&mut meta)?;
+        let any_overflow = (0..self.world_size).any(|r| meta[r * (lm_rows + 1)] > 0.5);
+        if any_overflow {
+            let full = self.download_full_logits_rows(lm_rows)?;
+            return Ok(full
+                .into_iter()
+                .enumerate()
+                .map(|(t, row)| {
+                    let thr = global_max[t] - delta - 1e-3;
+                    row.into_iter().enumerate().filter(|&(_, v)| v >= thr).map(|(i, v)| (i as u32, v)).collect()
+                })
+                .collect());
+        }
+
+        // Compute deterministic per-rank offsets into one flat `[total_pairs * 2]` collective buffer.
+        let mut counts = vec![vec![0usize; lm_rows]; self.world_size];
+        let mut total_pairs = 0usize;
+        for (r, rank_counts) in counts.iter_mut().enumerate().take(self.world_size) {
+            for (t, slot) in rank_counts.iter_mut().enumerate().take(lm_rows) {
+                let c = meta[r * (lm_rows + 1) + 1 + t] as usize;
+                *slot = c;
+                total_pairs += c;
+            }
+        }
+        if total_pairs == 0 {
+            return Ok(vec![Vec::new(); lm_rows]);
+        }
+        let mut flat = vec![0.0f32; total_pairs * 2];
+        let mut my_off = 0usize;
+        for rank_counts in counts.iter().take(self.rank) {
+            my_off += rank_counts.iter().take(lm_rows).sum::<usize>();
+        }
+        {
+            let ids = self.scratch.lm_near_ids.as_u32_mut(lm_rows * L3_NEAR_CAP);
+            let vals = self.scratch.lm_near_vals.as_f32_mut(lm_rows * L3_NEAR_CAP);
+            let mut cursor = my_off;
+            for (t, &c) in counts[self.rank].iter().enumerate().take(lm_rows) {
+                let base = t * L3_NEAR_CAP;
+                for k in 0..c {
+                    flat[cursor * 2] = ids[base + k] as f32;
+                    flat[cursor * 2 + 1] = vals[base + k];
+                    cursor += 1;
+                }
+            }
+        }
+        self.comm.allreduce_sum_f32(&mut flat)?;
+
+        let mut out = vec![Vec::new(); lm_rows];
+        let mut cursor = 0usize;
+        for rank_counts in counts.iter().take(self.world_size) {
+            for (t, &c) in rank_counts.iter().enumerate().take(lm_rows) {
+                out[t].reserve(c);
+                for _ in 0..c {
+                    out[t].push((flat[cursor * 2] as u32, flat[cursor * 2 + 1]));
+                    cursor += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn forward_chunk(
+        &mut self,
+        tokens: &[u32],
+        need_logits_last: bool,
+        need_all_logits: bool,
+    ) -> Result<Vec<Vec<f32>>, ModelError> {
+        self.forward_chunk_body(tokens)?;
+        if !need_logits_last && !need_all_logits {
+            return Ok(Vec::new());
+        }
+        let lm_rows = self.launch_lm_head_rows(!need_all_logits, tokens.len())?;
+        self.download_full_logits_rows(lm_rows)
+    }
+
     /// Returns this rank's shard summary `(rank, world_size, local_heads, local_experts, local_vocab)`.
     pub fn shard_info(&self) -> (usize, usize, usize, usize, usize) {
         (self.rank, self.world_size, self.local_head_count, self.local_exp_count, self.local_vocab_count)
     }
 
-    /// Greedy generation with lockstep rank-0 token broadcast when `world_size > 1`.
+    /// Greedy generation using distributed GPU argmax (no full-vocab collective or download).
     /// Returns `(generated_tokens, prefill_secs, decode_secs)`.
     pub fn generate(
         &mut self,
@@ -2506,21 +2787,11 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             return Err(ModelError::Format("generate requires a non-empty prompt".into()));
         }
         let t0 = std::time::Instant::now();
-        let mut logits = self.prefill(prompt)?;
+        let mut next = self.prefill_greedy(prompt)?;
         let prefill_secs = t0.elapsed().as_secs_f64();
         let t1 = std::time::Instant::now();
         let mut generated = Vec::with_capacity(max_new);
         for _ in 0..max_new {
-            let mut next = if self.rank == 0 {
-                logits.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(i, _)| i as u32).unwrap_or(eos)
-            } else {
-                0u32
-            };
-            if self.world_size > 1 {
-                let mut bcast = [next];
-                self.comm.broadcast_u32(0, &mut bcast)?;
-                next = bcast[0];
-            }
             generated.push(next);
             if self.rank == 0 {
                 on_token(next);
@@ -2529,7 +2800,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 break;
             }
             if generated.len() < max_new {
-                logits = self.step(next)?;
+                next = self.step_greedy(next)?;
             }
         }
         let decode_secs = t1.elapsed().as_secs_f64();
@@ -3179,6 +3450,12 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             expert_weights: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
             moe_act: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4)?,
             logits_local: DevBuf::alloc(dev, mb * local_vocab_count.max(1) * 4)?,
+            lm_max_vals: DevMapped::alloc(dev, mb * 4)?,
+            lm_max_ids: DevMapped::alloc(dev, mb * 4)?,
+            lm_thresholds: DevMapped::alloc(dev, mb * 4)?,
+            lm_near_ids: DevMapped::alloc(dev, mb * L3_NEAR_CAP * 4)?,
+            lm_near_vals: DevMapped::alloc(dev, mb * L3_NEAR_CAP * 4)?,
+            lm_near_counts: DevMapped::alloc(dev, mb * 4)?,
         };
 
         if world_size > 1 {
@@ -3402,6 +3679,64 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         Ok(all)
     }
 
+    fn step_greedy(&mut self, token: u32) -> Result<u32, ModelError> {
+        self.forward_chunk_body(&[token])?;
+        Ok(self.compute_greedy_rows(true, 1)?.pop().unwrap())
+    }
+
+    fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32, ModelError> {
+        if tokens.is_empty() {
+            return Err(ModelError::Format("prefill requires at least one token".into()));
+        }
+        let mut offset = 0usize;
+        let mut last = 0u32;
+        while offset < tokens.len() {
+            let end = (offset + self.scratch.max_batch).min(tokens.len());
+            let is_last = end == tokens.len();
+            self.forward_chunk_body(&tokens[offset..end])?;
+            if is_last {
+                last = self.compute_greedy_rows(true, end - offset)?.pop().unwrap();
+            }
+            offset = end;
+        }
+        Ok(last)
+    }
+
+    fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all = Vec::with_capacity(tokens.len());
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + self.scratch.max_batch).min(tokens.len());
+            self.forward_chunk_body(&tokens[offset..end])?;
+            all.extend(self.compute_greedy_rows(false, end - offset)?);
+            offset = end;
+        }
+        Ok(all)
+    }
+
+    fn step_near(&mut self, token: u32, delta: f32) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
+        self.forward_chunk_body(&[token])?;
+        Ok(Some(self.compute_near_rows(true, 1, delta)?.pop().unwrap()))
+    }
+
+    fn verify_tokens_near(&mut self, tokens: &[u32], delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        if tokens.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut all = Vec::with_capacity(tokens.len());
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + self.scratch.max_batch).min(tokens.len());
+            self.forward_chunk_body(&tokens[offset..end])?;
+            all.extend(self.compute_near_rows(false, end - offset, delta)?);
+            offset = end;
+        }
+        Ok(Some(all))
+    }
+
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError> {
         self.dev.synchronize().map_err(cuda_err)?;
         let conv_hist = self.local_head_count.max(1) * self.cfg.head_dim * (self.cfg.short_conv_kernel_size - 1);
@@ -3452,7 +3787,7 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
             }
             csa.push(CsaLayerState { kv_cache, raw_cos, raw_sin, raw_wk, raw_wk_gate, raw_count, pooled_keys });
         }
-        Ok(Ling3Snapshot { pos: self.pos, kda, csa })
+        Ok(Ling3Snapshot { id: 0, pos: self.pos, kda, csa })
     }
 
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError> {

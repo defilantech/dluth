@@ -501,3 +501,99 @@ fn ling3_cuda_save_and_load_shard_bit_exact() {
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn ling3_cuda_greedy_and_near_logits_match_full_logits_1rank_and_3rank() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    let verify_seq = [1u32, 2, 3, 4];
+
+    let argmax = |v: &[f32]| -> u32 {
+        let mut bi = 0u32;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &x) in v.iter().enumerate() {
+            if x > bv {
+                bv = x;
+                bi = i as u32;
+            }
+        }
+        bi
+    };
+
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded kernels cubin");
+
+    let mut m = Ling3Cuda::new(&dev, &module, cfg.clone(), &weights, 64, Ling3ExpertQuant::Nvfp4).unwrap();
+    let full_p = m.prefill(&prompt).unwrap();
+    let full_s = m.step(argmax(&full_p)).unwrap();
+    let full_v = m.verify_tokens(&verify_seq).unwrap();
+
+    // 1-rank greedy + near fast paths must match full logits bit-for-bit.
+    m.reset();
+    let g_p = m.prefill_greedy(&prompt).unwrap();
+    assert_eq!(g_p, argmax(&full_p));
+    let g_s = m.step_greedy(g_p).unwrap();
+    assert_eq!(g_s, argmax(&full_s));
+    let g_v = m.verify_tokens_greedy(&verify_seq).unwrap();
+    let expected_gv: Vec<u32> = full_v.iter().map(|r| argmax(r)).collect();
+    assert_eq!(g_v, expected_gv);
+
+    m.reset();
+    let _ = m.prefill_greedy(&prompt).unwrap();
+    let near_s = m.step_near(g_p, 1.5).unwrap().expect("CUDA step_near must return Some");
+    let max_s = full_s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut expected_near_s: Vec<(u32, f32)> =
+        full_s.iter().enumerate().filter(|&(_, &v)| v >= max_s - 1.5).map(|(i, &v)| (i as u32, v)).collect();
+    expected_near_s.sort_by_key(|p| p.0);
+    let mut got_near_s: Vec<(u32, f32)> = near_s.into_iter().filter(|&(_, v)| v >= max_s - 1.5).collect();
+    got_near_s.sort_by_key(|p| p.0);
+    assert_eq!(got_near_s, expected_near_s);
+
+    let near_v = m.verify_tokens_near(&verify_seq, 1.5).unwrap().expect("CUDA verify_tokens_near must return Some");
+    assert_eq!(near_v.len(), verify_seq.len());
+    for (row_got, row_full) in near_v.into_iter().zip(full_v.iter()) {
+        let rm = row_full.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut exp: Vec<(u32, f32)> =
+            row_full.iter().enumerate().filter(|&(_, &v)| v >= rm - 1.5).map(|(i, &v)| (i as u32, v)).collect();
+        exp.sort_by_key(|p| p.0);
+        let mut got: Vec<(u32, f32)> = row_got.into_iter().filter(|&(_, v)| v >= rm - 1.5).collect();
+        got.sort_by_key(|p| p.0);
+        assert_eq!(got, exp);
+    }
+
+    // 3-rank distributed greedy & near paths must match 1-rank reference.
+    let comms = InProcessComm::new_group(3).unwrap();
+    let mut handles = Vec::new();
+    for comm in comms {
+        let d = dir.clone();
+        let pv = prompt.clone();
+        handles.push(std::thread::spawn(move || {
+            let td = CudaDevice::open(0).unwrap();
+            let tm = Module::load_embedded(&td).unwrap();
+            let tc = load_config(&d).unwrap();
+            let tw = Weights::open_dir(&d).unwrap();
+            let mut rm = Ling3Cuda::new_with_comm(&td, &tm, tc, &tw, 64, Ling3ExpertQuant::Nvfp4, comm).unwrap();
+            let gp3 = rm.prefill_greedy(&pv).unwrap();
+            let gs3 = rm.step_greedy(gp3).unwrap();
+            let gv3 = rm.verify_tokens_greedy(&verify_seq).unwrap();
+            rm.reset();
+            let _ = rm.prefill_greedy(&pv).unwrap();
+            let ns3 = rm.step_near(gp3, 1.5).unwrap().unwrap();
+            let nv3 = rm.verify_tokens_near(&verify_seq, 1.5).unwrap().unwrap();
+            (gp3, gs3, gv3, ns3, nv3)
+        }));
+    }
+    for (r, h) in handles.into_iter().enumerate() {
+        let (gp3, gs3, gv3, ns3, nv3) = h.join().unwrap();
+        assert_eq!(gp3, g_p, "rank {r} 3-rank prefill_greedy mismatch");
+        assert_eq!(gs3, g_s, "rank {r} 3-rank step_greedy mismatch");
+        assert_eq!(gv3, expected_gv, "rank {r} 3-rank verify_tokens_greedy mismatch");
+        assert!(!ns3.is_empty(), "rank {r} 3-rank step_near empty");
+        assert_eq!(nv3.len(), verify_seq.len(), "rank {r} 3-rank verify_tokens_near len mismatch");
+        let top_ns = ns3.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+        assert_eq!(top_ns, g_s, "rank {r} 3-rank step_near top token mismatch");
+    }
+}

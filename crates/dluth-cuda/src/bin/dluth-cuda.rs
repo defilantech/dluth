@@ -30,7 +30,7 @@ use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
-use dluth_serve::engine::{DeepseekV41Engine, MuseGlimmerEngine, Qwen4Engine};
+use dluth_serve::engine::{DeepseekV41Engine, Ling3Engine, MuseGlimmerEngine, Qwen4Engine};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -719,6 +719,79 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for Ling-3.3 models".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = dluth_model::ling3::load_config(&args.model).map_err(|e| text(&e))?;
+    let context = if args.context_given {
+        if args.context > cfg.max_position_embeddings {
+            return Err(format!(
+                "--context {} exceeds the model's limit of {}",
+                args.context, cfg.max_position_embeddings
+            ));
+        }
+        args.context
+    } else {
+        cfg.max_position_embeddings.min(cli::DEEPSEEK_V41_DEFAULT_CONTEXT)
+    };
+    let quant = match std::env::var("DLUTH_LING3_EXPERT_QUANT").ok().as_deref() {
+        Some(s) if !s.trim().is_empty() => parse_ling3_quant(s.trim())?,
+        _ => {
+            if cfg.num_hidden_layers >= 32 {
+                dluth_model::ling3::Ling3ExpertQuant::Nvfp4
+            } else {
+                dluth_model::ling3::Ling3ExpertQuant::Native
+            }
+        }
+    };
+    let est_gib = dluth_cuda::ling3::estimate_device_bytes(&cfg, context, args.world_size, quant) as f64
+        / (1024.0 * 1024.0 * 1024.0);
+    eprintln!(
+        "rank {}/{}: Ling-3.3 estimated device footprint {:.2} GiB (quant={quant:?}, context={context})",
+        args.rank, args.world_size, est_gib
+    );
+
+    let (comm, comm_desc) = build_comm(&args)?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+    let started = Instant::now();
+
+    let shard_env = std::env::var("DLUTH_LING3_SHARD").ok().filter(|s| !s.trim().is_empty());
+    let mut model = if let Some(shard_path) = shard_env {
+        Ling3Cuda::load_shard(&dev, &module, std::path::Path::new(&shard_path), context, Arc::clone(&comm))
+            .map_err(|e| text(&e))?
+    } else {
+        let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+        Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
+            .map_err(|e| text(&e))?
+    };
+    comm.barrier().map_err(|e| text(&e))?;
+    eprintln!(
+        "rank {}/{}: Ling-3.3 ready on GB10 after {:.1}s ({comm_desc})",
+        args.rank,
+        args.world_size,
+        started.elapsed().as_secs_f64()
+    );
+
+    if args.rank > 0 {
+        let _ = dluth_model::ling3::run_ling3_worker(&mut model, comm.as_ref()).map_err(|e| text(&e))?;
+        return Ok(());
+    }
+
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 64;
+    }
+    let coordinated = dluth_model::ling3::CoordinatedLing3::new(model, Arc::clone(&comm));
+    let mut engine = Ling3Engine::new(coordinated, &tokenizer, args.options.clone());
+    let summary = format!("context {context} tokens, {comm_desc}, expert_quant={quant:?}");
+    let res = cli::serve_engine(&mut engine, &args, &summary);
+    dluth_model::ling3::shutdown_ling3_workers(comm.as_ref());
+    res
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -744,7 +817,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
         ModelKind::MuseGlimmer => serve_muse_glimmer(args),
         ModelKind::NemoChonk => Err("serve does not support NemoChonk on CUDA yet".into()),
-        ModelKind::Ling3 => Err("serve does not support Ling-3.3 on CUDA yet".into()),
+        ModelKind::Ling3 => serve_ling3(args),
     }
 }
 
