@@ -752,6 +752,9 @@ fn generate(args: GenerateArgs) -> Result<(), Failure> {
         ModelKind::NemoChonk => {
             return Err(Failure::Refused("NemoChonk forward pass is not implemented yet".into()));
         }
+        ModelKind::Ling3 => {
+            return Err(Failure::Refused("Ling-3.3 forward pass is not implemented yet".into()));
+        }
     };
 
     let started = Instant::now();
@@ -1116,6 +1119,7 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
+        ModelKind::Ling3 => Err(Failure::Refused("serve does not support Ling-3.3 yet".into())),
     }
 }
 

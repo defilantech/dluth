@@ -25,6 +25,8 @@ pub enum ModelKind {
     MuseGlimmer,
     /// Mistral 5 Nano / NemoChonk hybrid GDP + DSA + Shortcut MoE checkpoint (`params.json`).
     NemoChonk,
+    /// Ling-3.3-flash hybrid KDA + CSA MoE checkpoint (`model_type = "bailing_moe_v3_vl"` or `"bailing_hybrid"`).
+    Ling3,
 }
 
 /// Reads only the model type, so the caller can pick the right loader.
@@ -43,8 +45,9 @@ pub fn model_kind(dir: &Path) -> Result<ModelKind, ModelError> {
                 "qwen4_moe" => Ok(ModelKind::Qwen4Moe),
                 "deepseek_v41" => Ok(ModelKind::DeepseekV41),
                 "muse_glimmer" | "muse_glimmer_text" => Ok(ModelKind::MuseGlimmer),
+                "bailing_moe_v3_vl" | "bailing_hybrid" => Ok(ModelKind::Ling3),
                 other => Err(ModelError::Unsupported(format!(
-                    "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\", \"deepseek_v41\" and \"muse_glimmer\""
+                    "config.json: model_type is {other:?}; supported are \"qwen3\", \"inkling2_loop\", \"qwen4_moe\", \"deepseek_v41\", \"muse_glimmer\" and \"bailing_moe_v3_vl\""
                 ))),
             }
         }

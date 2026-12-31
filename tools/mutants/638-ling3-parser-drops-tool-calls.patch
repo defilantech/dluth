@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib ling3::prompt::tests::parses_ling3_reasoning_and_xml_tool_calls
+# Bug: Ling-3.3 reply parser drops parsed <tool_call> invocations.
+diff --git a/crates/dluth-model/src/ling3/prompt.rs b/crates/dluth-model/src/ling3/prompt.rs
+--- a/crates/dluth-model/src/ling3/prompt.rs
++++ b/crates/dluth-model/src/ling3/prompt.rs
+@@ -508,7 +508,7 @@
+         let block = &after_open[..end];
+         if let Some(tc) = parse_tool_call_block(block, call_num) {
+             call_num += 1;
+-            tool_calls.push(tc);
++            let _ = tc;
+         }
+         rest = &after_open[end + TOOL_CALL_END.len()..];
+     }

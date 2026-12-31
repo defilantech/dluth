@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib ling3::config::tests::rejects_mismatched_scale_shape_in_fp8_weights
+# Bug: Ling-3.3 FP8 weight validator skips checking weight_scale_inv shape.
+diff --git a/crates/dluth-model/src/ling3/config.rs b/crates/dluth-model/src/ling3/config.rs
+--- a/crates/dluth-model/src/ling3/config.rs
++++ b/crates/dluth-model/src/ling3/config.rs
+@@ -808,7 +808,7 @@
+             let sname = format!("{prefix}.weight_scale_inv");
+             let sr = rows.div_ceil(cfg.fp8_block_rows);
+             let sc = cols.div_ceil(cfg.fp8_block_cols);
+-            check_tensor(weights, &sname, F32, &[sr, sc])
++            let _ = (sname, sr, sc); Ok(())
+         }
+     }
+ }

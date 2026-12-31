@@ -460,6 +460,240 @@ impl TinyModel {
         edit(&mut self.config["text_config"]);
         self
     }
+
+    /// Tiny 4-layer Ling-3.3-flash (`bailing_moe_v3_vl`) BF16 fixture:
+    /// layer 0 = dense + KDA, layers 1..2 = MoE + KDA (layer 2 clamped), layer 3 = MoE + CSA (clamped),
+    /// plus a tiny 2-block `qwen3_moe_vit` vision encoder and 2-layer `linear_proj`.
+    pub fn ling3() -> Self {
+        Self::ling3_with_fp8(false)
+    }
+
+    /// Tiny 4-layer Ling-3.3-flash (`bailing_moe_v3_vl`) fixture with block-wise `[16, 16]` FP8 E4M3 linears.
+    pub fn ling3_fp8() -> Self {
+        Self::ling3_with_fp8(true)
+    }
+
+    fn ling3_with_fp8(fp8: bool) -> Self {
+        let (h, inter, moe_i, shared_i, v) = (64usize, 96usize, 32usize, 32usize, 256usize);
+        let (nh, hd, qlora, kvlora, nope, rope, vd) = (4usize, 16usize, 32usize, 32usize, 16usize, 8usize, 16usize);
+        let (inh, idim, ratio, itopk) = (2usize, 16usize, 4usize, 16usize);
+        let (n_exp, topk, n_grp, topk_grp, conv_k) = (8usize, 2usize, 2usize, 1usize, 4usize);
+        let (v_depth, v_h, v_i, v_heads, v_pos, v_out) = (2usize, 32usize, 64usize, 4usize, 16usize, 128usize);
+        let blk = 16usize;
+
+        let mut text = serde_json::json!({
+            "model_type": "bailing_hybrid",
+            "num_hidden_layers": 4,
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "vocab_size": v,
+            "max_position_embeddings": 1024,
+            "first_k_dense_replace": 1,
+            "eos_token_id": 250,
+            "pad_token_id": 251,
+            "num_attention_heads": nh,
+            "num_key_value_heads": nh,
+            "head_dim": hd,
+            "q_lora_rank": qlora,
+            "kv_lora_rank": kvlora,
+            "qk_nope_head_dim": nope,
+            "qk_rope_head_dim": rope,
+            "v_head_dim": vd,
+            "qk_head_dim": nope + rope,
+            "rotary_dim": rope,
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 20000000.0,
+            "rms_norm_eps": 1e-6,
+            "rope_interleave": true,
+            "rope_scaling": null,
+            "mrope_section": [1, 1, 2],
+            "use_interleaved_frame_timestamp": true
+        });
+        let attn_extra = serde_json::json!({
+            "layer_group_size": [1, 1, 1, 0],
+            "group_norm_size": 1,
+            "linear_silu": true,
+            "use_mla_nope": false,
+            "short_conv_kernel_size": conv_k,
+            "gated_attention_proj_granularity_type": "head_wise",
+            "no_kda_lora": true,
+            "kda_safe_gate": true,
+            "kda_lower_bound": -5.0,
+            "index_n_heads": inh,
+            "index_head_dim": idim,
+            "index_topk": itopk,
+            "index_compress_ratio": ratio,
+            "index_weighted_pooling": true,
+            "index_k_norm_type": "LayerNorm",
+            "index_k_norm_eps": 1e-6,
+            "indexer_rope_interleave": true
+        });
+        let moe_extra = serde_json::json!({
+            "num_experts": n_exp,
+            "num_experts_per_tok": topk,
+            "moe_intermediate_size": moe_i,
+            "moe_shared_expert_intermediate_size": shared_i,
+            "num_shared_experts": 1,
+            "n_group": n_grp,
+            "topk_group": topk_grp,
+            "score_function": "sigmoid",
+            "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc",
+            "moe_router_enable_expert_bias": true,
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 2.5,
+            "hidden_act": "silu",
+            "use_qkv_bias": false,
+            "use_bias": false,
+            "tie_word_embeddings": false,
+            "use_attention_residual": false,
+            "use_power_adaptive_activation": false,
+            "use_latent_moe": false,
+            "num_nextn_predict_layers": 0,
+            "expert_swiglu_limit_list": [0, 0, 10, 10],
+            "share_expert_swiglu_limit_list": [0, 0, 10, 10]
+        });
+        for part in [attn_extra, moe_extra] {
+            for (k, val) in part.as_object().expect("json object") {
+                text[k] = val.clone();
+            }
+        }
+        let vision = serde_json::json!({
+            "model_type": "qwen3_moe_vit",
+            "depth": v_depth,
+            "hidden_size": v_h,
+            "hidden_act": "gelu_pytorch_tanh",
+            "intermediate_size": v_i,
+            "num_heads": v_heads,
+            "in_channels": 3,
+            "patch_size": 4,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "num_position_embeddings": v_pos,
+            "out_hidden_size": v_out,
+            "deepstack_visual_indexes": [],
+            "disable_merger_proj": true
+        });
+        let mut config = serde_json::json!({
+            "model_type": "bailing_moe_v3_vl",
+            "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+            "tie_word_embeddings": false,
+            "norm_query_embeds": false,
+            "image_token_id": 252,
+            "video_token_id": 253,
+            "vision_start_token_id": 254,
+            "vision_end_token_id": 255,
+            "text_config": text,
+            "vision_config": vision
+        });
+        if fp8 {
+            config["quantization_config"] = serde_json::json!({
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [blk, blk]
+            });
+        }
+
+        let mut t: Vec<(String, Vec<usize>, &'static str)> = vec![
+            ("model.word_embeddings.weight".into(), vec![v, h], "BF16"),
+            ("model.norm.weight".into(), vec![h], "BF16"),
+            ("lm_head.weight".into(), vec![v, h], "BF16"),
+        ];
+        let push_lin = |t: &mut Vec<(String, Vec<usize>, &'static str)>, prefix: String, rows: usize, cols: usize| {
+            if fp8 {
+                t.push((format!("{prefix}.weight"), vec![rows, cols], "F8_E4M3"));
+                t.push((format!("{prefix}.weight_scale_inv"), vec![rows.div_ceil(blk), cols.div_ceil(blk)], "F32"));
+            } else {
+                t.push((format!("{prefix}.weight"), vec![rows, cols], "BF16"));
+            }
+        };
+
+        let kda_dim = nh * hd;
+        for l in 0..4usize {
+            let lp = format!("model.layers.{l}");
+            t.push((format!("{lp}.input_layernorm.weight"), vec![h], "BF16"));
+            t.push((format!("{lp}.post_attention_layernorm.weight"), vec![h], "BF16"));
+            let ap = format!("{lp}.attention");
+            if l < 3 {
+                for name in ["q_proj", "k_proj", "v_proj", "f_proj", "g_proj"] {
+                    push_lin(&mut t, format!("{ap}.{name}"), kda_dim, h);
+                }
+                push_lin(&mut t, format!("{ap}.o_proj"), h, kda_dim);
+                t.push((format!("{ap}.b_proj.weight"), vec![nh, h], "BF16"));
+                for name in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                    t.push((format!("{ap}.{name}.weight"), vec![kda_dim, 1, conv_k], "BF16"));
+                }
+                t.push((format!("{ap}.A_log"), vec![nh], "F32"));
+                t.push((format!("{ap}.dt_bias"), vec![kda_dim], "F32"));
+                t.push((format!("{ap}.o_norm.weight"), vec![hd], "BF16"));
+            } else {
+                push_lin(&mut t, format!("{ap}.q_a_proj"), qlora, h);
+                t.push((format!("{ap}.q_a_layernorm.weight"), vec![qlora], "BF16"));
+                push_lin(&mut t, format!("{ap}.q_b_proj"), nh * (nope + rope), qlora);
+                push_lin(&mut t, format!("{ap}.kv_a_proj_with_mqa"), kvlora + rope, h);
+                t.push((format!("{ap}.kv_a_layernorm.weight"), vec![kvlora], "BF16"));
+                t.push((format!("{ap}.w_kc"), vec![nh, nope, kvlora], "BF16"));
+                t.push((format!("{ap}.w_vc"), vec![nh, kvlora, vd], "BF16"));
+                t.push((format!("{ap}.g_proj.weight"), vec![nh, h], "BF16"));
+                push_lin(&mut t, format!("{ap}.dense"), h, nh * vd);
+                let ip = format!("{ap}.indexer");
+                t.push((format!("{ip}.wq_b.weight"), vec![inh * idim, qlora], "BF16"));
+                t.push((format!("{ip}.wk.weight"), vec![idim, h], "BF16"));
+                t.push((format!("{ip}.wk_gate.weight"), vec![idim, h], "BF16"));
+                t.push((format!("{ip}.wk_gate_ape"), vec![ratio, idim], "BF16"));
+                t.push((format!("{ip}.k_norm.weight"), vec![idim], "BF16"));
+                t.push((format!("{ip}.k_norm.bias"), vec![idim], "BF16"));
+                t.push((format!("{ip}.weights_proj.weight"), vec![inh, h], "BF16"));
+            }
+
+            let mp = format!("{lp}.mlp");
+            if l == 0 {
+                push_lin(&mut t, format!("{mp}.gate_proj"), inter, h);
+                push_lin(&mut t, format!("{mp}.up_proj"), inter, h);
+                push_lin(&mut t, format!("{mp}.down_proj"), h, inter);
+            } else {
+                t.push((format!("{mp}.gate.weight"), vec![n_exp, h], "BF16"));
+                t.push((format!("{mp}.gate.expert_bias"), vec![n_exp], "F32"));
+                push_lin(&mut t, format!("{mp}.shared_experts.gate_proj"), shared_i, h);
+                push_lin(&mut t, format!("{mp}.shared_experts.up_proj"), shared_i, h);
+                push_lin(&mut t, format!("{mp}.shared_experts.down_proj"), h, shared_i);
+                for e in 0..n_exp {
+                    let ep = format!("{mp}.experts.{e}");
+                    push_lin(&mut t, format!("{ep}.gate_proj"), moe_i, h);
+                    push_lin(&mut t, format!("{ep}.up_proj"), moe_i, h);
+                    push_lin(&mut t, format!("{ep}.down_proj"), h, moe_i);
+                }
+            }
+        }
+
+        // Vision encoder + projector.
+        t.push(("model.visual.patch_embed.proj.weight".into(), vec![v_h, 3, 2, 4, 4], "BF16"));
+        t.push(("model.visual.patch_embed.proj.bias".into(), vec![v_h], "BF16"));
+        t.push(("model.visual.pos_embed.weight".into(), vec![v_pos, v_h], "BF16"));
+        t.push(("model.visual.merger.norm.weight".into(), vec![v_h], "BF16"));
+        t.push(("model.visual.merger.norm.bias".into(), vec![v_h], "BF16"));
+        for b in 0..v_depth {
+            let bp = format!("model.visual.blocks.{b}");
+            for p in ["norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"] {
+                t.push((format!("{bp}.{p}"), vec![v_h], "BF16"));
+            }
+            t.push((format!("{bp}.attn.qkv.weight"), vec![3 * v_h, v_h], "BF16"));
+            t.push((format!("{bp}.attn.qkv.bias"), vec![3 * v_h], "BF16"));
+            t.push((format!("{bp}.attn.proj.weight"), vec![v_h, v_h], "BF16"));
+            t.push((format!("{bp}.attn.proj.bias"), vec![v_h], "BF16"));
+            t.push((format!("{bp}.mlp.linear_fc1.weight"), vec![v_i, v_h], "BF16"));
+            t.push((format!("{bp}.mlp.linear_fc1.bias"), vec![v_i], "BF16"));
+            t.push((format!("{bp}.mlp.linear_fc2.weight"), vec![v_h, v_i], "BF16"));
+            t.push((format!("{bp}.mlp.linear_fc2.bias"), vec![v_h], "BF16"));
+        }
+        t.push(("linear_proj.0.weight".into(), vec![h, v_out], "BF16"));
+        t.push(("linear_proj.0.bias".into(), vec![h], "BF16"));
+        t.push(("linear_proj.2.weight".into(), vec![h, h], "BF16"));
+        t.push(("linear_proj.2.bias".into(), vec![h], "BF16"));
+
+        TinyModel { config, tensors: t, fill: Fill::Random(0x4C33), write_second_shard: true, index_override: None }
+    }
 }
 
 #[cfg(test)]

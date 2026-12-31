@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib ling3::prompt::tests::reorders_out_of_order_tool_responses_by_call_id
+# Bug: Ling-3.3 prompt formatter skips reordering batched tool responses by tool_call_id.
+diff --git a/crates/dluth-model/src/ling3/prompt.rs b/crates/dluth-model/src/ling3/prompt.rs
+--- a/crates/dluth-model/src/ling3/prompt.rs
++++ b/crates/dluth-model/src/ling3/prompt.rs
+@@ -421,7 +421,7 @@
+         }
+         ordered.push(pos);
+     }
+-    ordered
++    default_order
+ }
+ 
+ /// Renders the exact chat prompt string (for testing and diagnostics).
