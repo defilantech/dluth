@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_dspark_and_commit_verified_match_cpu_oracle_1rank_and_3rank
+# needs: gpu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -2672,7 +2672,7 @@
+     }
+     acc = l3_warp_sum(acc);
+     if (lane == 0u) {
+-        out_logits[r] = base_logits[r] + acc;
++        out_logits[r] = base_logits[r];
+     }
+ }
+ 

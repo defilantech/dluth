@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod coord;
+pub mod dspark;
 pub mod model;
 pub mod prompt;
 
@@ -10,6 +11,10 @@ pub use config::{
     Ling3WeightFormat,
 };
 pub use coord::{run_ling3_worker, shutdown_ling3_workers, CoordinatedLing3, Ling3WorkerStats};
+pub use dspark::{
+    load_dspark_config, parse_dspark_config_bytes, validate_dspark_weights, Ling3DsparkConfig, Ling3DsparkCpu,
+    Ling3DsparkSnapshot,
+};
 pub use model::{CsaLayerState, KdaLayerState, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
 pub use prompt::{
     conversation_segments, encode_chat, encode_more_turns_after, parse_ling3_reply, render_chat, Ling3ChatOptions,

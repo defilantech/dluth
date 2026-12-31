@@ -533,8 +533,8 @@ impl Comm for TcpBootstrap {
     }
 
     fn barrier(&self) -> Result<(), ModelError> {
-        let mut dummy = [0u32; 1];
-        self.broadcast_u32(0, &mut dummy)
+        let mut dummy = [0.0f32; 1];
+        self.allreduce_sum_f32(&mut dummy)
     }
 }
 

@@ -4,8 +4,8 @@
 use dluth_model::inkling::prompt::{Message, Role, Tool, ToolCall};
 use dluth_model::inkling::{model_kind, ModelKind};
 use dluth_model::ling3::{
-    encode_chat, load_config, render_chat, validate_vision_weights, validate_weights, Ling3ChatOptions, Ling3LayerKind,
-    Ling3WeightFormat,
+    encode_chat, load_config, load_dspark_config, render_chat, validate_dspark_weights, validate_vision_weights,
+    validate_weights, Ling3ChatOptions, Ling3LayerKind, Ling3WeightFormat,
 };
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
@@ -74,4 +74,25 @@ fn the_released_ling3_checkpoint_passes_validation() {
     let weights = Weights::open_dir(&dir).unwrap();
     validate_weights(&weights, &cfg).unwrap();
     validate_vision_weights(&weights, &cfg).unwrap();
+}
+
+#[test]
+fn the_released_ling3_dspark_checkpoint_passes_validation() {
+    let Ok(dir) = std::env::var("DLUTH_LING3_DSPARK") else {
+        eprintln!("skip: DLUTH_LING3_DSPARK not set");
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let target_dir = std::env::var("DLUTH_LING3_3_FLASH").map(PathBuf::from).unwrap_or_else(|_| dir.clone());
+    let target_cfg = load_config(&target_dir).unwrap();
+    let ds_cfg = load_dspark_config(&dir, &target_cfg).unwrap();
+    assert_eq!(ds_cfg.num_hidden_layers, 3);
+    assert_eq!(ds_cfg.target_layer_ids, vec![55, 63, 71]);
+    assert_eq!(ds_cfg.block_size, 5);
+    assert_eq!(ds_cfg.mask_token_id, 156_894);
+    assert_eq!(ds_cfg.markov_rank, 256);
+    assert_eq!(ds_cfg.swa_window_size, 2048);
+    assert_eq!((ds_cfg.num_experts, ds_cfg.num_experts_per_tok), (128, 4));
+    let w = Weights::open_dir(&dir).unwrap();
+    validate_dspark_weights(&ds_cfg, &w).unwrap();
 }

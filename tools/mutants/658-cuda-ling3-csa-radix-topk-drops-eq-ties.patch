@@ -1,0 +1,13 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_csa_radix_topk_matches_reference_at_8k
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -1122,7 +1122,7 @@
+         #pragma unroll
+         for (unsigned int w = 0u; w < 8u; ++w) chunk_eq_total += s_warp_eq[w];
+ 
+-        bool take = is_gt || (is_eq && (eq_taken + eq_before_warp + eq_in_warp < eq_quota));
++        bool take = is_gt;
+ 
+         unsigned int take_ballot = __ballot_sync(0xffffffffu, take);
+         unsigned int take_in_warp = __popc(take_ballot & lane_mask_lt);

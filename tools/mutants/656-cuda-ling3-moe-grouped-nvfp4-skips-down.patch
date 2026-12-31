@@ -1,0 +1,13 @@
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_matches_cpu_golden_native_nvfp4_and_mxfp4
+# needs: gpu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -3109,7 +3109,7 @@
+         if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
+         sum += slot_out[((size_t)t * top_k + slot) * hidden + r];
+     }
+-    mlp_out[(size_t)t * hidden + r] += sum;
++    (void)sum;
+ }
+ 
+ // Fast GPU zeroing for `Ling3Cuda::reset()` (eliminates CPU zero-alloc + HtoD upload latency).

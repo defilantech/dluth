@@ -248,7 +248,8 @@ fn ling3_cuda_kda_d128_matches_cpu_oracle() {
     let mut nh_u = nh as u32;
     let mut lb = -5.0f32;
     let mut eps = 1e-6f32;
-    let mut args: [*mut c_void; 15] = [
+    let mut null_snaps = 0u64;
+    let mut args: [*mut c_void; 16] = [
         &mut qp as *mut _ as *mut c_void,
         &mut kp as *mut _ as *mut c_void,
         &mut vp as *mut _ as *mut c_void,
@@ -264,9 +265,10 @@ fn ling3_cuda_kda_d128_matches_cpu_oracle() {
         &mut nh_u as *mut _ as *mut c_void,
         &mut lb as *mut _ as *mut c_void,
         &mut eps as *mut _ as *mut c_void,
+        &mut null_snaps as *mut _ as *mut c_void,
     ];
     // SAFETY: all buffers sized for `(batch=16, nh=4, d=128)`.
-    unsafe { kernel.launch((nh_u, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+    unsafe { kernel.launch((nh_u, 1, 1), (512, 1, 1), &mut args) }.unwrap();
     dev.synchronize().unwrap();
 
     let mut gpu_out = vec![0.0f32; batch * nh * d];
@@ -595,5 +597,503 @@ fn ling3_cuda_greedy_and_near_logits_match_full_logits_1rank_and_3rank() {
         assert_eq!(nv3.len(), verify_seq.len(), "rank {r} 3-rank verify_tokens_near len mismatch");
         let top_ns = ns3.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
         assert_eq!(top_ns, g_s, "rank {r} 3-rank step_near top token mismatch");
+    }
+}
+
+#[test]
+fn ling3_cuda_dspark_and_commit_verified_match_cpu_oracle_1rank_and_3rank() {
+    let dir = fixture_dir();
+    let cfg = load_config(&dir).unwrap();
+    let weights = Weights::open_dir(&dir).unwrap();
+    let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+    let prompt: Vec<u32> = golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+
+    // Build a deterministic tiny DSpark fixture matching `tiny-ling3`.
+    let tmp = std::env::temp_dir().join(format!("dluth-ling3-cuda-dspark-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let h = cfg.hidden_size;
+    let v = cfg.vocab_size;
+    let nh = cfg.num_attention_heads;
+    let ql = cfg.q_lora_rank;
+    let kvl = cfg.kv_lora_rank;
+    let nope = cfg.qk_nope_head_dim;
+    let rope = cfg.qk_rope_head_dim;
+    let vd = cfg.v_head_dim;
+    let qkd = nope + rope;
+    let ei = cfg.moe_intermediate_size;
+    let shi = cfg.moe_shared_expert_intermediate_size;
+    let ne = 6usize;
+    let mr = 8usize;
+    let cfg_json = serde_json::json!({
+        "model_type": "bailing_moe_v3_vl",
+        "dspark_bundle_format": "namespaced_safetensors",
+        "dspark_bundle_version": 1,
+        "text_config": {
+            "hidden_size": h,
+            "vocab_size": v,
+            "num_attention_heads": nh,
+            "q_lora_rank": ql,
+            "kv_lora_rank": kvl,
+            "qk_nope_head_dim": nope,
+            "qk_rope_head_dim": rope,
+            "v_head_dim": vd,
+            "moe_intermediate_size": ei,
+            "moe_shared_expert_intermediate_size": shi,
+            "n_group": 2,
+            "topk_group": 1,
+            "routed_scaling_factor": 2.5,
+            "rope_theta": cfg.rope_theta,
+            "rms_norm_eps": cfg.rms_norm_eps,
+        },
+        "dspark_config": {
+            "architectures": ["LingV3ForCausalLMDSparkMLA"],
+            "attention_type": "mla",
+            "num_hidden_layers": 2,
+            "num_attention_heads": nh,
+            "num_target_layers": cfg.num_hidden_layers,
+            "target_layer_ids": [0, cfg.num_hidden_layers - 1],
+            "first_k_dense_replace": 0,
+            "block_size": 3,
+            "mask_token_id": 1,
+            "markov_rank": mr,
+            "markov_head_type": "vanilla",
+            "confidence_head_with_markov": true,
+            "confidence_head_pre_norm": true,
+            "quantization_config": null,
+            "swa_window_size": 12,
+            "num_experts": ne,
+            "num_experts_per_tok": 2,
+        }
+    });
+    std::fs::write(tmp.join("config.json"), serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+    struct Bld {
+        rng: u64,
+        tensors: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+    }
+    impl Bld {
+        fn next_f(&mut self, s: f32) -> f32 {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((((self.rng >> 40) as f32) / ((1u64 << 24) as f32)) - 0.5) * 2.0 * s
+        }
+        fn bf16(&mut self, name: String, shape: Vec<usize>, s: f32, bias: f32) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                bytes.extend_from_slice(&dluth_core::f32_to_bf16(self.next_f(s) + bias).to_le_bytes());
+            }
+            self.tensors.push((name, "BF16", shape, bytes));
+        }
+        fn f32(&mut self, name: String, shape: Vec<usize>, s: f32) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                bytes.extend_from_slice(&self.next_f(s).to_le_bytes());
+            }
+            self.tensors.push((name, "F32", shape, bytes));
+        }
+    }
+    let mut b = Bld { rng: 0xD59A_9876_u64, tensors: Vec::new() };
+    b.bf16("dspark.target_proj.weight".into(), vec![h, 2 * h], 0.05, 0.0);
+    b.bf16("dspark.target_norm.weight".into(), vec![h], 0.05, 1.0);
+    b.bf16("dspark.final_layernorm.weight".into(), vec![h], 0.05, 1.0);
+    b.bf16("dspark.markov_head.markov_w1.weight".into(), vec![v, mr], 1.5, 0.0);
+    b.bf16("dspark.markov_head.markov_w2.weight".into(), vec![v, mr], 1.5, 0.0);
+    b.bf16("dspark.confidence_head.proj.weight".into(), vec![1, h + mr], 0.05, 0.0);
+    b.bf16("dspark.confidence_head.proj.bias".into(), vec![1], 0.05, 0.0);
+    for l in 0..2 {
+        let p = format!("dspark.layers.{l}");
+        b.bf16(format!("{p}.input_layernorm.weight"), vec![h], 0.05, 1.0);
+        b.bf16(format!("{p}.post_attention_layernorm.weight"), vec![h], 0.05, 1.0);
+        let ap = format!("{p}.attention");
+        b.bf16(format!("{ap}.q_a_proj.weight"), vec![ql, h], 0.05, 0.0);
+        b.bf16(format!("{ap}.q_a_layernorm.weight"), vec![ql], 0.05, 1.0);
+        b.bf16(format!("{ap}.q_b_proj.weight"), vec![nh * qkd, ql], 0.05, 0.0);
+        b.bf16(format!("{ap}.kv_a_proj_with_mqa.weight"), vec![kvl + rope, h], 0.05, 0.0);
+        b.bf16(format!("{ap}.kv_a_layernorm.weight"), vec![kvl], 0.05, 1.0);
+        b.bf16(format!("{ap}.kv_b_proj.weight"), vec![nh * (nope + vd), kvl], 0.05, 0.0);
+        b.bf16(format!("{ap}.g_proj.weight"), vec![nh, h], 0.05, 0.0);
+        b.bf16(format!("{ap}.dense.weight"), vec![h, nh * vd], 0.05, 0.0);
+        let mp = format!("{p}.mlp");
+        b.bf16(format!("{mp}.gate.weight"), vec![ne, h], 0.05, 0.0);
+        b.f32(format!("{mp}.gate.expert_bias"), vec![ne], 0.05);
+        b.bf16(format!("{mp}.shared_experts.gate_proj.weight"), vec![shi, h], 0.05, 0.0);
+        b.bf16(format!("{mp}.shared_experts.up_proj.weight"), vec![shi, h], 0.05, 0.0);
+        b.bf16(format!("{mp}.shared_experts.down_proj.weight"), vec![h, shi], 0.05, 0.0);
+        for e in 0..ne {
+            let ep = format!("{mp}.experts.{e}");
+            b.bf16(format!("{ep}.gate_proj.weight"), vec![ei, h], 0.05, 0.0);
+            b.bf16(format!("{ep}.up_proj.weight"), vec![ei, h], 0.05, 0.0);
+            b.bf16(format!("{ep}.down_proj.weight"), vec![h, ei], 0.05, 0.0);
+        }
+    }
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (name, dtype, shape, bytes) in b.tensors {
+        let start = data.len();
+        data.extend_from_slice(&bytes);
+        let end = data.len();
+        header.insert(name, serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }));
+    }
+    let hbytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+    let mut out = Vec::with_capacity(8 + hbytes.len() + data.len());
+    out.extend_from_slice(&(hbytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&hbytes);
+    out.extend_from_slice(&data);
+    std::fs::write(tmp.join("draft_model.safetensors"), out).unwrap();
+
+    // 1. CPU oracle with DSpark attached.
+    let mut cpu = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+    cpu.attach_dspark(&tmp).unwrap();
+    let tok0_cpu = cpu.prefill_greedy(&prompt).unwrap();
+    let (drafts_cpu, confs_cpu) = cpu.dspark_draft(tok0_cpu, 3).unwrap();
+    let vseq = [tok0_cpu, drafts_cpu[0], drafts_cpu[1], drafts_cpu[2]];
+    let _ = cpu.verify_tokens_greedy(&vseq).unwrap();
+    cpu.commit_verified(2).unwrap();
+    let after_cpu = cpu.step(drafts_cpu[1]).unwrap();
+
+    // 2. 1-rank CUDA with DSpark + O(1) commit_verified must match CPU oracle.
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded kernels cubin");
+    let mut gpu = Ling3Cuda::new(&dev, &module, cfg.clone(), &weights, 64, Ling3ExpertQuant::Native).unwrap();
+    gpu.attach_dspark(&tmp).unwrap();
+    let tok0_gpu = gpu.prefill_greedy(&prompt).unwrap();
+    assert_eq!(tok0_gpu, tok0_cpu);
+    let (drafts_gpu, confs_gpu) = gpu.dspark_draft(tok0_gpu, 3).unwrap();
+    assert_eq!(drafts_gpu, drafts_cpu, "1-rank CUDA DSpark drafts must match CPU oracle");
+    for (i, (a, c)) in confs_gpu.iter().zip(confs_cpu.iter()).enumerate() {
+        assert!(
+            (a - c).abs() < 2e-3,
+            "1-rank CUDA DSpark confidence drift at slot {i}: gpu={confs_gpu:?} cpu={confs_cpu:?}"
+        );
+    }
+    let _ = gpu.verify_tokens_greedy(&vseq).unwrap();
+    gpu.commit_verified(2).unwrap();
+    assert_eq!(gpu.pos(), prompt.len() + 2);
+    let after_gpu = gpu.step(drafts_cpu[1]).unwrap();
+    let diff_after = max_abs_diff(&after_cpu, &after_gpu);
+    assert!(diff_after < 5e-4, "O(1) commit_verified state drift vs CPU: {diff_after}");
+
+    // 3. 1-rank CUDA speculative `generate` with DSpark (both BF16 and NVFP4 routed experts)
+    // must match plain greedy `generate` bit-for-bit.
+    gpu.reset();
+    let (gen_dspark, _, _) = gpu.generate(&prompt, 8, cfg.eos_token_id, &mut |_| {}).unwrap();
+    let mut gpu_nvfp4_ds = Ling3Cuda::new(&dev, &module, cfg.clone(), &weights, 64, Ling3ExpertQuant::Native).unwrap();
+    gpu_nvfp4_ds.attach_dspark_with_quant(&tmp, Ling3ExpertQuant::Nvfp4).unwrap();
+    let (gen_dspark_nvfp4, _, _) = gpu_nvfp4_ds.generate(&prompt, 8, cfg.eos_token_id, &mut |_| {}).unwrap();
+    let mut gpu_plain = Ling3Cuda::new(&dev, &module, cfg.clone(), &weights, 64, Ling3ExpertQuant::Native).unwrap();
+    let (gen_plain, _, _) = gpu_plain.generate(&prompt, 8, cfg.eos_token_id, &mut |_| {}).unwrap();
+    assert_eq!(gen_dspark, gen_plain, "DSpark BF16 speculative generate must be 100% lossless");
+    assert_eq!(gen_dspark_nvfp4, gen_plain, "DSpark NVFP4 speculative generate must be 100% lossless");
+
+    // 4. 3-rank sharded CUDA DSpark + O(1) commit_verified must match 1-rank.
+    let comms = InProcessComm::new_group(3).unwrap();
+    let mut handles = Vec::new();
+    for comm in comms {
+        let d = dir.clone();
+        let ds_d = tmp.clone();
+        let pv = prompt.clone();
+        handles.push(std::thread::spawn(move || {
+            let td = CudaDevice::open(0).unwrap();
+            let tm = Module::load_embedded(&td).unwrap();
+            let tc = load_config(&d).unwrap();
+            let tw = Weights::open_dir(&d).unwrap();
+            let mut rm = Ling3Cuda::new_with_comm(&td, &tm, tc, &tw, 64, Ling3ExpertQuant::Native, comm).unwrap();
+            rm.attach_dspark(&ds_d).unwrap();
+            let t0 = rm.prefill_greedy(&pv).unwrap();
+            let (dr, cf) = rm.dspark_draft(t0, 3).unwrap();
+            let vs = [t0, dr[0], dr[1], dr[2]];
+            let _ = rm.verify_tokens_greedy(&vs).unwrap();
+            rm.commit_verified(2).unwrap();
+            let nxt = rm.step(dr[1]).unwrap();
+            (dr, cf, nxt)
+        }));
+    }
+    for (r, handle) in handles.into_iter().enumerate() {
+        let (dr3, cf3, nxt3) = handle.join().unwrap();
+        assert_eq!(dr3, drafts_gpu, "rank {r} 3-rank DSpark drafts mismatch");
+        for (a, b) in cf3.iter().zip(confs_gpu.iter()) {
+            assert!((a - b).abs() < 2e-3, "rank {r} 3-rank DSpark conf drift: {a} vs {b}");
+        }
+        let d3 = max_abs_diff(&after_gpu, &nxt3);
+        assert!(d3 < 5e-4, "rank {r} 3-rank commit_verified logit drift: {d3}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ling3_cuda_mla_d512_8head_matches_generic_and_cpu() {
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded kernels cubin");
+    let k_csa_gen = module.kernel("l3_csa_mla_attn_gate_batch").unwrap();
+    let k_csa_d512 = module.kernel("l3_csa_mla_attn_gate_d512").unwrap();
+    let k_ds_gen = module.kernel("l3_dspark_mla_attn_gate_batch").unwrap();
+    let k_ds_d512 = module.kernel("l3_dspark_mla_attn_gate_d512").unwrap();
+
+    let local_nh = 22usize;
+    let batch = 5usize;
+    let kvl = 512usize;
+    let rope = 64usize;
+    let kv_stride = kvl + rope;
+    let vd = 128usize;
+    let pos = 13usize;
+    let n_kv = pos + batch;
+    let scale = (192.0f32).powf(-0.5);
+
+    let mut rng = 0x5120_6400_u64;
+    let mut next_f = |s: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((((rng >> 40) as f32) / ((1u64 << 24) as f32)) - 0.5) * 2.0 * s
+    };
+
+    let q_abs: Vec<f32> = (0..batch * local_nh * kv_stride).map(|_| next_f(0.3)).collect();
+    let kv_cache: Vec<f32> = (0..n_kv * kv_stride).map(|_| next_f(0.3)).collect();
+    let draft_kv: Vec<f32> = (0..batch * kv_stride).map(|_| next_f(0.3)).collect();
+    let w_vc: Vec<u16> = (0..local_nh * kvl * vd).map(|_| f32_to_bf16(next_f(0.1))).collect();
+    let g_head: Vec<f32> = (0..batch * local_nh).map(|_| next_f(1.0)).collect();
+
+    let upload_f32 = |v: &[f32]| {
+        let buf = dev.alloc(v.len() * 4).unwrap();
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) };
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let dq = upload_f32(&q_abs);
+    let dkv = upload_f32(&kv_cache);
+    let ddkv = upload_f32(&draft_kv);
+    let dg = upload_f32(&g_head);
+    let dwvc = dev.alloc(w_vc.len() * 2).unwrap();
+    // SAFETY: `u16` has no padding bytes.
+    dev.upload(&dwvc, unsafe { std::slice::from_raw_parts(w_vc.as_ptr() as *const u8, w_vc.len() * 2) }).unwrap();
+    let dsel = dev.alloc(batch * 32 * 4).unwrap();
+    let dcnt = dev.alloc(batch * 4).unwrap();
+    let dout_a = dev.alloc(batch * local_nh * vd * 4).unwrap();
+    let dout_b = dev.alloc(batch * local_nh * vd * 4).unwrap();
+
+    // 1. CSA dense parity (`l3_csa_mla_attn_gate_d512` vs `l3_csa_mla_attn_gate_batch`).
+    let mut qp = dq.handle;
+    let mut kvp = dkv.handle;
+    let mut wvp = dwvc.handle;
+    let mut gp = dg.handle;
+    let mut sp = dsel.handle;
+    let mut cp = dcnt.handle;
+    let mut oa = dout_a.handle;
+    let mut ob = dout_b.handle;
+    let mut pos_u = pos as u32;
+    let mut nh_u = local_nh as u32;
+    let mut kvl_u = kvl as u32;
+    let mut rope_u = rope as u32;
+    let mut vd_u = vd as u32;
+    let mut ms_u = 32u32;
+    let mut us_u = 0u32;
+    let mut sc_a = scale;
+    let mut args_gen: [*mut c_void; 15] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kvp as *mut _ as *mut c_void,
+        &mut wvp as *mut _ as *mut c_void,
+        &mut gp as *mut _ as *mut c_void,
+        &mut sp as *mut _ as *mut c_void,
+        &mut cp as *mut _ as *mut c_void,
+        &mut oa as *mut _ as *mut c_void,
+        &mut pos_u as *mut _ as *mut c_void,
+        &mut nh_u as *mut _ as *mut c_void,
+        &mut kvl_u as *mut _ as *mut c_void,
+        &mut rope_u as *mut _ as *mut c_void,
+        &mut vd_u as *mut _ as *mut c_void,
+        &mut ms_u as *mut _ as *mut c_void,
+        &mut us_u as *mut _ as *mut c_void,
+        &mut sc_a as *mut _ as *mut c_void,
+    ];
+    // SAFETY: buffers sized for `(batch=5, local_nh=22, kvl=512, rope=64, vd=128)`.
+    unsafe { k_csa_gen.launch((nh_u, batch as u32, 1), (128, 1, 1), &mut args_gen) }.unwrap();
+
+    let mut args_d512: [*mut c_void; 12] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kvp as *mut _ as *mut c_void,
+        &mut wvp as *mut _ as *mut c_void,
+        &mut gp as *mut _ as *mut c_void,
+        &mut sp as *mut _ as *mut c_void,
+        &mut cp as *mut _ as *mut c_void,
+        &mut ob as *mut _ as *mut c_void,
+        &mut pos_u as *mut _ as *mut c_void,
+        &mut nh_u as *mut _ as *mut c_void,
+        &mut ms_u as *mut _ as *mut c_void,
+        &mut us_u as *mut _ as *mut c_void,
+        &mut sc_a as *mut _ as *mut c_void,
+    ];
+    // SAFETY: 8-head shared-KV CSA MLA covers `local_nh = 22` (3 CTAs/token).
+    unsafe { k_csa_d512.launch((nh_u.div_ceil(8), batch as u32, 1), (256, 1, 1), &mut args_d512) }.unwrap();
+    dev.synchronize().unwrap();
+
+    let mut out_a = vec![0.0f32; batch * local_nh * vd];
+    let mut out_b = vec![0.0f32; batch * local_nh * vd];
+    // SAFETY: `f32` slices have no padding bytes and are exclusively borrowed.
+    unsafe {
+        dev.download(&dout_a, std::slice::from_raw_parts_mut(out_a.as_mut_ptr() as *mut u8, out_a.len() * 4)).unwrap();
+        dev.download(&dout_b, std::slice::from_raw_parts_mut(out_b.as_mut_ptr() as *mut u8, out_b.len() * 4)).unwrap();
+    }
+    let csa_diff = max_abs_diff(&out_a, &out_b);
+    assert!(csa_diff < 1e-5, "CSA d512 8-head MLA drift vs generic: {csa_diff}");
+
+    // 2. DSpark wrapped SWA ring-buffer parity (`ctx_pos = 18`, `swa_window = 10` -> wraps!).
+    let mut dkvp = ddkv.handle;
+    let mut ctx_pos_u = 18u32;
+    let mut swa_u = 10u32;
+    let mut bl_u = batch as u32;
+    let mut ds_args_gen: [*mut c_void; 14] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kvp as *mut _ as *mut c_void,
+        &mut dkvp as *mut _ as *mut c_void,
+        &mut wvp as *mut _ as *mut c_void,
+        &mut gp as *mut _ as *mut c_void,
+        &mut oa as *mut _ as *mut c_void,
+        &mut ctx_pos_u as *mut _ as *mut c_void,
+        &mut swa_u as *mut _ as *mut c_void,
+        &mut bl_u as *mut _ as *mut c_void,
+        &mut nh_u as *mut _ as *mut c_void,
+        &mut kvl_u as *mut _ as *mut c_void,
+        &mut rope_u as *mut _ as *mut c_void,
+        &mut vd_u as *mut _ as *mut c_void,
+        &mut sc_a as *mut _ as *mut c_void,
+    ];
+    // SAFETY: buffers sized for wrapped SWA (`swa_window = 10 <= n_kv`).
+    unsafe { k_ds_gen.launch((nh_u, bl_u, 1), (128, 1, 1), &mut ds_args_gen) }.unwrap();
+
+    let mut ds_args_d512: [*mut c_void; 11] = [
+        &mut qp as *mut _ as *mut c_void,
+        &mut kvp as *mut _ as *mut c_void,
+        &mut dkvp as *mut _ as *mut c_void,
+        &mut wvp as *mut _ as *mut c_void,
+        &mut gp as *mut _ as *mut c_void,
+        &mut ob as *mut _ as *mut c_void,
+        &mut ctx_pos_u as *mut _ as *mut c_void,
+        &mut swa_u as *mut _ as *mut c_void,
+        &mut bl_u as *mut _ as *mut c_void,
+        &mut nh_u as *mut _ as *mut c_void,
+        &mut sc_a as *mut _ as *mut c_void,
+    ];
+    // SAFETY: 8-head shared-KV DSpark MLA covers `local_nh = 22` and wrapped SWA ring buffer.
+    unsafe { k_ds_d512.launch((nh_u.div_ceil(8), bl_u, 1), (256, 1, 1), &mut ds_args_d512) }.unwrap();
+    dev.synchronize().unwrap();
+
+    // SAFETY: `f32` slices have no padding bytes and are exclusively borrowed.
+    unsafe {
+        dev.download(&dout_a, std::slice::from_raw_parts_mut(out_a.as_mut_ptr() as *mut u8, out_a.len() * 4)).unwrap();
+        dev.download(&dout_b, std::slice::from_raw_parts_mut(out_b.as_mut_ptr() as *mut u8, out_b.len() * 4)).unwrap();
+    }
+    let ds_diff = max_abs_diff(&out_a, &out_b);
+    assert!(ds_diff < 1e-5, "DSpark d512 8-head MLA drift vs generic: {ds_diff}");
+
+    for buf in [dq, dkv, ddkv, dg, dwvc, dsel, dcnt, dout_a, dout_b] {
+        dev.free(buf).unwrap();
+    }
+}
+
+#[test]
+fn ling3_cuda_csa_radix_topk_matches_reference_at_8k() {
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded kernels cubin");
+    let k_topk = module.kernel("l3_csa_indexer_select_topk_batch").unwrap();
+
+    let batch = 6usize;
+    let ratio = 4usize;
+    let budget = 512usize;
+    let pos = 9998usize; // spans 2500+ complete blocks plus partial trailing tokens
+    let max_blocks = (pos + batch + ratio) / ratio;
+    let max_selected = budget * ratio + ratio;
+
+    let mut rng = 0x7096_0512_u64;
+    let mut next_u = || -> u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng
+    };
+
+    let mut scores = vec![-3.402_823_5e38_f32; batch * max_blocks];
+    for t in 0..batch {
+        let complete = (pos + t + 1) / ratio;
+        for b in 0..complete {
+            let r = next_u() % 20;
+            // Mix negatives, -0.0, +0.0, heavy boundary ties, and random floats.
+            let v = match r {
+                0 => -0.0_f32,
+                1 => 0.0_f32,
+                2..=5 => 0.5_f32,
+                6 => -((next_u() % 100) as f32) * 0.01,
+                _ => ((next_u() % 10_000) as f32) * 0.0001 - 0.1,
+            };
+            scores[t * max_blocks + b] = v;
+        }
+    }
+
+    let d_scores = dev.alloc(scores.len() * 4).unwrap();
+    // SAFETY: `f32` has no padding bytes.
+    dev.upload(&d_scores, unsafe { std::slice::from_raw_parts(scores.as_ptr() as *const u8, scores.len() * 4) })
+        .unwrap();
+    let d_sel = dev.alloc(batch * max_selected * 4).unwrap();
+    let d_cnt = dev.alloc(batch * 4).unwrap();
+
+    let mut sp = d_scores.handle;
+    let mut stp = d_sel.handle;
+    let mut scp = d_cnt.handle;
+    let mut pos_u = pos as u32;
+    let mut ratio_u = ratio as u32;
+    let mut bud_u = budget as u32;
+    let mut mb_u = max_blocks as u32;
+    let mut ms_u = max_selected as u32;
+    let mut args: [*mut c_void; 8] = [
+        &mut sp as *mut _ as *mut c_void,
+        &mut stp as *mut _ as *mut c_void,
+        &mut scp as *mut _ as *mut c_void,
+        &mut pos_u as *mut _ as *mut c_void,
+        &mut ratio_u as *mut _ as *mut c_void,
+        &mut bud_u as *mut _ as *mut c_void,
+        &mut mb_u as *mut _ as *mut c_void,
+        &mut ms_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: buffers sized for `(batch=6, max_blocks, max_selected)`.
+    unsafe { k_topk.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }.unwrap();
+    dev.synchronize().unwrap();
+
+    let mut got_sel = vec![0u32; batch * max_selected];
+    let mut got_cnt = vec![0u32; batch];
+    // SAFETY: `u32` slices have no padding bytes and are exclusively borrowed.
+    unsafe {
+        dev.download(&d_sel, std::slice::from_raw_parts_mut(got_sel.as_mut_ptr() as *mut u8, got_sel.len() * 4))
+            .unwrap();
+        dev.download(&d_cnt, std::slice::from_raw_parts_mut(got_cnt.as_mut_ptr() as *mut u8, got_cnt.len() * 4))
+            .unwrap();
+    }
+
+    for t in 0..batch {
+        let total = pos + t + 1;
+        let complete = total / ratio;
+        let row = &scores[t * max_blocks..t * max_blocks + complete];
+        // Canonicalize -0.0 == +0.0 before total_cmp so ties match IEEE `==`.
+        let mut idx_canon: Vec<usize> = (0..complete).collect();
+        idx_canon.sort_by(|&a, &b| {
+            let va = if row[a] == 0.0 { 0.0 } else { row[a] };
+            let vb = if row[b] == 0.0 { 0.0 } else { row[b] };
+            vb.total_cmp(&va).then_with(|| a.cmp(&b))
+        });
+        let mut chosen = idx_canon[..budget].to_vec();
+        chosen.sort_unstable();
+        let mut expected = Vec::with_capacity(budget * ratio + (total - complete * ratio));
+        for blk in chosen {
+            for r in 0..ratio {
+                expected.push((blk * ratio + r) as u32);
+            }
+        }
+        for tok in (complete * ratio)..total {
+            expected.push(tok as u32);
+        }
+        assert_eq!(got_cnt[t] as usize, expected.len(), "row {t} selected count mismatch");
+        let got_row = &got_sel[t * max_selected..t * max_selected + expected.len()];
+        assert_eq!(got_row, expected.as_slice(), "row {t} radix top-k token selection mismatch");
+    }
+
+    for buf in [d_scores, d_sel, d_cnt] {
+        dev.free(buf).unwrap();
     }
 }

@@ -5152,7 +5152,11 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
                 return Ok((Vec::new(), start, true));
             }
             let end = (cursor + chunk_sz).min(tokens.len());
-            logits = self.model.prefill(&tokens[cursor..end])?;
+            if end < tokens.len() {
+                self.model.prefill_chunk(&tokens[cursor..end])?;
+            } else {
+                logits = self.model.prefill(&tokens[cursor..end])?;
+            }
             cursor = end;
         }
         Ok((logits, start, false))
@@ -5214,7 +5218,8 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 },
             ));
         }
-        if reused < prompt.len() {
+        let min_prompt_snap = if self.model.config().num_hidden_layers >= 32 { 128 } else { 1 };
+        if reused < prompt.len() && prompt.len() >= min_prompt_snap {
             self.save_snapshot(prompt.clone(), None, 0);
         }
 
@@ -5330,16 +5335,59 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             let max_rem = max_new.saturating_sub(generated + 1).min(room_left).min(rem_think.saturating_sub(1));
             let suffix_want = if forced_think_end { 0 } else { suffix_depth.min(max_rem) };
 
-            let drafts = if suffix_cooldown == 0 && suffix_want >= 3 && all_tokens.len() > 4 {
+            let dspark_block = self.model.dspark_block_size();
+            let dspark_want = if forced_think_end || self.options.guesses == 0 {
+                0
+            } else {
+                dspark_block.min(self.options.guesses).min(max_rem)
+            };
+
+            let suffix_min_len = if dspark_want > 0 { 6 } else { 3 };
+            let (drafts, from_suffix) = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 4
+            {
                 let hist = &all_tokens[..all_tokens.len() - 1];
                 let cand = ngram_suffix_draft(hist, last_tok, suffix_want, 4);
-                if cand.len() >= 3 {
-                    cand
+                if cand.len() >= suffix_min_len {
+                    (cand, true)
+                } else if dspark_want > 0 {
+                    let (mut ds_toks, ds_confs) = self.model.dspark_draft(last_tok, dspark_want).map_err(refused)?;
+                    // Keep full draft block when O(1) commit_verified is available (tiled verify
+                    // costs nearly the same for 6 vs 3 tokens and reuses one warm CUDA Graph).
+                    if !self.model.supports_commit_verified() && ds_toks.len() > 1 && ds_confs.len() == ds_toks.len() {
+                        let mut joint = 1.0f32;
+                        let mut keep_n = 1usize;
+                        for (i, &c) in ds_confs.iter().enumerate() {
+                            joint *= c.clamp(0.0, 1.0);
+                            if i == 0 || joint >= 0.08 {
+                                keep_n = i + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        ds_toks.truncate(keep_n);
+                    }
+                    (ds_toks, false)
                 } else {
-                    Vec::new()
+                    (Vec::new(), false)
                 }
+            } else if dspark_want > 0 {
+                let (mut ds_toks, ds_confs) = self.model.dspark_draft(last_tok, dspark_want).map_err(refused)?;
+                if !self.model.supports_commit_verified() && ds_toks.len() > 1 && ds_confs.len() == ds_toks.len() {
+                    let mut joint = 1.0f32;
+                    let mut keep_n = 1usize;
+                    for (i, &c) in ds_confs.iter().enumerate() {
+                        joint *= c.clamp(0.0, 1.0);
+                        if i == 0 || joint >= 0.08 {
+                            keep_n = i + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    ds_toks.truncate(keep_n);
+                }
+                (ds_toks, false)
             } else {
-                Vec::new()
+                (Vec::new(), false)
             };
 
             if drafts.is_empty() {
@@ -5383,8 +5431,10 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 continue;
             }
 
-            // Lossless speculative verification via snapshot + verify_tokens + exact rollback on mismatch.
-            let pre_snap = self.model.snapshot().map_err(refused)?;
+            // Lossless speculative verification with O(1) `commit_verified` when supported, or
+            // snapshot + verify_tokens + exact rollback on mismatch otherwise.
+            let can_commit = self.model.supports_commit_verified();
+            let pre_snap = if can_commit { None } else { Some(self.model.snapshot().map_err(refused)?) };
             let mut verify_seq = Vec::with_capacity(1 + drafts.len());
             verify_seq.push(last_tok);
             verify_seq.extend_from_slice(&drafts);
@@ -5436,21 +5486,28 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             if !mismatched {
                 bonus_tok = Some(pick_at(drafts.len()));
             }
-            if accepted == 0 {
+            if from_suffix && accepted == 0 {
                 suffix_cooldown = 4;
+            } else if !from_suffix {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
             }
 
-            // If we rejected any draft token, roll back cleanly and advance through only the accepted prefix.
+            // Commit the accepted prefix (`1 + accepted` tokens): O(1) via `commit_verified` when
+            // supported, or snapshot restore + replay otherwise.
             let total_emit = accepted + usize::from(bonus_tok.is_some());
-            if accepted < drafts.len() {
-                self.model.restore(&pre_snap).map_err(refused)?;
-                let mut replay = Vec::with_capacity(1 + accepted);
-                replay.push(last_tok);
-                replay.extend_from_slice(&drafts[..accepted]);
-                let _ = self.model.prefill_greedy(&replay).map_err(refused)?;
-            }
-            if pre_snap.id != 0 {
-                let _ = self.model.evict_snapshot(pre_snap.id);
+            if can_commit {
+                self.model.commit_verified(1 + accepted).map_err(refused)?;
+            } else if let Some(pre_snap) = pre_snap {
+                if accepted < drafts.len() {
+                    self.model.restore(&pre_snap).map_err(refused)?;
+                    let mut replay = Vec::with_capacity(1 + accepted);
+                    replay.push(last_tok);
+                    replay.extend_from_slice(&drafts[..accepted]);
+                    let _ = self.model.prefill_greedy(&replay).map_err(refused)?;
+                }
+                if pre_snap.id != 0 {
+                    let _ = self.model.evict_snapshot(pre_snap.id);
+                }
             }
 
             let mut emitted_seq = Vec::with_capacity(total_emit);

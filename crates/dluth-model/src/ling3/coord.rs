@@ -27,6 +27,9 @@ const OP_PREFILL_GREEDY: u32 = 10;
 const OP_VERIFY_GREEDY: u32 = 11;
 const OP_STEP_NEAR: u32 = 12;
 const OP_VERIFY_NEAR: u32 = 13;
+const OP_DSPARK_DRAFT: u32 = 14;
+const OP_COMMIT_VERIFIED: u32 = 15;
+const OP_PREFILL_CHUNK: u32 = 16;
 
 const CMD_LEN: usize = 12; // 48 bytes -> inline RoCE v2 RDMA send
 const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
@@ -128,6 +131,26 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
         self.inner.prefill(tokens)
     }
 
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_PREFILL_CHUNK;
+            cmd[1] = tokens.len() as u32;
+            if tokens.len() <= CMD_INLINE_TOKS {
+                cmd[2..2 + tokens.len()].copy_from_slice(tokens);
+                self.comm.broadcast_u32(0, &mut cmd)?;
+            } else {
+                self.comm.broadcast_u32(0, &mut cmd)?;
+                let mut buf = tokens.to_vec();
+                self.comm.broadcast_u32(0, &mut buf)?;
+            }
+        }
+        self.inner.prefill_chunk(tokens)
+    }
+
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         if tokens.is_empty() {
             return Ok(Vec::new());
@@ -149,15 +172,18 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
     }
 
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError> {
-        let mut snap = self.inner.snapshot()?;
-        if self.comm.world_size() > 1 {
+        let id = if self.comm.world_size() > 1 {
             let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
             let mut cmd = [0u32; CMD_LEN];
             cmd[0] = OP_SNAPSHOT;
             pack_u64(&mut cmd, 1, id);
             self.comm.broadcast_u32(0, &mut cmd)?;
-            snap.id = id;
-        }
+            id
+        } else {
+            0
+        };
+        let mut snap = self.inner.snapshot()?;
+        snap.id = id;
         Ok(snap)
     }
 
@@ -262,6 +288,35 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
         }
         self.inner.verify_tokens_near(tokens, delta)
     }
+
+    fn dspark_block_size(&self) -> usize {
+        self.inner.dspark_block_size()
+    }
+
+    fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_DSPARK_DRAFT;
+            cmd[1] = last_token;
+            cmd[2] = max_drafts as u32;
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.dspark_draft(last_token, max_drafts)
+    }
+
+    fn supports_commit_verified(&self) -> bool {
+        self.inner.supports_commit_verified()
+    }
+
+    fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_COMMIT_VERIFIED;
+            cmd[1] = keep as u32;
+            self.comm.broadcast_u32(0, &mut cmd)?;
+        }
+        self.inner.commit_verified(keep)
+    }
 }
 
 /// Worker loop for ranks `1..world_size` following rank 0's [`CoordinatedLing3`] commands.
@@ -282,8 +337,8 @@ pub fn run_ling3_worker<M: Ling3Ops>(model: &mut M, comm: &dyn Comm) -> Result<L
             OP_STEP_NEAR => {
                 let _ = model.step_near(cmd[1], f32::from_bits(cmd[2]))?;
             }
-            OP_PREFILL | OP_PREFILL_GREEDY => {
-                let greedy = cmd[0] == OP_PREFILL_GREEDY;
+            OP_PREFILL | OP_PREFILL_GREEDY | OP_PREFILL_CHUNK => {
+                let op = cmd[0];
                 let len = cmd[1] as usize;
                 let tokens = if len <= CMD_INLINE_TOKS {
                     cmd[2..2 + len].to_vec()
@@ -292,7 +347,9 @@ pub fn run_ling3_worker<M: Ling3Ops>(model: &mut M, comm: &dyn Comm) -> Result<L
                     comm.broadcast_u32(0, &mut buf)?;
                     buf
                 };
-                if greedy {
+                if op == OP_PREFILL_CHUNK {
+                    model.prefill_chunk(&tokens)?;
+                } else if op == OP_PREFILL_GREEDY {
                     let _ = model.prefill_greedy(&tokens)?;
                 } else {
                     let _ = model.prefill(&tokens)?;
@@ -325,6 +382,12 @@ pub fn run_ling3_worker<M: Ling3Ops>(model: &mut M, comm: &dyn Comm) -> Result<L
                     buf
                 };
                 let _ = model.verify_tokens_near(&tokens, delta)?;
+            }
+            OP_DSPARK_DRAFT => {
+                let _ = model.dspark_draft(cmd[1], cmd[2] as usize)?;
+            }
+            OP_COMMIT_VERIFIED => {
+                model.commit_verified(cmd[1] as usize)?;
             }
             OP_RESET => {
                 model.reset();

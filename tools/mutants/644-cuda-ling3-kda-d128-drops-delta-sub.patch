@@ -1,15 +1,15 @@
 # needs: gpu
 # test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_kda_d128_matches_cpu_oracle
-# Bug: l3_kda_recurrent_d128_batch drops the second-half prediction sum spred_half[j] in the Delta rule.
+# Bug: l3_kda_recurrent_d128_batch drops the non-zero quarters of spred_qtr in the Delta rule.
 diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
 --- a/crates/dluth-cuda/kernels/ling3.cu
 +++ b/crates/dluth-cuda/kernels/ling3.cu
-@@ -570,7 +570,7 @@
+@@ -573,7 +573,7 @@ extern "C" __global__ void l3_kda_recurrent_d128_batch(
+         spred_qtr[qtr][j] = p_pred;
+         __syncthreads();
+         if (qtr == 0u) {
+-            float pred = (spred_qtr[0][j] + spred_qtr[1][j]) + (spred_qtr[2][j] + spred_qtr[3][j]);
++            float pred = spred_qtr[0][j];
+             spred_qtr[0][j] = beta * (sv[j] - pred);
          }
-         if (half == 1u) spred_half[j] = p_pred;
          __syncthreads();
--        if (half == 0u) spred_half[j] = beta * (sv[j] - (p_pred + spred_half[j]));
-+        if (half == 0u) spred_half[j] = beta * (sv[j] - p_pred);
-         __syncthreads();
- 
-         // 2. Delta rule update + output dot product.
