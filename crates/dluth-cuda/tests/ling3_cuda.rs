@@ -1097,3 +1097,791 @@ fn ling3_cuda_csa_radix_topk_matches_reference_at_8k() {
         dev.free(buf).unwrap();
     }
 }
+
+#[test]
+fn ling3_cuda_phase5a_tc_moe_fp8_64x64_and_kda_split4_match_oracles() {
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).expect("load embedded kernels cubin");
+
+    let mut rng = 0x5A5A_1234_u64;
+    let mut next_f = |s: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((((rng >> 40) as f32) / ((1u64 << 24) as f32)) - 0.5) * 2.0 * s
+    };
+    let upload_f32 = |v: &[f32]| {
+        let buf = dev.alloc(v.len() * 4).unwrap();
+        // SAFETY: `f32` has no padding bytes.
+        dev.upload(&buf, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+        buf
+    };
+    let upload_u8 = |v: &[u8]| {
+        let buf = dev.alloc(v.len()).unwrap();
+        dev.upload(&buf, v).unwrap();
+        buf
+    };
+    let upload_u16 = |v: &[u16]| {
+        let buf = dev.alloc(v.len() * 2).unwrap();
+        // SAFETY: `u16` has no padding bytes.
+        dev.upload(&buf, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) }).unwrap();
+        buf
+    };
+    let upload_u32 = |v: &[u32]| {
+        let buf = dev.alloc(v.len() * 4).unwrap();
+        // SAFETY: `u32` has no padding bytes.
+        dev.upload(&buf, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &_, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes.
+        unsafe { dev.download(buf, std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4)) }.unwrap();
+        out
+    };
+
+    // 1. `l3_fp8_b128_tc_gemm_64x64` vs `l3_fp8_b128_tc_gemm` (`rows=256, cols=256, batch=70`).
+    {
+        let (rows, cols, batch) = (256usize, 256usize, 70usize);
+        let w: Vec<u8> = (0..rows * cols).map(|_| dluth_core::f32_to_e4m3(next_f(4.0))).collect();
+        let ws: Vec<f32> = (0..(rows / 128) * (cols / 128)).map(|_| next_f(0.1).abs() + 0.02).collect();
+        let x: Vec<f32> = (0..batch * cols).map(|_| next_f(1.0)).collect();
+        let dw = upload_u8(&w);
+        let dws = upload_f32(&ws);
+        let dx = upload_f32(&x);
+        let dxq = dev.alloc(batch * cols).unwrap();
+        let dxs = dev.alloc(batch * (cols / 128) * 4).unwrap();
+        let dout_a = dev.alloc(batch * rows * 4).unwrap();
+        let dout_b = dev.alloc(batch * rows * 4).unwrap();
+
+        let k_q = module.kernel("l3_act_quant_fp8_g128").unwrap();
+        let k_32 = module.kernel("l3_fp8_b128_tc_gemm").unwrap();
+        let k_64 = module.kernel("l3_fp8_b128_tc_gemm_64x64").unwrap();
+        let mut xp = dx.handle;
+        let mut xqp = dxq.handle;
+        let mut xsp = dxs.handle;
+        let mut c_u = cols as u32;
+        let mut qa: [*mut c_void; 4] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut xqp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(batch=70, cols=256)`.
+        unsafe { k_q.launch((c_u / 128, batch as u32, 1), (32, 1, 1), &mut qa) }.unwrap();
+
+        let mut wp = dw.handle;
+        let mut wsp = dws.handle;
+        let mut oa = dout_a.handle;
+        let mut ob = dout_b.handle;
+        let mut r_u = rows as u32;
+        let mut b_u = batch as u32;
+        let mut a32: [*mut c_void; 8] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut wsp as *mut _ as *mut c_void,
+            &mut xqp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+        ];
+        let mut a64 = a32;
+        a64[4] = &mut ob as *mut _ as *mut c_void;
+        // SAFETY: `rows=256`, `cols=256`, `batch=70`.
+        unsafe {
+            k_32.launch((r_u / 32, b_u.div_ceil(16), 1), (64, 1, 1), &mut a32).unwrap();
+            k_64.launch((r_u / 64, b_u.div_ceil(64), 1), (128, 1, 1), &mut a64).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let d = max_abs_diff(&download_f32(&dout_a, batch * rows), &download_f32(&dout_b, batch * rows));
+        assert!(d < 1e-5, "fp8 64x64 TC drift vs 32x16: {d}");
+        for b in [dw, dws, dx, dxq, dxs, dout_a, dout_b] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 2. `l3_fp8_b2d_gate_up_swiglu_tile8` vs `l3_fp8_b2d_gate_up_swiglu_batch` (`batch=6, limit=10.0`).
+    {
+        let (rows, cols, batch) = (128usize, 256usize, 6usize);
+        let gw: Vec<u8> = (0..rows * cols).map(|_| dluth_core::f32_to_e4m3(next_f(4.0))).collect();
+        let uw: Vec<u8> = (0..rows * cols).map(|_| dluth_core::f32_to_e4m3(next_f(4.0))).collect();
+        let gs: Vec<f32> = (0..(rows / 128) * (cols / 128)).map(|_| next_f(0.1).abs() + 0.05).collect();
+        let us: Vec<f32> = (0..(rows / 128) * (cols / 128)).map(|_| next_f(0.1).abs() + 0.05).collect();
+        let x: Vec<f32> = (0..batch * cols).map(|_| next_f(1.5)).collect();
+        let (dgw, dgs, duw, dus, dx) =
+            (upload_u8(&gw), upload_f32(&gs), upload_u8(&uw), upload_f32(&us), upload_f32(&x));
+        let dout_a = dev.alloc(batch * rows * 4).unwrap();
+        let dout_b = dev.alloc(batch * rows * 4).unwrap();
+
+        let k_ref = module.kernel("l3_fp8_b2d_gate_up_swiglu_batch").unwrap();
+        let k_t8 = module.kernel("l3_fp8_b2d_gate_up_swiglu_tile8").unwrap();
+        let (mut gwp, mut gsp, mut uwp, mut usp, mut xp) = (dgw.handle, dgs.handle, duw.handle, dus.handle, dx.handle);
+        let (mut oa, mut ob) = (dout_a.handle, dout_b.handle);
+        let (mut r_u, mut c_u, mut br_u, mut bc_u, mut b_u) = (rows as u32, cols as u32, 128u32, 128u32, batch as u32);
+        let mut lim = 10.0f32;
+        let mut ar: [*mut c_void; 11] = [
+            &mut gwp as *mut _ as *mut c_void,
+            &mut gsp as *mut _ as *mut c_void,
+            &mut uwp as *mut _ as *mut c_void,
+            &mut usp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut oa as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut br_u as *mut _ as *mut c_void,
+            &mut bc_u as *mut _ as *mut c_void,
+            &mut lim as *mut _ as *mut c_void,
+        ];
+        let mut at: [*mut c_void; 12] = [
+            &mut gwp as *mut _ as *mut c_void,
+            &mut gsp as *mut _ as *mut c_void,
+            &mut uwp as *mut _ as *mut c_void,
+            &mut usp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut ob as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut br_u as *mut _ as *mut c_void,
+            &mut bc_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut lim as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(rows=128, cols=256, batch=6)`.
+        unsafe {
+            k_ref.launch((r_u.div_ceil(4), b_u, 1), (128, 1, 1), &mut ar).unwrap();
+            k_t8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut at).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let ra = download_f32(&dout_a, batch * rows);
+        let rb = download_f32(&dout_b, batch * rows);
+        let rel = ra.iter().zip(rb.iter()).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0.0f32, f32::max);
+        assert!(rel < 1e-5, "fp8 gate_up_swiglu tile8 relative drift: {rel}");
+        for b in [dgw, dgs, duw, dus, dx, dout_a, dout_b] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 3. `l3_kda_prep_d128` + `l3_kda_recurrent_d128_split4` + `l3_kda_post_d128` vs `l3_kda_recurrent_d128_batch`.
+    {
+        let (nh, d_dim, batch) = (4usize, 128usize, 16usize);
+        let q: Vec<f32> = (0..batch * nh * d_dim).map(|_| next_f(0.5)).collect();
+        let k: Vec<f32> = (0..batch * nh * d_dim).map(|_| next_f(0.5)).collect();
+        let v: Vec<f32> = (0..batch * nh * d_dim).map(|_| next_f(0.5)).collect();
+        let f: Vec<f32> = (0..batch * nh * d_dim).map(|_| next_f(1.0)).collect();
+        let b_raw: Vec<f32> = (0..batch * nh).map(|_| next_f(1.0)).collect();
+        let g: Vec<f32> = (0..batch * nh * d_dim).map(|_| next_f(1.0)).collect();
+        let a_log: Vec<f32> = (0..nh).map(|_| next_f(0.5)).collect();
+        let dt_bias: Vec<f32> = (0..nh * d_dim).map(|_| next_f(0.5)).collect();
+        let o_norm: Vec<u16> = (0..d_dim).map(|_| f32_to_bf16(1.0 + next_f(0.1))).collect();
+        let state0: Vec<f32> = (0..nh * d_dim * d_dim).map(|_| next_f(0.2)).collect();
+
+        let (dq1, dk1, dv, df1, db1, dg, dal, ddt, don) = (
+            upload_f32(&q),
+            upload_f32(&k),
+            upload_f32(&v),
+            upload_f32(&f),
+            upload_f32(&b_raw),
+            upload_f32(&g),
+            upload_f32(&a_log),
+            upload_f32(&dt_bias),
+            upload_u16(&o_norm),
+        );
+        let (dq2, dk2, df2, db2) = (upload_f32(&q), upload_f32(&k), upload_f32(&f), upload_f32(&b_raw));
+        let (dst1, dst2) = (upload_f32(&state0), upload_f32(&state0));
+        let dout1 = dev.alloc(batch * nh * d_dim * 4).unwrap();
+        let dout2 = dev.alloc(batch * nh * d_dim * 4).unwrap();
+        let dsnap1 = dev.alloc(batch * nh * d_dim * d_dim * 4).unwrap();
+        let dsnap2 = dev.alloc(batch * nh * d_dim * d_dim * 4).unwrap();
+
+        let k_ref = module.kernel("l3_kda_recurrent_d128_batch").unwrap();
+        let k_prep = module.kernel("l3_kda_prep_d128").unwrap();
+        let k_sp4 = module.kernel("l3_kda_recurrent_d128_split4").unwrap();
+        let k_post = module.kernel("l3_kda_post_d128").unwrap();
+
+        let (mut qp1, mut kp1, mut vp, mut fp1, mut bp1, mut gp, mut alp, mut dtp, mut onp) =
+            (dq1.handle, dk1.handle, dv.handle, df1.handle, db1.handle, dg.handle, dal.handle, ddt.handle, don.handle);
+        let (mut st1, mut o1, mut sn1) = (dst1.handle, dout1.handle, dsnap1.handle);
+        let (mut b_u, mut nh_u, mut lb, mut eps) = (batch as u32, nh as u32, -5.0f32, 1e-6f32);
+        let mut aref: [*mut c_void; 16] = [
+            &mut qp1 as *mut _ as *mut c_void,
+            &mut kp1 as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut fp1 as *mut _ as *mut c_void,
+            &mut bp1 as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut alp as *mut _ as *mut c_void,
+            &mut dtp as *mut _ as *mut c_void,
+            &mut onp as *mut _ as *mut c_void,
+            &mut st1 as *mut _ as *mut c_void,
+            &mut o1 as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut lb as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut sn1 as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(nh=4, d=128, batch=16)`.
+        unsafe { k_ref.launch((nh_u, 1, 1), (512, 1, 1), &mut aref) }.unwrap();
+
+        let (mut qp2, mut kp2, mut fp2, mut bp2) = (dq2.handle, dk2.handle, df2.handle, db2.handle);
+        let (mut st2, mut o2, mut sn2) = (dst2.handle, dout2.handle, dsnap2.handle);
+        let mut ap: [*mut c_void; 8] = [
+            &mut qp2 as *mut _ as *mut c_void,
+            &mut kp2 as *mut _ as *mut c_void,
+            &mut fp2 as *mut _ as *mut c_void,
+            &mut bp2 as *mut _ as *mut c_void,
+            &mut alp as *mut _ as *mut c_void,
+            &mut dtp as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut lb as *mut _ as *mut c_void,
+        ];
+        let mut ar: [*mut c_void; 10] = [
+            &mut qp2 as *mut _ as *mut c_void,
+            &mut kp2 as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut fp2 as *mut _ as *mut c_void,
+            &mut bp2 as *mut _ as *mut c_void,
+            &mut st2 as *mut _ as *mut c_void,
+            &mut o2 as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut sn2 as *mut _ as *mut c_void,
+        ];
+        let mut ao: [*mut c_void; 5] = [
+            &mut o2 as *mut _ as *mut c_void,
+            &mut gp as *mut _ as *mut c_void,
+            &mut onp as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(nh=4, d=128, batch=16)`.
+        unsafe {
+            k_prep.launch((nh_u, b_u, 1), (128, 1, 1), &mut ap).unwrap();
+            k_sp4.launch((nh_u, 4, 1), (128, 1, 1), &mut ar).unwrap();
+            k_post.launch((nh_u, b_u, 1), (128, 1, 1), &mut ao).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let d_out = max_abs_diff(&download_f32(&dout1, batch * nh * d_dim), &download_f32(&dout2, batch * nh * d_dim));
+        let d_st = max_abs_diff(&download_f32(&dst1, nh * d_dim * d_dim), &download_f32(&dst2, nh * d_dim * d_dim));
+        let d_sn = max_abs_diff(
+            &download_f32(&dsnap1, batch * nh * d_dim * d_dim),
+            &download_f32(&dsnap2, batch * nh * d_dim * d_dim),
+        );
+        assert!(d_out < 1e-5 && d_st < 1e-5 && d_sn < 1e-5, "KDA split4 drift: out={d_out} st={d_st} sn={d_sn}");
+        for b in
+            [dq1, dk1, dv, df1, db1, dg, dal, ddt, don, dq2, dk2, df2, db2, dst1, dst2, dout1, dout2, dsnap1, dsnap2]
+        {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 4. Blackwell `m16n8k64` NVFP4 Tensor Core MoE (`batch=72, h=256, ei=256, top_k=4, local_exps=6`)
+    //    vs grouped scalar NVFP4 MoE oracle (including SwiGLU clamping `limit = 10.0`), covering both
+    //    the K=64 fallback and the full-cacheline K=256 kernels.
+    {
+        let (batch, h, ei, tk, n_exp, le_start, le_cnt) =
+            (72usize, 256usize, 256usize, 4usize, 12usize, 3usize, 6usize);
+        let total_slots = batch * tk;
+        let x: Vec<f32> = (0..batch * h).map(|_| next_f(0.8)).collect();
+        let mut eids = Vec::with_capacity(total_slots);
+        let mut ewts = Vec::with_capacity(total_slots);
+        for t in 0..batch {
+            for s in 0..tk {
+                eids.push(((t * 5 + s * 3) % n_exp) as u32);
+                ewts.push(0.15 + 0.1 * (s as f32));
+            }
+        }
+        let mut crng = 0xC0DE_5A5A_u64;
+        let mut mk_codes = |n: usize| -> Vec<u8> {
+            (0..n)
+                .map(|_| {
+                    crng = crng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let lo = ((crng >> 32) & 0xf) as u8;
+                    crng = crng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let hi = ((crng >> 32) & 0xf) as u8;
+                    (hi << 4) | lo
+                })
+                .collect()
+        };
+        let gc = mk_codes(le_cnt * ei * (h / 2));
+        let gs: Vec<u8> =
+            (0..le_cnt * ei * (h / 16)).map(|_| dluth_core::f32_to_e4m3(next_f(1.0).abs() + 0.25) & 0x7f).collect();
+        let gf: Vec<f32> = (0..le_cnt).map(|_| 0.04 + next_f(0.01).abs()).collect();
+        let uc = mk_codes(le_cnt * ei * (h / 2));
+        let us: Vec<u8> =
+            (0..le_cnt * ei * (h / 16)).map(|_| dluth_core::f32_to_e4m3(next_f(1.0).abs() + 0.25) & 0x7f).collect();
+        let uf: Vec<f32> = (0..le_cnt).map(|_| 0.04 + next_f(0.01).abs()).collect();
+        let dc = mk_codes(le_cnt * h * (ei / 2));
+        let ds: Vec<u8> =
+            (0..le_cnt * h * (ei / 16)).map(|_| dluth_core::f32_to_e4m3(next_f(1.0).abs() + 0.25) & 0x7f).collect();
+        let df: Vec<f32> = (0..le_cnt).map(|_| 0.04 + next_f(0.01).abs()).collect();
+
+        let (dgc, dgs, dgf, duc, dus, duf, ddc, dds, ddf) = (
+            upload_u8(&gc),
+            upload_u8(&gs),
+            upload_f32(&gf),
+            upload_u8(&uc),
+            upload_u8(&us),
+            upload_f32(&uf),
+            upload_u8(&dc),
+            upload_u8(&ds),
+            upload_f32(&df),
+        );
+        let (dx, dids, dwts) = (upload_f32(&x), upload_u32(&eids), upload_f32(&ewts));
+        let dact_ref = dev.alloc(total_slots * ei * 4).unwrap();
+        let dslots = dev.alloc(total_slots * h * 4).unwrap();
+        let dmeta = dev.alloc(total_slots * 2 * 4).unwrap();
+        let dtoks = dev.alloc(total_slots * 8 * 4).unwrap();
+        let dtslots = dev.alloc(total_slots * 8 * 4).unwrap();
+        let dnt = dev.alloc(4).unwrap();
+        let dout_ref = upload_f32(&vec![0.0f32; batch * h]);
+        let dout_tc = upload_f32(&vec![0.0f32; batch * h]);
+
+        // Reference grouped scalar path.
+        let mut idp = dids.handle;
+        let mut wtp = dwts.handle;
+        let mut tmp = dmeta.handle;
+        let mut ttp = dtoks.handle;
+        let mut tsp = dtslots.handle;
+        let mut ntp = dnt.handle;
+        let (mut b_u, mut tk_u, mut ls_u, mut lc_u) = (batch as u32, tk as u32, le_start as u32, le_cnt as u32);
+        let (mut ei_u, mut h_u, mut lim) = (ei as u32, h as u32, 10.0f32);
+        let mut b_args: [*mut c_void; 9] = [
+            &mut idp as *mut _ as *mut c_void,
+            &mut tmp as *mut _ as *mut c_void,
+            &mut ttp as *mut _ as *mut c_void,
+            &mut tsp as *mut _ as *mut c_void,
+            &mut ntp as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut ls_u as *mut _ as *mut c_void,
+            &mut lc_u as *mut _ as *mut c_void,
+        ];
+        let max_tiles = total_slots as u32;
+        let (mut gcp, mut gsp, mut gfp) = (dgc.handle, dgs.handle, dgf.handle);
+        let (mut ucp, mut usp, mut ufp) = (duc.handle, dus.handle, duf.handle);
+        let (mut dcp, mut dsp, mut dfp) = (ddc.handle, dds.handle, ddf.handle);
+        let (mut xp, mut actp, mut slp, mut orp) = (dx.handle, dact_ref.handle, dslots.handle, dout_ref.handle);
+        let mut g1: [*mut c_void; 16] = [
+            &mut gcp as *mut _ as *mut c_void,
+            &mut gsp as *mut _ as *mut c_void,
+            &mut gfp as *mut _ as *mut c_void,
+            &mut ucp as *mut _ as *mut c_void,
+            &mut usp as *mut _ as *mut c_void,
+            &mut ufp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut tmp as *mut _ as *mut c_void,
+            &mut ttp as *mut _ as *mut c_void,
+            &mut tsp as *mut _ as *mut c_void,
+            &mut ntp as *mut _ as *mut c_void,
+            &mut actp as *mut _ as *mut c_void,
+            &mut ei_u as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut lim as *mut _ as *mut c_void,
+        ];
+        let mut g2: [*mut c_void; 13] = [
+            &mut dcp as *mut _ as *mut c_void,
+            &mut dsp as *mut _ as *mut c_void,
+            &mut dfp as *mut _ as *mut c_void,
+            &mut actp as *mut _ as *mut c_void,
+            &mut wtp as *mut _ as *mut c_void,
+            &mut tmp as *mut _ as *mut c_void,
+            &mut ttp as *mut _ as *mut c_void,
+            &mut tsp as *mut _ as *mut c_void,
+            &mut ntp as *mut _ as *mut c_void,
+            &mut slp as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut ei_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+        ];
+        let mut gr: [*mut c_void; 7] = [
+            &mut slp as *mut _ as *mut c_void,
+            &mut idp as *mut _ as *mut c_void,
+            &mut orp as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut ls_u as *mut _ as *mut c_void,
+            &mut lc_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(batch=72, h=256, ei=128, tk=4)`.
+        unsafe {
+            module.kernel("l3_moe_build_tiles").unwrap().launch((1, 1, 1), (256, 1, 1), &mut b_args).unwrap();
+            module
+                .kernel("l3_moe_nvfp4_grouped_gate_up_swiglu")
+                .unwrap()
+                .launch((ei_u.div_ceil(4), max_tiles, 1), (128, 1, 1), &mut g1)
+                .unwrap();
+            module
+                .kernel("l3_moe_nvfp4_grouped_down_slots")
+                .unwrap()
+                .launch((h_u.div_ceil(8), max_tiles, 1), (128, 1, 1), &mut g2)
+                .unwrap();
+            module
+                .kernel("l3_moe_reduce_slots_accum")
+                .unwrap()
+                .launch((h_u.div_ceil(256), b_u, 1), (256, 1, 1), &mut gr)
+                .unwrap();
+        }
+
+        // Blackwell `m16n8k64` NVFP4 Tensor Core MoE path.
+        let max_jobs = (le_cnt + total_slots / 64).max(1);
+        let djobs = dev.alloc(max_jobs * 130 * 4).unwrap();
+        let dlt = dev.alloc(total_slots * 4).unwrap();
+        let dlw = dev.alloc(total_slots * 4).unwrap();
+        let dnj = dev.alloc(4).unwrap();
+        let dlh = dev.alloc(4).unwrap();
+        let dact_tc = dev.alloc(total_slots * ei * 4).unwrap();
+        let dxc = dev.alloc(3 * batch * (h / 2)).unwrap();
+        let dxs = dev.alloc(3 * batch * (h / 16)).unwrap();
+        let dxg = dev.alloc(batch * 2 * 4).unwrap();
+        let dac = dev.alloc(3 * total_slots * (ei / 2)).unwrap();
+        let das = dev.alloc(3 * total_slots * (ei / 16)).unwrap();
+        let dag = dev.alloc(total_slots * 2 * 4).unwrap();
+
+        let (mut jbp, mut ltp, mut lwp, mut njp, mut lhp) =
+            (djobs.handle, dlt.handle, dlw.handle, dnj.handle, dlh.handle);
+        let (mut xcp, mut xsp, mut xgp) = (dxc.handle, dxs.handle, dxg.handle);
+        let (mut acp, mut asp, mut agp) = (dac.handle, das.handle, dag.handle);
+        let (mut atcp, mut otcp) = (dact_tc.handle, dout_tc.handle);
+        let mut null_u32: u64 = 0;
+        let mut ts_u = total_slots as u32;
+        let mut bj: [*mut c_void; 11] = [
+            &mut idp as *mut _ as *mut c_void,
+            &mut wtp as *mut _ as *mut c_void,
+            &mut jbp as *mut _ as *mut c_void,
+            &mut ltp as *mut _ as *mut c_void,
+            &mut lwp as *mut _ as *mut c_void,
+            &mut njp as *mut _ as *mut c_void,
+            &mut lhp as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut tk_u as *mut _ as *mut c_void,
+            &mut ls_u as *mut _ as *mut c_void,
+            &mut lc_u as *mut _ as *mut c_void,
+        ];
+        let mut qx: [*mut c_void; 7] = [
+            &mut xp as *mut _ as *mut c_void,
+            &mut xcp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut xgp as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut null_u32 as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+        ];
+        let mut tc1: [*mut c_void; 16] = [
+            &mut gcp as *mut _ as *mut c_void,
+            &mut gsp as *mut _ as *mut c_void,
+            &mut gfp as *mut _ as *mut c_void,
+            &mut ucp as *mut _ as *mut c_void,
+            &mut usp as *mut _ as *mut c_void,
+            &mut ufp as *mut _ as *mut c_void,
+            &mut xcp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut xgp as *mut _ as *mut c_void,
+            &mut jbp as *mut _ as *mut c_void,
+            &mut njp as *mut _ as *mut c_void,
+            &mut atcp as *mut _ as *mut c_void,
+            &mut ei_u as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+            &mut lim as *mut _ as *mut c_void,
+        ];
+        let mut qa: [*mut c_void; 7] = [
+            &mut atcp as *mut _ as *mut c_void,
+            &mut acp as *mut _ as *mut c_void,
+            &mut asp as *mut _ as *mut c_void,
+            &mut agp as *mut _ as *mut c_void,
+            &mut ts_u as *mut _ as *mut c_void,
+            &mut lhp as *mut _ as *mut c_void,
+            &mut ei_u as *mut _ as *mut c_void,
+        ];
+        let mut tc2: [*mut c_void; 14] = [
+            &mut dcp as *mut _ as *mut c_void,
+            &mut dsp as *mut _ as *mut c_void,
+            &mut dfp as *mut _ as *mut c_void,
+            &mut acp as *mut _ as *mut c_void,
+            &mut asp as *mut _ as *mut c_void,
+            &mut agp as *mut _ as *mut c_void,
+            &mut jbp as *mut _ as *mut c_void,
+            &mut ltp as *mut _ as *mut c_void,
+            &mut lwp as *mut _ as *mut c_void,
+            &mut njp as *mut _ as *mut c_void,
+            &mut otcp as *mut _ as *mut c_void,
+            &mut h_u as *mut _ as *mut c_void,
+            &mut ei_u as *mut _ as *mut c_void,
+            &mut ts_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(batch=72, h=256, ei=128, tk=4)`.
+        unsafe {
+            module.kernel("l3_moe_build_jobs64").unwrap().launch((1, 1, 1), (256, 1, 1), &mut bj).unwrap();
+            module.kernel("l3_nvfp4_quantize_acts_3p").unwrap().launch((b_u, 1, 1), (32, 1, 1), &mut qx).unwrap();
+            module
+                .kernel("l3_moe_nvfp4_tc_gate_up_swiglu")
+                .unwrap()
+                .launch(((max_jobs * (ei / 64)) as u32, 1, 1), (256, 1, 1), &mut tc1)
+                .unwrap();
+            module.kernel("l3_nvfp4_quantize_acts_3p").unwrap().launch((ts_u, 1, 1), (32, 1, 1), &mut qa).unwrap();
+            module
+                .kernel("l3_moe_nvfp4_tc_down_accum")
+                .unwrap()
+                .launch(((max_jobs * (h / 64)) as u32, 1, 1), (128, 1, 1), &mut tc2)
+                .unwrap();
+        }
+        dev.synchronize().unwrap();
+        let ref_v = download_f32(&dout_ref, batch * h);
+        let tc_v = download_f32(&dout_tc, batch * h);
+        let d = max_abs_diff(&ref_v, &tc_v);
+        assert!(d < 5e-3, "Blackwell NVFP4 TC MoE (K=64) drift vs grouped scalar oracle: {d}");
+
+        // Full-cacheline K=256 NVFP4 TC MoE path (`h=256, ei=256`).
+        let dout_k256 = upload_f32(&vec![0.0f32; batch * h]);
+        let mut ok256p = dout_k256.handle;
+        let mut tc2_k256 = tc2;
+        tc2_k256[10] = &mut ok256p as *mut _ as *mut c_void;
+        // SAFETY: `h=256, ei=256` are multiples of 256 and all buffers match `(batch=72, h=256, ei=256, tk=4)`.
+        unsafe {
+            module
+                .kernel("l3_moe_nvfp4_tc_gate_up_swiglu_k256")
+                .unwrap()
+                .launch(((max_jobs * (ei / 32)) as u32, 1, 1), (128, 1, 1), &mut tc1)
+                .unwrap();
+            module.kernel("l3_nvfp4_quantize_acts_3p").unwrap().launch((ts_u, 1, 1), (32, 1, 1), &mut qa).unwrap();
+            module
+                .kernel("l3_moe_nvfp4_tc_down_accum_k256")
+                .unwrap()
+                .launch(((max_jobs * (h / 64)) as u32, 1, 1), (128, 1, 1), &mut tc2_k256)
+                .unwrap();
+        }
+        dev.synchronize().unwrap();
+        let k256_v = download_f32(&dout_k256, batch * h);
+        let d256 = max_abs_diff(&ref_v, &k256_v);
+        assert!(d256 < 5e-3, "Blackwell NVFP4 TC MoE (K=256) drift vs grouped scalar oracle: {d256}");
+
+        for b in [
+            dgc, dgs, dgf, duc, dus, duf, ddc, dds, ddf, dx, dids, dwts, dact_ref, dslots, dmeta, dtoks, dtslots, dnt,
+            dout_ref, dout_tc, dout_k256, djobs, dlt, dlw, dnj, dlh, dact_tc, dxc, dxs, dxg, dac, das, dag,
+        ] {
+            dev.free(b).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ling3_cuda_phase5b_vision_encoder_and_multimodal_mrope_match_cpu() {
+    use dluth_core::f32_to_bf16;
+    use dluth_cuda::vision::CudaQwen4Vision;
+    use dluth_kernels::vision::GridThw;
+    use dluth_model::comm::{Comm, InProcessComm};
+    use dluth_model::ling3::{Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Vision, Ling3VisionConfig};
+    use dluth_model::weights::Weights;
+    use std::sync::Arc;
+
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // 1. Build a synthetic Ling-3.3 vision safetensors file with real Blackwell `head_dim = 72`
+    //    (`hidden_size = 144, num_heads = 2, intermediate_size = 256, depth = 2`) so we exercise
+    //    BOTH Blackwell BF16 Tensor Core GEMMs and `vision_attend_seg_tc_d72` FlashAttention.
+    let src_dir = fixture_dir();
+    let dir = std::env::temp_dir().join(format!("dluth_tiny_ling3_mm_cuda_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(src_dir.join("model.safetensors"), dir.join("model.safetensors")).unwrap();
+    std::fs::copy(src_dir.join("tokenizer.json"), dir.join("tokenizer.json")).unwrap();
+    {
+        let mut cj: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(src_dir.join("config.json")).unwrap()).unwrap();
+        let obj = cj.as_object_mut().unwrap();
+        obj.insert("image_token_id".into(), serde_json::json!(240));
+        obj.insert("video_token_id".into(), serde_json::json!(241));
+        obj.insert("vision_start_token_id".into(), serde_json::json!(242));
+        obj.insert("vision_end_token_id".into(), serde_json::json!(243));
+        obj.insert("video_start_token_id".into(), serde_json::json!(244));
+        obj.insert("video_end_token_id".into(), serde_json::json!(245));
+        std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cj).unwrap()).unwrap();
+    }
+    let mut cfg = dluth_model::ling3::load_config(&dir).unwrap();
+    let vcfg = Ling3VisionConfig {
+        depth: 2,
+        hidden_size: 144,
+        intermediate_size: 256,
+        num_heads: 2,
+        in_channels: 3,
+        patch_size: 4,
+        spatial_merge_size: 2,
+        temporal_patch_size: 2,
+        num_position_embeddings: 16,
+        out_hidden_size: 576,
+    };
+    cfg.vision = Some(vcfg);
+
+    let mut rng = 0x5151_5B5B_u64;
+    let mut next_bf16 = |n: usize, scale: f32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let f = (((rng >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale;
+            out.extend_from_slice(&f32_to_bf16(f).to_le_bytes());
+        }
+        out
+    };
+    let patch_dim = vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    let vh = vcfg.hidden_size;
+    let vi = vcfg.intermediate_size;
+    let merged = vcfg.out_hidden_size;
+    let th = cfg.hidden_size;
+
+    let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut add = |name: String, shape: Vec<usize>, scale: f32| {
+        let n: usize = shape.iter().product();
+        tensors.push((name, shape, next_bf16(n, scale)));
+    };
+    add("model.visual.patch_embed.proj.weight".into(), vec![vh, 3, 2, 4, 4], 0.08);
+    add("model.visual.patch_embed.proj.bias".into(), vec![vh], 0.02);
+    add("model.visual.pos_embed.weight".into(), vec![vcfg.num_position_embeddings, vh], 0.05);
+    for b in 0..vcfg.depth {
+        let p = format!("model.visual.blocks.{b}");
+        add(format!("{p}.norm1.weight"), vec![vh], 0.5);
+        add(format!("{p}.norm1.bias"), vec![vh], 0.02);
+        add(format!("{p}.attn.qkv.weight"), vec![3 * vh, vh], 0.06);
+        add(format!("{p}.attn.qkv.bias"), vec![3 * vh], 0.02);
+        add(format!("{p}.attn.proj.weight"), vec![vh, vh], 0.06);
+        add(format!("{p}.attn.proj.bias"), vec![vh], 0.02);
+        add(format!("{p}.norm2.weight"), vec![vh], 0.5);
+        add(format!("{p}.norm2.bias"), vec![vh], 0.02);
+        add(format!("{p}.mlp.linear_fc1.weight"), vec![vi, vh], 0.06);
+        add(format!("{p}.mlp.linear_fc1.bias"), vec![vi], 0.02);
+        add(format!("{p}.mlp.linear_fc2.weight"), vec![vh, vi], 0.06);
+        add(format!("{p}.mlp.linear_fc2.bias"), vec![vh], 0.02);
+    }
+    add("model.visual.merger.norm.weight".into(), vec![vh], 0.5);
+    add("model.visual.merger.norm.bias".into(), vec![vh], 0.02);
+    add("linear_proj.0.weight".into(), vec![th, merged], 0.05);
+    add("linear_proj.0.bias".into(), vec![th], 0.02);
+    add("linear_proj.2.weight".into(), vec![th, th], 0.05);
+    add("linear_proj.2.bias".into(), vec![th], 0.02);
+
+    // Write minimal valid safetensors file to `/tmp`.
+    let tmp_path = std::env::temp_dir().join(format!("dluth_ling3_vis_test_{}.safetensors", std::process::id()));
+    {
+        let mut header_map = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, shape, bytes) in &tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            header_map.insert(
+                name.clone(),
+                serde_json::json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap();
+        let mut blob = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        blob.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&header_bytes);
+        blob.extend_from_slice(&data);
+        std::fs::write(&tmp_path, blob).unwrap();
+    }
+    let vw = Weights::open_file(&tmp_path).unwrap();
+    let cpu_vis = Ling3Vision::load(&cfg, &vw).unwrap();
+    let cuda_vis = CudaQwen4Vision::load_ling3(&dev, &module, &cfg, &vw).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let grids = vec![GridThw { t: 1, h: 4, w: 4 }, GridThw { t: 2, h: 4, w: 4 }];
+    let total_patches: usize = grids.iter().map(|g| g.t * g.h * g.w).sum();
+    let patches: Vec<f32> = (0..total_patches * patch_dim).map(|i| ((i as f32) * 0.07).sin() * 0.5).collect();
+    let cpu_emb = cpu_vis.encode(&patches, &grids).unwrap();
+    let cuda_emb = cuda_vis.encode(&patches, &grids).unwrap();
+    assert_eq!(cpu_emb.len(), cuda_emb.len());
+    let vis_diff = max_abs_diff(&cpu_emb, &cuda_emb);
+    assert!(vis_diff < 5e-3, "Ling-3.3 CUDA vision (d72 TC) drift vs CPU: {vis_diff}");
+
+    // 2. Verify `Ling3Cuda::prefill_multimodal` + follow-up `step` + `snapshot`/`restore` against
+    //    `Ling3Cpu::prefill_multimodal` with non-trivial 3D interleaved mRoPE (1-rank and 3-rank).
+    let img_tok = cfg.image_token_id.unwrap();
+    let vs = cfg.vision_start_token_id.unwrap();
+    let ve = cfg.vision_end_token_id.unwrap();
+    let tokens = vec![1u32, 2, vs, img_tok, img_tok, img_tok, img_tok, ve, 7, 8, 9, 10];
+    let vis_tokens = &cpu_emb[..4 * th];
+    let rope_positions = vec![
+        [0, 0, 0],
+        [1, 1, 1],
+        [2, 2, 2],
+        [3, 3, 3],
+        [3, 3, 4],
+        [3, 4, 3],
+        [3, 4, 4],
+        [5, 5, 5],
+        [6, 6, 6],
+        [7, 7, 7],
+        [8, 8, 8],
+        [9, 9, 9],
+    ];
+
+    let mut cpu = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+    let cpu_l0 = cpu.prefill_multimodal(&tokens, vis_tokens, &rope_positions, true).unwrap();
+    let cpu_snap = cpu.snapshot().unwrap();
+    let cpu_l1 = cpu.step(11).unwrap();
+    let cpu_l2 = cpu.step(12).unwrap();
+
+    // Single-rank CUDA parity.
+    let mut gpu = Ling3Cuda::load(&dev, &module, &dir, 64, Ling3ExpertQuant::Native).unwrap();
+    let gpu_l0 = gpu.prefill_multimodal(&tokens, vis_tokens, &rope_positions, true).unwrap();
+    assert_eq!(gpu.rope_pos(), cpu_snap.rope_pos);
+    let gpu_snap = gpu.snapshot().unwrap();
+    assert_eq!(gpu_snap.rope_pos, cpu_snap.rope_pos);
+    let gpu_l1 = gpu.step(11).unwrap();
+    let gpu_l2 = gpu.step(12).unwrap();
+    assert_eq!(gpu.rope_pos(), cpu.rope_pos());
+    assert!(max_abs_diff(&cpu_l0, &gpu_l0) < 1e-3, "GPU multimodal prefill drift: {}", max_abs_diff(&cpu_l0, &gpu_l0));
+    assert!(max_abs_diff(&cpu_l1, &gpu_l1) < 1e-3, "GPU post-vision step 1 drift: {}", max_abs_diff(&cpu_l1, &gpu_l1));
+    assert!(max_abs_diff(&cpu_l2, &gpu_l2) < 1e-3, "GPU post-vision step 2 drift: {}", max_abs_diff(&cpu_l2, &gpu_l2));
+
+    // Snapshot restore preserves `rope_pos` and reproduces post-vision step identically.
+    gpu.restore(&gpu_snap).unwrap();
+    assert_eq!(gpu.rope_pos(), cpu_snap.rope_pos);
+    let gpu_l1_restored = gpu.step(11).unwrap();
+    assert!(
+        max_abs_diff(&gpu_l1, &gpu_l1_restored) < 1e-5,
+        "GPU restore after multimodal drift: {}",
+        max_abs_diff(&gpu_l1, &gpu_l1_restored)
+    );
+
+    // 3-rank distributed CUDA multimodal parity (each thread opens its own CUDA context).
+    let comms = InProcessComm::new_group(3).unwrap();
+    let handles: Vec<_> = (0..3)
+        .map(|r| {
+            let c: Arc<dyn Comm> = comms[r].clone();
+            let dir_r = dir.clone();
+            let toks = tokens.clone();
+            let vt = vis_tokens.to_vec();
+            let rp = rope_positions.clone();
+            std::thread::spawn(move || {
+                let dev_r = CudaDevice::open(0).unwrap();
+                let mod_r = Module::load_embedded(&dev_r).unwrap();
+                let cfg_r = load_config(&dir_r).unwrap();
+                let w_r = Weights::open_dir(&dir_r).unwrap();
+                let mut m =
+                    Ling3Cuda::new_with_comm(&dev_r, &mod_r, cfg_r, &w_r, 64, Ling3ExpertQuant::Native, c).unwrap();
+                let l0 = m.prefill_multimodal(&toks, &vt, &rp, true).unwrap();
+                let l1 = m.step(11).unwrap();
+                (l0, l1)
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        max_abs_diff(&cpu_l0, &results[0].0) < 1e-3,
+        "3-rank GPU multimodal prefill drift: {}",
+        max_abs_diff(&cpu_l0, &results[0].0)
+    );
+    assert!(
+        max_abs_diff(&cpu_l1, &results[0].1) < 1e-3,
+        "3-rank GPU post-vision step drift: {}",
+        max_abs_diff(&cpu_l1, &results[0].1)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

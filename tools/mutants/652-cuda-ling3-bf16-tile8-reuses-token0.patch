@@ -3,7 +3,7 @@
 diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
 --- a/crates/dluth-cuda/kernels/ling3.cu
 +++ b/crates/dluth-cuda/kernels/ling3.cu
-@@ -2176,7 +2176,7 @@
+@@ -2408,7 +2408,7 @@
          #pragma unroll
          for (unsigned int t = 0; t < 8u; ++t) {
              if (t < bn) {
@@ -11,4 +11,4 @@ diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling
 +                const float4* xv = reinterpret_cast<const float4*>(x + (size_t)b0 * cols);
                  float4 x0 = __ldg(&xv[i * 2u]);
                  float4 x1 = __ldg(&xv[i * 2u + 1u]);
-                 float a = acc[t];
+                 float s0 = a0[t];

@@ -19,6 +19,7 @@ use dluth_model::comm::{Comm, SingleRankComm};
 use dluth_model::ling3::config::{load_config, validate_weights, Ling3Config, Ling3LayerKind, Ling3WeightFormat};
 use dluth_model::ling3::dspark::{load_dspark_config, validate_dspark_weights, Ling3DsparkConfig, Ling3DsparkSnapshot};
 use dluth_model::ling3::model::{CsaLayerState, KdaLayerState, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+use dluth_model::ling3::vision::Ling3RopePos;
 use dluth_model::weights::Weights;
 use dluth_model::ModelError;
 use std::collections::HashMap;
@@ -478,19 +479,20 @@ struct DevCsaState<'d> {
     raw_wk: DevBuf<'d>,
     raw_wk_gate: DevBuf<'d>,
     raw_pos0: DevBuf<'d>,
+    raw_rope0: DevBuf<'d>,
     raw_count: DevBuf<'d>,
     pooled_keys: DevBuf<'d>,
 }
 
 struct Ling3Kernels<'m> {
     embed_lookup: Kernel<'m>,
+    scatter_visual_embeds: Kernel<'m>,
     rmsnorm: Kernel<'m>,
     add_residual: Kernel<'m>,
     bf16_matvec: Kernel<'m>,
     bf16_gate_up_swiglu: Kernel<'m>,
     fp8_b2d_matvec: Kernel<'m>,
     fp8_b2d_gate_up_swiglu: Kernel<'m>,
-    kda_recurrent_d128: Kernel<'m>,
     kda_recurrent_generic: Kernel<'m>,
     csa_kv_norm_rope_cache: Kernel<'m>,
     csa_q_absorb_rope: Kernel<'m>,
@@ -538,6 +540,18 @@ struct Ling3Kernels<'m> {
     zero_f32: Kernel<'m>,
     csa_mla_attn_gate_d512: Kernel<'m>,
     dspark_mla_attn_gate_d512: Kernel<'m>,
+    fp8_b128_tc_gemm_64x64: Kernel<'m>,
+    fp8_b2d_gate_up_swiglu_tile8: Kernel<'m>,
+    kda_recurrent_d128: Kernel<'m>,
+    kda_prep_d128: Kernel<'m>,
+    kda_recurrent_d128_split4: Kernel<'m>,
+    kda_post_d128: Kernel<'m>,
+    nvfp4_quantize_acts_3p: Kernel<'m>,
+    moe_build_jobs64: Kernel<'m>,
+    moe_nvfp4_tc_gate_up_swiglu: Kernel<'m>,
+    moe_nvfp4_tc_down_accum: Kernel<'m>,
+    moe_nvfp4_tc_gate_up_swiglu_k256: Kernel<'m>,
+    moe_nvfp4_tc_down_accum_k256: Kernel<'m>,
 }
 
 impl<'m> Ling3Kernels<'m> {
@@ -545,13 +559,13 @@ impl<'m> Ling3Kernels<'m> {
         let k = |name: &str| m.kernel(name).map_err(cuda_err);
         Ok(Self {
             embed_lookup: k("l3_embed_lookup_batch")?,
+            scatter_visual_embeds: k("l3_scatter_visual_embeds_batch")?,
             rmsnorm: k("l3_rmsnorm_batch")?,
             add_residual: k("l3_add_residual")?,
             bf16_matvec: k("l3_bf16_matvec_batch")?,
             bf16_gate_up_swiglu: k("l3_bf16_gate_up_swiglu_batch")?,
             fp8_b2d_matvec: k("l3_fp8_b2d_matvec_batch")?,
             fp8_b2d_gate_up_swiglu: k("l3_fp8_b2d_gate_up_swiglu_batch")?,
-            kda_recurrent_d128: k("l3_kda_recurrent_d128_batch")?,
             kda_recurrent_generic: k("l3_kda_recurrent_generic_batch")?,
             csa_kv_norm_rope_cache: k("l3_csa_kv_norm_rope_cache_batch")?,
             csa_q_absorb_rope: k("l3_csa_q_absorb_rope_batch")?,
@@ -599,6 +613,18 @@ impl<'m> Ling3Kernels<'m> {
             zero_f32: k("l3_zero_f32")?,
             csa_mla_attn_gate_d512: k("l3_csa_mla_attn_gate_d512")?,
             dspark_mla_attn_gate_d512: k("l3_dspark_mla_attn_gate_d512")?,
+            fp8_b128_tc_gemm_64x64: k("l3_fp8_b128_tc_gemm_64x64")?,
+            fp8_b2d_gate_up_swiglu_tile8: k("l3_fp8_b2d_gate_up_swiglu_tile8")?,
+            kda_recurrent_d128: k("l3_kda_recurrent_d128_batch")?,
+            kda_prep_d128: k("l3_kda_prep_d128")?,
+            kda_recurrent_d128_split4: k("l3_kda_recurrent_d128_split4")?,
+            kda_post_d128: k("l3_kda_post_d128")?,
+            nvfp4_quantize_acts_3p: k("l3_nvfp4_quantize_acts_3p")?,
+            moe_build_jobs64: k("l3_moe_build_jobs64")?,
+            moe_nvfp4_tc_gate_up_swiglu: k("l3_moe_nvfp4_tc_gate_up_swiglu")?,
+            moe_nvfp4_tc_down_accum: k("l3_moe_nvfp4_tc_down_accum")?,
+            moe_nvfp4_tc_gate_up_swiglu_k256: k("l3_moe_nvfp4_tc_gate_up_swiglu_k256")?,
+            moe_nvfp4_tc_down_accum_k256: k("l3_moe_nvfp4_tc_down_accum_k256")?,
         })
     }
 }
@@ -609,6 +635,8 @@ struct Scratch<'d> {
     max_blocks: usize,
     max_selected: usize,
     tok_ids: DevBuf<'d>,
+    rope_pos_3d: DevBuf<'d>,
+    vis_idx: DevBuf<'d>,
     hidden: DevBuf<'d>,
     normed: DevBuf<'d>,
     attn_out: DevMapped<'d>,
@@ -654,6 +682,18 @@ struct Scratch<'d> {
     moe_tile_toks: DevBuf<'d>,
     moe_tile_slots: DevBuf<'d>,
     moe_num_tiles: DevBuf<'d>,
+    // Blackwell NVFP4 Tensor Core MoE (`m16n8k64`) scratch
+    nvfp4_x_codes: DevBuf<'d>,
+    nvfp4_x_scales: DevBuf<'d>,
+    nvfp4_x_gscales: DevBuf<'d>,
+    nvfp4_act_codes: DevBuf<'d>,
+    nvfp4_act_scales: DevBuf<'d>,
+    nvfp4_act_gscales: DevBuf<'d>,
+    moe_jobs64: DevBuf<'d>,
+    moe_lslot_tok: DevBuf<'d>,
+    moe_lslot_wt: DevBuf<'d>,
+    moe_num_jobs: DevBuf<'d>,
+    moe_local_hits: DevBuf<'d>,
     logits_local: DevBuf<'d>,
     lm_max_vals: DevMapped<'d>,
     lm_max_ids: DevMapped<'d>,
@@ -663,7 +703,8 @@ struct Scratch<'d> {
     lm_near_counts: DevMapped<'d>,
 }
 
-const PREFILL_CHUNK: usize = 256;
+const PREFILL_CHUNK: usize = 2048;
+const L3_NVFP4_JOB_WORDS: usize = 2 + 2 * 64;
 const L3_NEAR_CAP: usize = 512;
 const L3_GRAPH_MAX_BATCH: usize = 8;
 const L3_VERIFY_CAP: usize = 6;
@@ -675,8 +716,9 @@ struct VerifyCheckpoints<'d> {
     kda_rec: Vec<DevBuf<'d>>,
     /// Per KDA layer: `[3 * L3_VERIFY_CAP, local_nh * hd * (ksz - 1)]` F32 conv states (Q, K, V).
     kda_conv: Vec<DevBuf<'d>>,
-    /// Per CSA layer: GPU-resident pre-verify indexer tail (`raw_pos0`, `raw_count`, `raw_wk`, `raw_wk_gate`).
+    /// Per CSA layer: GPU-resident pre-verify indexer tail (`raw_pos0`, `raw_rope0`, `raw_count`, `raw_wk`, `raw_wk_gate`).
     csa_pre_pos0: Vec<DevBuf<'d>>,
+    csa_pre_rope0: Vec<DevBuf<'d>>,
     csa_pre_count: Vec<DevBuf<'d>>,
     csa_pre_wk: Vec<DevBuf<'d>>,
     csa_pre_wk_gate: Vec<DevBuf<'d>>,
@@ -684,6 +726,7 @@ struct VerifyCheckpoints<'d> {
     csa_verify_wk: Vec<DevBuf<'d>>,
     csa_verify_wk_gate: Vec<DevBuf<'d>>,
     pending_start_pos: usize,
+    pending_start_rope_pos: u32,
     pending_len: usize,
 }
 
@@ -820,6 +863,7 @@ pub struct Ling3Cuda<'d, 'm> {
     local_vocab_count: usize,
     max_seq: usize,
     pos: usize,
+    rope_pos: u32,
     embed: DevBuf<'d>,
     final_norm: DevBuf<'d>,
     lm_head: DevBuf<'d>,
@@ -1552,6 +1596,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 raw_wk: DevBuf::alloc_zeroed(dev, cfg.index_compress_ratio * cfg.index_head_dim * 4)?,
                 raw_wk_gate: DevBuf::alloc_zeroed(dev, cfg.index_compress_ratio * cfg.index_head_dim * 4)?,
                 raw_pos0: DevBuf::alloc_zeroed(dev, 4)?,
+                raw_rope0: DevBuf::alloc_zeroed(dev, 12)?,
                 raw_count: DevBuf::alloc_zeroed(dev, 4)?,
                 pooled_keys: DevBuf::alloc_zeroed(dev, max_blocks * cfg.index_head_dim * 4)?,
             });
@@ -1559,12 +1604,29 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
 
         let mb = PREFILL_CHUNK.min(max_seq);
         let max_inter = cfg.intermediate_size.max(cfg.moe_shared_expert_intermediate_size);
+        let max_local_inter = layers
+            .iter()
+            .map(|l| match &l.mlp {
+                DevMlp::Dense(s) => s.local_inter,
+                DevMlp::Moe { shared, .. } => shared.local_inter,
+            })
+            .max()
+            .unwrap_or(16)
+            .max(16);
         let max_tc_cols = h.max(kda_count).max(csa_v_count).max(max_inter).max(cfg.q_lora_rank);
+        let tk = cfg.num_experts_per_tok;
+        let ei = cfg.moe_intermediate_size;
+        let tc_moe_ok = ei.is_multiple_of(64) && h.is_multiple_of(64) && h <= 4096 && ei <= 4096;
+        let grouped_down_cap = if tc_moe_ok { 16usize.min(mb) } else { mb };
+        let max_slots = (mb * tk).max(64);
+        let max_jobs64 = max_slots.min(local_exp_count.max(1) + max_slots / 64).max(1);
         let scratch = Scratch {
             max_batch: mb,
             max_blocks,
             max_selected,
             tok_ids: DevBuf::alloc(dev, mb * 4)?,
+            rope_pos_3d: DevBuf::alloc(dev, mb * 3 * 4)?,
+            vis_idx: DevBuf::alloc(dev, mb * 4)?,
             hidden: DevBuf::alloc(dev, mb * h * 4)?,
             normed: DevBuf::alloc(dev, mb * h * 4)?,
             attn_out: DevMapped::alloc(dev, mb * h * 4)?,
@@ -1596,17 +1658,28 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             csa_blk_scores: DevBuf::alloc(dev, mb * max_blocks * 4)?,
             csa_sel_toks: DevBuf::alloc(dev, mb * max_selected * 4)?,
             csa_sel_counts: DevBuf::alloc(dev, mb * 4)?,
-            mlp_act: DevBuf::alloc(dev, mb * max_inter * 4)?,
-            mlp_up: DevBuf::alloc(dev, mb * max_inter * 4)?,
+            mlp_act: DevBuf::alloc(dev, mb * max_local_inter * 4)?,
+            mlp_up: DevBuf::alloc(dev, mb * max_local_inter * 4)?,
             router_logits: DevBuf::alloc(dev, mb * cfg.num_experts * 4)?,
-            expert_ids: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
-            expert_weights: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
-            moe_act: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4)?,
-            moe_down_slots: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * h * 4)?,
-            moe_tile_meta: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 2 * 4)?,
-            moe_tile_toks: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 8 * 4)?,
-            moe_tile_slots: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 8 * 4)?,
+            expert_ids: DevBuf::alloc(dev, mb * tk * 4)?,
+            expert_weights: DevBuf::alloc(dev, mb * tk * 4)?,
+            moe_act: DevBuf::alloc(dev, mb * tk * ei * 4)?,
+            moe_down_slots: DevBuf::alloc(dev, grouped_down_cap.max(1) * tk * h * 4)?,
+            moe_tile_meta: DevBuf::alloc(dev, max_slots * 2 * 4)?,
+            moe_tile_toks: DevBuf::alloc(dev, max_slots * 8 * 4)?,
+            moe_tile_slots: DevBuf::alloc(dev, max_slots * 8 * 4)?,
             moe_num_tiles: DevBuf::alloc(dev, 4)?,
+            nvfp4_x_codes: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * (h / 2) } else { 64 })?,
+            nvfp4_x_scales: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * (h / 16) } else { 64 })?,
+            nvfp4_x_gscales: DevBuf::alloc(dev, if tc_moe_ok { mb * 2 * 4 } else { 64 })?,
+            nvfp4_act_codes: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * tk * (ei / 2) } else { 64 })?,
+            nvfp4_act_scales: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * tk * (ei / 16) } else { 64 })?,
+            nvfp4_act_gscales: DevBuf::alloc(dev, if tc_moe_ok { mb * tk * 2 * 4 } else { 64 })?,
+            moe_jobs64: DevBuf::alloc(dev, if tc_moe_ok { max_jobs64 * L3_NVFP4_JOB_WORDS * 4 } else { 64 })?,
+            moe_lslot_tok: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
+            moe_lslot_wt: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
+            moe_num_jobs: DevBuf::alloc(dev, 4)?,
+            moe_local_hits: DevBuf::alloc(dev, 4)?,
             logits_local: DevBuf::alloc(dev, L3_VERIFY_CAP.max(1) * local_vocab_count.max(1) * 4)?,
             lm_max_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
             lm_max_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
@@ -1633,6 +1706,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             local_vocab_count,
             max_seq,
             pos: 0,
+            rope_pos: 0,
             embed,
             final_norm,
             lm_head,
@@ -1680,7 +1754,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     ];
                     // SAFETY: `w`, `x_ptr`, `out_ptr` match `[rows, cols]` (`cols % 8 == 0`) and `batch`.
                     return unsafe {
-                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(4), b.div_ceil(8), 1), (128, 1, 1), &mut args)
+                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(8), b.div_ceil(8), 1), (128, 1, 1), &mut args)
                     }
                     .map_err(cuda_err);
                 }
@@ -1720,7 +1794,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     ];
                     // SAFETY: `w`, `scales`, `x_ptr`, `out_ptr` match `[rows, cols]` (`cols % 16 == 0`) and `batch`.
                     return unsafe {
-                        self.k.fp8_b2d_gemm_tile8.launch((r_u.div_ceil(4), b.div_ceil(8), 1), (128, 1, 1), &mut args)
+                        self.k.fp8_b2d_gemm_tile8.launch((r_u.div_ceil(8), b.div_ceil(8), 1), (128, 1, 1), &mut args)
                     }
                     .map_err(cuda_err);
                 }
@@ -1764,6 +1838,16 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         &mut b_u as *mut _ as *mut c_void,
                     ];
                     // SAFETY: `rows % 32 == 0`, `cols % 128 == 0`, and all pointers match dimensions.
+                    if batch >= 32 && rows.is_multiple_of(64) {
+                        return unsafe {
+                            self.k.fp8_b128_tc_gemm_64x64.launch(
+                                (r_u / 64, b.div_ceil(64), 1),
+                                (128, 1, 1),
+                                &mut tc_args,
+                            )
+                        }
+                        .map_err(cuda_err);
+                    }
                     return unsafe {
                         self.k.fp8_b128_tc_gemm.launch((r_u / 32, b.div_ceil(16), 1), (64, 1, 1), &mut tc_args)
                     }
@@ -1845,7 +1929,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             ];
             // SAFETY: `w`, `x`, `out` match `[rows, cols]` (`cols % 8 == 0`) and `batch`.
             return unsafe {
-                self.k.bf16_gemm_tile8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
+                self.k.bf16_gemm_tile8.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
             }
             .map_err(cuda_err);
         }
@@ -1940,16 +2024,49 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 DevLinear::Fp8Block2d { w: gw, scales: gs, rows, cols, block_rows, block_cols },
                 DevLinear::Fp8Block2d { w: uw, scales: us, .. },
             ) => {
-                // For `batch >= 2`, dispatch `gate` and `up` through tiled FP8 GEMM (`2..=8`) or
-                // Blackwell FP8 Tensor Core GEMM (`>= 9`, quantizing `normed` once) + clamped SwiGLU.
-                let use_tiled_or_tc =
-                    ((2..=8).contains(&batch) && cols.is_multiple_of(16) && block_cols.is_multiple_of(16))
-                        || (batch >= 9
-                            && *block_rows == 128
-                            && *block_cols == 128
-                            && rows.is_multiple_of(32)
-                            && cols.is_multiple_of(128));
-                if use_tiled_or_tc {
+                // For `2 <= batch <= 8`, fuse `gate + up + clamped SwiGLU` in one single-pass kernel.
+                if (2..=8).contains(&batch) && cols.is_multiple_of(16) && block_cols.is_multiple_of(16) {
+                    let mut gwp = gw.ptr();
+                    let mut gsp = gs.ptr();
+                    let mut uwp = uw.ptr();
+                    let mut usp = us.ptr();
+                    let mut xp = x.ptr();
+                    let mut op = self.scratch.mlp_act.ptr();
+                    let mut r_u = *rows as u32;
+                    let mut c_u = *cols as u32;
+                    let mut br_u = *block_rows as u32;
+                    let mut bc_u = *block_cols as u32;
+                    let mut b_arg = b;
+                    let mut lim = limit;
+                    let mut args: [*mut c_void; 12] = [
+                        &mut gwp as *mut _ as *mut c_void,
+                        &mut gsp as *mut _ as *mut c_void,
+                        &mut uwp as *mut _ as *mut c_void,
+                        &mut usp as *mut _ as *mut c_void,
+                        &mut xp as *mut _ as *mut c_void,
+                        &mut op as *mut _ as *mut c_void,
+                        &mut r_u as *mut _ as *mut c_void,
+                        &mut c_u as *mut _ as *mut c_void,
+                        &mut br_u as *mut _ as *mut c_void,
+                        &mut bc_u as *mut _ as *mut c_void,
+                        &mut b_arg as *mut _ as *mut c_void,
+                        &mut lim as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: all device buffers match `[rows, cols]` (`cols % 16 == 0`) and `batch`.
+                    unsafe {
+                        self.k.fp8_b2d_gate_up_swiglu_tile8.launch(
+                            (r_u.div_ceil(4), b.div_ceil(8), 1),
+                            (128, 1, 1),
+                            &mut args,
+                        )
+                    }
+                    .map_err(cuda_err)?;
+                } else if batch >= 9
+                    && *block_rows == 128
+                    && *block_cols == 128
+                    && rows.is_multiple_of(32)
+                    && cols.is_multiple_of(128)
+                {
                     self.launch_linear_ptr_ext(g, x.ptr(), self.scratch.mlp_act.ptr(), batch, false)?;
                     self.launch_linear_ptr_ext(u, x.ptr(), self.scratch.mlp_up.ptr(), batch, true)?;
                     let mut gp = self.scratch.mlp_act.ptr();
@@ -2190,7 +2307,46 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let mut lb = self.cfg.kda_lower_bound;
         let mut eps = self.cfg.rms_norm_eps;
 
-        if hd == 128 {
+        if hd == 128 && batch >= 16 {
+            let mut p_args: [*mut c_void; 8] = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut fp as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut alp as *mut _ as *mut c_void,
+                &mut dtp as *mut _ as *mut c_void,
+                &mut nh_arg as *mut _ as *mut c_void,
+                &mut lb as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `kda_qc`, `kda_kc`, `kda_f`, `kda_b` cover `[batch, lnh, 128]` / `[batch, lnh]`.
+            unsafe { self.k.kda_prep_d128.launch((nh_arg, b_arg, 1), (128, 1, 1), &mut p_args) }.map_err(cuda_err)?;
+
+            let mut r_args: [*mut c_void; 10] = [
+                &mut qp as *mut _ as *mut c_void,
+                &mut kp as *mut _ as *mut c_void,
+                &mut vp as *mut _ as *mut c_void,
+                &mut fp as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut stp as *mut _ as *mut c_void,
+                &mut op as *mut _ as *mut c_void,
+                &mut b_arg as *mut _ as *mut c_void,
+                &mut nh_arg as *mut _ as *mut c_void,
+                &mut rec_snap_ptr as *mut _ as *mut c_void,
+            ];
+            // SAFETY: 4 column-split CTAs per head cover `[lnh, 128, 128]` state and `[batch, lnh, 128]` output.
+            unsafe { self.k.kda_recurrent_d128_split4.launch((nh_arg, 4, 1), (128, 1, 1), &mut r_args) }
+                .map_err(cuda_err)?;
+
+            let mut o_args: [*mut c_void; 5] = [
+                &mut op as *mut _ as *mut c_void,
+                &mut gp as *mut _ as *mut c_void,
+                &mut onp as *mut _ as *mut c_void,
+                &mut nh_arg as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            // SAFETY: `kda_y`, `kda_g` cover `[batch, lnh, 128]` and `o_norm` covers `128` BF16 weights.
+            unsafe { self.k.kda_post_d128.launch((nh_arg, b_arg, 1), (128, 1, 1), &mut o_args) }.map_err(cuda_err)?;
+        } else if hd == 128 {
             let mut args: [*mut c_void; 16] = [
                 &mut qp as *mut _ as *mut c_void,
                 &mut kp as *mut _ as *mut c_void,
@@ -2209,7 +2365,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 &mut eps as *mut _ as *mut c_void,
                 &mut rec_snap_ptr as *mut _ as *mut c_void,
             ];
-            // SAFETY: buffers sized for `lnh` heads of `head_dim == 128` across `batch` tokens (`512` threads = `4 * 32` K-rows/thread).
+            // SAFETY: single-kernel register-resident KDA (`Block = 512`, 4 quarters x 128 cols) avoids extra passes on decode.
             unsafe { self.k.kda_recurrent_d128.launch((nh_arg, 1, 1), (512, 1, 1), &mut args) }.map_err(cuda_err)?;
         } else {
             let mut hd_arg = hd as u32;
@@ -2331,7 +2487,155 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         let mut dsp = down_scales.ptr();
                         let mut dfp = down_factors.ptr();
 
-                        if batch >= 2 && self.local_exp_count <= 512 {
+                        let tc_moe_ok = self.cfg.moe_intermediate_size.is_multiple_of(64)
+                            && h.is_multiple_of(64)
+                            && h <= 4096
+                            && self.cfg.moe_intermediate_size <= 4096;
+                        if batch >= 16 && self.local_exp_count <= 512 && tc_moe_ok {
+                            // Blackwell `sm_121a` `m16n8k64` NVFP4 Tensor Core MoE (`batch >= 16`).
+                            let total_slots = batch * self.cfg.num_experts_per_tok;
+                            let max_jobs = total_slots.min(self.local_exp_count + total_slots / 64).max(1) as u32;
+                            let mut jb_p = self.scratch.moe_jobs64.ptr();
+                            let mut lt_p = self.scratch.moe_lslot_tok.ptr();
+                            let mut lw_p = self.scratch.moe_lslot_wt.ptr();
+                            let mut nj_p = self.scratch.moe_num_jobs.ptr();
+                            let mut lh_p = self.scratch.moe_local_hits.ptr();
+                            let mut b_arg = b_u;
+                            let mut bj_args: [*mut c_void; 11] = [
+                                &mut idp as *mut _ as *mut c_void,
+                                &mut wtp as *mut _ as *mut c_void,
+                                &mut jb_p as *mut _ as *mut c_void,
+                                &mut lt_p as *mut _ as *mut c_void,
+                                &mut lw_p as *mut _ as *mut c_void,
+                                &mut nj_p as *mut _ as *mut c_void,
+                                &mut lh_p as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                                &mut tk_arg as *mut _ as *mut c_void,
+                                &mut ls_arg as *mut _ as *mut c_void,
+                                &mut lc_arg as *mut _ as *mut c_void,
+                            ];
+                            // SAFETY: job scratch buffers cover `max_jobs` and `total_slots`.
+                            unsafe { self.k.moe_build_jobs64.launch((1, 1, 1), (256, 1, 1), &mut bj_args) }
+                                .map_err(cuda_err)?;
+
+                            let mut xcp = self.scratch.nvfp4_x_codes.ptr();
+                            let mut xsp = self.scratch.nvfp4_x_scales.ptr();
+                            let mut xgp = self.scratch.nvfp4_x_gscales.ptr();
+                            let mut null_u32: u64 = 0;
+                            let mut qx_args: [*mut c_void; 7] = [
+                                &mut xp as *mut _ as *mut c_void,
+                                &mut xcp as *mut _ as *mut c_void,
+                                &mut xsp as *mut _ as *mut c_void,
+                                &mut xgp as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                                &mut null_u32 as *mut _ as *mut c_void,
+                                &mut h_arg as *mut _ as *mut c_void,
+                            ];
+                            let qx_blk = ((h / 16).clamp(32, 256).next_multiple_of(32)) as u32;
+                            // SAFETY: `nvfp4_x_*` buffers cover `[3, batch, h]`.
+                            unsafe { self.k.nvfp4_quantize_acts_3p.launch((b_u, 1, 1), (qx_blk, 1, 1), &mut qx_args) }
+                                .map_err(cuda_err)?;
+
+                            let mut tc1_args: [*mut c_void; 16] = [
+                                &mut gcp as *mut _ as *mut c_void,
+                                &mut gsp as *mut _ as *mut c_void,
+                                &mut gfp as *mut _ as *mut c_void,
+                                &mut ucp as *mut _ as *mut c_void,
+                                &mut usp as *mut _ as *mut c_void,
+                                &mut ufp as *mut _ as *mut c_void,
+                                &mut xcp as *mut _ as *mut c_void,
+                                &mut xsp as *mut _ as *mut c_void,
+                                &mut xgp as *mut _ as *mut c_void,
+                                &mut jb_p as *mut _ as *mut c_void,
+                                &mut nj_p as *mut _ as *mut c_void,
+                                &mut actp as *mut _ as *mut c_void,
+                                &mut ei_arg as *mut _ as *mut c_void,
+                                &mut h_arg as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                                &mut lim_arg as *mut _ as *mut c_void,
+                            ];
+                            if h.is_multiple_of(256) && self.cfg.moe_intermediate_size.is_multiple_of(32) {
+                                let strips32 = (self.cfg.moe_intermediate_size / 32) as u32;
+                                // SAFETY: `inter % 32 == 0`, `h % 256 == 0`, kernel bounds-checks `job < d_num_jobs[0]`.
+                                unsafe {
+                                    self.k.moe_nvfp4_tc_gate_up_swiglu_k256.launch(
+                                        (max_jobs * strips32, 1, 1),
+                                        (128, 1, 1),
+                                        &mut tc1_args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            } else {
+                                let strips_ei = (self.cfg.moe_intermediate_size / 64) as u32;
+                                // SAFETY: `ei % 64 == 0`, `h % 64 == 0`, and kernel bounds-checks `job < d_num_jobs[0]`.
+                                unsafe {
+                                    self.k.moe_nvfp4_tc_gate_up_swiglu.launch(
+                                        (max_jobs * strips_ei, 1, 1),
+                                        (256, 1, 1),
+                                        &mut tc1_args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            }
+
+                            let mut acp = self.scratch.nvfp4_act_codes.ptr();
+                            let mut asp = self.scratch.nvfp4_act_scales.ptr();
+                            let mut agp = self.scratch.nvfp4_act_gscales.ptr();
+                            let mut ts_u = total_slots as u32;
+                            let mut qa_args: [*mut c_void; 7] = [
+                                &mut actp as *mut _ as *mut c_void,
+                                &mut acp as *mut _ as *mut c_void,
+                                &mut asp as *mut _ as *mut c_void,
+                                &mut agp as *mut _ as *mut c_void,
+                                &mut ts_u as *mut _ as *mut c_void,
+                                &mut lh_p as *mut _ as *mut c_void,
+                                &mut ei_arg as *mut _ as *mut c_void,
+                            ];
+                            let qa_blk =
+                                ((self.cfg.moe_intermediate_size / 16).clamp(32, 256).next_multiple_of(32)) as u32;
+                            // SAFETY: `nvfp4_act_*` cover `[3, total_slots, ei]`; kernel skips `v >= d_local_hits[0]`.
+                            unsafe { self.k.nvfp4_quantize_acts_3p.launch((ts_u, 1, 1), (qa_blk, 1, 1), &mut qa_args) }
+                                .map_err(cuda_err)?;
+
+                            let mut tc2_args: [*mut c_void; 14] = [
+                                &mut dcp as *mut _ as *mut c_void,
+                                &mut dsp as *mut _ as *mut c_void,
+                                &mut dfp as *mut _ as *mut c_void,
+                                &mut acp as *mut _ as *mut c_void,
+                                &mut asp as *mut _ as *mut c_void,
+                                &mut agp as *mut _ as *mut c_void,
+                                &mut jb_p as *mut _ as *mut c_void,
+                                &mut lt_p as *mut _ as *mut c_void,
+                                &mut lw_p as *mut _ as *mut c_void,
+                                &mut nj_p as *mut _ as *mut c_void,
+                                &mut outp as *mut _ as *mut c_void,
+                                &mut h_arg as *mut _ as *mut c_void,
+                                &mut ei_arg as *mut _ as *mut c_void,
+                                &mut ts_u as *mut _ as *mut c_void,
+                            ];
+                            let strips_h = (h / 64) as u32;
+                            if self.cfg.moe_intermediate_size.is_multiple_of(256) {
+                                // SAFETY: `h % 64 == 0`, `ei % 256 == 0`, kernel bounds-checks `job < d_num_jobs[0]`.
+                                unsafe {
+                                    self.k.moe_nvfp4_tc_down_accum_k256.launch(
+                                        (max_jobs * strips_h, 1, 1),
+                                        (128, 1, 1),
+                                        &mut tc2_args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            } else {
+                                // SAFETY: `h % 64 == 0`, `ei % 64 == 0`, and kernel bounds-checks `job < d_num_jobs[0]`.
+                                unsafe {
+                                    self.k.moe_nvfp4_tc_down_accum.launch(
+                                        (max_jobs * strips_h, 1, 1),
+                                        (128, 1, 1),
+                                        &mut tc2_args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            }
+                        } else if batch >= 2 && self.local_exp_count <= 512 {
                             let mut tmp = self.scratch.moe_tile_meta.ptr();
                             let mut ttp = self.scratch.moe_tile_toks.ptr();
                             let mut tsp = self.scratch.moe_tile_slots.ptr();
@@ -2401,7 +2705,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                             // SAFETY: `max_tiles` upper-bounds `num_tiles`; `moe_down_slots` covers `[batch * top_k, h]`.
                             unsafe {
                                 self.k.moe_nvfp4_grouped_down_slots.launch(
-                                    (h_u.div_ceil(4), max_tiles, 1),
+                                    (h_u.div_ceil(8), max_tiles, 1),
                                     (128, 1, 1),
                                     &mut g_args2,
                                 )
@@ -2735,6 +3039,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let ratio = self.cfg.index_compress_ratio;
         let idim = self.cfg.index_head_dim;
         let mut csa_pre_pos0 = Vec::with_capacity(n_csa);
+        let mut csa_pre_rope0 = Vec::with_capacity(n_csa);
         let mut csa_pre_count = Vec::with_capacity(n_csa);
         let mut csa_pre_wk = Vec::with_capacity(n_csa);
         let mut csa_pre_wk_gate = Vec::with_capacity(n_csa);
@@ -2742,6 +3047,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let mut csa_verify_wk_gate = Vec::with_capacity(n_csa);
         for _ in 0..n_csa {
             csa_pre_pos0.push(DevBuf::alloc(self.dev, 4)?);
+            csa_pre_rope0.push(DevBuf::alloc(self.dev, 12)?);
             csa_pre_count.push(DevBuf::alloc(self.dev, 4)?);
             csa_pre_wk.push(DevBuf::alloc(self.dev, ratio * idim * 4)?);
             csa_pre_wk_gate.push(DevBuf::alloc(self.dev, ratio * idim * 4)?);
@@ -2752,12 +3058,14 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             kda_rec,
             kda_conv,
             csa_pre_pos0,
+            csa_pre_rope0,
             csa_pre_count,
             csa_pre_wk,
             csa_pre_wk_gate,
             csa_verify_wk,
             csa_verify_wk_gate,
             pending_start_pos: 0,
+            pending_start_rope_pos: 0,
             pending_len: 0,
         });
         Ok(())
@@ -2795,6 +3103,16 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         record_verify: bool,
         inject_dspark: bool,
     ) -> Result<(), ModelError> {
+        self.forward_chunk_body_ext(tokens, None, record_verify, inject_dspark)
+    }
+
+    fn forward_chunk_body_ext(
+        &mut self,
+        tokens: &[u32],
+        multimodal: Option<(&[f32], &[Ling3RopePos])>,
+        record_verify: bool,
+        inject_dspark: bool,
+    ) -> Result<(), ModelError> {
         let batch = tokens.len();
         debug_assert!(batch > 0 && batch <= self.scratch.max_batch);
         for &t in tokens {
@@ -2809,7 +3127,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             )));
         }
 
-        let record_ckpts = record_verify && batch <= L3_VERIFY_CAP;
+        let record_ckpts = record_verify && batch <= L3_VERIFY_CAP && multimodal.is_none();
         let t_ckpt0 = if self.profile { Some(std::time::Instant::now()) } else { None };
         if record_ckpts {
             self.ensure_verify_ckpts()?;
@@ -2819,11 +3137,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             {
                 let vc = self.verify_ckpts.as_mut().expect("allocated above");
                 vc.pending_start_pos = self.pos;
+                vc.pending_start_rope_pos = self.rope_pos;
                 vc.pending_len = batch;
             }
             let vc_ref = self.verify_ckpts.as_ref().expect("allocated above");
             for (c_idx, st) in self.csa_states.iter().enumerate() {
                 self.launch_copy_u32(st.raw_pos0.ptr(), vc_ref.csa_pre_pos0[c_idx].ptr(), 1)?;
+                self.launch_copy_u32(st.raw_rope0.ptr(), vc_ref.csa_pre_rope0[c_idx].ptr(), 3)?;
                 self.launch_copy_u32(st.raw_count.ptr(), vc_ref.csa_pre_count[c_idx].ptr(), 1)?;
                 self.launch_copy_f32(st.raw_wk.ptr(), vc_ref.csa_pre_wk[c_idx].ptr(), tail_elems)?;
                 self.launch_copy_f32(st.raw_wk_gate.ptr(), vc_ref.csa_pre_wk_gate[c_idx].ptr(), tail_elems)?;
@@ -2836,9 +3156,11 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         }
 
         let start_pos = self.pos;
+        let start_rope_pos = self.rope_pos;
         let h = self.cfg.hidden_size;
         let b_u = batch as u32;
         let pos_u = self.pos as u32;
+        let mrope_hw_len = (self.cfg.mrope_section[1] + self.cfg.mrope_section[2]) as u32;
 
         self.dev.upload(&self.scratch.tok_ids.buf, u32_as_bytes(tokens)).map_err(cuda_err)?;
         {
@@ -2856,6 +3178,76 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             unsafe { self.k.embed_lookup.launch((h_u.div_ceil(256), b_u, 1), (256, 1, 1), &mut args) }
                 .map_err(cuda_err)?;
         }
+
+        let mut rope_pos_3d_ptr: u64 = 0;
+        let mut next_rope_pos = start_rope_pos.saturating_add(b_u);
+        let _vis_buf_guard: Option<DevBuf<'d>> = if let Some((visual_embeds, rope_positions)) = multimodal {
+            if rope_positions.len() != batch {
+                return Err(ModelError::Format(format!(
+                    "rope_positions len {} != batch {batch}",
+                    rope_positions.len()
+                )));
+            }
+            let mut flat_rope = Vec::with_capacity(batch * 3);
+            let mut max_rp = start_rope_pos.saturating_sub(1);
+            let mut has_rp = start_rope_pos > 0;
+            for &[rt, rh, rw] in rope_positions {
+                flat_rope.push(rt);
+                flat_rope.push(rh);
+                flat_rope.push(rw);
+                let m = rt.max(rh).max(rw);
+                if !has_rp || m > max_rp {
+                    max_rp = m;
+                    has_rp = true;
+                }
+            }
+            if has_rp {
+                next_rope_pos = max_rp.saturating_add(1);
+            }
+            self.dev.upload(&self.scratch.rope_pos_3d.buf, u32_as_bytes(&flat_rope)).map_err(cuda_err)?;
+            rope_pos_3d_ptr = self.scratch.rope_pos_3d.ptr();
+
+            if !visual_embeds.is_empty() {
+                let img_id = self.cfg.image_token_id;
+                let vid_id = self.cfg.video_token_id;
+                let mut vis_idx = Vec::with_capacity(batch);
+                let mut vcur = 0u32;
+                for &tok in tokens {
+                    if Some(tok) == img_id || Some(tok) == vid_id {
+                        vis_idx.push(vcur);
+                        vcur += 1;
+                    } else {
+                        vis_idx.push(u32::MAX);
+                    }
+                }
+                if (vcur as usize) * h != visual_embeds.len() {
+                    return Err(ModelError::Format(format!(
+                        "visual placeholder count {vcur} * hidden {h} != visual_embeds len {}",
+                        visual_embeds.len()
+                    )));
+                }
+                let vis_dev = DevBuf::upload(self.dev, f32_as_bytes(visual_embeds))?;
+                self.dev.upload(&self.scratch.vis_idx.buf, u32_as_bytes(&vis_idx)).map_err(cuda_err)?;
+                let mut hp = self.scratch.hidden.ptr();
+                let mut vp = vis_dev.ptr();
+                let mut vip = self.scratch.vis_idx.ptr();
+                let mut h_u = h as u32;
+                let mut s_args: [*mut c_void; 4] = [
+                    &mut hp as *mut _ as *mut c_void,
+                    &mut vp as *mut _ as *mut c_void,
+                    &mut vip as *mut _ as *mut c_void,
+                    &mut h_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: `hidden` covers `[batch, h]`, `vis_dev` covers `[vcur, h]`, `vis_idx` covers `batch`.
+                unsafe { self.k.scatter_visual_embeds.launch((h_u.div_ceil(256), b_u, 1), (256, 1, 1), &mut s_args) }
+                    .map_err(cuda_err)?;
+                Some(vis_dev)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let n_layers = self.cfg.num_hidden_layers;
         if n_layers > 0 {
@@ -2889,15 +3281,21 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     let mut kvn = cw.kv_a_norm.ptr();
                     let mut kvcp = st.kv_cache.ptr();
                     let mut p_arg = pos_u;
+                    let mut rp_base = start_rope_pos;
+                    let mut rp3_ptr = rope_pos_3d_ptr;
+                    let mut hw_arg = mrope_hw_len;
                     let mut kvl_u = kvlora as u32;
                     let mut rope_u = rope as u32;
                     let mut eps = self.cfg.rms_norm_eps;
                     let mut theta = self.cfg.rope_theta;
-                    let mut args: [*mut c_void; 8] = [
+                    let mut args: [*mut c_void; 11] = [
                         &mut kvap as *mut _ as *mut c_void,
                         &mut kvn as *mut _ as *mut c_void,
                         &mut kvcp as *mut _ as *mut c_void,
                         &mut p_arg as *mut _ as *mut c_void,
+                        &mut rp_base as *mut _ as *mut c_void,
+                        &mut rp3_ptr as *mut _ as *mut c_void,
+                        &mut hw_arg as *mut _ as *mut c_void,
                         &mut kvl_u as *mut _ as *mut c_void,
                         &mut rope_u as *mut _ as *mut c_void,
                         &mut eps as *mut _ as *mut c_void,
@@ -2936,16 +3334,20 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     let mut rwk = st.raw_wk.ptr();
                     let mut rwkg = st.raw_wk_gate.ptr();
                     let mut rp0 = st.raw_pos0.ptr();
+                    let mut rr0 = st.raw_rope0.ptr();
                     let mut rcnt = st.raw_count.ptr();
                     let mut pk = st.pooled_keys.ptr();
                     let mut p_arg = pos_u;
+                    let mut rp_base = start_rope_pos;
+                    let mut rp3_ptr = rope_pos_3d_ptr;
+                    let mut hw_arg = mrope_hw_len;
                     let mut b_arg = b_u;
                     let mut r_u = ratio as u32;
                     let mut id_u = idim as u32;
                     let mut rot_u = rope as u32;
                     let mut eps = self.cfg.index_k_norm_eps;
                     let mut theta = self.cfg.rope_theta;
-                    let mut args: [*mut c_void; 17] = [
+                    let mut args: [*mut c_void; 21] = [
                         &mut wkp as *mut _ as *mut c_void,
                         &mut wkgp as *mut _ as *mut c_void,
                         &mut ape as *mut _ as *mut c_void,
@@ -2954,9 +3356,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         &mut rwk as *mut _ as *mut c_void,
                         &mut rwkg as *mut _ as *mut c_void,
                         &mut rp0 as *mut _ as *mut c_void,
+                        &mut rr0 as *mut _ as *mut c_void,
                         &mut rcnt as *mut _ as *mut c_void,
                         &mut pk as *mut _ as *mut c_void,
                         &mut p_arg as *mut _ as *mut c_void,
+                        &mut rp_base as *mut _ as *mut c_void,
+                        &mut rp3_ptr as *mut _ as *mut c_void,
+                        &mut hw_arg as *mut _ as *mut c_void,
                         &mut b_arg as *mut _ as *mut c_void,
                         &mut r_u as *mut _ as *mut c_void,
                         &mut id_u as *mut _ as *mut c_void,
@@ -2991,17 +3397,21 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         let mut qbp = self.scratch.csa_qb.ptr();
                         let mut wkcp = cw.w_kc.as_ref().unwrap().ptr();
                         let mut qarp = self.scratch.csa_q_abs_rot.ptr();
-                        let mut p_arg = pos_u;
+                        let mut rp_base = start_rope_pos;
+                        let mut rp3_ptr = rope_pos_3d_ptr;
+                        let mut hw_arg = mrope_hw_len;
                         let mut nh_u = lnh as u32;
                         let mut nope_u = nope as u32;
                         let mut rope_u = rope as u32;
                         let mut kvl_u = kvlora as u32;
                         let mut theta = self.cfg.rope_theta;
-                        let mut args: [*mut c_void; 9] = [
+                        let mut args: [*mut c_void; 11] = [
                             &mut qbp as *mut _ as *mut c_void,
                             &mut wkcp as *mut _ as *mut c_void,
                             &mut qarp as *mut _ as *mut c_void,
-                            &mut p_arg as *mut _ as *mut c_void,
+                            &mut rp_base as *mut _ as *mut c_void,
+                            &mut rp3_ptr as *mut _ as *mut c_void,
+                            &mut hw_arg as *mut _ as *mut c_void,
                             &mut nh_u as *mut _ as *mut c_void,
                             &mut nope_u as *mut _ as *mut c_void,
                             &mut rope_u as *mut _ as *mut c_void,
@@ -3027,14 +3437,18 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         )?;
                         {
                             let mut iqp = self.scratch.csa_iq.ptr();
-                            let mut p_arg = pos_u;
+                            let mut rp_base = start_rope_pos;
+                            let mut rp3_ptr = rope_pos_3d_ptr;
+                            let mut hw_arg = mrope_hw_len;
                             let mut inh_u = inh as u32;
                             let mut id_u = idim as u32;
                             let mut rot_u = rope as u32;
                             let mut theta = self.cfg.rope_theta;
-                            let mut args: [*mut c_void; 6] = [
+                            let mut args: [*mut c_void; 8] = [
                                 &mut iqp as *mut _ as *mut c_void,
-                                &mut p_arg as *mut _ as *mut c_void,
+                                &mut rp_base as *mut _ as *mut c_void,
+                                &mut rp3_ptr as *mut _ as *mut c_void,
+                                &mut hw_arg as *mut _ as *mut c_void,
                                 &mut inh_u as *mut _ as *mut c_void,
                                 &mut id_u as *mut _ as *mut c_void,
                                 &mut rot_u as *mut _ as *mut c_void,
@@ -3250,6 +3664,11 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         }
 
         self.pos += batch;
+        self.rope_pos = next_rope_pos;
+        if _vis_buf_guard.is_some() {
+            // Ensure scatter kernel has finished reading `vis_dev` before dropping it.
+            self.dev.synchronize().map_err(cuda_err)?;
+        }
         if inject_dspark && self.dspark.is_some() {
             let t_inj = if self.profile {
                 self.dev.synchronize().map_err(cuda_err)?;
@@ -3940,7 +4359,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     &mut b_u as *mut _ as *mut c_void,
                 ];
                 // SAFETY: `target_proj`, `target_src_ptr`, `ctx_proj` match `[h, in_dim]` and `inject_count`.
-                unsafe { self.k.bf16_gemm_tile8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut args) }
+                unsafe { self.k.bf16_gemm_tile8.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut args) }
                     .map_err(cuda_err)?;
             } else {
                 let mut args: [*mut c_void; 5] = [
@@ -3992,7 +4411,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     ];
                     // SAFETY: `kv_a_proj`, `ctx_normed`, `ctx_kva` match `[kv_dim, h]` and `inject_count`.
                     unsafe {
-                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
+                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
                     }
                     .map_err(cuda_err)?;
                 } else {
@@ -4148,17 +4567,21 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     let mut qbp = ds.qb.ptr();
                     let mut wkcp = layer.w_kc.as_ref().unwrap().ptr();
                     let mut qarp = ds.q_abs_rot.ptr();
-                    let mut p_arg = start_pos as u32;
+                    let mut rp_base = start_pos as u32;
+                    let mut rp3_null: u64 = 0;
+                    let mut hw_arg = 0u32;
                     let mut nh_u = local_nh as u32;
                     let mut nope_u = nope as u32;
                     let mut rope_u = rope as u32;
                     let mut kvl_u = kvl as u32;
                     let mut th_a = theta;
-                    let mut args: [*mut c_void; 9] = [
+                    let mut args: [*mut c_void; 11] = [
                         &mut qbp as *mut _ as *mut c_void,
                         &mut wkcp as *mut _ as *mut c_void,
                         &mut qarp as *mut _ as *mut c_void,
-                        &mut p_arg as *mut _ as *mut c_void,
+                        &mut rp_base as *mut _ as *mut c_void,
+                        &mut rp3_null as *mut _ as *mut c_void,
+                        &mut hw_arg as *mut _ as *mut c_void,
                         &mut nh_u as *mut _ as *mut c_void,
                         &mut nope_u as *mut _ as *mut c_void,
                         &mut rope_u as *mut _ as *mut c_void,
@@ -4244,7 +4667,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     ];
                     // SAFETY: `local_nh * vd` is a multiple of 8.
                     unsafe {
-                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
+                        self.k.bf16_gemm_tile8.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut args)
                     }
                     .map_err(cuda_err)?;
                 }
@@ -4334,7 +4757,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         // SAFETY: `shared_down` matches `[h, shared_inter]` (`shared_inter % 8 == 0`) and `block`.
                         unsafe {
                             self.k.bf16_gemm_tile8.launch(
-                                (hr_u.div_ceil(4), b_u.div_ceil(8), 1),
+                                (hr_u.div_ceil(8), b_u.div_ceil(8), 1),
                                 (128, 1, 1),
                                 &mut dargs,
                             )
@@ -4414,55 +4837,160 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                             let mut ucp = up_codes.ptr();
                             let mut usp = up_scales.ptr();
                             let mut ufp = up_factors.ptr();
-                            let mut args1: [*mut c_void; 15] = [
-                                &mut gcp as *mut _ as *mut c_void,
-                                &mut gsp as *mut _ as *mut c_void,
-                                &mut gfp as *mut _ as *mut c_void,
-                                &mut ucp as *mut _ as *mut c_void,
-                                &mut usp as *mut _ as *mut c_void,
-                                &mut ufp as *mut _ as *mut c_void,
-                                &mut xp as *mut _ as *mut c_void,
-                                &mut idp as *mut _ as *mut c_void,
-                                &mut actp as *mut _ as *mut c_void,
-                                &mut ei_u as *mut _ as *mut c_void,
-                                &mut h_u as *mut _ as *mut c_void,
-                                &mut tk_u as *mut _ as *mut c_void,
-                                &mut ls_u as *mut _ as *mut c_void,
-                                &mut lc_u as *mut _ as *mut c_void,
-                                &mut lim as *mut _ as *mut c_void,
-                            ];
-                            // SAFETY: NVFP4 routed slabs hold `local_exp_count` experts.
-                            unsafe {
-                                self.k.moe_nvfp4_gate_up_swiglu.launch(
-                                    (ei_u.div_ceil(4), tk_u, b_u),
-                                    (128, 1, 1),
-                                    &mut args1,
-                                )
-                            }
-                            .map_err(cuda_err)?;
-
                             let mut dcp = down_codes.ptr();
                             let mut dsp = down_scales.ptr();
                             let mut dfp = down_factors.ptr();
-                            let mut args2: [*mut c_void; 12] = [
-                                &mut dcp as *mut _ as *mut c_void,
-                                &mut dsp as *mut _ as *mut c_void,
-                                &mut dfp as *mut _ as *mut c_void,
-                                &mut actp as *mut _ as *mut c_void,
-                                &mut idp as *mut _ as *mut c_void,
-                                &mut wtp as *mut _ as *mut c_void,
-                                &mut outp as *mut _ as *mut c_void,
-                                &mut h_u as *mut _ as *mut c_void,
-                                &mut ei_u as *mut _ as *mut c_void,
-                                &mut tk_u as *mut _ as *mut c_void,
-                                &mut ls_u as *mut _ as *mut c_void,
-                                &mut lc_u as *mut _ as *mut c_void,
-                            ];
-                            // SAFETY: NVFP4 routed down slab holds `local_exp_count` experts.
-                            unsafe {
-                                self.k.moe_nvfp4_down_accum.launch((h_u.div_ceil(4), b_u, 1), (128, 1, 1), &mut args2)
+                            if block >= 2
+                                && local_exp_count <= 512
+                                && block <= 16
+                                && ds.cfg.num_experts_per_tok <= self.cfg.num_experts_per_tok
+                            {
+                                let mut tmp = self.scratch.moe_tile_meta.ptr();
+                                let mut ttp = self.scratch.moe_tile_toks.ptr();
+                                let mut tsp = self.scratch.moe_tile_slots.ptr();
+                                let mut ntp = self.scratch.moe_num_tiles.ptr();
+                                let mut b_arg = b_u;
+                                let mut b_args: [*mut c_void; 9] = [
+                                    &mut idp as *mut _ as *mut c_void,
+                                    &mut tmp as *mut _ as *mut c_void,
+                                    &mut ttp as *mut _ as *mut c_void,
+                                    &mut tsp as *mut _ as *mut c_void,
+                                    &mut ntp as *mut _ as *mut c_void,
+                                    &mut b_arg as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                    &mut ls_u as *mut _ as *mut c_void,
+                                    &mut lc_u as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: target `moe_tile_*` scratch holds at least 64 slots (`block * tk <= 48`).
+                                unsafe { self.k.moe_build_tiles.launch((1, 1, 1), (256, 1, 1), &mut b_args) }
+                                    .map_err(cuda_err)?;
+
+                                let total_slots = block * ds.cfg.num_experts_per_tok;
+                                let max_tiles = total_slots.min(local_exp_count + total_slots / 8).max(1) as u32;
+                                let mut g_args1: [*mut c_void; 16] = [
+                                    &mut gcp as *mut _ as *mut c_void,
+                                    &mut gsp as *mut _ as *mut c_void,
+                                    &mut gfp as *mut _ as *mut c_void,
+                                    &mut ucp as *mut _ as *mut c_void,
+                                    &mut usp as *mut _ as *mut c_void,
+                                    &mut ufp as *mut _ as *mut c_void,
+                                    &mut xp as *mut _ as *mut c_void,
+                                    &mut tmp as *mut _ as *mut c_void,
+                                    &mut ttp as *mut _ as *mut c_void,
+                                    &mut tsp as *mut _ as *mut c_void,
+                                    &mut ntp as *mut _ as *mut c_void,
+                                    &mut actp as *mut _ as *mut c_void,
+                                    &mut ei_u as *mut _ as *mut c_void,
+                                    &mut h_u as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                    &mut lim as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: grouped NVFP4 reads each DSpark expert ONCE per block tile.
+                                unsafe {
+                                    self.k.moe_nvfp4_grouped_gate_up_swiglu.launch(
+                                        (ei_u.div_ceil(4), max_tiles, 1),
+                                        (128, 1, 1),
+                                        &mut g_args1,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+
+                                let mut ds_out = self.scratch.moe_down_slots.ptr();
+                                let mut g_args2: [*mut c_void; 13] = [
+                                    &mut dcp as *mut _ as *mut c_void,
+                                    &mut dsp as *mut _ as *mut c_void,
+                                    &mut dfp as *mut _ as *mut c_void,
+                                    &mut actp as *mut _ as *mut c_void,
+                                    &mut wtp as *mut _ as *mut c_void,
+                                    &mut tmp as *mut _ as *mut c_void,
+                                    &mut ttp as *mut _ as *mut c_void,
+                                    &mut tsp as *mut _ as *mut c_void,
+                                    &mut ntp as *mut _ as *mut c_void,
+                                    &mut ds_out as *mut _ as *mut c_void,
+                                    &mut h_u as *mut _ as *mut c_void,
+                                    &mut ei_u as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: `moe_down_slots` covers `[min(16, max_batch) * top_k, h]`.
+                                unsafe {
+                                    self.k.moe_nvfp4_grouped_down_slots.launch(
+                                        (h_u.div_ceil(8), max_tiles, 1),
+                                        (128, 1, 1),
+                                        &mut g_args2,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+
+                                let mut r_args: [*mut c_void; 7] = [
+                                    &mut ds_out as *mut _ as *mut c_void,
+                                    &mut idp as *mut _ as *mut c_void,
+                                    &mut outp as *mut _ as *mut c_void,
+                                    &mut h_u as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                    &mut ls_u as *mut _ as *mut c_void,
+                                    &mut lc_u as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: deterministic reduction into `ds.mlp_out[block, h]`.
+                                unsafe {
+                                    self.k.moe_reduce_slots_accum.launch(
+                                        (h_u.div_ceil(256), b_u, 1),
+                                        (256, 1, 1),
+                                        &mut r_args,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+                            } else {
+                                let mut args1: [*mut c_void; 15] = [
+                                    &mut gcp as *mut _ as *mut c_void,
+                                    &mut gsp as *mut _ as *mut c_void,
+                                    &mut gfp as *mut _ as *mut c_void,
+                                    &mut ucp as *mut _ as *mut c_void,
+                                    &mut usp as *mut _ as *mut c_void,
+                                    &mut ufp as *mut _ as *mut c_void,
+                                    &mut xp as *mut _ as *mut c_void,
+                                    &mut idp as *mut _ as *mut c_void,
+                                    &mut actp as *mut _ as *mut c_void,
+                                    &mut ei_u as *mut _ as *mut c_void,
+                                    &mut h_u as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                    &mut ls_u as *mut _ as *mut c_void,
+                                    &mut lc_u as *mut _ as *mut c_void,
+                                    &mut lim as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: NVFP4 routed slabs hold `local_exp_count` experts.
+                                unsafe {
+                                    self.k.moe_nvfp4_gate_up_swiglu.launch(
+                                        (ei_u.div_ceil(4), tk_u, b_u),
+                                        (128, 1, 1),
+                                        &mut args1,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
+
+                                let mut args2: [*mut c_void; 12] = [
+                                    &mut dcp as *mut _ as *mut c_void,
+                                    &mut dsp as *mut _ as *mut c_void,
+                                    &mut dfp as *mut _ as *mut c_void,
+                                    &mut actp as *mut _ as *mut c_void,
+                                    &mut idp as *mut _ as *mut c_void,
+                                    &mut wtp as *mut _ as *mut c_void,
+                                    &mut outp as *mut _ as *mut c_void,
+                                    &mut h_u as *mut _ as *mut c_void,
+                                    &mut ei_u as *mut _ as *mut c_void,
+                                    &mut tk_u as *mut _ as *mut c_void,
+                                    &mut ls_u as *mut _ as *mut c_void,
+                                    &mut lc_u as *mut _ as *mut c_void,
+                                ];
+                                // SAFETY: NVFP4 routed down slab holds `local_exp_count` experts.
+                                unsafe {
+                                    self.k.moe_nvfp4_down_accum.launch(
+                                        (h_u.div_ceil(4), b_u, 1),
+                                        (128, 1, 1),
+                                        &mut args2,
+                                    )
+                                }
+                                .map_err(cuda_err)?;
                             }
-                            .map_err(cuda_err)?;
                         }
                         DevRoutedExperts::Bf16 { gate_w, up_w, down_w } => {
                             let mut gwp = gate_w.ptr();
@@ -4649,6 +5177,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         };
         let pending_len = vc.pending_len;
         let start_pos = vc.pending_start_pos;
+        let start_rope_pos = vc.pending_start_rope_pos;
         if keep == 0 || keep > pending_len {
             return Err(ModelError::Format(format!("commit_verified keep={keep} out of range 1..={pending_len}")));
         }
@@ -4692,6 +5221,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 let vc_ref = self.verify_ckpts.as_ref().unwrap();
                 let tail_elems = self.cfg.index_compress_ratio * idim;
                 self.launch_copy_u32(vc_ref.csa_pre_pos0[c_idx].ptr(), st.raw_pos0.ptr(), 1)?;
+                self.launch_copy_u32(vc_ref.csa_pre_rope0[c_idx].ptr(), st.raw_rope0.ptr(), 3)?;
                 self.launch_copy_u32(vc_ref.csa_pre_count[c_idx].ptr(), st.raw_count.ptr(), 1)?;
                 self.launch_copy_f32(vc_ref.csa_pre_wk[c_idx].ptr(), st.raw_wk.ptr(), tail_elems)?;
                 self.launch_copy_f32(vc_ref.csa_pre_wk_gate[c_idx].ptr(), st.raw_wk_gate.ptr(), tail_elems)?;
@@ -4704,16 +5234,20 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 let mut rwk = st.raw_wk.ptr();
                 let mut rwkg = st.raw_wk_gate.ptr();
                 let mut rp0_p = st.raw_pos0.ptr();
+                let mut rr0_p = st.raw_rope0.ptr();
                 let mut rcnt_p = st.raw_count.ptr();
                 let mut pk = st.pooled_keys.ptr();
                 let mut p_arg = start_pos as u32;
+                let mut rp_base = start_rope_pos;
+                let mut rp3_null: u64 = 0;
+                let mut hw_arg = (self.cfg.mrope_section[1] + self.cfg.mrope_section[2]) as u32;
                 let mut b_arg = keep as u32;
                 let mut r_u = ratio;
                 let mut id_u = idim as u32;
                 let mut rot_u = rope;
                 let mut eps_a = eps;
                 let mut th_a = theta;
-                let mut args: [*mut c_void; 17] = [
+                let mut args: [*mut c_void; 21] = [
                     &mut wkp as *mut _ as *mut c_void,
                     &mut wkgp as *mut _ as *mut c_void,
                     &mut ape as *mut _ as *mut c_void,
@@ -4722,9 +5256,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                     &mut rwk as *mut _ as *mut c_void,
                     &mut rwkg as *mut _ as *mut c_void,
                     &mut rp0_p as *mut _ as *mut c_void,
+                    &mut rr0_p as *mut _ as *mut c_void,
                     &mut rcnt_p as *mut _ as *mut c_void,
                     &mut pk as *mut _ as *mut c_void,
                     &mut p_arg as *mut _ as *mut c_void,
+                    &mut rp_base as *mut _ as *mut c_void,
+                    &mut rp3_null as *mut _ as *mut c_void,
+                    &mut hw_arg as *mut _ as *mut c_void,
                     &mut b_arg as *mut _ as *mut c_void,
                     &mut r_u as *mut _ as *mut c_void,
                     &mut id_u as *mut _ as *mut c_void,
@@ -4736,6 +5274,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 unsafe { self.k.csa_indexer_pool.launch((1, 1, 1), (128, 1, 1), &mut args) }.map_err(cuda_err)?;
             }
             self.pos = start_pos + keep;
+            self.rope_pos = start_rope_pos.saturating_add(keep as u32);
         }
 
         if self.dspark.is_some() {
@@ -5480,6 +6019,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 raw_wk: DevBuf::alloc_zeroed(dev, cfg.index_compress_ratio * cfg.index_head_dim * 4)?,
                 raw_wk_gate: DevBuf::alloc_zeroed(dev, cfg.index_compress_ratio * cfg.index_head_dim * 4)?,
                 raw_pos0: DevBuf::alloc_zeroed(dev, 4)?,
+                raw_rope0: DevBuf::alloc_zeroed(dev, 12)?,
                 raw_count: DevBuf::alloc_zeroed(dev, 4)?,
                 pooled_keys: DevBuf::alloc_zeroed(dev, max_blocks * cfg.index_head_dim * 4)?,
             });
@@ -5487,12 +6027,29 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
 
         let mb = PREFILL_CHUNK.min(max_seq);
         let max_inter = cfg.intermediate_size.max(cfg.moe_shared_expert_intermediate_size);
+        let max_local_inter = layers
+            .iter()
+            .map(|l| match &l.mlp {
+                DevMlp::Dense(s) => s.local_inter,
+                DevMlp::Moe { shared, .. } => shared.local_inter,
+            })
+            .max()
+            .unwrap_or(16)
+            .max(16);
         let max_tc_cols = h.max(kda_count).max(csa_v_count).max(max_inter).max(cfg.q_lora_rank);
+        let tk = cfg.num_experts_per_tok;
+        let ei = cfg.moe_intermediate_size;
+        let tc_moe_ok = ei.is_multiple_of(64) && h.is_multiple_of(64) && h <= 4096 && ei <= 4096;
+        let grouped_down_cap = if tc_moe_ok { 16usize.min(mb) } else { mb };
+        let max_slots = (mb * tk).max(64);
+        let max_jobs64 = max_slots.min(local_exp_count.max(1) + max_slots / 64).max(1);
         let scratch = Scratch {
             max_batch: mb,
             max_blocks,
             max_selected,
             tok_ids: DevBuf::alloc(dev, mb * 4)?,
+            rope_pos_3d: DevBuf::alloc(dev, mb * 3 * 4)?,
+            vis_idx: DevBuf::alloc(dev, mb * 4)?,
             hidden: DevBuf::alloc(dev, mb * h * 4)?,
             normed: DevBuf::alloc(dev, mb * h * 4)?,
             attn_out: DevMapped::alloc(dev, mb * h * 4)?,
@@ -5524,17 +6081,28 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             csa_blk_scores: DevBuf::alloc(dev, mb * max_blocks * 4)?,
             csa_sel_toks: DevBuf::alloc(dev, mb * max_selected * 4)?,
             csa_sel_counts: DevBuf::alloc(dev, mb * 4)?,
-            mlp_act: DevBuf::alloc(dev, mb * max_inter * 4)?,
-            mlp_up: DevBuf::alloc(dev, mb * max_inter * 4)?,
+            mlp_act: DevBuf::alloc(dev, mb * max_local_inter * 4)?,
+            mlp_up: DevBuf::alloc(dev, mb * max_local_inter * 4)?,
             router_logits: DevBuf::alloc(dev, mb * cfg.num_experts * 4)?,
-            expert_ids: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
-            expert_weights: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * 4)?,
-            moe_act: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * cfg.moe_intermediate_size * 4)?,
-            moe_down_slots: DevBuf::alloc(dev, mb * cfg.num_experts_per_tok * h * 4)?,
-            moe_tile_meta: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 2 * 4)?,
-            moe_tile_toks: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 8 * 4)?,
-            moe_tile_slots: DevBuf::alloc(dev, (mb * cfg.num_experts_per_tok).max(64) * 8 * 4)?,
+            expert_ids: DevBuf::alloc(dev, mb * tk * 4)?,
+            expert_weights: DevBuf::alloc(dev, mb * tk * 4)?,
+            moe_act: DevBuf::alloc(dev, mb * tk * ei * 4)?,
+            moe_down_slots: DevBuf::alloc(dev, grouped_down_cap.max(1) * tk * h * 4)?,
+            moe_tile_meta: DevBuf::alloc(dev, max_slots * 2 * 4)?,
+            moe_tile_toks: DevBuf::alloc(dev, max_slots * 8 * 4)?,
+            moe_tile_slots: DevBuf::alloc(dev, max_slots * 8 * 4)?,
             moe_num_tiles: DevBuf::alloc(dev, 4)?,
+            nvfp4_x_codes: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * (h / 2) } else { 64 })?,
+            nvfp4_x_scales: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * (h / 16) } else { 64 })?,
+            nvfp4_x_gscales: DevBuf::alloc(dev, if tc_moe_ok { mb * 2 * 4 } else { 64 })?,
+            nvfp4_act_codes: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * tk * (ei / 2) } else { 64 })?,
+            nvfp4_act_scales: DevBuf::alloc(dev, if tc_moe_ok { 3 * mb * tk * (ei / 16) } else { 64 })?,
+            nvfp4_act_gscales: DevBuf::alloc(dev, if tc_moe_ok { mb * tk * 2 * 4 } else { 64 })?,
+            moe_jobs64: DevBuf::alloc(dev, if tc_moe_ok { max_jobs64 * L3_NVFP4_JOB_WORDS * 4 } else { 64 })?,
+            moe_lslot_tok: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
+            moe_lslot_wt: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
+            moe_num_jobs: DevBuf::alloc(dev, 4)?,
+            moe_local_hits: DevBuf::alloc(dev, 4)?,
             logits_local: DevBuf::alloc(dev, L3_VERIFY_CAP.max(1) * local_vocab_count.max(1) * 4)?,
             lm_max_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
             lm_max_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
@@ -5561,6 +6129,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             local_vocab_count,
             max_seq,
             pos: 0,
+            rope_pos: 0,
             embed,
             final_norm,
             lm_head,
@@ -5739,12 +6308,17 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         self.pos
     }
 
+    fn rope_pos(&self) -> u32 {
+        self.rope_pos
+    }
+
     fn max_seq(&self) -> usize {
         self.max_seq
     }
 
     fn reset(&mut self) {
         self.pos = 0;
+        self.rope_pos = 0;
         if let Some(vc) = &mut self.verify_ckpts {
             vc.pending_len = 0;
         }
@@ -5765,6 +6339,7 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         }
         for st in &self.csa_states {
             zero_gpu(st.raw_pos0.ptr(), 1);
+            zero_gpu(st.raw_rope0.ptr(), 3);
             zero_gpu(st.raw_count.ptr(), 1);
         }
         if let Some(ds) = &mut self.dspark {
@@ -5810,6 +6385,57 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
             offset = end;
         }
         Ok(())
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        tokens: &[u32],
+        visual_embeds: &[f32],
+        rope_positions: &[Ling3RopePos],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return if compute_logits {
+                Err(ModelError::Format("prefill_multimodal with compute_logits requires at least one token".into()))
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        if rope_positions.len() != tokens.len() {
+            return Err(ModelError::Format(format!(
+                "rope_positions len {} != tokens len {}",
+                rope_positions.len(),
+                tokens.len()
+            )));
+        }
+        let h = self.cfg.hidden_size;
+        let img_id = self.cfg.image_token_id;
+        let vid_id = self.cfg.video_token_id;
+        let mut offset = 0usize;
+        let mut vis_offset = 0usize;
+        let mut last_logits = Vec::new();
+        while offset < tokens.len() {
+            let end = (offset + self.scratch.max_batch).min(tokens.len());
+            let chunk_toks = &tokens[offset..end];
+            let chunk_rope = &rope_positions[offset..end];
+            let chunk_vis_count = chunk_toks.iter().filter(|&&t| Some(t) == img_id || Some(t) == vid_id).count();
+            let vis_slice_end = (vis_offset + chunk_vis_count) * h;
+            if vis_slice_end > visual_embeds.len() {
+                return Err(ModelError::Format("visual_embeds shorter than visual placeholders".into()));
+            }
+            let chunk_vis = &visual_embeds[vis_offset * h..vis_slice_end];
+            self.forward_chunk_body_ext(chunk_toks, Some((chunk_vis, chunk_rope)), false, true)?;
+            if compute_logits && end == tokens.len() {
+                let lm_rows = self.launch_lm_head_rows(true, chunk_toks.len())?;
+                last_logits = self.download_full_logits_rows(lm_rows)?.pop().unwrap();
+            }
+            vis_offset += chunk_vis_count;
+            offset = end;
+        }
+        if vis_offset * h != visual_embeds.len() {
+            return Err(ModelError::Format("visual_embeds longer than visual placeholders".into()));
+        }
+        Ok(last_logits)
     }
 
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -5967,7 +6593,7 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         } else {
             None
         };
-        Ok(Ling3Snapshot { id: 0, pos: self.pos, kda, csa, dspark: dspark_snap })
+        Ok(Ling3Snapshot { id: 0, pos: self.pos, rope_pos: self.rope_pos, kda, csa, dspark: dspark_snap })
     }
 
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError> {
@@ -5975,6 +6601,7 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
             return Err(ModelError::Format("Ling3Snapshot layer count mismatch".into()));
         }
         self.pos = snap.pos;
+        self.rope_pos = snap.rope_pos;
         if let Some(vc) = &mut self.verify_ckpts {
             vc.pending_len = 0;
         }
@@ -5992,8 +6619,11 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
             self.dev.upload(&dst.raw_wk_gate.buf, f32_as_bytes(&src.raw_wk_gate)).map_err(cuda_err)?;
             let raw_count_u = [src.raw_count as u32];
             let raw_pos0_u = [snap.pos.saturating_sub(src.raw_count) as u32];
+            let r0 = snap.rope_pos.saturating_sub(src.raw_count as u32);
+            let raw_rope0_u = [r0, r0, r0];
             self.dev.upload(&dst.raw_count.buf, u32_as_bytes(&raw_count_u)).map_err(cuda_err)?;
             self.dev.upload(&dst.raw_pos0.buf, u32_as_bytes(&raw_pos0_u)).map_err(cuda_err)?;
+            self.dev.upload(&dst.raw_rope0.buf, u32_as_bytes(&raw_rope0_u)).map_err(cuda_err)?;
             if !src.pooled_keys.is_empty() {
                 self.dev.upload(&dst.pooled_keys.buf, f32_as_bytes(&src.pooled_keys)).map_err(cuda_err)?;
             }

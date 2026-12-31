@@ -1,0 +1,13 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase5b_vision_encoder_and_multimodal_mrope_match_cpu
+# Bug: GPU visual embedding scatter kernel returns without overwriting placeholder rows.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -177,5 +177,5 @@
+     if (c >= hidden_size) return;
+     unsigned int vi = vis_idx[b];
+     if (vi == 0xffffffffu) return;
+-    hidden[(size_t)b * hidden_size + c] = vis_embeds[(size_t)vi * hidden_size + c];
++    (void)vis_embeds;
+ }

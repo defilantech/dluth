@@ -477,8 +477,17 @@ pub fn encode(cfg: &Config, w: &Weights, patches: &[f32], grids: &[GridThw]) -> 
         );
     }
     let merged_seq = seq / merge_unit;
-    let mut merger_mid = vec![0.0f32; merged_seq * merged_h];
-    linear_bias_batch(w.merger_fc1_weight, w.merger_fc1_bias, &normed, merged_h, merged_h, merged_seq, &mut merger_mid);
+    let merger_mid_dim = w.merger_fc1_bias.len();
+    let mut merger_mid = vec![0.0f32; merged_seq * merger_mid_dim];
+    linear_bias_batch(
+        w.merger_fc1_weight,
+        w.merger_fc1_bias,
+        &normed,
+        merger_mid_dim,
+        merged_h,
+        merged_seq,
+        &mut merger_mid,
+    );
     for v in &mut merger_mid {
         *v = gelu_exact(*v);
     }
@@ -488,7 +497,7 @@ pub fn encode(cfg: &Config, w: &Weights, patches: &[f32], grids: &[GridThw]) -> 
         w.merger_fc2_bias,
         &merger_mid,
         cfg.out_hidden_size,
-        merged_h,
+        merger_mid_dim,
         merged_seq,
         &mut out,
     );

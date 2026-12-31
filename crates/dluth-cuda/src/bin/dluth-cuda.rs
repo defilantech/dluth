@@ -784,7 +784,7 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
             .map_err(|e| text(&e))?
     } else {
         let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
-        Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
+        Ling3Cuda::new_with_comm(&dev, &module, cfg.clone(), &weights, context, quant, Arc::clone(&comm))
             .map_err(|e| text(&e))?
     };
     let dspark_path = args.draft.clone().or_else(|| {
@@ -805,6 +805,53 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
             ds_path.display()
         );
     }
+
+    // Load the Ling-3.3 vision encoder (`model.visual.*` + `linear_proj.*`) on rank 0 only so
+    // worker ranks spend zero VRAM on vision weights.
+    let mut has_vision = false;
+    let vision_pack = if args.rank == 0 {
+        if let Some(vis_cfg) = cfg.vision {
+            let vision_env = std::env::var("DLUTH_LING3_VISION").ok().filter(|s| !s.trim().is_empty());
+            let vis_weights = if let Some(vpath) = vision_env {
+                let p = std::path::Path::new(&vpath);
+                let w = if p.is_file() { Weights::open_file(p) } else { Weights::open_dir(p) };
+                Some(w.map_err(|e| text(&e))?)
+            } else {
+                let vis_file = args.model.join("vision.safetensors");
+                if vis_file.exists() {
+                    Some(Weights::open_file(&vis_file).map_err(|e| text(&e))?)
+                } else {
+                    Weights::open_dir(&args.model)
+                        .ok()
+                        .filter(|w| w.info("model.visual.patch_embed.proj.weight").is_ok())
+                }
+            };
+            if let Some(vw) = vis_weights {
+                let vis =
+                    dluth_cuda::vision::CudaQwen4Vision::load_ling3(&dev, &module, &cfg, &vw).map_err(|e| text(&e))?;
+                let img_prep =
+                    dluth_model::ling3::load_ling3_image_preprocessor(&args.model, vis_cfg, args.max_image_pixels)
+                        .map_err(|e| text(&e))?;
+                let vid_prep = dluth_model::ling3::load_ling3_video_preprocessor(
+                    &args.model,
+                    vis_cfg,
+                    args.max_image_pixels,
+                    args.max_video_frames,
+                )
+                .map_err(|e| text(&e))?;
+                has_vision = true;
+                eprintln!("rank 0/{}: Ling-3.3 vision encoder loaded on GPU (images + video)", args.world_size);
+                Some((vis, img_prep, vid_prep))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     comm.barrier().map_err(|e| text(&e))?;
     eprintln!(
         "rank {}/{}: Ling-3.3 ready on GB10 after {:.1}s ({comm_desc})",
@@ -819,7 +866,7 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
     }
 
     if !args.prompt_batch_given {
-        args.options.prompt_batch = 256;
+        args.options.prompt_batch = 2048;
     }
     if has_dspark && !args.guesses_given {
         args.options.guesses = 5;
@@ -829,7 +876,12 @@ fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
     }
     let coordinated = dluth_model::ling3::CoordinatedLing3::new(model, Arc::clone(&comm));
     let mut engine = Ling3Engine::new(coordinated, &tokenizer, args.options.clone());
-    let summary = format!("context {context} tokens, {comm_desc}, expert_quant={quant:?}, dspark={has_dspark}");
+    if let Some((vis, img_prep, vid_prep)) = vision_pack {
+        engine = engine.with_vision(Box::new(vis), img_prep).with_video_prep(vid_prep);
+    }
+    let summary = format!(
+        "context {context} tokens, {comm_desc}, expert_quant={quant:?}, dspark={has_dspark}, vision={has_vision}"
+    );
     let res = cli::serve_engine(&mut engine, &args, &summary);
     dluth_model::ling3::shutdown_ling3_workers(comm.as_ref());
     res

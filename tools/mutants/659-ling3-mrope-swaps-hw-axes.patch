@@ -1,0 +1,17 @@
+# test: cargo test -p dluth-model --lib ling3::vision::tests
+# Bug: Ling-3.3 3D interleaved mRoPE swaps height and width coordinates.
+diff --git a/crates/dluth-model/src/ling3/vision.rs b/crates/dluth-model/src/ling3/vision.rs
+--- a/crates/dluth-model/src/ling3/vision.rs
++++ b/crates/dluth-model/src/ling3/vision.rs
+@@ -356,9 +356,9 @@
+     for f in 0..half {
+         let p = if f < hw_len {
+             if f % 2 == 0 {
+-                pos[1]
+-            } else {
+                 pos[2]
++            } else {
++                pos[1]
+             }
+         } else {
+             pos[0]

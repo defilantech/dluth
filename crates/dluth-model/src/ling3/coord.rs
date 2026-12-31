@@ -10,6 +10,8 @@ use crate::comm::Comm;
 use crate::error::ModelError;
 use crate::ling3::config::Ling3Config;
 use crate::ling3::model::{Ling3Ops, Ling3Snapshot};
+use crate::ling3::vision::Ling3RopePos;
+use dluth_core::{bf16_to_f32, f32_to_bf16};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -30,6 +32,7 @@ const OP_VERIFY_NEAR: u32 = 13;
 const OP_DSPARK_DRAFT: u32 = 14;
 const OP_COMMIT_VERIFIED: u32 = 15;
 const OP_PREFILL_CHUNK: u32 = 16;
+const OP_PREFILL_MULTIMODAL: u32 = 17;
 
 const CMD_LEN: usize = 12; // 48 bytes -> inline RoCE v2 RDMA send
 const CMD_INLINE_TOKS: usize = CMD_LEN - 2;
@@ -86,6 +89,10 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
 
     fn pos(&self) -> usize {
         self.inner.pos()
+    }
+
+    fn rope_pos(&self) -> u32 {
+        self.inner.rope_pos()
     }
 
     fn max_seq(&self) -> usize {
@@ -149,6 +156,64 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
             }
         }
         self.inner.prefill_chunk(tokens)
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        tokens: &[u32],
+        visual_embeds: &[f32],
+        rope_positions: &[Ling3RopePos],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return if compute_logits {
+                Err(ModelError::Format("prefill_multimodal requires at least one token".into()))
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        if self.comm.world_size() > 1 {
+            let mut cmd = [0u32; CMD_LEN];
+            cmd[0] = OP_PREFILL_MULTIMODAL;
+            cmd[1] = tokens.len() as u32;
+            cmd[2] = visual_embeds.len() as u32;
+            cmd[3] = u32::from(compute_logits);
+            self.comm.broadcast_u32(0, &mut cmd)?;
+
+            let mut tok_buf = tokens.to_vec();
+            self.comm.broadcast_u32(0, &mut tok_buf)?;
+
+            let mut rope_buf = Vec::with_capacity(rope_positions.len() * 3);
+            for &[t, h, w] in rope_positions {
+                rope_buf.push(t);
+                rope_buf.push(h);
+                rope_buf.push(w);
+            }
+            self.comm.broadcast_u32(0, &mut rope_buf)?;
+
+            if !visual_embeds.is_empty() {
+                // Pack visual embeddings as BF16 pairs into u32 words (2x less RDMA traffic, lossless for BF16 ViT).
+                let n_words = visual_embeds.len().div_ceil(2);
+                let mut packed = Vec::with_capacity(n_words);
+                let mut i = 0;
+                while i < visual_embeds.len() {
+                    let lo = f32_to_bf16(visual_embeds[i]) as u32;
+                    let hi = if i + 1 < visual_embeds.len() { f32_to_bf16(visual_embeds[i + 1]) as u32 } else { 0 };
+                    packed.push(lo | (hi << 16));
+                    i += 2;
+                }
+                self.comm.broadcast_u32(0, &mut packed)?;
+                let mut local_embeds = Vec::with_capacity(visual_embeds.len());
+                for &word in &packed {
+                    local_embeds.push(bf16_to_f32((word & 0xffff) as u16));
+                    if local_embeds.len() < visual_embeds.len() {
+                        local_embeds.push(bf16_to_f32((word >> 16) as u16));
+                    }
+                }
+                return self.inner.prefill_multimodal(tokens, &local_embeds, rope_positions, compute_logits);
+            }
+        }
+        self.inner.prefill_multimodal(tokens, visual_embeds, rope_positions, compute_logits)
     }
 
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -388,6 +453,28 @@ pub fn run_ling3_worker<M: Ling3Ops>(model: &mut M, comm: &dyn Comm) -> Result<L
             }
             OP_COMMIT_VERIFIED => {
                 model.commit_verified(cmd[1] as usize)?;
+            }
+            OP_PREFILL_MULTIMODAL => {
+                let n_toks = cmd[1] as usize;
+                let n_vis_elems = cmd[2] as usize;
+                let compute_logits = cmd[3] != 0;
+                let mut tokens = vec![0u32; n_toks];
+                comm.broadcast_u32(0, &mut tokens)?;
+                let mut rope_flat = vec![0u32; n_toks * 3];
+                comm.broadcast_u32(0, &mut rope_flat)?;
+                let rope_positions: Vec<Ling3RopePos> = rope_flat.as_chunks::<3>().0.to_vec();
+                let mut visual_embeds = Vec::with_capacity(n_vis_elems);
+                if n_vis_elems > 0 {
+                    let mut packed = vec![0u32; n_vis_elems.div_ceil(2)];
+                    comm.broadcast_u32(0, &mut packed)?;
+                    for &word in &packed {
+                        visual_embeds.push(bf16_to_f32((word & 0xffff) as u16));
+                        if visual_embeds.len() < n_vis_elems {
+                            visual_embeds.push(bf16_to_f32((word >> 16) as u16));
+                        }
+                    }
+                }
+                let _ = model.prefill_multimodal(&tokens, &visual_embeds, &rope_positions, compute_logits)?;
             }
             OP_RESET => {
                 model.reset();

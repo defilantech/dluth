@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase5a_tc_moe_fp8_64x64_and_kda_split4_match_oracles
+# Bug: Blackwell K=256 NVFP4 TC MoE gate/up kernel drops tensor scale2.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -4883,7 +4883,7 @@
+         __syncthreads();
+     }
+ 
+-    float s2 = is_up ? up_scale2[e] : gate_scale2[e];
++    float s2 = 1.0f;
+     float (*dst)[36] = is_up ? smem.epi.up : smem.epi.gate;
+     unsigned int c0_base = t * 2u;
+     unsigned int c1_base = c0_base + 1u;

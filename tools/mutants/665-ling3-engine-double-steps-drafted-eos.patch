@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine ling3_engine_preserves_live_prefix_when_drafted_eos_is_accepted
+# Bug: Ling-3.3 engine double-steps EOS when EOS was already committed as a drafted token, breaking live prefix reuse.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5861,7 +5861,7 @@
+                     hit_eos = true;
+                     // Only step `eos` when it came from the uncommitted `bonus_tok`; a drafted
+                     // `eos` was already committed by `commit_verified(1 + accepted)`.
+-                    if self.model.pos() < all_tokens.len() && self.model.pos() < capacity {
++                    if self.model.pos() < capacity {
+                         let _ = self.model.step_greedy(tok);
+                     }
+                     break;

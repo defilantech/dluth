@@ -161,6 +161,7 @@ pub struct CudaQwen4Vision<'m> {
     bias_gelu_exact: Kernel<'m>,
 
     cfg: Qwen4VisionConfig,
+    merger_mid_h: usize,
     patch_embed_w: Buffer,
     patch_embed_b: Buffer,
     pos_embed: Buffer,
@@ -292,6 +293,7 @@ impl<'m> CudaQwen4Vision<'m> {
 
             dev.synchronize().map_err(failed)?;
             let weight_bytes: usize = owned.iter().map(|b| b.bytes).sum();
+            let merger_mid_h = cfg.hidden_size * cfg.spatial_merge_size * cfg.spatial_merge_size;
             Ok(Self {
                 dev,
                 tiles,
@@ -306,6 +308,132 @@ impl<'m> CudaQwen4Vision<'m> {
                 bias_gelu_tanh,
                 bias_gelu_exact,
                 cfg,
+                merger_mid_h,
+                patch_embed_w,
+                patch_embed_b,
+                pos_embed,
+                blocks,
+                merger_norm_w,
+                merger_norm_b,
+                merger_fc1_w,
+                merger_fc1_b,
+                merger_fc2_w,
+                merger_fc2_b,
+                weight_bytes,
+            })
+        })();
+        if loaded.is_err() {
+            let _ = dev.synchronize();
+            for b in owned {
+                let _ = dev.free(b);
+            }
+        }
+        loaded
+    }
+
+    /// Validates and uploads Ling-3.3-flash `model.visual.*` and `linear_proj.{0,2}.*` weights.
+    ///
+    /// Ling-3.3 uses the same 27-layer `qwen3_moe_vit` backbone as Qwen4 with
+    /// `disable_merger_proj = true`, replacing `merger.linear_fc1/2` with `linear_proj.0`
+    /// (`[text_hidden, merged_h]`) + exact GELU + `linear_proj.2` (`[text_hidden, text_hidden]`).
+    pub fn load_ling3(
+        dev: &'m CudaDevice,
+        module: &'m Module<'m>,
+        cfg: &dluth_model::ling3::Ling3Config,
+        weights: &Weights,
+    ) -> Result<Self, ModelError> {
+        let Some(v) = cfg.vision else {
+            return Err(ModelError::Unsupported("Ling-3.3 checkpoint has no vision_config".into()));
+        };
+        let head_dim = v.hidden_size / v.num_heads;
+        if head_dim > MAX_HEAD_DIM {
+            return Err(ModelError::Unsupported(format!(
+                "vision head_dim {head_dim} exceeds CUDA kernel limit of {MAX_HEAD_DIM}"
+            )));
+        }
+        dluth_model::ling3::validate_vision_weights(weights, cfg)?;
+        let tiles = Bf16Tiles::new(dev, module).map_err(failed)?;
+        let matmat = Matmat::new(dev, module).map_err(failed)?;
+        let add_bias_pos_embed = module.kernel("vision_add_bias_pos_embed").map_err(failed)?;
+        let layernorm = module.kernel("vision_layernorm_f32").map_err(failed)?;
+        let qkv_bias_rope = module.kernel("vision_qkv_bias_rope").map_err(failed)?;
+        let attend_seg = module.kernel("vision_attend_seg").map_err(failed)?;
+        let attend_seg_tc_d72 = module.kernel("vision_attend_seg_tc_d72").map_err(failed)?;
+        let add_bias_residual = module.kernel("vision_add_bias_residual").map_err(failed)?;
+        let add_bias = module.kernel("vision_add_bias").map_err(failed)?;
+        let bias_gelu_tanh = module.kernel("vision_bias_gelu_tanh").map_err(failed)?;
+        let bias_gelu_exact = module.kernel("vision_bias_gelu_exact").map_err(failed)?;
+
+        let qcfg = Qwen4VisionConfig {
+            depth: v.depth,
+            hidden_size: v.hidden_size,
+            num_heads: v.num_heads,
+            intermediate_size: v.intermediate_size,
+            in_channels: v.in_channels,
+            patch_size: v.patch_size,
+            temporal_patch_size: v.temporal_patch_size,
+            spatial_merge_size: v.spatial_merge_size,
+            out_hidden_size: cfg.hidden_size,
+            num_position_embeddings: v.num_position_embeddings,
+            rope_theta: 10_000.0,
+            image_token_id: cfg.image_token_id.unwrap_or(0),
+            video_token_id: cfg.video_token_id.unwrap_or(0),
+            vision_start_token_id: cfg.vision_start_token_id.unwrap_or(0),
+            vision_end_token_id: cfg.vision_end_token_id.unwrap_or(0),
+        };
+        let merger_mid_h = cfg.hidden_size;
+
+        let mut owned = Vec::new();
+        let loaded = (|| -> Result<Self, ModelError> {
+            let vis = "model.visual";
+            let patch_embed_w = upload_bf16(dev, weights, &format!("{vis}.patch_embed.proj.weight"), &mut owned)?;
+            let patch_embed_b =
+                upload_f32_from_bf16(dev, weights, &format!("{vis}.patch_embed.proj.bias"), &mut owned)?;
+            let pos_embed = upload_f32_from_bf16(dev, weights, &format!("{vis}.pos_embed.weight"), &mut owned)?;
+
+            let mut blocks = Vec::with_capacity(v.depth);
+            for blk in 0..v.depth {
+                let p = format!("{vis}.blocks.{blk}");
+                blocks.push(DeviceBlock {
+                    norm1_w: upload_f32_from_bf16(dev, weights, &format!("{p}.norm1.weight"), &mut owned)?,
+                    norm1_b: upload_f32_from_bf16(dev, weights, &format!("{p}.norm1.bias"), &mut owned)?,
+                    qkv_w: upload_bf16(dev, weights, &format!("{p}.attn.qkv.weight"), &mut owned)?,
+                    qkv_b: upload_f32_from_bf16(dev, weights, &format!("{p}.attn.qkv.bias"), &mut owned)?,
+                    proj_w: upload_bf16(dev, weights, &format!("{p}.attn.proj.weight"), &mut owned)?,
+                    proj_b: upload_f32_from_bf16(dev, weights, &format!("{p}.attn.proj.bias"), &mut owned)?,
+                    norm2_w: upload_f32_from_bf16(dev, weights, &format!("{p}.norm2.weight"), &mut owned)?,
+                    norm2_b: upload_f32_from_bf16(dev, weights, &format!("{p}.norm2.bias"), &mut owned)?,
+                    fc1_w: upload_bf16(dev, weights, &format!("{p}.mlp.linear_fc1.weight"), &mut owned)?,
+                    fc1_b: upload_f32_from_bf16(dev, weights, &format!("{p}.mlp.linear_fc1.bias"), &mut owned)?,
+                    fc2_w: upload_bf16(dev, weights, &format!("{p}.mlp.linear_fc2.weight"), &mut owned)?,
+                    fc2_b: upload_f32_from_bf16(dev, weights, &format!("{p}.mlp.linear_fc2.bias"), &mut owned)?,
+                });
+            }
+
+            let merger_norm_w = upload_f32_from_bf16(dev, weights, &format!("{vis}.merger.norm.weight"), &mut owned)?;
+            let merger_norm_b = upload_f32_from_bf16(dev, weights, &format!("{vis}.merger.norm.bias"), &mut owned)?;
+            let merger_fc1_w = upload_bf16(dev, weights, "linear_proj.0.weight", &mut owned)?;
+            let merger_fc1_b = upload_f32_from_bf16(dev, weights, "linear_proj.0.bias", &mut owned)?;
+            let merger_fc2_w = upload_bf16(dev, weights, "linear_proj.2.weight", &mut owned)?;
+            let merger_fc2_b = upload_f32_from_bf16(dev, weights, "linear_proj.2.bias", &mut owned)?;
+
+            dev.synchronize().map_err(failed)?;
+            let weight_bytes: usize = owned.iter().map(|b| b.bytes).sum();
+            Ok(Self {
+                dev,
+                tiles,
+                matmat,
+                add_bias_pos_embed,
+                layernorm,
+                qkv_bias_rope,
+                attend_seg,
+                attend_seg_tc_d72,
+                add_bias_residual,
+                add_bias,
+                bias_gelu_tanh,
+                bias_gelu_exact,
+                cfg: qcfg,
+                merger_mid_h,
                 patch_embed_w,
                 patch_embed_b,
                 pos_embed,
@@ -441,6 +569,7 @@ impl<'m> CudaQwen4Vision<'m> {
             Bf16Tiles::packed_bytes(h, seq),
             Bf16Tiles::packed_bytes(inter, seq),
             Bf16Tiles::packed_bytes(merged_h, merged_seq),
+            Bf16Tiles::packed_bytes(self.merger_mid_h, merged_seq),
         ]
         .into_iter()
         .max()
@@ -455,7 +584,7 @@ impl<'m> CudaQwen4Vision<'m> {
         let attn_d = tmp.alloc(seq * h * 4)?;
         let proj_d = tmp.alloc(seq * h * 4)?;
         let mlp_mid_d = tmp.alloc(seq * inter * 4)?;
-        let merger_mid_d = tmp.alloc(merged_seq * merged_h * 4)?;
+        let merger_mid_d = tmp.alloc(merged_seq * self.merger_mid_h * 4)?;
         let out_d = tmp.alloc(merged_seq * out_h * 4)?;
 
         // 1. Patch embedding GEMM + bias + bilinear interpolated pos_embed.
@@ -580,11 +709,11 @@ impl<'m> CudaQwen4Vision<'m> {
         // then fc1 -> bias + exact GELU -> fc2 -> bias.
         self.launch_layernorm(&hidden_d, &self.merger_norm_w, &self.merger_norm_b, &normed_d, seq, h, eps)
             .map_err(failed)?;
-        self.linear(&self.merger_fc1_w, merged_h, merged_h, &normed_d, merged_seq, &merger_mid_d, &packed_d)
+        self.linear(&self.merger_fc1_w, self.merger_mid_h, merged_h, &normed_d, merged_seq, &merger_mid_d, &packed_d)
             .map_err(failed)?;
-        self.launch_unary_bias(&self.bias_gelu_exact, &merger_mid_d, &self.merger_fc1_b, merged_seq, merged_h)
+        self.launch_unary_bias(&self.bias_gelu_exact, &merger_mid_d, &self.merger_fc1_b, merged_seq, self.merger_mid_h)
             .map_err(failed)?;
-        self.linear(&self.merger_fc2_w, out_h, merged_h, &merger_mid_d, merged_seq, &out_d, &packed_d)
+        self.linear(&self.merger_fc2_w, out_h, self.merger_mid_h, &merger_mid_d, merged_seq, &out_d, &packed_d)
             .map_err(failed)?;
         self.launch_unary_bias(&self.add_bias, &out_d, &self.merger_fc2_b, merged_seq, out_h).map_err(failed)?;
 

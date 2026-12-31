@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test engine ling3_engine_multimodal_images_video_mrope_and_media_cache_isolation
+# Bug: Ling-3.3 engine drops SHA-256 media keys when saving prefix cache snapshots.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5182,7 +5182,7 @@
+             let pre_evicted = self.cache.evict_to_fit(bytes, reserved_bytes);
+             self.evict_entries(pre_evicted);
+             let (stored, evicted) =
+-                self.cache.insert_with_media_evicting(tokens, media, Ling3Cached { snapshot, served }, bytes);
++                self.cache.insert_with_media_evicting(tokens, Vec::new(), Ling3Cached { snapshot, served }, bytes);
+             if !stored {
+                 trim_host_heap();
+                 let _ = self.model.evict_snapshot(snap_id);

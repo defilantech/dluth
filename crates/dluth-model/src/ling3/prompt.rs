@@ -9,8 +9,8 @@
 //! - Tool calls use `<tool_call>{name}\n<arg_key>{k}</arg_key>\n<arg_value>{v}</arg_value>\n</tool_call>`.
 
 use crate::error::ModelError;
-use crate::inkling::prompt::{ContentPart, Message, Role, Tool, ToolCall};
-use crate::qwen4::prompt::{encode_segments, Segment};
+use crate::inkling::prompt::{ContentPart, Message, Role, Tool, ToolCall, VideoSource};
+use crate::qwen4::prompt::{encode_segments, Segment, VideoPromptLayout};
 use crate::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 
@@ -454,12 +454,301 @@ pub fn encode_more_turns_after(
     tools: &[Tool],
     opts: Ling3ChatOptions,
 ) -> Result<Vec<u32>, ModelError> {
-    let prefix = encode_chat(tok, &full_messages[..prefix_len], tools, opts)?;
+    let prefix_segs = conversation_segments(&full_messages[..prefix_len], tools, opts, false)?;
+    let prefix = encode_segments(tok, &prefix_segs)?;
     let full = encode_chat(tok, full_messages, tools, opts)?;
     if !full.starts_with(&prefix) {
         return Err(ModelError::Format("incremental Ling-3.3 prompt diverged from cached prefix".into()));
     }
     Ok(full[prefix.len()..].to_vec())
+}
+
+/// Token span `[start, end)` and SHA-256 content hash for an image or video in a Ling-3.3 prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ling3MediaSpan {
+    pub start: usize,
+    pub end: usize,
+    pub sha256: [u8; 32],
+}
+
+/// Encoded multimodal Ling-3.3-flash prompt with content-addressed image/video spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedLing3Multimodal {
+    pub tokens: Vec<u32>,
+    pub image_spans: Vec<Ling3MediaSpan>,
+    pub video_spans: Vec<Ling3MediaSpan>,
+}
+
+fn require_special_id(tok: &Tokenizer, token: &str) -> Result<u32, ModelError> {
+    tok.token_id(token)
+        .ok_or_else(|| ModelError::Format(format!("tokenizer missing required Ling-3.3 special token {token:?}")))
+}
+
+/// Encodes a full multimodal Ling-3.3-flash conversation, expanding each image into
+/// `<|vision_start|><|image_pad|> * N<|vision_end|>\n` and each video into
+/// `<|video_start|><{t:.1} seconds><|vision_start|><|video_pad|> * G<|vision_end|>...<|video_end|>`
+/// matching `processing_bailingmm2.py`.
+pub fn encode_chat_multimodal<FI, FV>(
+    tok: &Tokenizer,
+    messages: &[Message],
+    tools: &[Tool],
+    opts: Ling3ChatOptions,
+    base_offset: usize,
+    on_image: FI,
+    on_video: FV,
+) -> Result<EncodedLing3Multimodal, ModelError>
+where
+    FI: FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    FV: FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
+{
+    let segs = conversation_segments(messages, tools, opts, true)?;
+    expand_segments_multimodal(tok, &segs, messages, base_offset, on_image, on_video)
+}
+
+/// Encodes incremental follow-up turns (`messages[start_idx..]`) + generation prompt with
+/// multimodal expansion, without re-decoding media from earlier turns.
+pub fn encode_more_turns_after_multimodal<FI, FV>(
+    tok: &Tokenizer,
+    full_messages: &[Message],
+    start_idx: usize,
+    opts: Ling3ChatOptions,
+    base_offset: usize,
+    on_image: FI,
+    on_video: FV,
+) -> Result<EncodedLing3Multimodal, ModelError>
+where
+    FI: FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    FV: FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
+{
+    let tail = &full_messages[start_idx..];
+    let mut out = Vec::new();
+    let mut image_count = 0usize;
+    let mut video_count = 0usize;
+    for msg in &full_messages[..start_idx] {
+        for part in &msg.parts {
+            match part {
+                ContentPart::Image { .. } => image_count += 1,
+                ContentPart::Video { .. } => video_count += 1,
+                ContentPart::Text(_) => {}
+            }
+        }
+    }
+    let last_query_idx = last_real_user_query_index(full_messages);
+    let mut i = start_idx;
+    while i < full_messages.len() {
+        let msg = &full_messages[i];
+        match msg.role {
+            Role::System => {
+                push_role_header(&mut out, SYSTEM_ROLE);
+                push_message_segments(&mut out, msg, true, opts.add_vision_id, &mut image_count, &mut video_count);
+                out.push(seg_special(EOS_TOKEN));
+                i += 1;
+            }
+            Role::User => {
+                push_role_header(&mut out, HUMAN_ROLE);
+                push_message_segments(&mut out, msg, true, opts.add_vision_id, &mut image_count, &mut video_count);
+                out.push(seg_special(EOS_TOKEN));
+                i += 1;
+            }
+            Role::Assistant => {
+                let raw = render_message_plain(msg, true, opts.add_vision_id, &mut image_count, &mut video_count);
+                let (reasoning, mut content) = match &msg.reasoning {
+                    Some(r) if !r.is_empty() => (r.clone(), raw),
+                    _ => split_inline_think(&raw),
+                };
+                if !msg.tool_calls.is_empty() {
+                    content = content.trim_end_matches('\n').to_string();
+                }
+                push_role_header(&mut out, ASSISTANT_ROLE);
+                out.push(seg_data("\n"));
+                out.push(seg_special(THINK_START));
+                if (opts.preserve_thinking || i > last_query_idx) && !reasoning.is_empty() {
+                    let trimmed_r = reasoning.trim_matches('\n');
+                    if !trimmed_r.is_empty() {
+                        out.push(seg_data(trimmed_r));
+                    }
+                    out.push(seg_special(THINK_END));
+                    let trimmed_c = content.trim_start_matches('\n');
+                    if !trimmed_c.is_empty() {
+                        out.push(seg_data(trimmed_c));
+                    }
+                } else {
+                    out.push(seg_special(THINK_END));
+                    if !content.is_empty() {
+                        out.push(seg_data(&content));
+                    }
+                }
+                for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                    if (tc_idx == 0 && !content.is_empty()) || tc_idx > 0 {
+                        out.push(seg_data("\n"));
+                    }
+                    push_tool_call_segments(&mut out, tc);
+                }
+                out.push(seg_special(EOS_TOKEN));
+                i += 1;
+            }
+            Role::Tool => {
+                let batch_start = i;
+                let mut responses: Vec<(Option<&str>, Vec<Segment>, bool)> = Vec::new();
+                while i < full_messages.len() && full_messages[i].role == Role::Tool {
+                    let mut segs = Vec::new();
+                    let has_media = full_messages[i]
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::Video { .. }))
+                        || full_messages[i].content.contains(IMAGE_PAD_TOKEN)
+                        || full_messages[i].content.contains(VIDEO_PAD_TOKEN);
+                    push_message_segments(
+                        &mut segs,
+                        &full_messages[i],
+                        true,
+                        opts.add_vision_id,
+                        &mut image_count,
+                        &mut video_count,
+                    );
+                    responses.push((full_messages[i].tool_call_id.as_deref(), segs, has_media));
+                    i += 1;
+                }
+                let order = reorder_tool_batch(batch_start.checked_sub(1).map(|p| &full_messages[p]), &responses);
+                push_role_header(&mut out, OBSERVATION_ROLE);
+                for idx in order {
+                    out.push(seg_data("\n"));
+                    out.push(seg_special(TOOL_RESPONSE_START));
+                    out.push(seg_data("\n"));
+                    out.extend(responses[idx].1.iter().cloned());
+                    out.push(seg_data("\n"));
+                    out.push(seg_special(TOOL_RESPONSE_END));
+                }
+                out.push(seg_special(EOS_TOKEN));
+            }
+        }
+    }
+    push_role_header(&mut out, ASSISTANT_ROLE);
+    out.push(seg_data("\n"));
+    out.push(seg_special(THINK_START));
+    if !opts.enable_thinking {
+        out.push(seg_special(THINK_END));
+    }
+    expand_segments_multimodal(tok, &out, tail, base_offset, on_image, on_video)
+}
+
+fn expand_segments_multimodal<FI, FV>(
+    tok: &Tokenizer,
+    segs: &[Segment],
+    messages: &[Message],
+    base_offset: usize,
+    mut on_image: FI,
+    mut on_video: FV,
+) -> Result<EncodedLing3Multimodal, ModelError>
+where
+    FI: FnMut(&[u8], [u8; 32]) -> Result<usize, ModelError>,
+    FV: FnMut(&VideoSource, [u8; 32]) -> Result<VideoPromptLayout, ModelError>,
+{
+    let mut images_in_order: Vec<(&[u8], [u8; 32])> = Vec::new();
+    let mut videos_in_order: Vec<(&VideoSource, [u8; 32])> = Vec::new();
+    for msg in messages {
+        for part in &msg.parts {
+            match part {
+                ContentPart::Image { bytes, sha256 } => images_in_order.push((bytes.as_slice(), *sha256)),
+                ContentPart::Video { source, sha256 } => videos_in_order.push((source, *sha256)),
+                ContentPart::Text(_) => {}
+            }
+        }
+    }
+    let has_images = !images_in_order.is_empty();
+    let has_videos = !videos_in_order.is_empty();
+    if !has_images && !has_videos {
+        return Ok(EncodedLing3Multimodal {
+            tokens: encode_segments(tok, segs)?,
+            image_spans: Vec::new(),
+            video_spans: Vec::new(),
+        });
+    }
+
+    let vision_start_id = require_special_id(tok, VISION_START_TOKEN)?;
+    let vision_end_id = require_special_id(tok, VISION_END_TOKEN)?;
+    let image_pad_id = if has_images { Some(require_special_id(tok, IMAGE_PAD_TOKEN)?) } else { None };
+    let video_start_id = if has_videos { Some(require_special_id(tok, VIDEO_START_TOKEN)?) } else { None };
+    let video_end_id = if has_videos { Some(require_special_id(tok, VIDEO_END_TOKEN)?) } else { None };
+    let video_pad_id = if has_videos { Some(require_special_id(tok, VIDEO_PAD_TOKEN)?) } else { None };
+    let nl_ids = tok.encode("\n")?;
+
+    let mut tokens = Vec::new();
+    let mut image_spans = Vec::new();
+    let mut video_spans = Vec::new();
+    let mut pending: Vec<Segment> = Vec::new();
+    let mut img_cur = 0usize;
+    let mut vid_cur = 0usize;
+
+    let mut s = 0usize;
+    while s < segs.len() {
+        let is_img_triple = s + 2 < segs.len()
+            && segs[s].allow_special
+            && segs[s].text == VISION_START_TOKEN
+            && segs[s + 1].allow_special
+            && segs[s + 1].text == IMAGE_PAD_TOKEN
+            && segs[s + 2].allow_special
+            && segs[s + 2].text == VISION_END_TOKEN;
+        let is_vid_triple = s + 2 < segs.len()
+            && segs[s].allow_special
+            && segs[s].text == VIDEO_START_TOKEN
+            && segs[s + 1].allow_special
+            && segs[s + 1].text == VIDEO_PAD_TOKEN
+            && segs[s + 2].allow_special
+            && segs[s + 2].text == VIDEO_END_TOKEN;
+
+        if is_img_triple {
+            if !pending.is_empty() {
+                tokens.extend(encode_segments(tok, &pending)?);
+                pending.clear();
+            }
+            let (bytes, sha256) = images_in_order
+                .get(img_cur)
+                .copied()
+                .ok_or_else(|| ModelError::Format("image placeholder exceeds image inputs".into()))?;
+            img_cur += 1;
+            let n_toks = on_image(bytes, sha256)?;
+            let span_start = base_offset + tokens.len();
+            tokens.push(vision_start_id);
+            tokens.extend(std::iter::repeat_n(image_pad_id.expect("checked"), n_toks));
+            tokens.push(vision_end_id);
+            let span_end = base_offset + tokens.len();
+            tokens.extend_from_slice(&nl_ids);
+            image_spans.push(Ling3MediaSpan { start: span_start, end: span_end, sha256 });
+            s += 3;
+        } else if is_vid_triple {
+            if !pending.is_empty() {
+                tokens.extend(encode_segments(tok, &pending)?);
+                pending.clear();
+            }
+            let (source, sha256) = videos_in_order
+                .get(vid_cur)
+                .copied()
+                .ok_or_else(|| ModelError::Format("video placeholder exceeds video inputs".into()))?;
+            vid_cur += 1;
+            let layout = on_video(source, sha256)?;
+            let span_start = base_offset + tokens.len();
+            tokens.push(video_start_id.expect("checked"));
+            let vpad = video_pad_id.expect("checked");
+            for &ts in &layout.timestamps {
+                tokens.extend(tok.encode(&format!("<{ts:.1} seconds>"))?);
+                tokens.push(vision_start_id);
+                tokens.extend(std::iter::repeat_n(vpad, layout.tokens_per_group));
+                tokens.push(vision_end_id);
+            }
+            tokens.push(video_end_id.expect("checked"));
+            let span_end = base_offset + tokens.len();
+            video_spans.push(Ling3MediaSpan { start: span_start, end: span_end, sha256 });
+            s += 3;
+        } else {
+            pending.push(segs[s].clone());
+            s += 1;
+        }
+    }
+    if !pending.is_empty() {
+        tokens.extend(encode_segments(tok, &pending)?);
+    }
+    Ok(EncodedLing3Multimodal { tokens, image_spans, video_spans })
 }
 
 /// Parses Ling-3.3-flash assistant output into optional `<think>` reasoning, visible content,

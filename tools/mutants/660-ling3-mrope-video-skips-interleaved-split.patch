@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib ling3::vision::tests
+# Bug: Ling-3.3 mRoPE skips interleaved frame-timestamp video grid expansion.
+diff --git a/crates/dluth-model/src/ling3/vision.rs b/crates/dluth-model/src/ling3/vision.rs
+--- a/crates/dluth-model/src/ling3/vision.rs
++++ b/crates/dluth-model/src/ling3/vision.rs
+@@ -409,7 +409,7 @@
+ 
+     let mut expanded_vid_grids: Vec<GridThw> = Vec::new();
+     for &g in video_grids {
+-        if cfg.use_interleaved_frame_timestamp {
++        if false && cfg.use_interleaved_frame_timestamp {
+             for _ in 0..g.t {
+                 expanded_vid_grids.push(GridThw { t: 1, h: g.h, w: g.w });
+             }

@@ -7,6 +7,7 @@
 use crate::error::ModelError;
 use crate::ling3::config::{load_config, validate_weights, Ling3Config, Ling3LayerKind, Ling3WeightFormat};
 use crate::ling3::dspark::{Ling3DsparkCpu, Ling3DsparkSnapshot};
+use crate::ling3::vision::{ling3_mrope_cos_sin, Ling3RopePos};
 use crate::weights::Weights;
 use dluth_core::{bf16_to_f32, f32_to_bf16, DType};
 use dluth_kernels::blockfloat::{dot_mxfp4_row, dot_nvfp4_row, Mxfp4Row, Nvfp4Row};
@@ -275,6 +276,8 @@ pub struct Ling3Snapshot {
     /// Coordinator-assigned snapshot identifier (used by multi-rank workers to restore local state).
     pub id: u64,
     pub pos: usize,
+    /// Next 1D text RoPE position (`pos` for plain text; `max_mrope_coord + 1` after visual spans).
+    pub rope_pos: u32,
     pub kda: Vec<KdaLayerState>,
     pub csa: Vec<CsaLayerState>,
     pub dspark: Option<Ling3DsparkSnapshot>,
@@ -319,6 +322,10 @@ fn argmax_f32(logits: &[f32]) -> u32 {
 pub trait Ling3Ops {
     fn config(&self) -> &Ling3Config;
     fn pos(&self) -> usize;
+    /// Next 1D text RoPE position (`pos as u32` for text-only conversations).
+    fn rope_pos(&self) -> u32 {
+        self.pos() as u32
+    }
     fn max_seq(&self) -> usize;
     fn reset(&mut self);
     fn step(&mut self, token: u32) -> Result<Vec<f32>, ModelError>;
@@ -327,6 +334,19 @@ pub trait Ling3Ops {
     fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
         let _ = self.prefill(tokens)?;
         Ok(())
+    }
+    /// Prefills a multimodal prompt chunk where each `image_token_id` / `video_token_id` token in
+    /// `tokens` takes its input hidden state sequentially from `visual_embeds` (`[n_visual, hidden]`),
+    /// applying per-token 3D interleaved mRoPE `rope_positions` (`[tokens.len()]`). Returns logits
+    /// for the final token when `compute_logits` is true, or an empty vector otherwise.
+    fn prefill_multimodal(
+        &mut self,
+        _tokens: &[u32],
+        _visual_embeds: &[f32],
+        _rope_positions: &[Ling3RopePos],
+        _compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        Err(ModelError::Unsupported("multimodal prefill not supported by this backend".into()))
     }
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError>;
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError>;
@@ -383,6 +403,7 @@ pub struct Ling3Cpu {
     cfg: Ling3Config,
     max_seq: usize,
     pos: usize,
+    rope_pos: u32,
     embed: Vec<f32>,
     final_norm: Vec<f32>,
     lm_head: Vec<f32>,
@@ -580,6 +601,7 @@ impl Ling3Cpu {
             cfg,
             max_seq,
             pos: 0,
+            rope_pos: 0,
             embed,
             final_norm,
             lm_head,
@@ -646,13 +668,26 @@ impl Ling3Cpu {
         if tok >= self.cfg.vocab_size {
             return Err(ModelError::Format(format!("token id {tok} >= vocab_size {}", self.cfg.vocab_size)));
         }
+        let h = self.cfg.hidden_size;
+        let hidden = self.embed[tok * h..(tok + 1) * h].to_vec();
+        let rp = self.rope_pos;
+        self.rope_pos = rp.saturating_add(1);
+        self.forward_one(hidden, [rp, rp, rp], need_logits, inject_dspark)
+    }
+
+    fn forward_one(
+        &mut self,
+        mut hidden: Vec<f32>,
+        rope_pos: Ling3RopePos,
+        need_logits: bool,
+        inject_dspark: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         if self.pos >= self.max_seq {
             return Err(ModelError::Format(format!("sequence length {} reached max_seq {}", self.pos, self.max_seq)));
         }
 
         let pos = self.pos;
         let h = self.cfg.hidden_size;
-        let mut hidden = self.embed[tok * h..(tok + 1) * h].to_vec();
         let mut normed = vec![0.0f32; h];
         let mut attn_out = vec![0.0f32; h];
         let mut mlp_out = vec![0.0f32; h];
@@ -660,7 +695,11 @@ impl Ling3Cpu {
             self.dspark.as_ref().map(|d| d.config().target_layer_ids.clone()).unwrap_or_default();
         let mut captured_ctx = vec![0.0f32; target_ids.len() * h];
 
-        let (cos, sin) = rope_cos_sin(pos, self.cfg.qk_rope_head_dim, self.cfg.rope_theta);
+        let (cos, sin) = if rope_pos[0] == rope_pos[1] && rope_pos[1] == rope_pos[2] {
+            rope_cos_sin(rope_pos[0] as usize, self.cfg.qk_rope_head_dim, self.cfg.rope_theta)
+        } else {
+            ling3_mrope_cos_sin(rope_pos, self.cfg.qk_rope_head_dim, self.cfg.mrope_section, self.cfg.rope_theta)
+        };
         let half_rope = cos.len();
 
         for l in 0..self.cfg.num_hidden_layers {
@@ -940,12 +979,17 @@ impl Ling3Ops for Ling3Cpu {
         self.pos
     }
 
+    fn rope_pos(&self) -> u32 {
+        self.rope_pos
+    }
+
     fn max_seq(&self) -> usize {
         self.max_seq
     }
 
     fn reset(&mut self) {
         self.pos = 0;
+        self.rope_pos = 0;
         self.kda_states = Self::fresh_kda_states(&self.cfg, self.kda_states.len());
         self.csa_states = Self::fresh_csa_states(&self.cfg, self.csa_states.len());
         if let Some(ds) = &mut self.dspark {
@@ -1002,6 +1046,88 @@ impl Ling3Ops for Ling3Cpu {
         Ok(())
     }
 
+    fn prefill_multimodal(
+        &mut self,
+        tokens: &[u32],
+        visual_embeds: &[f32],
+        rope_positions: &[Ling3RopePos],
+        compute_logits: bool,
+    ) -> Result<Vec<f32>, ModelError> {
+        if tokens.is_empty() {
+            return if compute_logits {
+                Err(ModelError::Format("prefill_multimodal with compute_logits requires at least one token".into()))
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        if rope_positions.len() != tokens.len() {
+            return Err(ModelError::Format(format!(
+                "rope_positions len {} != tokens len {}",
+                rope_positions.len(),
+                tokens.len()
+            )));
+        }
+        if self.pos + tokens.len() > self.max_seq {
+            return Err(ModelError::Format(format!(
+                "prefill_multimodal of {} tokens at pos {} exceeds max_seq {}",
+                tokens.len(),
+                self.pos,
+                self.max_seq
+            )));
+        }
+        let h = self.cfg.hidden_size;
+        if !visual_embeds.len().is_multiple_of(h) {
+            return Err(ModelError::Format(format!(
+                "visual_embeds length {} not divisible by hidden_size {h}",
+                visual_embeds.len()
+            )));
+        }
+        let n_vis = visual_embeds.len() / h;
+        let img_id = self.cfg.image_token_id;
+        let vid_id = self.cfg.video_token_id;
+        let expected_vis = tokens.iter().filter(|&&t| Some(t) == img_id || Some(t) == vid_id).count();
+        if expected_vis != n_vis {
+            return Err(ModelError::Format(format!(
+                "visual placeholder count {expected_vis} != visual_embeds rows {n_vis}"
+            )));
+        }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
+
+        let last = tokens.len() - 1;
+        let mut vis_cursor = 0usize;
+        let mut max_rope = self.rope_pos.saturating_sub(1);
+        let mut has_any_rope = self.rope_pos > 0;
+        let mut final_logits = Vec::new();
+        for (i, (&tok, &rp)) in tokens.iter().zip(rope_positions).enumerate() {
+            let hidden = if Some(tok) == img_id || Some(tok) == vid_id {
+                let row = visual_embeds[vis_cursor * h..(vis_cursor + 1) * h].to_vec();
+                vis_cursor += 1;
+                row
+            } else {
+                let tid = tok as usize;
+                if tid >= self.cfg.vocab_size {
+                    return Err(ModelError::Format(format!("token id {tid} >= vocab_size {}", self.cfg.vocab_size)));
+                }
+                self.embed[tid * h..(tid + 1) * h].to_vec()
+            };
+            let m = rp[0].max(rp[1]).max(rp[2]);
+            if !has_any_rope || m > max_rope {
+                max_rope = m;
+                has_any_rope = true;
+            }
+            let want_logits = compute_logits && i == last;
+            let (logits, _) = self.forward_one(hidden, rp, want_logits, true)?;
+            if want_logits {
+                final_logits = logits;
+            }
+        }
+        if has_any_rope {
+            self.rope_pos = max_rope.saturating_add(1);
+        }
+        Ok(final_logits)
+    }
+
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
         if self.pos + tokens.len() > self.max_seq {
             return Err(ModelError::Format(format!(
@@ -1022,6 +1148,7 @@ impl Ling3Ops for Ling3Cpu {
             self.pending_verify_snaps.push(Ling3Snapshot {
                 id: 0,
                 pos: self.pos,
+                rope_pos: self.rope_pos,
                 kda: self.kda_states.clone(),
                 csa: self.csa_states.clone(),
                 dspark: None,
@@ -1037,6 +1164,7 @@ impl Ling3Ops for Ling3Cpu {
         Ok(Ling3Snapshot {
             id: 0,
             pos: self.pos,
+            rope_pos: self.rope_pos,
             kda: self.kda_states.clone(),
             csa: self.csa_states.clone(),
             dspark: self.dspark.as_ref().map(Ling3DsparkCpu::snapshot),
@@ -1048,6 +1176,7 @@ impl Ling3Ops for Ling3Cpu {
             return Err(ModelError::Format("Ling3Snapshot layer count mismatch".into()));
         }
         self.pos = snap.pos;
+        self.rope_pos = snap.rope_pos;
         self.kda_states = snap.kda.clone();
         self.csa_states = snap.csa.clone();
         if let (Some(ds), Some(ds_snap)) = (&mut self.dspark, &snap.dspark) {
@@ -1082,6 +1211,7 @@ impl Ling3Ops for Ling3Cpu {
         }
         let target_snap = &self.pending_verify_snaps[keep - 1];
         self.pos = target_snap.pos;
+        self.rope_pos = target_snap.rope_pos;
         self.kda_states = target_snap.kda.clone();
         self.csa_states = target_snap.csa.clone();
         if let Some(ds) = &mut self.dspark {
