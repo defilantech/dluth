@@ -1207,6 +1207,249 @@ impl<'t> NemoChonkReplyReader<'t> {
     }
 }
 
+/// Token IDs for Ling-3.3-flash reply streaming (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`, `<|role_end|>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ling3Markers {
+    pub think_open: Option<u32>,
+    pub think_close: Option<u32>,
+    pub tool_call_open: Option<u32>,
+    pub tool_call_close: Option<u32>,
+    pub eos: Option<u32>,
+}
+
+impl Ling3Markers {
+    pub fn of(tokenizer: &Tokenizer) -> Self {
+        Self {
+            think_open: tokenizer.token_id(dluth_model::ling3::prompt::THINK_START),
+            think_close: tokenizer.token_id(dluth_model::ling3::prompt::THINK_END),
+            tool_call_open: tokenizer.token_id(dluth_model::ling3::prompt::TOOL_CALL_START),
+            tool_call_close: tokenizer.token_id(dluth_model::ling3::prompt::TOOL_CALL_END),
+            eos: tokenizer.token_id(dluth_model::ling3::prompt::EOS_TOKEN),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ling3Channel {
+    Thinking,
+    Text,
+    ToolCall,
+    Done,
+}
+
+const LING3_TC_OPEN: &str = dluth_model::ling3::prompt::TOOL_CALL_START;
+const LING3_TC_CLOSE: &str = dluth_model::ling3::prompt::TOOL_CALL_END;
+
+fn ling3_tc_prefix_suffix_len(s: &str) -> usize {
+    let max_k = s.len().min(LING3_TC_OPEN.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if s.is_char_boundary(s.len() - k) && LING3_TC_OPEN.is_char_boundary(k) && s.ends_with(&LING3_TC_OPEN[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
+/// Streams a Ling-3.3-flash reply into `Delta::Reasoning`, `Delta::Content`, and XML `Delta::ToolCall`.
+pub struct Ling3ReplyReader<'t> {
+    tokenizer: &'t Tokenizer,
+    markers: Ling3Markers,
+    channel: Ling3Channel,
+    tools_enabled: bool,
+    call_id_prefix: String,
+    pending: Vec<u32>,
+    held_text: String,
+    tool_raw: String,
+    next_tool_index: usize,
+    reasoning_tokens: usize,
+}
+
+impl<'t> Ling3ReplyReader<'t> {
+    pub fn new(
+        tokenizer: &'t Tokenizer,
+        markers: Ling3Markers,
+        thinking: bool,
+        tools_enabled: bool,
+        call_id_prefix: impl Into<String>,
+    ) -> Self {
+        Self {
+            tokenizer,
+            markers,
+            channel: if thinking { Ling3Channel::Thinking } else { Ling3Channel::Text },
+            tools_enabled,
+            call_id_prefix: call_id_prefix.into(),
+            pending: Vec::new(),
+            held_text: String::new(),
+            tool_raw: String::new(),
+            next_tool_index: 0,
+            reasoning_tokens: 0,
+        }
+    }
+
+    pub fn reasoning_tokens(&self) -> usize {
+        self.reasoning_tokens
+    }
+
+    pub fn in_thinking(&self) -> bool {
+        self.channel == Ling3Channel::Thinking
+    }
+
+    pub fn has_tool_calls(&self) -> bool {
+        self.next_tool_index > 0
+    }
+
+    fn drain_pending(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let text = self.tokenizer.decode(&self.pending);
+        self.pending.clear();
+        Some(text)
+    }
+
+    fn emit_tool_block(&mut self, raw: &str, out: &mut Vec<Delta>) {
+        let wrapped = format!("{LING3_TC_OPEN}{raw}{LING3_TC_CLOSE}");
+        let parsed = dluth_model::ling3::parse_ling3_reply(&wrapped, false);
+        if !parsed.tool_calls.is_empty() {
+            for mut call in parsed.tool_calls {
+                let index = self.next_tool_index;
+                self.next_tool_index += 1;
+                call.id = format!("{}_{}", self.call_id_prefix, index + 1);
+                out.push(Delta::ToolCall { index, call });
+            }
+        } else {
+            out.push(Delta::Content(wrapped));
+        }
+    }
+
+    fn process_tool_chunk(&mut self, chunk: &str, out: &mut Vec<Delta>) {
+        self.tool_raw.push_str(chunk);
+        if let Some(close_at) = self.tool_raw.find(LING3_TC_CLOSE) {
+            let body = self.tool_raw[..close_at].to_string();
+            let after = self.tool_raw[close_at + LING3_TC_CLOSE.len()..].to_string();
+            self.tool_raw.clear();
+            self.channel = Ling3Channel::Text;
+            self.emit_tool_block(&body, out);
+            if !after.is_empty() {
+                self.emit_text_chunk(&after, out);
+            }
+        }
+    }
+
+    fn emit_text_chunk(&mut self, chunk: &str, out: &mut Vec<Delta>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.tools_enabled {
+            out.push(Delta::Content(chunk.to_string()));
+            return;
+        }
+        self.held_text.push_str(chunk);
+        if let Some(open_at) = self.held_text.find(LING3_TC_OPEN) {
+            if open_at > 0 {
+                out.push(Delta::Content(self.held_text[..open_at].to_string()));
+            }
+            let rest = self.held_text[open_at + LING3_TC_OPEN.len()..].to_string();
+            self.held_text.clear();
+            self.channel = Ling3Channel::ToolCall;
+            self.tool_raw.clear();
+            self.process_tool_chunk(&rest, out);
+            return;
+        }
+        let keep = ling3_tc_prefix_suffix_len(&self.held_text);
+        let emit_len = self.held_text.len() - keep;
+        if emit_len > 0 {
+            let ready = self.held_text[..emit_len].to_string();
+            self.held_text.drain(..emit_len);
+            out.push(Delta::Content(ready));
+        }
+    }
+
+    pub fn push(&mut self, token: u32, out: &mut Vec<Delta>) {
+        if self.channel == Ling3Channel::Done {
+            return;
+        }
+        let m = self.markers;
+        if m.eos == Some(token) {
+            self.finish(out);
+            self.channel = Ling3Channel::Done;
+            return;
+        }
+        if m.think_open == Some(token) {
+            if let Some(t) = self.drain_pending() {
+                if self.channel == Ling3Channel::Text {
+                    self.emit_text_chunk(&t, out);
+                }
+            }
+            self.channel = Ling3Channel::Thinking;
+            return;
+        }
+        if m.think_close == Some(token) {
+            if let Some(t) = self.drain_pending() {
+                if self.channel == Ling3Channel::Thinking {
+                    out.push(Delta::Reasoning(t));
+                }
+            }
+            self.channel = Ling3Channel::Text;
+            return;
+        }
+        if self.tools_enabled && m.tool_call_open == Some(token) && self.channel == Ling3Channel::Text {
+            if let Some(t) = self.drain_pending() {
+                self.emit_text_chunk(&t, out);
+            }
+            if !self.held_text.is_empty() {
+                out.push(Delta::Content(std::mem::take(&mut self.held_text)));
+            }
+            self.channel = Ling3Channel::ToolCall;
+            self.tool_raw.clear();
+            return;
+        }
+        if self.tools_enabled && m.tool_call_close == Some(token) && self.channel == Ling3Channel::ToolCall {
+            if let Some(t) = self.drain_pending() {
+                self.tool_raw.push_str(&t);
+            }
+            let body = std::mem::take(&mut self.tool_raw);
+            self.channel = Ling3Channel::Text;
+            self.emit_tool_block(&body, out);
+            return;
+        }
+
+        if self.channel == Ling3Channel::Thinking {
+            self.reasoning_tokens += 1;
+        }
+        self.pending.push(token);
+        let text = self.tokenizer.decode(&self.pending);
+        if text.ends_with('\u{FFFD}') && self.pending.len() < HELD_TOKENS {
+            return;
+        }
+        self.pending.clear();
+        match self.channel {
+            Ling3Channel::Thinking => out.push(Delta::Reasoning(text)),
+            Ling3Channel::Text => self.emit_text_chunk(&text, out),
+            Ling3Channel::ToolCall => self.process_tool_chunk(&text, out),
+            Ling3Channel::Done => {}
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut Vec<Delta>) {
+        if let Some(t) = self.drain_pending() {
+            match self.channel {
+                Ling3Channel::Thinking => out.push(Delta::Reasoning(t)),
+                Ling3Channel::Text => self.emit_text_chunk(&t, out),
+                Ling3Channel::ToolCall => self.process_tool_chunk(&t, out),
+                Ling3Channel::Done => {}
+            }
+        }
+        if !self.held_text.is_empty() {
+            out.push(Delta::Content(std::mem::take(&mut self.held_text)));
+        }
+        if !self.tool_raw.is_empty() {
+            let raw = std::mem::take(&mut self.tool_raw);
+            out.push(Delta::Content(format!("{LING3_TC_OPEN}{raw}")));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1852,5 +2095,65 @@ mod tests {
         assert_eq!(calls[0].id, "nc_1");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments, "{\"city\": \"Paris\"}");
+    }
+
+    #[test]
+    fn ling3_reply_reader_streams_reasoning_content_and_xml_tool_calls() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let markers = Ling3Markers::of(&tok);
+        let mut ids = Vec::new();
+        ids.extend(tok.encode("plan").unwrap());
+        ids.push(tok.token_id("</think>").unwrap());
+        ids.extend(tok.encode("checking ").unwrap());
+        ids.push(tok.token_id("<tool_call>").unwrap());
+        ids.extend(tok.encode("get_weather\n").unwrap());
+        ids.push(tok.token_id("<arg_key>").unwrap());
+        ids.extend(tok.encode("city").unwrap());
+        ids.push(tok.token_id("</arg_key>").unwrap());
+        ids.extend(tok.encode("\n").unwrap());
+        ids.push(tok.token_id("<arg_value>").unwrap());
+        ids.extend(tok.encode("Dublin").unwrap());
+        ids.push(tok.token_id("</arg_value>").unwrap());
+        ids.extend(tok.encode("\n").unwrap());
+        ids.push(tok.token_id("</tool_call>").unwrap());
+        ids.push(tok.token_id("<|role_end|>").unwrap());
+
+        let mut reader = Ling3ReplyReader::new(&tok, markers, true, true, "l3");
+        let mut deltas = Vec::new();
+        for id in ids {
+            reader.push(id, &mut deltas);
+        }
+        reader.finish(&mut deltas);
+
+        let reasoning: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Reasoning(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let calls: Vec<&ToolCall> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::ToolCall { call, .. } => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "plan");
+        assert_eq!(content, "checking ");
+        assert_eq!(reader.reasoning_tokens(), 4);
+        assert!(reader.has_tool_calls());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "l3_1");
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, "{\"city\":\"Dublin\"}");
     }
 }

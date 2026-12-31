@@ -5,8 +5,9 @@ use crate::safetensors::{SafetensorsFile, TensorInfo};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const INDEX_FILES: &[&str] = &["model.safetensors.index.json", "consolidated.safetensors.index.json"];
-const SINGLE_FILES: &[&str] = &["model.safetensors", "consolidated.safetensors"];
+const INDEX_FILES: &[&str] =
+    &["model.safetensors.index.json", "consolidated.safetensors.index.json", "draft_model.safetensors.index.json"];
+const SINGLE_FILES: &[&str] = &["model.safetensors", "consolidated.safetensors", "draft_model.safetensors"];
 
 /// Every tensor of a model, by name, across however many shard files hold them.
 pub struct Weights {

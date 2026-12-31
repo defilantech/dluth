@@ -9,8 +9,9 @@
 use crate::api::{ChatRequest, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{
-    DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Markers, MuseGlimmerMarkers, MuseGlimmerReplyReader,
-    NemoChonkMarkers, NemoChonkReplyReader, Qwen4Markers, Qwen4ReplyReader, ReplyReader, StopFilter,
+    DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Ling3Markers, Ling3ReplyReader, Markers, MuseGlimmerMarkers,
+    MuseGlimmerReplyReader, NemoChonkMarkers, NemoChonkReplyReader, Qwen4Markers, Qwen4ReplyReader, ReplyReader,
+    StopFilter,
 };
 use dluth_model::comm::{bf16_to_f32, f32_to_bf16_rne};
 use dluth_model::deepseek_v41::{
@@ -23,6 +24,10 @@ use dluth_model::deepseek_v41::{
 use dluth_model::inkling::prompt::{chat, more_turns, Effort, Message, Role, Tool, ToolCall, VideoSource};
 use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::inkling::{Drafter, Inkling, LookupDrafter, Ops};
+use dluth_model::ling3::{
+    encode_chat as encode_ling3_chat, encode_more_turns_after as encode_ling3_more_turns_after, Ling3ChatOptions,
+    Ling3Ops, Ling3Snapshot,
+};
 use dluth_model::muse_glimmer::{
     encode_chat as encode_muse_glimmer_chat, encode_chat_multimodal as encode_muse_glimmer_chat_multimodal,
     encode_more_turns_after as encode_muse_glimmer_more_turns_after,
@@ -4973,6 +4978,630 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
     }
 }
 
+#[derive(Clone)]
+struct Ling3Served {
+    messages: Vec<Message>,
+    tools: Vec<Tool>,
+    thinking: bool,
+    text: Vec<u32>,
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+}
+
+struct Ling3Live {
+    tokens: Vec<u32>,
+    served: Option<Ling3Served>,
+}
+
+struct Ling3Cached {
+    snapshot: Ling3Snapshot,
+    served: Option<Ling3Served>,
+}
+
+/// A Ling-3.3-flash model answering OpenAI-compatible chat requests, with prefix caching over
+/// KDA recurrent/conv states and CSA MLA/indexer caches plus lossless n-gram suffix speculation.
+pub struct Ling3Engine<'t, M: Ling3Ops> {
+    model: M,
+    tokenizer: &'t Tokenizer,
+    markers: Ling3Markers,
+    eos: u32,
+    options: Options,
+    live: Option<Ling3Live>,
+    cache: PrefixCache<Ling3Cached>,
+    requests: u64,
+}
+
+impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
+    pub fn new(model: M, tokenizer: &'t Tokenizer, options: Options) -> Self {
+        let eos = model.config().eos_token_id;
+        let markers = Ling3Markers::of(tokenizer);
+        let cache = PrefixCache::new(options.cache_bytes);
+        Self { model, tokenizer, markers, eos, options, live: None, cache, requests: 0 }
+    }
+
+    pub fn cached_prefixes(&self) -> usize {
+        self.cache.len()
+    }
+
+    fn matches_served(served: &Ling3Served, request: &ChatRequest, thinking: bool) -> bool {
+        let n = served.messages.len();
+        served.thinking == thinking
+            && served.tools == request.tools
+            && request.messages.len() > n
+            && request.messages[..n] == served.messages[..]
+            && request.messages[n].role == Role::Assistant
+            && request.messages[n].content.trim() == served.content.trim()
+            && request.messages[n].tool_calls == served.tool_calls
+            && request.messages[n]
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .is_none_or(|r| r.trim() == served.reasoning.trim())
+    }
+
+    fn evict_entries(&mut self, evicted: Vec<crate::cache::CacheEntry<Ling3Cached>>) {
+        if evicted.is_empty() {
+            return;
+        }
+        let ids: Vec<u64> = evicted.iter().map(|e| e.state.snapshot.id).collect();
+        drop(evicted);
+        trim_host_heap();
+        for id in ids {
+            let _ = self.model.evict_snapshot(id);
+        }
+    }
+
+    fn save_snapshot(&mut self, tokens: Vec<u32>, served: Option<Ling3Served>, reserved_bytes: usize) {
+        let budget = self.cache.budget_bytes();
+        if budget == 0 || tokens.is_empty() {
+            return;
+        }
+        if let Ok(snapshot) = self.model.snapshot() {
+            let snap_id = snapshot.id;
+            let bytes = snapshot.byte_size() + tokens.len() * std::mem::size_of::<u32>();
+            if bytes > budget {
+                let _ = self.model.evict_snapshot(snap_id);
+                return;
+            }
+            let pre_evicted = self.cache.evict_to_fit(bytes, reserved_bytes);
+            self.evict_entries(pre_evicted);
+            let (stored, evicted) =
+                self.cache.insert_with_media_evicting(tokens, Vec::new(), Ling3Cached { snapshot, served }, bytes);
+            if !stored {
+                trim_host_heap();
+                let _ = self.model.evict_snapshot(snap_id);
+            }
+            self.evict_entries(evicted);
+        }
+    }
+
+    fn flush_live(&mut self, reserved_bytes: usize) {
+        if let Some(live) = self.live.take() {
+            if self.model.pos() == live.tokens.len() {
+                self.save_snapshot(live.tokens, live.served, reserved_bytes);
+            }
+        }
+    }
+
+    fn prepare_prompt(&self, request: &ChatRequest, thinking: bool) -> Result<Vec<u32>, EngineError> {
+        if request.messages.iter().any(Message::has_media) {
+            return Err(EngineError::Refused("Ling-3.3 vision serving is not implemented yet".into()));
+        }
+        let opts = Ling3ChatOptions { enable_thinking: thinking, ..Default::default() };
+        let live_served =
+            self.live.as_ref().and_then(|l| l.served.as_ref()).filter(|s| Self::matches_served(s, request, thinking));
+        let cache_served = self
+            .cache
+            .find_best(|entry| entry.state.served.as_ref().is_some_and(|s| Self::matches_served(s, request, thinking)))
+            .and_then(|idx| self.cache.get(idx))
+            .and_then(|entry| entry.state.served.as_ref());
+        let matched = match (live_served, cache_served) {
+            (Some(l), Some(c)) if l.text.len() >= c.text.len() => Some(l),
+            (Some(_), Some(c)) => Some(c),
+            (Some(l), None) => Some(l),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(served) = matched {
+            let n = served.messages.len();
+            let more = encode_ling3_more_turns_after(self.tokenizer, &request.messages, n + 1, &request.tools, opts)
+                .map_err(refused)?;
+            let mut tokens = served.text.clone();
+            tokens.extend(more);
+            return Ok(tokens);
+        }
+        encode_ling3_chat(self.tokenizer, &request.messages, &request.tools, opts).map_err(refused)
+    }
+
+    fn feed(
+        &mut self,
+        tokens: &[u32],
+        on_progress: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<f32>, usize, bool), ModelError> {
+        let live_exact = self.live.as_ref().is_some_and(|l| {
+            self.model.pos() == l.tokens.len() && l.tokens.len() < tokens.len() && tokens.starts_with(&l.tokens)
+        });
+        let best_cached =
+            self.cache.find_best(|entry| entry.tokens.len() < tokens.len() && tokens.starts_with(&entry.tokens));
+        let live_len = if live_exact { self.live.as_ref().map_or(0, |l| l.tokens.len()) } else { 0 };
+        let cache_len = best_cached.and_then(|i| self.cache.get(i)).map_or(0, |e| e.tokens.len());
+
+        let start = if live_len >= cache_len && live_len > 0 {
+            self.live = None;
+            live_len
+        } else if let Some(idx) = best_cached {
+            let snap_bytes = self.cache.get(idx).map_or(0, |e| e.bytes);
+            self.flush_live(snap_bytes);
+            let snap = self.cache.touch(idx).state.snapshot.clone();
+            let len = snap.pos;
+            self.model.restore(&snap)?;
+            len
+        } else {
+            self.flush_live(0);
+            self.model.reset();
+            0
+        };
+
+        let chunk_sz = self.options.prompt_batch.max(1);
+        let mut cursor = start;
+        let mut logits = Vec::new();
+        while cursor < tokens.len() {
+            if !on_progress() {
+                self.live = Some(Ling3Live { tokens: tokens[..cursor].to_vec(), served: None });
+                return Ok((Vec::new(), start, true));
+            }
+            let end = (cursor + chunk_sz).min(tokens.len());
+            if end < tokens.len() {
+                self.model.prefill_chunk(&tokens[cursor..end])?;
+            } else {
+                logits = self.model.prefill(&tokens[cursor..end])?;
+            }
+            cursor = end;
+        }
+        Ok((logits, start, false))
+    }
+
+    pub fn into_model(self) -> M {
+        self.model
+    }
+}
+
+impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
+    fn name(&self) -> &str {
+        &self.options.name
+    }
+
+    fn chat(
+        &mut self,
+        request: &ChatRequest,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.chat_with_progress(request, &mut || true, sink)
+    }
+
+    fn chat_with_progress(
+        &mut self,
+        request: &ChatRequest,
+        on_progress: &mut dyn FnMut() -> bool,
+        sink: &mut dyn FnMut(Delta) -> bool,
+    ) -> Result<(Finish, Usage), EngineError> {
+        self.requests += 1;
+        let effort = request.effort.unwrap_or(self.options.effort);
+        let thinking = !matches!(effort, Effort::None);
+        let prompt = self.prepare_prompt(request, thinking)?;
+        let capacity = self.model.max_seq();
+        if prompt.len() >= capacity {
+            return Err(EngineError::Refused(format!(
+                "the conversation is {} tokens long, and the context holds {capacity}",
+                prompt.len()
+            )));
+        }
+        let room = capacity - prompt.len();
+        let max_new = request.max_tokens.unwrap_or(room).min(room);
+        if max_new == 0 {
+            return Err(EngineError::Refused("no new tokens were asked for".into()));
+        }
+
+        let started = Instant::now();
+        let (logits, reused, cancelled) = self.feed(&prompt, on_progress).map_err(refused)?;
+        let prompt_seconds = started.elapsed().as_secs_f64();
+        if cancelled {
+            return Ok((
+                Finish::Stop,
+                Usage {
+                    prompt_tokens: prompt.len(),
+                    completion_tokens: 0,
+                    reused_tokens: reused,
+                    prompt_seconds,
+                    ..Usage::default()
+                },
+            ));
+        }
+        let min_prompt_snap = if self.model.config().num_hidden_layers >= 32 { 128 } else { 1 };
+        if reused < prompt.len() && prompt.len() >= min_prompt_snap {
+            self.save_snapshot(prompt.clone(), None, 0);
+        }
+
+        let mut sampler = Sampler::new(Sampling {
+            temperature: request.temperature.unwrap_or(self.options.temperature),
+            top_p: request.top_p.unwrap_or(self.options.top_p),
+            top_k: request.top_k.unwrap_or(self.options.top_k),
+            presence_penalty: request.presence_penalty.unwrap_or(self.options.presence_penalty),
+            seed: request.seed.unwrap_or_else(|| {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }),
+        });
+        if thinking {
+            sampler.reset_seen_on(self.markers.think_close);
+        }
+
+        let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
+        let tools_enabled = !request.tools.is_empty();
+        let call_prefix = format!("call_{}", self.requests);
+        let mut reader = Ling3ReplyReader::new(self.tokenizer, self.markers, thinking, tools_enabled, call_prefix);
+        let mut stops = StopFilter::new(&request.stop);
+
+        let mut all_tokens = prompt.clone();
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls = Vec::new();
+        let mut deltas_buf = Vec::new();
+        let mut generated = 0usize;
+        let mut sweeps = 0usize;
+        let mut guessed = 0usize;
+        let mut guessed_right = 0usize;
+        let mut stopped = false;
+        let mut listener_gone = false;
+        let mut hit_eos = false;
+        let suffix_depth = if self.options.guesses > 0 { self.options.guesses.min(15) } else { 0 };
+        let mut suffix_cooldown = 0usize;
+
+        let gen_started = Instant::now();
+        let mut emit_deltas = |deltas: &mut Vec<Delta>,
+                               content: &mut String,
+                               reasoning: &mut String,
+                               tool_calls: &mut Vec<ToolCall>,
+                               stopped: &mut bool,
+                               listener_gone: &mut bool| {
+            for delta in deltas.drain(..) {
+                if *stopped || *listener_gone {
+                    break;
+                }
+                match delta {
+                    Delta::Reasoning(r) => {
+                        reasoning.push_str(&r);
+                        if !sink(Delta::Reasoning(r)) {
+                            *listener_gone = true;
+                        }
+                    }
+                    Delta::Content(text) => {
+                        let (ready, hit) = stops.push(&text);
+                        *stopped |= hit;
+                        if !ready.is_empty() {
+                            content.push_str(&ready);
+                            if !sink(Delta::Content(ready)) {
+                                *listener_gone = true;
+                            }
+                        }
+                    }
+                    Delta::ToolCall { index, call } => {
+                        tool_calls.push(call.clone());
+                        if !sink(Delta::ToolCall { index, call }) {
+                            *listener_gone = true;
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut last_tok = {
+            let forced_think_end = thinking_budget > 0
+                && reader.in_thinking()
+                && reader.reasoning_tokens() >= thinking_budget
+                && self.markers.think_close.is_some();
+            if forced_think_end {
+                self.markers.think_close.expect("checked above")
+            } else {
+                sampler.pick(&logits)
+            }
+        };
+        generated += 1;
+        sweeps += 1;
+        all_tokens.push(last_tok);
+        reader.push(last_tok, &mut deltas_buf);
+        emit_deltas(&mut deltas_buf, &mut content, &mut reasoning, &mut tool_calls, &mut stopped, &mut listener_gone);
+        if last_tok == self.eos {
+            hit_eos = true;
+            if self.model.pos() < capacity {
+                let _ = self.model.step(last_tok);
+            }
+        }
+
+        while generated < max_new && !hit_eos && !stopped && !listener_gone {
+            let forced_think_end = thinking_budget > 0
+                && reader.in_thinking()
+                && reader.reasoning_tokens() >= thinking_budget
+                && self.markers.think_close.is_some();
+            let rem_think = if thinking_budget > 0 && reader.in_thinking() {
+                thinking_budget.saturating_sub(reader.reasoning_tokens())
+            } else {
+                usize::MAX
+            };
+            let room_left = capacity.saturating_sub(self.model.pos() + 1);
+            let max_rem = max_new.saturating_sub(generated + 1).min(room_left).min(rem_think.saturating_sub(1));
+            let suffix_want = if forced_think_end { 0 } else { suffix_depth.min(max_rem) };
+
+            let dspark_block = self.model.dspark_block_size();
+            let dspark_want = if forced_think_end || self.options.guesses == 0 {
+                0
+            } else {
+                dspark_block.min(self.options.guesses).min(max_rem)
+            };
+
+            let suffix_min_len = if dspark_want > 0 { 6 } else { 3 };
+            let (drafts, from_suffix) = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 4
+            {
+                let hist = &all_tokens[..all_tokens.len() - 1];
+                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, 4);
+                if cand.len() >= suffix_min_len {
+                    (cand, true)
+                } else if dspark_want > 0 {
+                    let (mut ds_toks, ds_confs) = self.model.dspark_draft(last_tok, dspark_want).map_err(refused)?;
+                    // Keep full draft block when O(1) commit_verified is available (tiled verify
+                    // costs nearly the same for 6 vs 3 tokens and reuses one warm CUDA Graph).
+                    if !self.model.supports_commit_verified() && ds_toks.len() > 1 && ds_confs.len() == ds_toks.len() {
+                        let mut joint = 1.0f32;
+                        let mut keep_n = 1usize;
+                        for (i, &c) in ds_confs.iter().enumerate() {
+                            joint *= c.clamp(0.0, 1.0);
+                            if i == 0 || joint >= 0.08 {
+                                keep_n = i + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        ds_toks.truncate(keep_n);
+                    }
+                    (ds_toks, false)
+                } else {
+                    (Vec::new(), false)
+                }
+            } else if dspark_want > 0 {
+                let (mut ds_toks, ds_confs) = self.model.dspark_draft(last_tok, dspark_want).map_err(refused)?;
+                if !self.model.supports_commit_verified() && ds_toks.len() > 1 && ds_confs.len() == ds_toks.len() {
+                    let mut joint = 1.0f32;
+                    let mut keep_n = 1usize;
+                    for (i, &c) in ds_confs.iter().enumerate() {
+                        joint *= c.clamp(0.0, 1.0);
+                        if i == 0 || joint >= 0.08 {
+                            keep_n = i + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    ds_toks.truncate(keep_n);
+                }
+                (ds_toks, false)
+            } else {
+                (Vec::new(), false)
+            };
+
+            if drafts.is_empty() {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                let next = if forced_think_end {
+                    let _ = self.model.step_greedy(last_tok).map_err(refused)?;
+                    self.markers.think_close.expect("checked above")
+                } else if sampler.is_greedy_no_penalty() {
+                    self.model.step_greedy(last_tok).map_err(refused)?
+                } else if let Some(delta) = sampler.near_reach_delta() {
+                    match self.model.step_near(last_tok, delta).map_err(refused)? {
+                        Some(rows) => sampler.pick_from_top(&rows),
+                        None => {
+                            let l = self.model.step(last_tok).map_err(refused)?;
+                            sampler.pick(&l)
+                        }
+                    }
+                } else {
+                    let l = self.model.step(last_tok).map_err(refused)?;
+                    sampler.pick(&l)
+                };
+                sweeps += 1;
+                generated += 1;
+                all_tokens.push(next);
+                reader.push(next, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                last_tok = next;
+                if next == self.eos {
+                    hit_eos = true;
+                    if self.model.pos() < capacity {
+                        let _ = self.model.step_greedy(next);
+                    }
+                }
+                continue;
+            }
+
+            // Lossless speculative verification with O(1) `commit_verified` when supported, or
+            // snapshot + verify_tokens + exact rollback on mismatch otherwise.
+            let can_commit = self.model.supports_commit_verified();
+            let pre_snap = if can_commit { None } else { Some(self.model.snapshot().map_err(refused)?) };
+            let mut verify_seq = Vec::with_capacity(1 + drafts.len());
+            verify_seq.push(last_tok);
+            verify_seq.extend_from_slice(&drafts);
+            let greedy_picks = if sampler.is_greedy_no_penalty() {
+                Some(self.model.verify_tokens_greedy(&verify_seq).map_err(refused)?)
+            } else {
+                None
+            };
+            let near_rows = if greedy_picks.is_none() {
+                match sampler.near_reach_delta() {
+                    Some(delta) => self.model.verify_tokens_near(&verify_seq, delta).map_err(refused)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let verified_logits = if greedy_picks.is_none() && near_rows.is_none() {
+                Some(self.model.verify_tokens(&verify_seq).map_err(refused)?)
+            } else {
+                None
+            };
+            sweeps += 1;
+            guessed += drafts.len();
+
+            let mut pick_at = |idx: usize| -> u32 {
+                if let Some(picks) = &greedy_picks {
+                    picks[idx]
+                } else if let Some(rows) = &near_rows {
+                    sampler.pick_from_top(&rows[idx])
+                } else {
+                    sampler.pick(&verified_logits.as_ref().expect("checked")[idx])
+                }
+            };
+
+            let mut accepted = 0usize;
+            let mut bonus_tok = None;
+            let mut mismatched = false;
+            for (i, &draft_tok) in drafts.iter().enumerate() {
+                let target_tok = pick_at(i);
+                if target_tok == draft_tok {
+                    accepted += 1;
+                    guessed_right += 1;
+                } else {
+                    bonus_tok = Some(target_tok);
+                    mismatched = true;
+                    break;
+                }
+            }
+            if !mismatched {
+                bonus_tok = Some(pick_at(drafts.len()));
+            }
+            if from_suffix && accepted == 0 {
+                suffix_cooldown = 4;
+            } else if !from_suffix {
+                suffix_cooldown = suffix_cooldown.saturating_sub(1);
+            }
+
+            // Commit the accepted prefix (`1 + accepted` tokens): O(1) via `commit_verified` when
+            // supported, or snapshot restore + replay otherwise.
+            let total_emit = accepted + usize::from(bonus_tok.is_some());
+            if can_commit {
+                self.model.commit_verified(1 + accepted).map_err(refused)?;
+            } else if let Some(pre_snap) = pre_snap {
+                if accepted < drafts.len() {
+                    self.model.restore(&pre_snap).map_err(refused)?;
+                    let mut replay = Vec::with_capacity(1 + accepted);
+                    replay.push(last_tok);
+                    replay.extend_from_slice(&drafts[..accepted]);
+                    let _ = self.model.prefill_greedy(&replay).map_err(refused)?;
+                }
+                if pre_snap.id != 0 {
+                    let _ = self.model.evict_snapshot(pre_snap.id);
+                }
+            }
+
+            let mut emitted_seq = Vec::with_capacity(total_emit);
+            emitted_seq.extend_from_slice(&drafts[..accepted]);
+            if let Some(bt) = bonus_tok {
+                emitted_seq.push(bt);
+            }
+            for &tok in &emitted_seq {
+                if generated >= max_new || hit_eos || stopped || listener_gone {
+                    break;
+                }
+                generated += 1;
+                all_tokens.push(tok);
+                reader.push(tok, &mut deltas_buf);
+                emit_deltas(
+                    &mut deltas_buf,
+                    &mut content,
+                    &mut reasoning,
+                    &mut tool_calls,
+                    &mut stopped,
+                    &mut listener_gone,
+                );
+                last_tok = tok;
+                if tok == self.eos {
+                    hit_eos = true;
+                    if self.model.pos() < capacity {
+                        let _ = self.model.step(tok);
+                    }
+                    break;
+                }
+            }
+        }
+
+        if !stopped && !listener_gone {
+            reader.finish(&mut deltas_buf);
+            emit_deltas(
+                &mut deltas_buf,
+                &mut content,
+                &mut reasoning,
+                &mut tool_calls,
+                &mut stopped,
+                &mut listener_gone,
+            );
+            let tail = stops.finish();
+            if !tail.is_empty() {
+                content.push_str(&tail);
+                let _ = sink(Delta::Content(tail));
+            }
+        }
+
+        let decode_seconds = gen_started.elapsed().as_secs_f64();
+        let finish = if !tool_calls.is_empty() {
+            Finish::ToolCalls
+        } else if hit_eos || stopped || listener_gone {
+            Finish::Stop
+        } else {
+            Finish::Length
+        };
+
+        let live_pos = self.model.pos();
+        let live_served = if hit_eos && live_pos == all_tokens.len() {
+            Some(Ling3Served {
+                messages: request.messages.clone(),
+                tools: request.tools.clone(),
+                thinking,
+                text: all_tokens.clone(),
+                content,
+                reasoning,
+                tool_calls,
+            })
+        } else {
+            None
+        };
+        if live_pos > 0 && live_pos <= all_tokens.len() {
+            self.live = Some(Ling3Live { tokens: all_tokens[..live_pos].to_vec(), served: live_served });
+        } else {
+            self.live = None;
+        }
+
+        let usage = Usage {
+            prompt_tokens: prompt.len(),
+            completion_tokens: generated,
+            reasoning_tokens: reader.reasoning_tokens(),
+            reused_tokens: reused,
+            prompt_seconds,
+            generation_seconds: decode_seconds,
+            sweeps,
+            guessed,
+            guessed_right,
+        };
+        Ok((finish, usage))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{effective_prefill_chunk, ImageEmbedCache, ImageEmbedKey, INTERLEAVED_PREFILL_CHUNK};
@@ -5635,6 +6264,148 @@ mod tests {
         assert_eq!(
             u2.reused_tokens, expected_turn1_total,
             "Turn 2 must restore Turn 1's full served prefix (including [THINK]...[/THINK]) even when client strips reasoning"
+        );
+    }
+
+    #[test]
+    fn ling3_engine_answers_chat_reuses_prefix_and_speculates_losslessly() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Engine, Ling3Engine, Options};
+        use crate::reply::Delta;
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let cpu_plain =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let cpu_spec =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+
+        let opts_plain = Options {
+            name: "tiny-ling3".into(),
+            guesses: 0,
+            temperature: 0.0,
+            effort: Effort::None,
+            cache_bytes: 64 * 1024 * 1024,
+            ..Options::default()
+        };
+        let opts_spec = Options { guesses: 8, ..opts_plain.clone() };
+        // Wrap real `Ling3Cpu` so the first 4 generated tokens deterministically match an earlier
+        // 4-token span in the prompt, forcing `ngram_suffix_draft` to draft a suffix that then
+        // partially mismatches and exercises real `Ling3Cpu::snapshot` / `verify_tokens` / `restore`.
+        use dluth_model::ling3::{Ling3Config, Ling3Ops, Ling3Snapshot};
+        struct GuidedLing3 {
+            inner: dluth_model::ling3::Ling3Cpu,
+            prompt_len: usize,
+            guide: Vec<u32>,
+        }
+        impl GuidedLing3 {
+            fn apply_guide(&self, pos_after: usize, logits: &mut [f32]) {
+                let step = pos_after.saturating_sub(self.prompt_len);
+                if let Some(&tok) = self.guide.get(step) {
+                    if (tok as usize) < logits.len() {
+                        logits[tok as usize] += 1000.0;
+                    }
+                }
+            }
+        }
+        impl Ling3Ops for GuidedLing3 {
+            fn config(&self) -> &Ling3Config {
+                self.inner.config()
+            }
+            fn pos(&self) -> usize {
+                self.inner.pos()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.step(token)?;
+                self.apply_guide(self.inner.pos(), &mut l);
+                Ok(l)
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.prefill(tokens)?;
+                self.apply_guide(self.inner.pos(), &mut l);
+                Ok(l)
+            }
+            fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+                let start_pos = self.inner.pos();
+                let mut out = self.inner.verify_tokens(tokens)?;
+                for (i, l) in out.iter_mut().enumerate() {
+                    self.apply_guide(start_pos + i + 1, l);
+                }
+                Ok(out)
+            }
+            fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let user_text = "alpha beta gamma delta epsilon zeta eta theta";
+        let full_prompt = dluth_model::ling3::encode_chat(
+            &tok,
+            &[Message::text(Role::User, user_text)],
+            &[],
+            dluth_model::ling3::Ling3ChatOptions { enable_thinking: false, ..Default::default() },
+        )
+        .unwrap();
+        let guide = full_prompt[2..6].to_vec();
+        let prompt_len = full_prompt.len();
+        let mut e_plain =
+            Ling3Engine::new(GuidedLing3 { inner: cpu_plain, prompt_len, guide: guide.clone() }, &tok, opts_plain);
+        let mut e_spec = Ling3Engine::new(GuidedLing3 { inner: cpu_spec, prompt_len, guide }, &tok, opts_spec);
+
+        let req1 = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, user_text)],
+            tools: Vec::new(),
+            max_tokens: Some(10),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(7),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: true,
+            effort: Some(Effort::None),
+        };
+        let mut out_plain = String::new();
+        let (f1, u1) = e_plain
+            .chat(&req1, &mut |d| {
+                if let Delta::Content(s) = d {
+                    out_plain.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        let mut out_spec = String::new();
+        let (f2, u2) = e_spec
+            .chat(&req1, &mut |d| {
+                if let Delta::Content(s) = d {
+                    out_spec.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(f1, f2);
+        assert_eq!(u1.completion_tokens, 10);
+        assert_eq!(u2.completion_tokens, 10);
+        assert!(u2.guessed > 0, "expected suffix speculation to draft at least once");
+        assert_eq!(out_plain, out_spec, "lossless suffix speculation must match plain greedy decode");
+        assert_eq!(
+            e_spec.into_model().pos(),
+            e_plain.into_model().pos(),
+            "suffix speculation rollback must leave model position identical to plain decode"
         );
     }
 }

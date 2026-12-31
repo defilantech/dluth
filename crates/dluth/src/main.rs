@@ -1162,7 +1162,31 @@ fn serve(args: &[String]) -> Result<(), Failure> {
             }
             dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
         }
-        ModelKind::Ling3 => Err(Failure::Refused("serve does not support Ling-3.3 yet".into())),
+        ModelKind::Ling3 => {
+            if args.max_batch > 1 {
+                return Err(Failure::Refused("--max-batch > 1 is not yet supported for Ling-3.3 models".into()));
+            }
+            let cfg = dluth_model::ling3::load_config(&args.model).map_err(refused)?;
+            let context = if args.context_given {
+                if args.context > cfg.max_position_embeddings {
+                    return Err(Failure::Refused(format!(
+                        "--context {} exceeds the model's limit of {}",
+                        args.context, cfg.max_position_embeddings
+                    )));
+                }
+                args.context
+            } else {
+                cfg.max_position_embeddings.min(8192)
+            };
+            let weights = Weights::open_dir(&args.model).map_err(refused)?;
+            let tokenizer = Tokenizer::from_dir(&args.model).map_err(refused)?;
+            let model =
+                dluth_model::ling3::Ling3Cpu::new(cfg, &weights, context, dluth_model::ling3::Ling3ExpertQuant::Native)
+                    .map_err(refused)?;
+            let mut engine = dluth_serve::engine::Ling3Engine::new(model, &tokenizer, args.options.clone());
+            let summary = format!("context {context} tokens");
+            dluth_serve::cli::serve_engine(&mut engine, &args, &summary).map_err(Failure::Failed)
+        }
     }
 }
 

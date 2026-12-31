@@ -1,0 +1,13 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_mla_d512_8head_matches_generic_and_cpu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -3208,7 +3208,7 @@
+     }
+ 
+     if (!valid) return;
+-    float factor = l3_sigmoid(g_head[(size_t)b * local_nh + hi]) / l_sum;
++    float factor = 1.0f / l_sum;
+     #pragma unroll
+     for (unsigned int m = 0; m < 16u; ++m) {
+         sm_ctx[warp][m * 32u + lane] = ctx_reg[m] * factor;

@@ -30,7 +30,7 @@ use dluth_model::qwen4::{self, Qwen4};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
 use dluth_serve::cli;
-use dluth_serve::engine::{DeepseekV41Engine, MuseGlimmerEngine, Qwen4Engine};
+use dluth_serve::engine::{DeepseekV41Engine, Ling3Engine, MuseGlimmerEngine, Qwen4Engine};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -595,6 +595,7 @@ fn shard_ling3(args: &[String]) -> Result<(), String> {
 fn generate_ling3(args: &[String]) -> Result<(), String> {
     let mut model = None;
     let mut shard = None;
+    let mut dspark = None;
     let mut prompt = String::from("Hello! Briefly introduce yourself in two sentences.");
     let mut max_new = 64usize;
     let mut context = 8192usize;
@@ -610,6 +611,7 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
         match flag.as_str() {
             "--model" => model = Some(std::path::PathBuf::from(val()?)),
             "--shard" => shard = Some(std::path::PathBuf::from(val()?)),
+            "--dspark" => dspark = Some(std::path::PathBuf::from(val()?)),
             "--prompt" => prompt = val()?.clone(),
             "--max-new" => max_new = val()?.parse().map_err(|_| "--max-new must be an integer".to_string())?,
             "--context" => context = val()?.parse().map_err(|_| "--context must be an integer".to_string())?,
@@ -674,6 +676,22 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
         Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
             .map_err(|e| e.to_string())?
     };
+    if let Some(ds_dir) = &dspark {
+        let ds_t0 = Instant::now();
+        let ds_quant = if std::env::var("DLUTH_DSPARK_BF16").is_ok_and(|v| v == "1") {
+            dluth_model::ling3::Ling3ExpertQuant::Native
+        } else {
+            dluth_model::ling3::Ling3ExpertQuant::Nvfp4
+        };
+        ling.attach_dspark_with_quant(ds_dir, ds_quant).map_err(|e| e.to_string())?;
+        eprintln!(
+            "rank {rank}/{world_size}: attached DSpark drafter ({ds_quant:?}) in {:.1}s",
+            ds_t0.elapsed().as_secs_f64()
+        );
+    }
+    if world_size > 1 {
+        comm.barrier().map_err(|e| e.to_string())?;
+    }
     eprintln!("rank {rank}/{world_size}: loaded in {:.1}s", load_t0.elapsed().as_secs_f64());
 
     let eos = dluth_model::ling3::Ling3Ops::config(&ling).eos_token_id;
@@ -719,6 +737,104 @@ fn generate_ling3(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn serve_ling3(mut args: cli::ServeArgs) -> Result<(), String> {
+    if args.max_batch > 1 {
+        return Err("--max-batch > 1 is not yet supported for Ling-3.3 models".into());
+    }
+    let text = |e: &dyn std::fmt::Display| e.to_string();
+    let cfg = dluth_model::ling3::load_config(&args.model).map_err(|e| text(&e))?;
+    let context = if args.context_given {
+        if args.context > cfg.max_position_embeddings {
+            return Err(format!(
+                "--context {} exceeds the model's limit of {}",
+                args.context, cfg.max_position_embeddings
+            ));
+        }
+        args.context
+    } else {
+        cfg.max_position_embeddings.min(cli::LING3_DEFAULT_CONTEXT)
+    };
+    let is_full_scale = cfg.num_hidden_layers >= 32;
+    let quant = match std::env::var("DLUTH_LING3_EXPERT_QUANT").ok().as_deref() {
+        Some(s) if !s.trim().is_empty() => parse_ling3_quant(s.trim())?,
+        _ => {
+            if is_full_scale {
+                dluth_model::ling3::Ling3ExpertQuant::Nvfp4
+            } else {
+                dluth_model::ling3::Ling3ExpertQuant::Native
+            }
+        }
+    };
+    let est_gib = dluth_cuda::ling3::estimate_device_bytes(&cfg, context, args.world_size, quant) as f64
+        / (1024.0 * 1024.0 * 1024.0);
+    eprintln!(
+        "rank {}/{}: Ling-3.3 estimated device footprint {:.2} GiB (quant={quant:?}, context={context})",
+        args.rank, args.world_size, est_gib
+    );
+
+    let (comm, comm_desc) = build_comm(&args)?;
+    let tokenizer = Tokenizer::from_dir(&args.model).map_err(|e| text(&e))?;
+    let dev = CudaDevice::open(0).map_err(|e| text(&e))?;
+    let module = Module::load_embedded(&dev).map_err(|e| text(&e))?;
+    let started = Instant::now();
+
+    let shard_env = std::env::var("DLUTH_LING3_SHARD").ok().filter(|s| !s.trim().is_empty());
+    let mut model = if let Some(shard_path) = shard_env {
+        Ling3Cuda::load_shard(&dev, &module, std::path::Path::new(&shard_path), context, Arc::clone(&comm))
+            .map_err(|e| text(&e))?
+    } else {
+        let weights = Weights::open_dir(&args.model).map_err(|e| text(&e))?;
+        Ling3Cuda::new_with_comm(&dev, &module, cfg, &weights, context, quant, Arc::clone(&comm))
+            .map_err(|e| text(&e))?
+    };
+    let dspark_path = args.draft.clone().or_else(|| {
+        std::env::var("DLUTH_LING3_DSPARK").ok().filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from)
+    });
+    let has_dspark = dspark_path.is_some();
+    if let Some(ds_path) = dspark_path {
+        let ds_quant = if std::env::var("DLUTH_DSPARK_BF16").is_ok_and(|v| v == "1") {
+            dluth_model::ling3::Ling3ExpertQuant::Native
+        } else {
+            dluth_model::ling3::Ling3ExpertQuant::Nvfp4
+        };
+        model.attach_dspark_with_quant(&ds_path, ds_quant).map_err(|e| text(&e))?;
+        eprintln!(
+            "rank {}/{}: Ling-3.3 DSpark drafter ({ds_quant:?}) attached from {}",
+            args.rank,
+            args.world_size,
+            ds_path.display()
+        );
+    }
+    comm.barrier().map_err(|e| text(&e))?;
+    eprintln!(
+        "rank {}/{}: Ling-3.3 ready on GB10 after {:.1}s ({comm_desc})",
+        args.rank,
+        args.world_size,
+        started.elapsed().as_secs_f64()
+    );
+
+    if args.rank > 0 {
+        let _ = dluth_model::ling3::run_ling3_worker(&mut model, comm.as_ref()).map_err(|e| text(&e))?;
+        return Ok(());
+    }
+
+    if !args.prompt_batch_given {
+        args.options.prompt_batch = 256;
+    }
+    if has_dspark && !args.guesses_given {
+        args.options.guesses = 5;
+    }
+    if is_full_scale && !args.cache_bytes_given {
+        args.options.cache_bytes = 512 * 1024 * 1024;
+    }
+    let coordinated = dluth_model::ling3::CoordinatedLing3::new(model, Arc::clone(&comm));
+    let mut engine = Ling3Engine::new(coordinated, &tokenizer, args.options.clone());
+    let summary = format!("context {context} tokens, {comm_desc}, expert_quant={quant:?}, dspark={has_dspark}");
+    let res = cli::serve_engine(&mut engine, &args, &summary);
+    dluth_model::ling3::shutdown_ling3_workers(comm.as_ref());
+    res
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
@@ -744,7 +860,7 @@ fn run(args: &[String]) -> Result<(), String> {
         ModelKind::DeepseekV41 => serve_deepseek_v41(args),
         ModelKind::MuseGlimmer => serve_muse_glimmer(args),
         ModelKind::NemoChonk => Err("serve does not support NemoChonk on CUDA yet".into()),
-        ModelKind::Ling3 => Err("serve does not support Ling-3.3 on CUDA yet".into()),
+        ModelKind::Ling3 => serve_ling3(args),
     }
 }
 

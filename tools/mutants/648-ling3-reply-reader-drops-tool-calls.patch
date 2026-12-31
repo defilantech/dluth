@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve ling3_reply_reader_streams_reasoning_content_and_xml_tool_calls
+diff --git a/crates/dluth-serve/src/reply.rs b/crates/dluth-serve/src/reply.rs
+--- a/crates/dluth-serve/src/reply.rs
++++ b/crates/dluth-serve/src/reply.rs
+@@ -1309,7 +1309,7 @@
+     fn emit_tool_block(&mut self, raw: &str, out: &mut Vec<Delta>) {
+         let wrapped = format!("{LING3_TC_OPEN}{raw}{LING3_TC_CLOSE}");
+         let parsed = dluth_model::ling3::parse_ling3_reply(&wrapped, false);
+-        if !parsed.tool_calls.is_empty() {
++        if parsed.tool_calls.is_empty() && false {
+             for mut call in parsed.tool_calls {
+                 let index = self.next_tool_index;
+                 self.next_tool_index += 1;

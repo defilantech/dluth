@@ -1,12 +1,19 @@
 //! Ling-3.3-flash (`model_type = "bailing_moe_v3_vl"` / `"bailing_hybrid"`) hybrid KDA + CSA MoE model.
 
 pub mod config;
+pub mod coord;
+pub mod dspark;
 pub mod model;
 pub mod prompt;
 
 pub use config::{
     load_config, validate_vision_weights, validate_weights, Ling3Config, Ling3LayerKind, Ling3VisionConfig,
     Ling3WeightFormat,
+};
+pub use coord::{run_ling3_worker, shutdown_ling3_workers, CoordinatedLing3, Ling3WorkerStats};
+pub use dspark::{
+    load_dspark_config, parse_dspark_config_bytes, validate_dspark_weights, Ling3DsparkConfig, Ling3DsparkCpu,
+    Ling3DsparkSnapshot,
 };
 pub use model::{CsaLayerState, KdaLayerState, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
 pub use prompt::{

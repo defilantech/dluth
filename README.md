@@ -15,9 +15,10 @@ GB10 and B200. The engine contains no Python and does no just-in-time compilatio
 of time.
 
 Status: early, and usable for one model on one machine. Inkling 2 Mini, Qwen4-35B-A3B, DeepSeek-V4.1-Flash,
-and Muse-Glimmer-1.5-30B run on an NVIDIA GB10, and NemoChonk-Nano-95B-A7B-Preview runs on an AMD Strix Halo
-(`gfx1151`), with every value of the forward pass on the GPU, and can be served in the chat-completions format.
-All supported models run on the CPU, slowly, as the reference each faster path is checked against.
+Muse-Glimmer-1.5-30B, and Ling-3.3-flash run on NVIDIA GB10, and NemoChonk-Nano-95B-A7B-Preview runs on an AMD
+Strix Halo (`gfx1151`), with every value of the forward pass on the GPU, and can be served in the
+chat-completions format. All supported models run on the CPU, slowly, as the reference each faster path is
+checked against.
 
 - **Qwen3-8B** (dense), CPU only. Its output matches the reference implementation token for token.
 - **Inkling 2 Mini** (text input only, no images): a looped mixture-of-experts model with 4-bit and 8-bit
@@ -97,6 +98,28 @@ All supported models run on the CPU, slowly, as the reference each faster path i
   tokens/s at 8K to 85K context with `1,958.0` server prompt tokens/s (`1,861.5` HTTP TTFT) at 4K, `1,736.8`
   at 8K, `1,708.5` at 32K, `1,660.3` at 64K, and `1,625.6` at 85.1K (exact needle recall).
 
+- **Ling-3.3-flash** (`bailing_moe_v3_vl` / `bailing_hybrid`, text backbone + official DSpark speculative
+  drafter): a 560B-parameter (25B active), 72-layer hybrid mixture-of-experts model combining 60 KDA
+  (Gated DeltaNet) linear-attention layers and 12 CSA (Compressed Sparse Attention) absorbed MLA layers
+  with head-wise sigmoid gating, 256 routed experts (`top_k = 8`, group-limited sigmoid routing with expert
+  bias) plus shared experts, 2D block-128 FP8 linear weights, `<think>`/`</think>` reasoning, and XML
+  `<tool_call>` tool calling. Runs on the CPU reference oracle (`dluth generate` and `dluth serve`, verified
+  against a seeded tiny BF16/FP8/NVFP4/MXFP4 fixture and CPU DSpark oracle) and across NVIDIA GB10 clusters
+  via `dluth-cuda serve` (`--world-size`, `EP=3`/`TP=3` over direct-mesh `libibverbs` RoCE v2 or TCP) using
+  offline NVFP4 expert pre-sharding (`dluth-cuda shard-ling3`), deterministic token-grouped NVFP4 MoE,
+  `sm_121a` FP8 Tensor Core prefill, 8-head shared-KV tiled MLA (`l3_csa_mla_attn_gate_d512`), 4-pass
+  256-bucket IEEE-754 radix top-k CSA block selection, BF16 prefill AllReduce, per-segment CUDA Graph replay,
+  and an optional GPU-resident 3-layer bidirectional SWA-2048 MLA + NVFP4 routed-expert DSpark speculative
+  drafter (`--draft`, O(1) GPU verify rollback, lossless exact greedy match against `--guesses 0`). On a
+  3-node NVIDIA GB10 cluster (200GbE dual-rail RoCE v2, `--context 32768`, `--prompt-batch 256`, `--guesses 5`,
+  `~103 GiB` device footprint per node), it boots from pre-sharded NVFP4 + DSpark in `115 s`, decodes Rust
+  code at `35.1` server tokens/s (`34.95` HTTP, `134.7 ms/sweep`, `4.74` tokens/sweep) and `<think>` + XML
+  tool calling at `33.2` server tokens/s (`141.1 ms/sweep`), prefills cold prompts at a flat `151.3` to
+  `156.0` server prompt tokens/s from 4.2K to 16.7K context (`143.4` to `150.2` HTTP TTFT tokens/s) with
+  exact needle recall, reuses 4.2K multi-turn host prefix snapshots in `1.10 s` prompt time (`34.5` tokens/s
+  decode), and holds `32.2` tokens/s at 4.2K context, `23.4` tokens/s at 8.4K (`157.1 ms/sweep`), and `28.6`
+  tokens/s at 16.7K (`150.0 ms/sweep`).
+
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that
 ships in the checkpoint proposing tokens, which the
@@ -155,36 +178,36 @@ NemoChonk (the default is `high`).
     cargo run --release -p dluth-cuda --bin dluth-cuda -- serve --model <model directory>
     cargo run --release -p dluth-hip --bin dluth-hip -- serve --model <model directory>
 
-serves an Inkling 2, Qwen4, DeepSeek-V4.1, or Muse-Glimmer-1.5 model on an NVIDIA GB10, or a NemoChonk model on
-an AMD Strix Halo (`gfx1151`), at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on the CPU, which is
-only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or whole,
+serves an Inkling 2, Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, or Ling-3.3 model on NVIDIA GB10, or a NemoChonk
+model on an AMD Strix Halo (`gfx1151`), at `http://127.0.0.1:8080/v1` (`dluth serve` does the same on the CPU,
+which is only good for trying the interface). It answers `POST /v1/chat/completions`, streamed or whole,
 `GET /v1/models`, `GET /health`, `GET /metrics` and `GET /idle`.
 
 | Argument | Meaning | Default |
 |---|---|---|
 | `--listen <address:port>` | where to listen; `0.0.0.0:8080` for other machines | `127.0.0.1:8080` |
-| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5, NemoChonk) |
+| `--context <tokens>` | longest conversation, prompt and reply together | 8192 (Inkling), 262144 (Qwen4), 163840 (DeepSeek-V4.1), 65536 (Muse-Glimmer-1.5, NemoChonk, Ling-3.3) |
 | `--name <name>` | the name the model is listed under | the directory's name |
-| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 adaptive with DeepSeek-V4.1 DSpark head (+15 n-gram suffix), 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
+| `--guesses <n>` | guessed tokens checked per sweep; 0 for none | 2 with Inkling draft head, 1 with Qwen4 MTP head, 5 adaptive with NemoChonk MTP head (+15 n-gram suffix), 5 adaptive with DeepSeek-V4.1 DSpark head (+15 n-gram suffix), 5 with Ling-3.3 `--draft`, 7 with Qwen4 `--draft`, 7..=15 adaptive with Muse-Glimmer `--draft`, else 4 |
 | `--head on\|off` | use the checkpoint's draft or MTP head as the guesser, where it has one | on |
-| `--draft <directory>` | optional external DFlash2 draft model directory for Qwen4 or Muse-Glimmer-1.5 | none |
+| `--draft <directory>` | optional external DFlash2 (Qwen4, Muse-Glimmer-1.5) or DSpark (Ling-3.3) draft model directory | none |
 | `--kv-cache bf16\|fp4` | global NoPE KV cache precision for Muse-Glimmer-1.5 (`fp4` enables unit-global-scale NVFP4 on global layers) | bf16 |
 | `--linear-quant bf16\|q8` | target linear weight precision for NemoChonk on Strix Halo HIP (`q8` quantizes eligible BF16 projections on-load to block-32 `Q8_0`, saving ~3.7 GB unified memory) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1/NemoChonk HIP on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, NemoChonk HIP) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1/NemoChonk HIP on the GPU | 16; 256 (Inkling, Ling-3.3), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, NemoChonk HIP) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
 | `--presence-penalty <p>` | subtract `p` in `[-2, 2]` from logits of tokens already emitted in the reply (resets at `</think>` on Qwen4); 0 disables | 0 |
-| `--thinking-budget <n>` | cap Qwen4 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
+| `--thinking-budget <n>` | cap Qwen4 or Ling-3.3 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |
-| `--cache-mb <MiB>` | host memory budget for recent Qwen4, DeepSeek-V4.1, and NemoChonk conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 |
+| `--cache-mb <MiB>` | host memory budget for recent Qwen4, DeepSeek-V4.1, NemoChonk, and Ling-3.3 conversation prefixes (per rank in multi-node); 0 disables host prefix snapshots | 2048 (512 on full-scale Ling-3.3) |
 | `--max-image-pixels <pixels>` | maximum decoded pixel area (`width * height`) per input image for vision-capable Qwen4, DeepSeek-V4.1, Muse-Glimmer-1.5, and NemoChonk models | 4194304 |
 | `--max-video-frames <frames>` | maximum sampled frames per input video for vision-capable Qwen4 and Muse-Glimmer-1.5 models | 64 |
-| `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
-| `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
+| `--rank <rank>` | expert-parallel rank in `0..world_size` for multi-node `dluth-cuda` DeepSeek-V4.1 and Ling-3.3 serving (falls back to `DLUTH_RANK` or `RANK`) | 0 |
+| `--world-size <ranks>` | total expert-parallel ranks for multi-node `dluth-cuda` DeepSeek-V4.1 and Ling-3.3 serving (falls back to `DLUTH_WORLD_SIZE` or `WORLD_SIZE`) | 1 |
 | `--master-addr <host:port>` | rank 0 TCP rendezvous address when `--world-size > 1` (falls back to `DLUTH_MASTER_ADDR`, or `MASTER_ADDR` with `MASTER_PORT`, default 29500) | none |
 | `--comm auto\|rdma\|tcp` | collective transport for `--world-size > 1` (`libibverbs` RoCE v2 or TCP; `DLUTH_RDMA_*` falls back to `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_IB_TC`) | auto |
 

@@ -6,8 +6,9 @@
 
 use crate::error::ModelError;
 use crate::ling3::config::{load_config, validate_weights, Ling3Config, Ling3LayerKind, Ling3WeightFormat};
+use crate::ling3::dspark::{Ling3DsparkCpu, Ling3DsparkSnapshot};
 use crate::weights::Weights;
-use dluth_core::{bf16_to_f32, DType};
+use dluth_core::{bf16_to_f32, f32_to_bf16, DType};
 use dluth_kernels::blockfloat::{dot_mxfp4_row, dot_nvfp4_row, Mxfp4Row, Nvfp4Row};
 use dluth_kernels::ling3::{
     apply_rope_interleave_inplace, csa_indexer_pool_block, csa_indexer_select_tokens, csa_mla_attention,
@@ -271,9 +272,47 @@ pub struct CsaLayerState {
 /// Point-in-time snapshot of all Ling-3.3-flash recurrent, KV, and indexer state.
 #[derive(Clone)]
 pub struct Ling3Snapshot {
+    /// Coordinator-assigned snapshot identifier (used by multi-rank workers to restore local state).
+    pub id: u64,
     pub pos: usize,
     pub kda: Vec<KdaLayerState>,
     pub csa: Vec<CsaLayerState>,
+    pub dspark: Option<Ling3DsparkSnapshot>,
+}
+
+impl Ling3Snapshot {
+    /// Approximate host memory occupied by this snapshot, in bytes.
+    pub fn byte_size(&self) -> usize {
+        let kda_b: usize =
+            self.kda.iter().map(|s| (s.q_conv.len() + s.k_conv.len() + s.v_conv.len() + s.recurrent.len()) * 4).sum();
+        let csa_b: usize = self
+            .csa
+            .iter()
+            .map(|s| {
+                (s.kv_cache.len()
+                    + s.raw_cos.len()
+                    + s.raw_sin.len()
+                    + s.raw_wk.len()
+                    + s.raw_wk_gate.len()
+                    + s.pooled_keys.len())
+                    * 4
+            })
+            .sum();
+        let ds_b: usize = self.dspark.as_ref().map_or(0, |d| d.kv_caches.iter().map(|v| v.len() * 4).sum());
+        kda_b + csa_b + ds_b
+    }
+}
+
+fn argmax_f32(logits: &[f32]) -> u32 {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i as u32;
+        }
+    }
+    best_i
 }
 
 /// Backend-agnostic interface shared by CPU (`Ling3Cpu`) and CUDA (`Ling3Cuda`).
@@ -284,9 +323,59 @@ pub trait Ling3Ops {
     fn reset(&mut self);
     fn step(&mut self, token: u32) -> Result<Vec<f32>, ModelError>;
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError>;
+    /// Prefills a non-final prompt chunk without computing or returning `lm_head` logits.
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        let _ = self.prefill(tokens)?;
+        Ok(())
+    }
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError>;
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError>;
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError>;
+    /// Releases a previously saved snapshot on worker ranks (no-op for single-rank backends).
+    fn evict_snapshot(&mut self, _id: u64) -> Result<(), ModelError> {
+        Ok(())
+    }
+    /// Fast path for greedy decoding (`T == 0`): returns the winning token ID directly.
+    fn step_greedy(&mut self, token: u32) -> Result<u32, ModelError> {
+        Ok(argmax_f32(&self.step(token)?))
+    }
+    /// Fast path for greedy prefill (`T == 0`): returns the winning token ID for the last token.
+    fn prefill_greedy(&mut self, tokens: &[u32]) -> Result<u32, ModelError> {
+        Ok(argmax_f32(&self.prefill(tokens)?))
+    }
+    /// Fast path for greedy speculative verification (`T == 0`).
+    fn verify_tokens_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>, ModelError> {
+        Ok(self.verify_tokens(tokens)?.iter().map(|r| argmax_f32(r)).collect())
+    }
+    /// Optional fast path for filtered sampling (`T > 0`, no presence penalty): returns `(id, logit)`
+    /// candidates within `delta` of the row maximum, or `Ok(None)` to fall back to full `step`.
+    fn step_near(&mut self, _token: u32, _delta: f32) -> Result<Option<Vec<(u32, f32)>>, ModelError> {
+        Ok(None)
+    }
+    /// Optional fast path for filtered speculative verification (`T > 0`, no presence penalty).
+    #[allow(clippy::type_complexity)]
+    fn verify_tokens_near(&mut self, _tokens: &[u32], _delta: f32) -> Result<Option<Vec<Vec<(u32, f32)>>>, ModelError> {
+        Ok(None)
+    }
+    /// Maximum draft tokens per round produced by an attached DSpark drafter (`0` if none).
+    fn dspark_block_size(&self) -> usize {
+        0
+    }
+    /// Generates up to `max_drafts` speculative tokens and per-token acceptance confidences from
+    /// an attached DSpark drafter starting at `last_token`.
+    fn dspark_draft(&mut self, _last_token: u32, _max_drafts: usize) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        Ok((Vec::new(), Vec::new()))
+    }
+    /// Returns `true` if the backend caches intermediate states during `verify_tokens*` so
+    /// [`commit_verified`](Self::commit_verified) commits any accepted prefix in O(1) without re-prefill.
+    fn supports_commit_verified(&self) -> bool {
+        false
+    }
+    /// Commits the first `keep` (`1..=verified_len`) tokens from the immediately preceding
+    /// `verify_tokens*` call without recomputing target layers.
+    fn commit_verified(&mut self, _keep: usize) -> Result<(), ModelError> {
+        Err(ModelError::Format("commit_verified not supported by this backend".into()))
+    }
 }
 
 /// Pure-Rust CPU reference implementation of Ling-3.3-flash.
@@ -302,6 +391,11 @@ pub struct Ling3Cpu {
     csa_idx_of_layer: Vec<Option<usize>>,
     kda_states: Vec<KdaLayerState>,
     csa_states: Vec<CsaLayerState>,
+    dspark: Option<Ling3DsparkCpu>,
+    embed_bf16: Vec<u8>,
+    lm_head_bf16: Vec<u8>,
+    pending_verify_snaps: Vec<Ling3Snapshot>,
+    pending_verify_ctx: Vec<(usize, Vec<f32>)>,
 }
 
 fn matvec_f32_slice(w: &[f32], x: &[f32], rows: usize, cols: usize, out: &mut [f32]) {
@@ -494,7 +588,21 @@ impl Ling3Cpu {
             csa_idx_of_layer,
             kda_states,
             csa_states,
+            dspark: None,
+            embed_bf16: Vec::new(),
+            lm_head_bf16: Vec::new(),
+            pending_verify_snaps: Vec::new(),
+            pending_verify_ctx: Vec::new(),
         })
+    }
+
+    /// Attaches an official `Ling-3.3-flash-dspark` drafter directory to this CPU model.
+    pub fn attach_dspark(&mut self, dspark_dir: &Path) -> Result<(), ModelError> {
+        let ds = Ling3DsparkCpu::load(dspark_dir, &self.cfg)?;
+        self.embed_bf16 = self.embed.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        self.lm_head_bf16 = self.lm_head.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        self.dspark = Some(ds);
+        Ok(())
     }
 
     fn fresh_kda_states(cfg: &Ling3Config, count: usize) -> Vec<KdaLayerState> {
@@ -528,7 +636,12 @@ impl Ling3Cpu {
             .collect()
     }
 
-    fn forward_token(&mut self, token: u32, need_logits: bool) -> Result<Vec<f32>, ModelError> {
+    fn forward_token(
+        &mut self,
+        token: u32,
+        need_logits: bool,
+        inject_dspark: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), ModelError> {
         let tok = token as usize;
         if tok >= self.cfg.vocab_size {
             return Err(ModelError::Format(format!("token id {tok} >= vocab_size {}", self.cfg.vocab_size)));
@@ -543,6 +656,9 @@ impl Ling3Cpu {
         let mut normed = vec![0.0f32; h];
         let mut attn_out = vec![0.0f32; h];
         let mut mlp_out = vec![0.0f32; h];
+        let target_ids: Vec<usize> =
+            self.dspark.as_ref().map(|d| d.config().target_layer_ids.clone()).unwrap_or_default();
+        let mut captured_ctx = vec![0.0f32; target_ids.len() * h];
 
         let (cos, sin) = rope_cos_sin(pos, self.cfg.qk_rope_head_dim, self.cfg.rope_theta);
         let half_rope = cos.len();
@@ -753,16 +869,26 @@ impl Ling3Cpu {
             for i in 0..h {
                 hidden[i] += mlp_out[i];
             }
+            for (slot, &tid) in target_ids.iter().enumerate() {
+                if l == tid {
+                    captured_ctx[slot * h..(slot + 1) * h].copy_from_slice(&hidden);
+                }
+            }
         }
 
         self.pos += 1;
+        if inject_dspark {
+            if let Some(ds) = &mut self.dspark {
+                ds.inject_target_kv(std::slice::from_ref(&captured_ctx), pos)?;
+            }
+        }
         if !need_logits {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), captured_ctx));
         }
         rms_norm(&hidden, &self.final_norm, self.cfg.rms_norm_eps, &mut normed);
         let mut logits = vec![0.0f32; self.cfg.vocab_size];
         matvec_f32_slice(&self.lm_head, &normed, self.cfg.vocab_size, h, &mut logits);
-        Ok(logits)
+        Ok((logits, captured_ctx))
     }
 
     /// Greedy generation helper for `dluth generate`.
@@ -822,10 +948,17 @@ impl Ling3Ops for Ling3Cpu {
         self.pos = 0;
         self.kda_states = Self::fresh_kda_states(&self.cfg, self.kda_states.len());
         self.csa_states = Self::fresh_csa_states(&self.cfg, self.csa_states.len());
+        if let Some(ds) = &mut self.dspark {
+            ds.reset();
+        }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
     }
 
     fn step(&mut self, token: u32) -> Result<Vec<f32>, ModelError> {
-        self.forward_token(token, true)
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
+        Ok(self.forward_token(token, true, true)?.0)
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, ModelError> {
@@ -840,11 +973,33 @@ impl Ling3Ops for Ling3Cpu {
                 self.max_seq
             )));
         }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
         let last = tokens.len() - 1;
         for &tok in &tokens[..last] {
-            self.forward_token(tok, false)?;
+            let _ = self.forward_token(tok, false, true)?;
         }
-        self.forward_token(tokens[last], true)
+        Ok(self.forward_token(tokens[last], true, true)?.0)
+    }
+
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> Result<(), ModelError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if self.pos + tokens.len() > self.max_seq {
+            return Err(ModelError::Format(format!(
+                "prefill of {} tokens at pos {} exceeds max_seq {}",
+                tokens.len(),
+                self.pos,
+                self.max_seq
+            )));
+        }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
+        for &tok in tokens {
+            let _ = self.forward_token(tok, false, true)?;
+        }
+        Ok(())
     }
 
     fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, ModelError> {
@@ -856,15 +1011,36 @@ impl Ling3Ops for Ling3Cpu {
                 self.max_seq
             )));
         }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
+        let has_ds = self.dspark.is_some();
         let mut all = Vec::with_capacity(tokens.len());
         for &tok in tokens {
-            all.push(self.forward_token(tok, true)?);
+            let p = self.pos;
+            let (logits, ctx) = self.forward_token(tok, true, false)?;
+            all.push(logits);
+            self.pending_verify_snaps.push(Ling3Snapshot {
+                id: 0,
+                pos: self.pos,
+                kda: self.kda_states.clone(),
+                csa: self.csa_states.clone(),
+                dspark: None,
+            });
+            if has_ds {
+                self.pending_verify_ctx.push((p, ctx));
+            }
         }
         Ok(all)
     }
 
     fn snapshot(&self) -> Result<Ling3Snapshot, ModelError> {
-        Ok(Ling3Snapshot { pos: self.pos, kda: self.kda_states.clone(), csa: self.csa_states.clone() })
+        Ok(Ling3Snapshot {
+            id: 0,
+            pos: self.pos,
+            kda: self.kda_states.clone(),
+            csa: self.csa_states.clone(),
+            dspark: self.dspark.as_ref().map(Ling3DsparkCpu::snapshot),
+        })
     }
 
     fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), ModelError> {
@@ -874,6 +1050,47 @@ impl Ling3Ops for Ling3Cpu {
         self.pos = snap.pos;
         self.kda_states = snap.kda.clone();
         self.csa_states = snap.csa.clone();
+        if let (Some(ds), Some(ds_snap)) = (&mut self.dspark, &snap.dspark) {
+            ds.restore(ds_snap);
+        }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
+        Ok(())
+    }
+
+    fn dspark_block_size(&self) -> usize {
+        self.dspark.as_ref().map_or(0, |d| d.config().block_size)
+    }
+
+    fn dspark_draft(&mut self, last_token: u32, max_drafts: usize) -> Result<(Vec<u32>, Vec<f32>), ModelError> {
+        let Some(ds) = &self.dspark else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        ds.draft_block(last_token, self.pos, &self.embed_bf16, &self.lm_head_bf16, max_drafts)
+    }
+
+    fn supports_commit_verified(&self) -> bool {
+        true
+    }
+
+    fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
+        if keep == 0 || keep > self.pending_verify_snaps.len() {
+            return Err(ModelError::Format(format!(
+                "commit_verified keep={keep} out of range 1..={}",
+                self.pending_verify_snaps.len()
+            )));
+        }
+        let target_snap = &self.pending_verify_snaps[keep - 1];
+        self.pos = target_snap.pos;
+        self.kda_states = target_snap.kda.clone();
+        self.csa_states = target_snap.csa.clone();
+        if let Some(ds) = &mut self.dspark {
+            for (p, ctx) in self.pending_verify_ctx.iter().take(keep) {
+                ds.inject_target_kv(std::slice::from_ref(ctx), *p)?;
+            }
+        }
+        self.pending_verify_snaps.clear();
+        self.pending_verify_ctx.clear();
         Ok(())
     }
 }

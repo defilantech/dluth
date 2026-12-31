@@ -22,6 +22,9 @@ pub const MUSE_GLIMMER_DEFAULT_CONTEXT: usize = 65_536;
 /// Default context length for NemoChonk when `--context` is not given.
 pub const NEMOCHONK_DEFAULT_CONTEXT: usize = 65_536;
 
+/// Default context length for Ling-3.3 when `--context` is not given.
+pub const LING3_DEFAULT_CONTEXT: usize = 65_536;
+
 pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--context <tokens>] \
 [--name <model name>] [--guesses <per sweep>] [--match <tokens>] [--prompt-batch <tokens>] \
 [--temperature <default>] [--top-p <default>] [--top-k <default>] [--presence-penalty <default>] \
@@ -84,6 +87,8 @@ pub struct ServeArgs {
     /// Whether `--prompt-batch` was given, for a program that reads prompts in wider sweeps
     /// than the default where it can.
     pub prompt_batch_given: bool,
+    /// Whether `--cache-mb` was explicitly passed on the command line.
+    pub cache_bytes_given: bool,
     /// Whether `--temperature`, `--top-p`, or `--top-k` were explicitly passed on the CLI.
     pub temperature_given: bool,
     pub top_p_given: bool,
@@ -133,6 +138,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         options: Options::default(),
         guesses_given: false,
         prompt_batch_given: false,
+        cache_bytes_given: false,
         temperature_given: false,
         top_p_given: false,
         top_k_given: false,
@@ -226,6 +232,7 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                 out.options.cache_bytes = mb
                     .checked_mul(1024 * 1024)
                     .ok_or_else(|| format!("--cache-mb {value}: budget in bytes overflows"))?;
+                out.cache_bytes_given = true;
             }
             "--max-image-pixels" => {
                 out.max_image_pixels = count(1)?;
