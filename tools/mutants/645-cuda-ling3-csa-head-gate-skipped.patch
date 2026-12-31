@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_matches_cpu_golden_native_nvfp4_and_mxfp4
+# Bug: l3_csa_mla_attn_gate_batch omits multiplying by the head-wise sigmoid gate.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -1148,7 +1148,7 @@
+     }
+ 
+     float inv_l = 1.0f / l_sum;
+-    float gate = l3_sigmoid(g_head[(size_t)t * local_num_heads + h]);
++    float gate = 1.0f;
+     float factor = inv_l * gate;
+     for (unsigned int r = tid; r < kv_lora_rank; r += 128u) {
+         sctx[r] *= factor;

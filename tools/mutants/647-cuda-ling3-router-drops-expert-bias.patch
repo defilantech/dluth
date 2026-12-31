@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_matches_cpu_golden_native_nvfp4_and_mxfp4
+# Bug: l3_moe_router_topk_batch omits expert_bias when computing routing scores.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -1196,7 +1196,7 @@
+     for (unsigned int e = tid; e < num_experts; e += 256u) {
+         float sc = l3_sigmoid(row[e]);
+         s_scores[e] = sc;
+-        s_routing[e] = sc + expert_bias[e];
++        s_routing[e] = sc;
+     }
+     __syncthreads();
+ 

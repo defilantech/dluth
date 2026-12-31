@@ -22,6 +22,7 @@ pub mod gdn;
 pub mod hyperconn;
 mod image;
 pub mod inkling;
+pub mod ling3;
 pub mod matmat;
 mod module;
 pub mod moe_bf16;
