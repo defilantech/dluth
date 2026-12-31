@@ -1,0 +1,16 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7b_csa_indexer_tc_and_bf16_unpack_match_oracles
+# Bug: BF16-to-F32 unpack kernel writes raw u16 bits as float instead of decoding BF16.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6208,7 +6208,7 @@
+     float* __restrict__ dst,
+     unsigned int n
+ ) {
+     unsigned int i = blockIdx.x * 256u + threadIdx.x;
+-    if (i < n) dst[i] = l3_bf16_to_f32(src[i]);
++    if (i < n) dst[i] = (float)src[i];
+ }
+ 
+ // Blackwell `m16n8k16` BF16 Tensor Core CSA indexer block scoring (`index_n_heads=32, index_head_dim=128`).

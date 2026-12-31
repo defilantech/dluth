@@ -1,0 +1,16 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7b_csa_indexer_tc_and_bf16_unpack_match_oracles
+# Bug: CSA Tensor Core indexer drops the upper 16 indexer heads when combining partial sums.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6369,7 +6369,7 @@
+         if (tid < 64u) {
+             unsigned int blk = b0 + tid;
+             if (blk < active_blocks && blk < max_blocks) {
+                 block_scores[(size_t)t * max_blocks + blk] =
+-                    (blk < complete) ? (smem_out[0][tid] + smem_out[1][tid]) : -3.402823466e+38f;
++                    (blk < complete) ? smem_out[0][tid] : -3.402823466e+38f;
+             }
+         }
+         __syncthreads();

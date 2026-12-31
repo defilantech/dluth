@@ -174,7 +174,14 @@ or sequence errors. With Blackwell BF16 Tensor Core ViT linear and `head_dim=64`
 rank 0 and a bounded host-memory BF16 image-embedding LRU cache keyed by SHA-256, the same 3-node GB10 cluster
 prefills a cold full-resolution screenshot (1,012 prompt tokens) in 4.35 s (down from 22.65 s with scalar ViT
 kernels), re-prefills the same screenshot across a system-prompt switch (0 KV reuse) in 1.43 s with zero ViT
-re-encoding, and answers warm KV-cached follow-ups in 0.05 s.
+re-encoding, and answers warm KV-cached follow-ups in 0.05 s. On the same 3-node GB10 cluster (200GbE
+dual-rail direct-mesh RoCE v2 with Direct-MR zero-copy collectives), Ling-3.3-flash (560B total / 25B active,
+63 KDA + 9 CSA layers, NVFP4 routed experts, FP8 CSA KV cache at `--context 524288`, DSpark NVFP4 drafter,
+and rank-0 vision encoder) boots from pre-sharded `.dluth` shards in 112 s (`104.57 GiB` estimated device
+footprint per node), prefills cold prompts at 1,099 to 1,143 prompt tokens per second from 5.8K to 22.9K
+tokens, 1,111.6 tokens per second at 72.1K tokens, and 1,072.3 tokens per second at 144.1K tokens with exact
+needle recall, and decodes at 48.8 generated tokens per second on Rust code, 61.9 on suffix-15 edits, 31.6 at
+144.1K context, and 0.22 s on cached multimodal follow-up turns.
 Deliberately planted bugs must make named tests fail, on the CPU and on the GPU.
 
     cargo run --release -- generate --model <model directory> --prompt "What is the capital of Ireland?"
@@ -206,7 +213,7 @@ which is only good for trying the interface). It answers `POST /v1/chat/completi
 | `--kv-cache bf16\|fp8\|fp4` | KV cache precision override (`fp4` enables unit-global-scale NVFP4 on Muse-Glimmer-1.5 global layers; `fp8` enables E4M3 latent + BF16 RoPE CSA KV on Ling-3.3 for 512K context on 3x GB10) | bf16 |
 | `--linear-quant bf16\|q8` | target linear weight precision for NemoChonk on Strix Halo HIP (`q8` quantizes eligible BF16 projections on-load to block-32 `Q8_0`, saving ~3.7 GB unified memory) | bf16 |
 | `--match <n>` | without the head: last tokens that must have appeared before for a guess | 2 |
-| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4, 2,048 on Ling-3.3, or 4,096 on DeepSeek-V4.1/NemoChonk HIP on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), 2048 (Ling-3.3), or 4096 (DeepSeek-V4.1, NemoChonk HIP) on the GPU |
+| `--prompt-batch <n>` | tokens of a prompt read per sweep, at most 1,024 on Inkling/Qwen4 or 4,096 on DeepSeek-V4.1, Ling-3.3, and NemoChonk HIP on the GPU | 16; 256 (Inkling), 512 (Qwen4, Muse-Glimmer-1.5), or 4096 (DeepSeek-V4.1, Ling-3.3, NemoChonk HIP) on the GPU |
 | `--temperature <t>` | used when a request does not set one; 0 is greedy | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |

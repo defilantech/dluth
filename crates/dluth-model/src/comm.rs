@@ -59,6 +59,17 @@ pub trait Comm: Send + Sync {
 
     /// Blocks until every rank in the group reaches the barrier.
     fn barrier(&self) -> Result<(), ModelError>;
+
+    /// Optionally pins a host-accessible buffer `[ptr, ptr + len)` as a Direct Memory Region for
+    /// zero-copy RDMA sends. Default is a no-op for non-RDMA transports.
+    ///
+    /// # Safety
+    /// The caller must guarantee `[ptr, ptr + len)` stays valid and unmoved until
+    /// [`unregister_direct_buf`](Self::unregister_direct_buf) is called with the same `ptr`.
+    unsafe fn register_direct_buf(&self, _ptr: *const u8, _len: usize) {}
+
+    /// Unregisters a buffer previously registered with [`register_direct_buf`](Self::register_direct_buf).
+    fn unregister_direct_buf(&self, _ptr: *const u8) {}
 }
 
 /// Zero-overhead collective for a single-rank process.

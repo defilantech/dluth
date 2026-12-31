@@ -1,0 +1,17 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7a_csa_tc_prefill_matches_scalar_oracles
+# Bug: CSA Tensor Core MLA attention skips online-softmax rescaling of prior tiles.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6031,9 +6031,9 @@
+         // 4. Rescale running `O` accumulators and accumulate `P[32, 32] @ V[32, 512]`.
+         float alpha0 = smem_alpha[h0_loc];
+         float alpha1 = smem_alpha[h1_loc];
+         #pragma unroll
+         for (unsigned int nt = 0u; nt < 16u; ++nt) {
+-            o0[nt] *= alpha0;
++            o0[nt] *= 1.0f;
+             o1[nt] *= alpha0;
+             o2[nt] *= alpha1;
+             o3[nt] *= alpha1;

@@ -51,6 +51,16 @@ impl MappedBuffer {
         Buffer { bytes: self.bytes, handle: self.dev }
     }
 
+    /// Host pointer to the start of the pinned allocation (valid until `free_mapped`).
+    pub fn host_ptr(&self) -> *const u8 {
+        self.host as *const u8
+    }
+
+    /// Allocation size in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Host view as a mutable `f32` slice of length `len`. Caller must synchronize the device
     /// stream before reading or writing while kernels may touch this buffer.
     pub fn as_f32_mut(&mut self, len: usize) -> &mut [f32] {

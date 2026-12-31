@@ -2362,3 +2362,420 @@ fn ling3_cuda_phase6b_fp8_128x64_compact_kv_and_sharded_embed_match_oracles() {
     assert!(fp8_1m < 110.0, "1M FP8 should fit on 3x GB10: {fp8_1m:.2} GiB");
     assert!(fp8_512k < bf16_512k - 2.0, "FP8 512K ({fp8_512k:.2}) should save >2 GiB vs BF16 ({bf16_512k:.2})");
 }
+
+#[test]
+fn ling3_cuda_phase7a_csa_tc_prefill_matches_scalar_oracles() {
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    let mut rng = 0x7A00_C5A1_u64;
+    let mut next_f = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+    let upload_f32 = |v: &[f32]| {
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |v: &[u16]| {
+        // SAFETY: `u16` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u32 = |v: &[u32]| {
+        // SAFETY: `u32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u8 = |v: &[u8]| {
+        let buf = dev.alloc(v.len()).unwrap();
+        dev.upload(&buf, v).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &_, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+        dev.download(buf, bytes).unwrap();
+        out
+    };
+
+    const NOPE: usize = 128;
+    const ROPE: usize = 64;
+    const QK_HD: usize = NOPE + ROPE;
+    const KVL: usize = 512;
+    const KV_STRIDE: usize = KVL + ROPE;
+    const VD: usize = 128;
+    const MLA_TC_SMEM: u32 = 81_664;
+
+    // 1. `l3_csa_q_absorb_rope_tc_d512` vs `l3_csa_q_absorb_rope_batch` (both 1D RoPE and 3D mRoPE).
+    {
+        let (local_nh, batch) = (22usize, 70usize);
+        let q_b: Vec<f32> = (0..batch * local_nh * QK_HD).map(|_| next_f(0.8)).collect();
+        let w_kc: Vec<u16> = (0..local_nh * NOPE * KVL).map(|_| f32_to_bf16(next_f(0.15))).collect();
+        let rope3d: Vec<u32> =
+            (0..batch).flat_map(|t| [t as u32 + 5, (t % 7) as u32 + 1, (t % 5) as u32 + 2]).collect();
+
+        let dqb = upload_f32(&q_b);
+        let dwkc = upload_u16(&w_kc);
+        let drp3 = upload_u32(&rope3d);
+        let dout_ref = dev.alloc(batch * local_nh * KV_STRIDE * 4).unwrap();
+        let dout_tc = dev.alloc(batch * local_nh * KV_STRIDE * 4).unwrap();
+
+        let k_ref = module.kernel("l3_csa_q_absorb_rope_batch").unwrap();
+        let k_tc = module.kernel("l3_csa_q_absorb_rope_tc_d512").unwrap();
+
+        for use_3d in [false, true] {
+            let (mut qbp, mut wkcp) = (dqb.handle, dwkc.handle);
+            let (mut oref, mut otc) = (dout_ref.handle, dout_tc.handle);
+            let mut rp_base = 17u32;
+            let mut rp3_ptr: u64 = if use_3d { drp3.handle } else { 0 };
+            let mut hw_len = if use_3d { 20u32 } else { 0u32 };
+            let (mut nh_u, mut nope_u, mut rope_u, mut kvl_u, mut b_u) =
+                (local_nh as u32, NOPE as u32, ROPE as u32, KVL as u32, batch as u32);
+            let mut theta = 600_000.0f32;
+            let mut a_ref: [*mut c_void; 11] = [
+                &mut qbp as *mut _ as *mut c_void,
+                &mut wkcp as *mut _ as *mut c_void,
+                &mut oref as *mut _ as *mut c_void,
+                &mut rp_base as *mut _ as *mut c_void,
+                &mut rp3_ptr as *mut _ as *mut c_void,
+                &mut hw_len as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut nope_u as *mut _ as *mut c_void,
+                &mut rope_u as *mut _ as *mut c_void,
+                &mut kvl_u as *mut _ as *mut c_void,
+                &mut theta as *mut _ as *mut c_void,
+            ];
+            let mut a_tc: [*mut c_void; 9] = [
+                &mut qbp as *mut _ as *mut c_void,
+                &mut wkcp as *mut _ as *mut c_void,
+                &mut otc as *mut _ as *mut c_void,
+                &mut rp_base as *mut _ as *mut c_void,
+                &mut rp3_ptr as *mut _ as *mut c_void,
+                &mut hw_len as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut theta as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers cover `[batch=70, local_nh=22, 192/576]` and `[22, 128, 512]`.
+            unsafe {
+                k_ref.launch((nh_u, b_u, 1), (256, 1, 1), &mut a_ref).unwrap();
+                k_tc.launch((nh_u, 8, b_u.div_ceil(64)), (128, 1, 1), &mut a_tc).unwrap();
+            }
+            dev.synchronize().unwrap();
+            let r_ref = download_f32(&dout_ref, batch * local_nh * KV_STRIDE);
+            let r_tc = download_f32(&dout_tc, batch * local_nh * KV_STRIDE);
+            let d = max_abs_diff(&r_ref, &r_tc);
+            assert!(d < 2e-2, "csa_q_absorb_rope_tc_d512 (use_3d={use_3d}) drift vs scalar: {d}");
+        }
+        for b in [dqb, dwkc, drp3, dout_ref, dout_tc] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 2. `l3_csa_mla_ctx_tc_d512` + `l3_csa_wvc_absorb_tc_d512` vs `l3_csa_mla_attn_gate_d512`
+    //    across all 3 `kv_mode`s (F32, BF16, FP8), dense & sparse, and both `local_nh=22` and `40`.
+    let k_mla_ref = module.kernel("l3_csa_mla_attn_gate_d512").unwrap();
+    let k_mla_tc = module.kernel("l3_csa_mla_ctx_tc_d512").unwrap();
+    k_mla_tc.set_max_dynamic_shared_bytes(MLA_TC_SMEM).unwrap();
+    k_mla_tc.set_preferred_smem_carveout_max().unwrap();
+    let k_wvc_tc = module.kernel("l3_csa_wvc_absorb_tc_d512").unwrap();
+
+    for &(local_nh, batch, pos) in &[(22usize, 70usize, 18usize), (40usize, 20usize, 25usize)] {
+        let total_kv = pos + batch;
+        let max_sel = 48usize;
+        let q_abs: Vec<f32> = (0..batch * local_nh * KV_STRIDE).map(|_| next_f(0.45)).collect();
+        let kv_f32: Vec<f32> = (0..total_kv * KV_STRIDE).map(|_| next_f(0.45)).collect();
+        let w_vc: Vec<u16> = (0..local_nh * KVL * VD).map(|_| f32_to_bf16(next_f(0.12))).collect();
+        let g_head: Vec<f32> = (0..batch * local_nh).map(|_| next_f(1.5)).collect();
+
+        let mut sel_toks = vec![0u32; batch * max_sel];
+        let mut sel_counts = vec![0u32; batch];
+        for t in 0..batch {
+            let avail = pos + t + 1;
+            let cnt = avail.min(40);
+            sel_counts[t] = cnt as u32;
+            for k in 0..cnt {
+                sel_toks[t * max_sel + k] = ((k * 3 + t) % avail) as u32;
+            }
+        }
+
+        // Pack BF16 and FP8 variants of `kv_f32`.
+        let kv_bf16: Vec<u8> = kv_f32.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        let fp8_rb = (KVL + ROPE * 2 + 4 + 15) & !15;
+        let mut kv_fp8 = vec![0u8; total_kv * fp8_rb];
+        for r in 0..total_kv {
+            let srow = &kv_f32[r * KV_STRIDE..(r + 1) * KV_STRIDE];
+            let drow = &mut kv_fp8[r * fp8_rb..(r + 1) * fp8_rb];
+            let amax = srow[..KVL].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let sc = (amax / 448.0).max(1e-12);
+            let inv = 1.0 / sc;
+            for i in 0..KVL {
+                drow[i] = dluth_core::f32_to_e4m3((srow[i] * inv).clamp(-448.0, 448.0));
+            }
+            for i in 0..ROPE {
+                let b = f32_to_bf16(srow[KVL + i]).to_le_bytes();
+                drow[KVL + i * 2] = b[0];
+                drow[KVL + i * 2 + 1] = b[1];
+            }
+            drow[KVL + ROPE * 2..KVL + ROPE * 2 + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+
+        let dq = upload_f32(&q_abs);
+        let dkv0 = upload_f32(&kv_f32);
+        let dkv1 = upload_u8(&kv_bf16);
+        let dkv2 = upload_u8(&kv_fp8);
+        let dwvc = upload_u16(&w_vc);
+        let dgh = upload_f32(&g_head);
+        let dst = upload_u32(&sel_toks);
+        let dsc = upload_u32(&sel_counts);
+        let dctx = dev.alloc(batch * local_nh * KVL * 2).unwrap();
+        let dout_ref = dev.alloc(batch * local_nh * VD * 4).unwrap();
+        let dout_tc = dev.alloc(batch * local_nh * VD * 4).unwrap();
+
+        let kv_handles = [dkv0.handle, dkv1.handle, dkv2.handle];
+        for (kv_mode, &kv_h) in kv_handles.iter().enumerate() {
+            for use_sparse in [0u32, 1u32] {
+                let (mut qp, mut kvp, mut wvcp, mut ghp, mut stp, mut scp) =
+                    (dq.handle, kv_h, dwvc.handle, dgh.handle, dst.handle, dsc.handle);
+                let (mut oref, mut ctxp, mut otc) = (dout_ref.handle, dctx.handle, dout_tc.handle);
+                let (mut p_u, mut nh_u, mut ms_u, mut us_u, mut km_u, mut b_u) =
+                    (pos as u32, local_nh as u32, max_sel as u32, use_sparse, kv_mode as u32, batch as u32);
+                let mut scale = (QK_HD as f32).powf(-0.5);
+
+                let mut a_ref: [*mut c_void; 13] = [
+                    &mut qp as *mut _ as *mut c_void,
+                    &mut kvp as *mut _ as *mut c_void,
+                    &mut wvcp as *mut _ as *mut c_void,
+                    &mut ghp as *mut _ as *mut c_void,
+                    &mut stp as *mut _ as *mut c_void,
+                    &mut scp as *mut _ as *mut c_void,
+                    &mut oref as *mut _ as *mut c_void,
+                    &mut p_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut ms_u as *mut _ as *mut c_void,
+                    &mut us_u as *mut _ as *mut c_void,
+                    &mut scale as *mut _ as *mut c_void,
+                    &mut km_u as *mut _ as *mut c_void,
+                ];
+                let mut a_mla: [*mut c_void; 12] = [
+                    &mut qp as *mut _ as *mut c_void,
+                    &mut kvp as *mut _ as *mut c_void,
+                    &mut ghp as *mut _ as *mut c_void,
+                    &mut stp as *mut _ as *mut c_void,
+                    &mut scp as *mut _ as *mut c_void,
+                    &mut ctxp as *mut _ as *mut c_void,
+                    &mut p_u as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut ms_u as *mut _ as *mut c_void,
+                    &mut us_u as *mut _ as *mut c_void,
+                    &mut scale as *mut _ as *mut c_void,
+                    &mut km_u as *mut _ as *mut c_void,
+                ];
+                let mut a_wvc: [*mut c_void; 5] = [
+                    &mut ctxp as *mut _ as *mut c_void,
+                    &mut wvcp as *mut _ as *mut c_void,
+                    &mut otc as *mut _ as *mut c_void,
+                    &mut nh_u as *mut _ as *mut c_void,
+                    &mut b_u as *mut _ as *mut c_void,
+                ];
+                // SAFETY: all device buffers match `(local_nh, batch, total_kv, KVL=512, ROPE=64, VD=128)`.
+                unsafe {
+                    k_mla_ref.launch((nh_u.div_ceil(8), b_u, 1), (256, 1, 1), &mut a_ref).unwrap();
+                    k_mla_tc
+                        .launch_with_smem((nh_u.div_ceil(32), b_u, 1), (256, 1, 1), MLA_TC_SMEM, &mut a_mla)
+                        .unwrap();
+                    k_wvc_tc.launch((nh_u, 2, b_u.div_ceil(64)), (128, 1, 1), &mut a_wvc).unwrap();
+                }
+                dev.synchronize().unwrap();
+                let r_ref = download_f32(&dout_ref, batch * local_nh * VD);
+                let r_tc = download_f32(&dout_tc, batch * local_nh * VD);
+                let d = max_abs_diff(&r_ref, &r_tc);
+                assert!(
+                    d < 1.5e-2,
+                    "CSA TC MLA+Wvc drift (nh={local_nh}, kv_mode={kv_mode}, sparse={use_sparse}): {d}"
+                );
+            }
+        }
+        for b in [dq, dkv0, dkv1, dkv2, dwvc, dgh, dst, dsc, dctx, dout_ref, dout_tc] {
+            dev.free(b).unwrap();
+        }
+    }
+}
+
+#[test]
+fn ling3_cuda_phase7b_csa_indexer_tc_and_bf16_unpack_match_oracles() {
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    let mut rng = 0x7B00_1D3Cu64;
+    let mut next_f = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+    let upload_f32 = |v: &[f32]| {
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |v: &[u16]| {
+        // SAFETY: `u16` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u8 = |v: &[u8]| {
+        let buf = dev.alloc(v.len()).unwrap();
+        dev.upload(&buf, v).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &_, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+        dev.download(buf, bytes).unwrap();
+        out
+    };
+
+    // 1. `l3_bf16_to_f32_buf` exact unpack check.
+    {
+        let n = 1031usize;
+        let bf16_in: Vec<u16> = (0..n).map(|_| f32_to_bf16(next_f(5.0))).collect();
+        let expected: Vec<f32> = bf16_in.iter().map(|&b| dluth_core::bf16_to_f32(b)).collect();
+        let d_in = upload_u16(&bf16_in);
+        let d_out = dev.alloc(n * 4).unwrap();
+        let mut sp = d_in.handle;
+        let mut dp = d_out.handle;
+        let mut n_u = n as u32;
+        let mut args: [*mut c_void; 3] =
+            [&mut sp as *mut _ as *mut c_void, &mut dp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+        // SAFETY: buffers hold `n` u16/f32 elements.
+        unsafe {
+            module.kernel("l3_bf16_to_f32_buf").unwrap().launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut args)
+        }
+        .unwrap();
+        dev.synchronize().unwrap();
+        let got = download_f32(&d_out, n);
+        assert_eq!(got, expected, "l3_bf16_to_f32_buf must unpack BF16 bit-for-bit");
+        dev.free(d_in).unwrap();
+        dev.free(d_out).unwrap();
+    }
+
+    // 2. `l3_csa_indexer_score_blocks_tc` vs `l3_csa_indexer_score_blocks_batch` across
+    //    F32/BF16/FP8 pooled keys, crossing the 256-block CTA boundary and partial causal tail.
+    const INH: usize = 32;
+    const IDIM: usize = 128;
+    const RATIO: usize = 4;
+    const QB: usize = 64;
+    const MAX_BLOCKS: usize = 340;
+    const POS: usize = 1136; // complete ranges from 284 to 300 across the 64 queries
+    const ACTIVE_BLOCKS: usize = (POS + QB) / RATIO; // 300 blocks (1 full 256-block CTA + 44-block tail)
+
+    let iq: Vec<f32> = (0..QB * INH * IDIM).map(|_| next_f(0.6)).collect();
+    let iw: Vec<f32> = (0..QB * INH).map(|_| next_f(0.5) + 0.3).collect();
+    let pk_f32: Vec<f32> = (0..ACTIVE_BLOCKS * IDIM).map(|_| next_f(0.6)).collect();
+    let pk_bf16: Vec<u8> = pk_f32.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+    let fp8_rb = (IDIM + 4 + 15) & !15;
+    let mut pk_fp8 = vec![0u8; ACTIVE_BLOCKS * fp8_rb];
+    for b in 0..ACTIVE_BLOCKS {
+        let srow = &pk_f32[b * IDIM..(b + 1) * IDIM];
+        let drow = &mut pk_fp8[b * fp8_rb..(b + 1) * fp8_rb];
+        let amax = srow.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let sc = (amax / 448.0).max(1e-12);
+        let inv = 1.0 / sc;
+        for i in 0..IDIM {
+            drow[i] = dluth_core::f32_to_e4m3((srow[i] * inv).clamp(-448.0, 448.0));
+        }
+        drow[IDIM..IDIM + 4].copy_from_slice(&sc.to_le_bytes());
+    }
+
+    let diq = upload_f32(&iq);
+    let diw = upload_f32(&iw);
+    let dpk0 = upload_f32(&pk_f32);
+    let dpk1 = upload_u8(&pk_bf16);
+    let dpk2 = upload_u8(&pk_fp8);
+    let dout_ref = dev.alloc(QB * MAX_BLOCKS * 4).unwrap();
+    let dout_tc = dev.alloc(QB * MAX_BLOCKS * 4).unwrap();
+
+    let k_ref = module.kernel("l3_csa_indexer_score_blocks_batch").unwrap();
+    let k_tc = module.kernel("l3_csa_indexer_score_blocks_tc").unwrap();
+
+    for (kv_mode, &pk_h) in [dpk0.handle, dpk1.handle, dpk2.handle].iter().enumerate() {
+        let (mut iqp, mut iwp, mut pkp) = (diq.handle, diw.handle, pk_h);
+        let (mut oref, mut otc) = (dout_ref.handle, dout_tc.handle);
+        let (mut p_u, mut r_u, mut mb_u, mut act_u, mut inh_u, mut id_u, mut km_u) = (
+            POS as u32,
+            RATIO as u32,
+            MAX_BLOCKS as u32,
+            ACTIVE_BLOCKS as u32,
+            INH as u32,
+            IDIM as u32,
+            kv_mode as u32,
+        );
+        let mut a_ref: [*mut c_void; 10] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut pkp as *mut _ as *mut c_void,
+            &mut oref as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut mb_u as *mut _ as *mut c_void,
+            &mut inh_u as *mut _ as *mut c_void,
+            &mut id_u as *mut _ as *mut c_void,
+            &mut km_u as *mut _ as *mut c_void,
+        ];
+        let mut a_tc: [*mut c_void; 9] = [
+            &mut iqp as *mut _ as *mut c_void,
+            &mut iwp as *mut _ as *mut c_void,
+            &mut pkp as *mut _ as *mut c_void,
+            &mut otc as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut mb_u as *mut _ as *mut c_void,
+            &mut act_u as *mut _ as *mut c_void,
+            &mut km_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: all buffers match `(QB=64, INH=32, IDIM=128, ACTIVE_BLOCKS=300, MAX_BLOCKS=340)`.
+        unsafe {
+            k_ref.launch((act_u.div_ceil(4), QB as u32, 1), (128, 1, 1), &mut a_ref).unwrap();
+            k_tc.launch((act_u.div_ceil(256), QB as u32, 1), (128, 1, 1), &mut a_tc).unwrap();
+        }
+        dev.synchronize().unwrap();
+        let r_ref = download_f32(&dout_ref, QB * MAX_BLOCKS);
+        let r_tc = download_f32(&dout_tc, QB * MAX_BLOCKS);
+        let mut max_err = 0.0f32;
+        for t in 0..QB {
+            let complete = (POS + t + 1) / RATIO;
+            for blk in 0..ACTIVE_BLOCKS {
+                let a = r_ref[t * MAX_BLOCKS + blk];
+                let b = r_tc[t * MAX_BLOCKS + blk];
+                if blk >= complete {
+                    assert!(a < -1e30 && b < -1e30, "masked block ({t}, {blk}) mismatch: ref={a} tc={b}");
+                } else {
+                    max_err = max_err.max((a - b).abs());
+                }
+            }
+        }
+        assert!(max_err < 0.25, "l3_csa_indexer_score_blocks_tc (kv_mode={kv_mode}) drift vs scalar: {max_err}");
+    }
+    for b in [diq, diw, dpk0, dpk1, dpk2, dout_ref, dout_tc] {
+        dev.free(b).unwrap();
+    }
+}

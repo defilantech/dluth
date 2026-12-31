@@ -108,6 +108,14 @@ impl<'d> DevMapped<'d> {
         self.buf.as_ref().expect("live DevMapped").device_buffer().handle
     }
 
+    fn host_ptr(&self) -> *const u8 {
+        self.buf.as_ref().expect("live DevMapped").host_ptr()
+    }
+
+    fn byte_len(&self) -> usize {
+        self.buf.as_ref().expect("live DevMapped").bytes()
+    }
+
     fn as_f32_mut(&mut self, len: usize) -> &mut [f32] {
         self.buf.as_mut().expect("live DevMapped").as_f32_mut(len)
     }
@@ -606,6 +614,11 @@ struct Ling3Kernels<'m> {
     moe_nvfp4_tc_down_accum: Kernel<'m>,
     moe_nvfp4_tc_gate_up_swiglu_k256: Kernel<'m>,
     moe_nvfp4_tc_down_accum_k256: Kernel<'m>,
+    csa_q_absorb_rope_tc_d512: Kernel<'m>,
+    csa_mla_ctx_tc_d512: Kernel<'m>,
+    csa_wvc_absorb_tc_d512: Kernel<'m>,
+    bf16_to_f32_buf: Kernel<'m>,
+    csa_indexer_score_blocks_tc: Kernel<'m>,
 }
 
 impl<'m> Ling3Kernels<'m> {
@@ -614,6 +627,9 @@ impl<'m> Ling3Kernels<'m> {
         let fp8_b128_tc_gemm_128x64 = k("l3_fp8_b128_tc_gemm_128x64")?;
         fp8_b128_tc_gemm_128x64.set_max_dynamic_shared_bytes(L3_FP8_TC_128X64_SMEM).map_err(cuda_err)?;
         fp8_b128_tc_gemm_128x64.set_preferred_smem_carveout_max().map_err(cuda_err)?;
+        let csa_mla_ctx_tc_d512 = k("l3_csa_mla_ctx_tc_d512")?;
+        csa_mla_ctx_tc_d512.set_max_dynamic_shared_bytes(L3_CSA_MLA_TC_SMEM).map_err(cuda_err)?;
+        csa_mla_ctx_tc_d512.set_preferred_smem_carveout_max().map_err(cuda_err)?;
         Ok(Self {
             embed_lookup: k("l3_embed_lookup_batch")?,
             scatter_visual_embeds: k("l3_scatter_visual_embeds_batch")?,
@@ -685,6 +701,11 @@ impl<'m> Ling3Kernels<'m> {
             moe_nvfp4_tc_down_accum: k("l3_moe_nvfp4_tc_down_accum")?,
             moe_nvfp4_tc_gate_up_swiglu_k256: k("l3_moe_nvfp4_tc_gate_up_swiglu_k256")?,
             moe_nvfp4_tc_down_accum_k256: k("l3_moe_nvfp4_tc_down_accum_k256")?,
+            csa_q_absorb_rope_tc_d512: k("l3_csa_q_absorb_rope_tc_d512")?,
+            csa_mla_ctx_tc_d512,
+            csa_wvc_absorb_tc_d512: k("l3_csa_wvc_absorb_tc_d512")?,
+            bf16_to_f32_buf: k("l3_bf16_to_f32_buf")?,
+            csa_indexer_score_blocks_tc: k("l3_csa_indexer_score_blocks_tc")?,
         })
     }
 }
@@ -761,9 +782,12 @@ struct Scratch<'d> {
     vis_idx: DevBuf<'d>,
     hidden: DevBuf<'d>,
     normed: DevBuf<'d>,
-    attn_out: DevMapped<'d>,
-    mlp_out: DevMapped<'d>,
+    /// L2-cached GPU device output buffers (keeping MoE `atomicAdd` and GEMM epilogues off mapped host memory).
+    attn_out: DevBuf<'d>,
+    mlp_out: DevBuf<'d>,
+    /// Pinned host-mapped buffers registered as Direct MRs for zero-copy RDMA collectives.
     ar_bf16: DevMapped<'d>,
+    ar_f32: DevMapped<'d>,
     fp8_act_q: DevBuf<'d>,
     fp8_act_s: DevBuf<'d>,
     /// Shared backing allocation for disjoint KDA, CSA, and MLP/MoE scratch regions.
@@ -783,6 +807,9 @@ struct Scratch<'d> {
     csa_qa: DevSlice,
     csa_qlora: DevSlice,
     csa_qb: DevSlice,
+    /// BF16 gated MLA context `[batch, local_nh, kvlora]` aliased onto the dead `csa_qa..csa_iq`
+    /// prefix inside `_work_arena` (0 extra VRAM bytes on 560B).
+    csa_ctx_bf16: DevSlice,
     csa_q_abs_rot: DevSlice,
     csa_kva: DevSlice,
     csa_g_head: DevSlice,
@@ -827,13 +854,15 @@ struct Scratch<'d> {
     lm_near_counts: DevMapped<'d>,
 }
 
-const PREFILL_CHUNK: usize = 2048;
+const PREFILL_CHUNK: usize = 4096;
 const CSA_SCORE_TILE: usize = 64;
 const L3_FP8_TC_128X64_SMEM: u32 = 49_664;
+const L3_CSA_MLA_TC_SMEM: u32 = 81_664;
 const L3_NVFP4_JOB_WORDS: usize = 2 + 2 * 64;
 const L3_NEAR_CAP: usize = 512;
 const L3_GRAPH_MAX_BATCH: usize = 16;
 const L3_VERIFY_CAP: usize = 6;
+const L3_AR_F32_CAP: usize = 32;
 
 impl<'d> Scratch<'d> {
     #[allow(clippy::too_many_arguments)]
@@ -888,22 +917,36 @@ impl<'d> Scratch<'d> {
             mb * kda_count.max(1) * 4,
             mb * kda_count.max(1) * 4,
         ];
-        let csa_sizes = [
+        // `csa_qa`, `csa_qlora`, `csa_qb`, and `csa_iq` are completely dead before MLA runs, so
+        // `csa_ctx_bf16` safely aliases their prefix at offset 0 of the CSA arena.
+        let csa_pre_sizes = [
             mb * cfg.q_lora_rank * 4,
             mb * cfg.q_lora_rank * 4,
             mb * csa_qb_count.max(1) * 4,
+            mb * cfg.index_n_heads * cfg.index_head_dim * 4,
+        ];
+        let csa_ctx_bytes = mb * local_head_count.max(1) * cfg.kv_lora_rank * 2;
+        let csa_pre_bytes = ArenaBump::total_bytes(&csa_pre_sizes).max(csa_ctx_bytes);
+        let csa_live_sizes = [
             mb * local_head_count.max(1) * kv_a_out * 4,
             mb * kv_a_out * 4,
             mb * local_head_count.max(1) * 4,
             mb * csa_v_count.max(1) * 4,
             mb * cfg.index_head_dim * 4,
             mb * cfg.index_head_dim * 4,
-            mb * cfg.index_n_heads * cfg.index_head_dim * 4,
             mb * cfg.index_n_heads * 4,
             score_tile * max_blocks * 4,
             mb * max_selected * 4,
             mb * 4,
         ];
+        let csa_total_bytes = {
+            let mut b = ArenaBump::new(0);
+            b.alloc(csa_pre_bytes);
+            for &s in &csa_live_sizes {
+                b.alloc(s);
+            }
+            b.off.max(256)
+        };
         let mlp_sizes = [
             mb * max_local_inter * 4,
             mb * max_local_inter * 4,
@@ -928,9 +971,8 @@ impl<'d> Scratch<'d> {
             4,
             4,
         ];
-        let arena_bytes = ArenaBump::total_bytes(&kda_sizes)
-            .max(ArenaBump::total_bytes(&csa_sizes))
-            .max(ArenaBump::total_bytes(&mlp_sizes));
+        let arena_bytes =
+            ArenaBump::total_bytes(&kda_sizes).max(csa_total_bytes).max(ArenaBump::total_bytes(&mlp_sizes));
         let work_arena = DevBuf::alloc(dev, arena_bytes)?;
         let base = work_arena.ptr();
 
@@ -946,21 +988,25 @@ impl<'d> Scratch<'d> {
         let kda_vc = ka.alloc(kda_sizes[8]);
         let kda_y = ka.alloc(kda_sizes[9]);
 
+        let mut ca_pre = ArenaBump::new(base);
+        let csa_qa = ca_pre.alloc(csa_pre_sizes[0]);
+        let csa_qlora = ca_pre.alloc(csa_pre_sizes[1]);
+        let csa_qb = ca_pre.alloc(csa_pre_sizes[2]);
+        let csa_iq = ca_pre.alloc(csa_pre_sizes[3]);
+        let csa_ctx_bf16 = DevSlice { ptr: base };
+
         let mut ca = ArenaBump::new(base);
-        let csa_qa = ca.alloc(csa_sizes[0]);
-        let csa_qlora = ca.alloc(csa_sizes[1]);
-        let csa_qb = ca.alloc(csa_sizes[2]);
-        let csa_q_abs_rot = ca.alloc(csa_sizes[3]);
-        let csa_kva = ca.alloc(csa_sizes[4]);
-        let csa_g_head = ca.alloc(csa_sizes[5]);
-        let csa_y = ca.alloc(csa_sizes[6]);
-        let csa_wk = ca.alloc(csa_sizes[7]);
-        let csa_wk_gate = ca.alloc(csa_sizes[8]);
-        let csa_iq = ca.alloc(csa_sizes[9]);
-        let csa_iw = ca.alloc(csa_sizes[10]);
-        let csa_blk_scores = ca.alloc(csa_sizes[11]);
-        let csa_sel_toks = ca.alloc(csa_sizes[12]);
-        let csa_sel_counts = ca.alloc(csa_sizes[13]);
+        let _ = ca.alloc(csa_pre_bytes);
+        let csa_q_abs_rot = ca.alloc(csa_live_sizes[0]);
+        let csa_kva = ca.alloc(csa_live_sizes[1]);
+        let csa_g_head = ca.alloc(csa_live_sizes[2]);
+        let csa_y = ca.alloc(csa_live_sizes[3]);
+        let csa_wk = ca.alloc(csa_live_sizes[4]);
+        let csa_wk_gate = ca.alloc(csa_live_sizes[5]);
+        let csa_iw = ca.alloc(csa_live_sizes[6]);
+        let csa_blk_scores = ca.alloc(csa_live_sizes[7]);
+        let csa_sel_toks = ca.alloc(csa_live_sizes[8]);
+        let csa_sel_counts = ca.alloc(csa_live_sizes[9]);
 
         let mut ma = ArenaBump::new(base);
         let mlp_act = ma.alloc(mlp_sizes[0]);
@@ -995,9 +1041,10 @@ impl<'d> Scratch<'d> {
             vis_idx: DevBuf::alloc(dev, mb * 4)?,
             hidden: DevBuf::alloc(dev, mb * h * 4)?,
             normed: DevBuf::alloc(dev, mb * h * 4)?,
-            attn_out: DevMapped::alloc(dev, mb * h * 4)?,
-            mlp_out: DevMapped::alloc(dev, mb * h * 4)?,
+            attn_out: DevBuf::alloc(dev, mb * h * 4)?,
+            mlp_out: DevBuf::alloc(dev, mb * h * 4)?,
             ar_bf16: DevMapped::alloc(dev, mb * h * 2)?,
+            ar_f32: DevMapped::alloc(dev, L3_AR_F32_CAP.min(mb) * h * 4)?,
             fp8_act_q: DevBuf::alloc(dev, mb * max_tc_cols)?,
             fp8_act_s: DevBuf::alloc(dev, mb * max_tc_cols.div_ceil(128) * 4)?,
             _work_arena: work_arena,
@@ -1014,6 +1061,7 @@ impl<'d> Scratch<'d> {
             csa_qa,
             csa_qlora,
             csa_qb,
+            csa_ctx_bf16,
             csa_q_abs_rot,
             csa_kva,
             csa_g_head,
@@ -1121,7 +1169,9 @@ struct DevDspark<'d> {
     confidence_proj: Vec<f32>,
     confidence_bias: f32,
     layers: Vec<DevDsparkLayer<'d>>,
-    // Reusable scratch for target KV injection (`PREFILL_CHUNK`) and draft block (`block_size`).
+    // Reusable scratch for target KV injection (`ctx_cap <= swa_window_size`) and draft block (`block_size`).
+    ctx_cap: usize,
+    target_ctx_skip: usize,
     target_ctx: DevBuf<'d>,
     ctx_proj: DevBuf<'d>,
     ctx_normed: DevBuf<'d>,
@@ -1236,6 +1286,8 @@ pub struct Ling3Cuda<'d, 'm> {
 
 impl Drop for Ling3Cuda<'_, '_> {
     fn drop(&mut self) {
+        self.comm.unregister_direct_buf(self.scratch.ar_bf16.host_ptr());
+        self.comm.unregister_direct_buf(self.scratch.ar_f32.host_ptr());
         for (_, set) in self.segment_graphs.drain() {
             set.destroy(self.dev);
         }
@@ -1977,8 +2029,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
 
         let scratch =
             Scratch::alloc(dev, &cfg, &layers, max_seq, local_head_count, local_exp_count, local_vocab_count)?;
-
         if world_size > 1 {
+            // SAFETY: `scratch.ar_bf16` and `scratch.ar_f32` live inside `Ling3Cuda` and are
+            // explicitly unregistered in `Drop::drop` before `scratch` drops.
+            unsafe {
+                comm.register_direct_buf(scratch.ar_bf16.host_ptr(), scratch.ar_bf16.byte_len());
+                comm.register_direct_buf(scratch.ar_f32.host_ptr(), scratch.ar_f32.byte_len());
+            }
             comm.barrier()?;
         }
         Ok(Self {
@@ -2306,8 +2363,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             }
         };
         if local_inter == 0 {
-            self.dev.synchronize().map_err(cuda_err)?;
-            self.scratch.mlp_out.zero_bytes(batch * h * 4);
+            self.launch_zero_f32(self.scratch.mlp_out.ptr(), batch * h)?;
             return Ok(());
         }
         let shard = match &self.layers[layer_idx].mlp {
@@ -2494,15 +2550,27 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             return unsafe { self.k.add_residual_bf16.launch((n_arg.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }
                 .map_err(cuda_err);
         }
-        if self.world_size > 1 {
-            self.dev.synchronize().map_err(cuda_err)?;
-            let slice =
-                if is_attn { self.scratch.attn_out.as_f32_mut(elems) } else { self.scratch.mlp_out.as_f32_mut(elems) };
-            self.comm.allreduce_sum_f32(slice)?;
-        }
+        let ar_ptr = if self.world_size > 1 {
+            if batch <= L3_AR_F32_CAP.min(self.scratch.max_batch) {
+                self.launch_copy_f32(src_ptr, self.scratch.ar_f32.ptr(), elems)?;
+                self.dev.synchronize().map_err(cuda_err)?;
+                self.comm.allreduce_sum_f32(self.scratch.ar_f32.as_f32_mut(elems))?;
+                self.scratch.ar_f32.ptr()
+            } else {
+                let mut host = vec![0.0f32; elems];
+                self.dev.synchronize().map_err(cuda_err)?;
+                let buf = if is_attn { &self.scratch.attn_out.buf } else { &self.scratch.mlp_out.buf };
+                self.dev.download(buf, f32_as_bytes_mut(&mut host)).map_err(cuda_err)?;
+                self.comm.allreduce_sum_f32(&mut host)?;
+                self.dev.upload(buf, f32_as_bytes(&host)).map_err(cuda_err)?;
+                src_ptr
+            }
+        } else {
+            src_ptr
+        };
         if let Some(mut wp) = next_norm_ptr {
             let mut hp = self.scratch.hidden.ptr();
-            let mut sp = src_ptr;
+            let mut sp = ar_ptr;
             let mut np = self.scratch.normed.ptr();
             let mut d_u = h as u32;
             let mut eps = self.cfg.rms_norm_eps;
@@ -2514,11 +2582,19 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 &mut d_u as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
             ];
-            // SAFETY: `hidden`, `src_ptr`, `normed` cover `[batch, h]` and `next_norm_ptr` covers `h` BF16 weights.
+            // SAFETY: `hidden`, `ar_ptr`, `normed` cover `[batch, h]` and `next_norm_ptr` covers `h` BF16 weights.
             return unsafe { self.k.add_residual_rmsnorm.launch((batch as u32, 1, 1), (256, 1, 1), &mut args) }
                 .map_err(cuda_err);
         }
-        self.launch_add_residual_ptr(self.scratch.hidden.ptr(), src_ptr, elems)
+        self.launch_add_residual_ptr(self.scratch.hidden.ptr(), ar_ptr, elems)
+    }
+
+    fn launch_zero_f32(&self, dst_ptr: u64, elems: usize) -> Result<(), ModelError> {
+        let mut dp = dst_ptr;
+        let mut n_u = elems as u32;
+        let mut args: [*mut c_void; 2] = [&mut dp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+        // SAFETY: `dst_ptr` points to a device buffer of at least `elems` floats.
+        unsafe { self.k.zero_f32.launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut args) }.map_err(cuda_err)
     }
 
     fn use_graphs_for(&self, batch: usize) -> bool {
@@ -3351,8 +3427,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
 
     fn run_kda_attn_segment(&mut self, l: usize, batch: usize, record_verify: bool) -> Result<(), ModelError> {
         if self.local_head_count == 0 {
-            self.dev.synchronize().map_err(cuda_err)?;
-            self.scratch.attn_out.zero_bytes(batch * self.cfg.hidden_size * 4);
+            self.launch_zero_f32(self.scratch.attn_out.ptr(), batch * self.cfg.hidden_size)?;
             return Ok(());
         }
         let kda_idx = self.kda_idx_of_layer[l].unwrap();
@@ -3605,9 +3680,25 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 .map_err(cuda_err)?;
         }
         if self.world_size > 1 {
+            // Vocab-sharded embeddings are BF16 and non-zero on strictly one rank per token, so
+            // summing over `ar_bf16` is bit-exact while halving collective bytes and using Direct-MR.
+            let elems = batch * h;
+            let mut sp = self.scratch.attn_out.ptr();
+            let mut bp = self.scratch.ar_bf16.ptr();
+            let mut n_u = elems as u32;
+            let mut cargs: [*mut c_void; 3] =
+                [&mut sp as *mut _ as *mut c_void, &mut bp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+            // SAFETY: `attn_out` holds `elems` F32 values and `ar_bf16` holds `elems` BF16 values.
+            unsafe { self.k.f32_to_bf16_buf.launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut cargs) }
+                .map_err(cuda_err)?;
             self.dev.synchronize().map_err(cuda_err)?;
-            self.comm.allreduce_sum_f32(self.scratch.attn_out.as_f32_mut(batch * h))?;
-            self.launch_copy_f32(self.scratch.attn_out.ptr(), self.scratch.hidden.ptr(), batch * h)?;
+            self.comm.allreduce_sum_bf16(self.scratch.ar_bf16.as_u16_mut(elems))?;
+            let mut hp = self.scratch.hidden.ptr();
+            let mut uargs: [*mut c_void; 3] =
+                [&mut bp as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+            // SAFETY: `ar_bf16` holds `elems` BF16 values and `hidden` holds `elems` F32 values.
+            unsafe { self.k.bf16_to_f32_buf.launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut uargs) }
+                .map_err(cuda_err)?;
         }
 
         let mut rope_pos_3d_ptr: u64 = 0;
@@ -3811,8 +3902,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 }
 
                 if self.local_head_count == 0 {
-                    self.dev.synchronize().map_err(cuda_err)?;
-                    self.scratch.attn_out.zero_bytes(batch * h * 4);
+                    self.launch_zero_f32(self.scratch.attn_out.ptr(), batch * h)?;
                 } else {
                     let lnh = self.local_head_count;
                     self.launch_linear(&cw.q_a_proj, &self.scratch.normed, &self.scratch.csa_qa, batch)?;
@@ -3841,22 +3931,46 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         let mut rope_u = rope as u32;
                         let mut kvl_u = kvlora as u32;
                         let mut theta = self.cfg.rope_theta;
-                        let mut args: [*mut c_void; 11] = [
-                            &mut qbp as *mut _ as *mut c_void,
-                            &mut wkcp as *mut _ as *mut c_void,
-                            &mut qarp as *mut _ as *mut c_void,
-                            &mut rp_base as *mut _ as *mut c_void,
-                            &mut rp3_ptr as *mut _ as *mut c_void,
-                            &mut hw_arg as *mut _ as *mut c_void,
-                            &mut nh_u as *mut _ as *mut c_void,
-                            &mut nope_u as *mut _ as *mut c_void,
-                            &mut rope_u as *mut _ as *mut c_void,
-                            &mut kvl_u as *mut _ as *mut c_void,
-                            &mut theta as *mut _ as *mut c_void,
-                        ];
-                        // SAFETY: buffers match `[batch, lnh, qk_hd]` and `[lnh, nope, kvlora]`.
-                        unsafe { self.k.csa_q_absorb_rope.launch((nh_u, b_u, 1), (256, 1, 1), &mut args) }
+                        if batch >= 16 && kvlora == 512 && nope == 128 && rope == 64 {
+                            let mut b_arg = b_u;
+                            let mut args: [*mut c_void; 9] = [
+                                &mut qbp as *mut _ as *mut c_void,
+                                &mut wkcp as *mut _ as *mut c_void,
+                                &mut qarp as *mut _ as *mut c_void,
+                                &mut rp_base as *mut _ as *mut c_void,
+                                &mut rp3_ptr as *mut _ as *mut c_void,
+                                &mut hw_arg as *mut _ as *mut c_void,
+                                &mut nh_u as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                                &mut theta as *mut _ as *mut c_void,
+                            ];
+                            // SAFETY: `kvlora=512, nope=128, rope=64` checked above; buffers cover `lnh` and `batch`.
+                            unsafe {
+                                self.k.csa_q_absorb_rope_tc_d512.launch(
+                                    (nh_u, 8, b_u.div_ceil(64)),
+                                    (128, 1, 1),
+                                    &mut args,
+                                )
+                            }
                             .map_err(cuda_err)?;
+                        } else {
+                            let mut args: [*mut c_void; 11] = [
+                                &mut qbp as *mut _ as *mut c_void,
+                                &mut wkcp as *mut _ as *mut c_void,
+                                &mut qarp as *mut _ as *mut c_void,
+                                &mut rp_base as *mut _ as *mut c_void,
+                                &mut rp3_ptr as *mut _ as *mut c_void,
+                                &mut hw_arg as *mut _ as *mut c_void,
+                                &mut nh_u as *mut _ as *mut c_void,
+                                &mut nope_u as *mut _ as *mut c_void,
+                                &mut rope_u as *mut _ as *mut c_void,
+                                &mut kvl_u as *mut _ as *mut c_void,
+                                &mut theta as *mut _ as *mut c_void,
+                            ];
+                            // SAFETY: buffers match `[batch, lnh, qk_hd]` and `[lnh, nope, kvlora]`.
+                            unsafe { self.k.csa_q_absorb_rope.launch((nh_u, b_u, 1), (256, 1, 1), &mut args) }
+                                .map_err(cuda_err)?;
+                        }
                     }
 
                     // Sparse selection whenever the final token in this chunk reaches `(budget + 1) * ratio`.
@@ -3918,27 +4032,51 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                                 let mut inh_u = inh as u32;
                                 let mut id_u = idim as u32;
                                 let mut km_u = kv_mode;
-                                let mut args: [*mut c_void; 10] = [
-                                    &mut iqp as *mut _ as *mut c_void,
-                                    &mut iwp as *mut _ as *mut c_void,
-                                    &mut pkp as *mut _ as *mut c_void,
-                                    &mut bsp as *mut _ as *mut c_void,
-                                    &mut p_arg as *mut _ as *mut c_void,
-                                    &mut r_u as *mut _ as *mut c_void,
-                                    &mut mb_u as *mut _ as *mut c_void,
-                                    &mut inh_u as *mut _ as *mut c_void,
-                                    &mut id_u as *mut _ as *mut c_void,
-                                    &mut km_u as *mut _ as *mut c_void,
-                                ];
-                                // SAFETY: `csa_blk_scores` holds `[CSA_SCORE_TILE.min(mb), max_blocks]`.
-                                unsafe {
-                                    self.k.csa_indexer_score_blocks.launch(
-                                        (active_blocks.div_ceil(4), qb_u, 1),
-                                        (128, 1, 1),
-                                        &mut args,
-                                    )
+                                if inh == 32 && idim == 128 {
+                                    let mut act_u = active_blocks;
+                                    let mut args: [*mut c_void; 9] = [
+                                        &mut iqp as *mut _ as *mut c_void,
+                                        &mut iwp as *mut _ as *mut c_void,
+                                        &mut pkp as *mut _ as *mut c_void,
+                                        &mut bsp as *mut _ as *mut c_void,
+                                        &mut p_arg as *mut _ as *mut c_void,
+                                        &mut r_u as *mut _ as *mut c_void,
+                                        &mut mb_u as *mut _ as *mut c_void,
+                                        &mut act_u as *mut _ as *mut c_void,
+                                        &mut km_u as *mut _ as *mut c_void,
+                                    ];
+                                    // SAFETY: `inh == 32, idim == 128`; `csa_blk_scores` holds `[CSA_SCORE_TILE.min(mb), max_blocks]`.
+                                    unsafe {
+                                        self.k.csa_indexer_score_blocks_tc.launch(
+                                            (active_blocks.div_ceil(256), qb_u, 1),
+                                            (128, 1, 1),
+                                            &mut args,
+                                        )
+                                    }
+                                    .map_err(cuda_err)?;
+                                } else {
+                                    let mut args: [*mut c_void; 10] = [
+                                        &mut iqp as *mut _ as *mut c_void,
+                                        &mut iwp as *mut _ as *mut c_void,
+                                        &mut pkp as *mut _ as *mut c_void,
+                                        &mut bsp as *mut _ as *mut c_void,
+                                        &mut p_arg as *mut _ as *mut c_void,
+                                        &mut r_u as *mut _ as *mut c_void,
+                                        &mut mb_u as *mut _ as *mut c_void,
+                                        &mut inh_u as *mut _ as *mut c_void,
+                                        &mut id_u as *mut _ as *mut c_void,
+                                        &mut km_u as *mut _ as *mut c_void,
+                                    ];
+                                    // SAFETY: `csa_blk_scores` holds `[CSA_SCORE_TILE.min(mb), max_blocks]`.
+                                    unsafe {
+                                        self.k.csa_indexer_score_blocks.launch(
+                                            (active_blocks.div_ceil(4), qb_u, 1),
+                                            (128, 1, 1),
+                                            &mut args,
+                                        )
+                                    }
+                                    .map_err(cuda_err)?;
                                 }
-                                .map_err(cuda_err)?;
                             }
                             {
                                 let mut bsp = self.scratch.csa_blk_scores.ptr();
@@ -3992,7 +4130,51 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                         let mut us_u = use_sparse;
                         let mut scale = (self.cfg.qk_head_dim() as f32).powf(-0.5);
                         let mut km_u = kv_mode;
-                        if kvlora == 512 && rope == 64 && vd == 128 {
+                        if batch >= 16 && kvlora == 512 && rope == 64 && vd == 128 {
+                            let mut ctxp = self.scratch.csa_ctx_bf16.ptr();
+                            let mut mla_args: [*mut c_void; 12] = [
+                                &mut qarp as *mut _ as *mut c_void,
+                                &mut kvcp as *mut _ as *mut c_void,
+                                &mut ghp as *mut _ as *mut c_void,
+                                &mut stp as *mut _ as *mut c_void,
+                                &mut scp as *mut _ as *mut c_void,
+                                &mut ctxp as *mut _ as *mut c_void,
+                                &mut p_arg as *mut _ as *mut c_void,
+                                &mut nh_u as *mut _ as *mut c_void,
+                                &mut ms_u as *mut _ as *mut c_void,
+                                &mut us_u as *mut _ as *mut c_void,
+                                &mut scale as *mut _ as *mut c_void,
+                                &mut km_u as *mut _ as *mut c_void,
+                            ];
+                            // SAFETY: `kvlora=512, rope=64, vd=128`; `csa_ctx_bf16` aliases dead pre-MLA prefix.
+                            unsafe {
+                                self.k.csa_mla_ctx_tc_d512.launch_with_smem(
+                                    (nh_u.div_ceil(32), b_u, 1),
+                                    (256, 1, 1),
+                                    L3_CSA_MLA_TC_SMEM,
+                                    &mut mla_args,
+                                )
+                            }
+                            .map_err(cuda_err)?;
+
+                            let mut b_arg = b_u;
+                            let mut wvc_args: [*mut c_void; 5] = [
+                                &mut ctxp as *mut _ as *mut c_void,
+                                &mut wvcp as *mut _ as *mut c_void,
+                                &mut op as *mut _ as *mut c_void,
+                                &mut nh_u as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                            ];
+                            // SAFETY: `csa_ctx_bf16`, `w_vc`, and `csa_y` cover `lnh`, `batch`, `512`, `128`.
+                            unsafe {
+                                self.k.csa_wvc_absorb_tc_d512.launch(
+                                    (nh_u, 2, b_u.div_ceil(64)),
+                                    (128, 1, 1),
+                                    &mut wvc_args,
+                                )
+                            }
+                            .map_err(cuda_err)?;
+                        } else if kvlora == 512 && rope == 64 && vd == 128 {
                             let mut args: [*mut c_void; 13] = [
                                 &mut qarp as *mut _ as *mut c_void,
                                 &mut kvcp as *mut _ as *mut c_void,
@@ -4080,31 +4262,40 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 self.prof.allreduce_ms += t.elapsed().as_secs_f64() * 1e3;
             }
 
-            // Capture residual-added target hidden states for DSpark KV injection if attached.
-            if let Some(ds) = &self.dspark {
-                let n_slots = ds.cfg.target_layer_ids.len() as u32;
-                for (slot, &tid) in ds.cfg.target_layer_ids.iter().enumerate() {
-                    if l == tid {
-                        let mut hp = self.scratch.hidden.ptr();
-                        let mut dp = ds.target_ctx.ptr();
-                        let mut b_arg = b_u;
-                        let mut h_arg = h as u32;
-                        let mut ns_arg = n_slots;
-                        let mut s_arg = slot as u32;
-                        let mut args: [*mut c_void; 6] = [
-                            &mut hp as *mut _ as *mut c_void,
-                            &mut dp as *mut _ as *mut c_void,
-                            &mut b_arg as *mut _ as *mut c_void,
-                            &mut h_arg as *mut _ as *mut c_void,
-                            &mut ns_arg as *mut _ as *mut c_void,
-                            &mut s_arg as *mut _ as *mut c_void,
-                        ];
-                        let total = (batch * h) as u32;
-                        // SAFETY: `hidden` covers `[batch, h]` and `target_ctx` covers `[batch, n_slots * h]`.
-                        unsafe {
-                            self.k.dspark_copy_target_hidden.launch((total.div_ceil(256), 1, 1), (256, 1, 1), &mut args)
+            // Capture residual-added target hidden states for DSpark KV injection if needed.
+            if inject_dspark || record_any {
+                if let Some(ds) = self.dspark.as_mut() {
+                    let cap_skip = batch.saturating_sub(ds.ctx_cap);
+                    let cap_batch = batch - cap_skip;
+                    ds.target_ctx_skip = cap_skip;
+                    let n_slots = ds.cfg.target_layer_ids.len() as u32;
+                    for (slot, &tid) in ds.cfg.target_layer_ids.iter().enumerate() {
+                        if l == tid {
+                            let mut hp = self.scratch.hidden.ptr() + (cap_skip * h * 4) as u64;
+                            let mut dp = ds.target_ctx.ptr();
+                            let mut b_arg = cap_batch as u32;
+                            let mut h_arg = h as u32;
+                            let mut ns_arg = n_slots;
+                            let mut s_arg = slot as u32;
+                            let mut args: [*mut c_void; 6] = [
+                                &mut hp as *mut _ as *mut c_void,
+                                &mut dp as *mut _ as *mut c_void,
+                                &mut b_arg as *mut _ as *mut c_void,
+                                &mut h_arg as *mut _ as *mut c_void,
+                                &mut ns_arg as *mut _ as *mut c_void,
+                                &mut s_arg as *mut _ as *mut c_void,
+                            ];
+                            let total = (cap_batch * h) as u32;
+                            // SAFETY: `hidden[cap_skip..]` covers `[cap_batch, h]` and `target_ctx` covers `[ctx_cap, n_slots * h]`.
+                            unsafe {
+                                self.k.dspark_copy_target_hidden.launch(
+                                    (total.div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                )
+                            }
+                            .map_err(cuda_err)?;
                         }
-                        .map_err(cuda_err)?;
                     }
                 }
             }
@@ -4127,6 +4318,10 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             if let Some(t) = t_inj {
                 self.dev.synchronize().map_err(cuda_err)?;
                 self.prof.dspark_inject_ms += t.elapsed().as_secs_f64() * 1e3;
+            }
+        } else if !record_any {
+            if let Some(ds) = &mut self.dspark {
+                ds.pos = self.pos;
             }
         }
         Ok(())
@@ -4713,6 +4908,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         drop(w);
 
         let mb = self.scratch.max_batch;
+        let ctx_cap = mb.min(ds_cfg.swa_window_size.max(L3_GRAPH_MAX_BATCH).max(1));
         let blk = ds_cfg.block_size;
         let n_tids = ds_cfg.target_layer_ids.len();
         self.dspark = Some(DevDspark {
@@ -4730,10 +4926,12 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             confidence_proj,
             confidence_bias,
             layers,
-            target_ctx: DevBuf::alloc(dev, mb * n_tids * h * 4)?,
-            ctx_proj: DevBuf::alloc(dev, mb * h * 4)?,
-            ctx_normed: DevBuf::alloc(dev, mb * h * 4)?,
-            ctx_kva: DevBuf::alloc(dev, mb * kv_dim * 4)?,
+            ctx_cap,
+            target_ctx_skip: 0,
+            target_ctx: DevBuf::alloc(dev, ctx_cap * n_tids * h * 4)?,
+            ctx_proj: DevBuf::alloc(dev, ctx_cap * h * 4)?,
+            ctx_normed: DevBuf::alloc(dev, ctx_cap * h * 4)?,
+            ctx_kva: DevBuf::alloc(dev, ctx_cap * kv_dim * 4)?,
             tok_ids: DevBuf::alloc(dev, blk * 4)?,
             hidden: DevBuf::alloc(dev, blk * h * 4)?,
             normed: DevBuf::alloc(dev, blk * h * 4)?,
@@ -4786,7 +4984,9 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let skip = count.saturating_sub(swa_win_usize);
         let inject_count = count - skip;
         let inject_start = start_pos + skip;
-        let target_src_ptr = ds.target_ctx.ptr() + (skip * in_dim * 4) as u64;
+        debug_assert!(skip >= ds.target_ctx_skip);
+        let rel_skip = skip.saturating_sub(ds.target_ctx_skip);
+        let target_src_ptr = ds.target_ctx.ptr() + (rel_skip * in_dim * 4) as u64;
 
         // 1. Project concatenated target hidden states `[inject_count, n_slots * h]` -> `[inject_count, h]` + RMSNorm.
         {
@@ -6569,8 +6769,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
 
         let scratch =
             Scratch::alloc(dev, &cfg, &layers, max_seq, local_head_count, local_exp_count, local_vocab_count)?;
-
         if world_size > 1 {
+            // SAFETY: `scratch.ar_bf16` and `scratch.ar_f32` live inside `Ling3Cuda` and are
+            // explicitly unregistered in `Drop::drop` before `scratch` drops.
+            unsafe {
+                comm.register_direct_buf(scratch.ar_bf16.host_ptr(), scratch.ar_bf16.byte_len());
+                comm.register_direct_buf(scratch.ar_f32.host_ptr(), scratch.ar_f32.byte_len());
+            }
             comm.barrier()?;
         }
         Ok(Self {
@@ -6854,14 +7059,17 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         if tokens.is_empty() {
             return Err(ModelError::Format("prefill requires at least one token".into()));
         }
+        let swa_win = self.dspark.as_ref().map_or(0, |d| d.cfg.swa_window_size);
         let mut offset = 0usize;
         let mut last = Vec::new();
         while offset < tokens.len() {
             let end = (offset + self.scratch.max_batch).min(tokens.len());
             let is_last = end == tokens.len();
-            let mut out = self.forward_chunk(&tokens[offset..end], is_last, false)?;
+            let inject_dspark = swa_win > 0 && (tokens.len() - end) < swa_win;
+            self.forward_chunk_body(&tokens[offset..end], false, inject_dspark)?;
             if is_last {
-                last = out.pop().unwrap();
+                let lm_rows = self.launch_lm_head_rows(true, end - offset)?;
+                last = self.download_full_logits_rows(lm_rows)?.pop().unwrap();
             }
             offset = end;
         }
@@ -6872,10 +7080,12 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         if tokens.is_empty() {
             return Ok(());
         }
+        let swa_win = self.dspark.as_ref().map_or(0, |d| d.cfg.swa_window_size);
         let mut offset = 0usize;
         while offset < tokens.len() {
             let end = (offset + self.scratch.max_batch).min(tokens.len());
-            self.forward_chunk_body(&tokens[offset..end], false, true)?;
+            let inject_dspark = swa_win > 0 && (tokens.len() - end) < swa_win;
+            self.forward_chunk_body(&tokens[offset..end], false, inject_dspark)?;
             offset = end;
         }
         Ok(())
@@ -6905,6 +7115,7 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         let h = self.cfg.hidden_size;
         let img_id = self.cfg.image_token_id;
         let vid_id = self.cfg.video_token_id;
+        let swa_win = self.dspark.as_ref().map_or(0, |d| d.cfg.swa_window_size);
         let mut offset = 0usize;
         let mut vis_offset = 0usize;
         let mut last_logits = Vec::new();
@@ -6918,7 +7129,8 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
                 return Err(ModelError::Format("visual_embeds shorter than visual placeholders".into()));
             }
             let chunk_vis = &visual_embeds[vis_offset * h..vis_slice_end];
-            self.forward_chunk_body_ext(chunk_toks, Some((chunk_vis, chunk_rope)), false, true)?;
+            let inject_dspark = swa_win > 0 && (tokens.len() - end) < swa_win;
+            self.forward_chunk_body_ext(chunk_toks, Some((chunk_vis, chunk_rope)), false, inject_dspark)?;
             if compute_logits && end == tokens.len() {
                 let lm_rows = self.launch_lm_head_rows(true, chunk_toks.len())?;
                 last_logits = self.download_full_logits_rows(lm_rows)?.pop().unwrap();
@@ -6957,12 +7169,14 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         if tokens.is_empty() {
             return Err(ModelError::Format("prefill requires at least one token".into()));
         }
+        let swa_win = self.dspark.as_ref().map_or(0, |d| d.cfg.swa_window_size);
         let mut offset = 0usize;
         let mut last = 0u32;
         while offset < tokens.len() {
             let end = (offset + self.scratch.max_batch).min(tokens.len());
             let is_last = end == tokens.len();
-            self.forward_chunk_body(&tokens[offset..end], false, true)?;
+            let inject_dspark = swa_win > 0 && (tokens.len() - end) < swa_win;
+            self.forward_chunk_body(&tokens[offset..end], false, inject_dspark)?;
             if is_last {
                 last = self.compute_greedy_rows(true, end - offset)?.pop().unwrap();
             }
