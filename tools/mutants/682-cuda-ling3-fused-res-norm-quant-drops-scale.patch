@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7c_splitk_mla_fused_kda_and_epilogues_match_oracles
+# Bug: Fused BF16 residual+RMSNorm+E4M3 quantization ignores group scale and forces 1.0.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6911,7 +6911,7 @@
+ 
+         float m = fmaxf(fmaxf(fabsf(nv.x), fabsf(nv.y)), fmaxf(fabsf(nv.z), fabsf(nv.w)));
+         m = l3_warp_max(m);
+-        float scale = (m > 0.0f) ? (m / 448.0f) : 1.0f;
++        float scale = 1.0f;
+         float inv_q = (m > 0.0f) ? (448.0f / m) : 0.0f;
+         if (lane == 0u) sc_row[g] = scale;
+         unsigned char b0 = l3_f32_to_e4m3_u8(nv.x * inv_q);

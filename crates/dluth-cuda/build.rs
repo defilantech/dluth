@@ -123,7 +123,7 @@ fn main() {
             .allowlist_type(
                 "ibv_context|ibv_device|ibv_pd|ibv_cq|ibv_qp|ibv_mr|ibv_gid|ibv_port_attr|ibv_qp_init_attr\
                  |ibv_qp_attr|ibv_qp_attr_mask|ibv_qp_state|ibv_qp_type|ibv_access_flags|ibv_send_wr|ibv_recv_wr\
-                 |ibv_sge|ibv_wc|ibv_wc_status|ibv_wr_opcode|ibv_send_flags|ibv_port_state|ibv_mtu",
+                 |ibv_sge|ibv_wc|ibv_wc_status|ibv_wc_opcode|ibv_wr_opcode|ibv_send_flags|ibv_port_state|ibv_mtu",
             )
             .prepend_enum_name(false)
             .layout_tests(false)

@@ -2779,3 +2779,610 @@ fn ling3_cuda_phase7b_csa_indexer_tc_and_bf16_unpack_match_oracles() {
         dev.free(b).unwrap();
     }
 }
+
+#[test]
+fn ling3_cuda_phase7c_splitk_mla_fused_kda_and_epilogues_match_oracles() {
+    use std::ffi::c_void;
+
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    let mut rng = 0x7C00_5F17u64;
+    let mut next_f = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((rng >> 40) as f32) / ((1u32 << 24) as f32);
+        (u * 2.0 - 1.0) * scale
+    };
+    let upload_f32 = |v: &[f32]| {
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u16 = |v: &[u16]| {
+        // SAFETY: `u16` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u32 = |v: &[u32]| {
+        // SAFETY: `u32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };
+        let buf = dev.alloc(bytes.len()).unwrap();
+        dev.upload(&buf, bytes).unwrap();
+        buf
+    };
+    let upload_u8 = |v: &[u8]| {
+        let buf = dev.alloc(v.len()).unwrap();
+        dev.upload(&buf, v).unwrap();
+        buf
+    };
+    let download_f32 = |buf: &_, n: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+        dev.download(buf, bytes).unwrap();
+        out
+    };
+    let download_u16 = |buf: &_, n: usize| -> Vec<u16> {
+        let mut out = vec![0u16; n];
+        // SAFETY: `u16` has no padding bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 2) };
+        dev.download(buf, bytes).unwrap();
+        out
+    };
+    let download_u8 = |buf: &_, n: usize| -> Vec<u8> {
+        let mut out = vec![0u8; n];
+        dev.download(buf, &mut out).unwrap();
+        out
+    };
+
+    // 1. Split-K CSA MLA (`l3_csa_mla_attn_gate_d512_splitk_s1` + `l3_mla_splitk_reduce_wvc_d512`)
+    //    vs single-CTA `l3_csa_mla_attn_gate_d512` across F32/BF16/FP8 KV, dense/sparse, and `b=6/b=1`.
+    {
+        const KVL: usize = 512;
+        const ROPE: usize = 64;
+        const KV_STRIDE: usize = KVL + ROPE;
+        const VD: usize = 128;
+        const NH: usize = 22;
+        const POS: usize = 517;
+        const MAX_SEL: usize = 311;
+
+        let k_ref = module.kernel("l3_csa_mla_attn_gate_d512").unwrap();
+        let k_s1 = module.kernel("l3_csa_mla_attn_gate_d512_splitk_s1").unwrap();
+        let k_s2 = module.kernel("l3_mla_splitk_reduce_wvc_d512").unwrap();
+
+        let total_kv = POS + 6;
+        let kv_f32: Vec<f32> = (0..total_kv * KV_STRIDE).map(|_| next_f(0.4)).collect();
+        let kv_bf16: Vec<u8> = kv_f32.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect();
+        let fp8_rb = (KVL + ROPE * 2 + 4 + 15) & !15;
+        let mut kv_fp8 = vec![0u8; total_kv * fp8_rb];
+        for r in 0..total_kv {
+            let srow = &kv_f32[r * KV_STRIDE..(r + 1) * KV_STRIDE];
+            let drow = &mut kv_fp8[r * fp8_rb..(r + 1) * fp8_rb];
+            let amax = srow[..KVL].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let sc = (amax / 448.0).max(1e-12);
+            let inv = 1.0 / sc;
+            for i in 0..KVL {
+                drow[i] = dluth_core::f32_to_e4m3((srow[i] * inv).clamp(-448.0, 448.0));
+            }
+            for i in 0..ROPE {
+                let b = f32_to_bf16(srow[KVL + i]).to_le_bytes();
+                drow[KVL + i * 2] = b[0];
+                drow[KVL + i * 2 + 1] = b[1];
+            }
+            drow[KVL + ROPE * 2..KVL + ROPE * 2 + 4].copy_from_slice(&sc.to_le_bytes());
+        }
+        let w_vc: Vec<u16> = (0..NH * KVL * VD).map(|_| f32_to_bf16(next_f(0.12))).collect();
+        let dkv0 = upload_f32(&kv_f32);
+        let dkv1 = upload_u8(&kv_bf16);
+        let dkv2 = upload_u8(&kv_fp8);
+        let dwvc = upload_u16(&w_vc);
+
+        for (batch, n_splits) in [(6usize, 8usize), (1usize, 16usize)] {
+            let q_abs: Vec<f32> = (0..batch * NH * KV_STRIDE).map(|_| next_f(0.4)).collect();
+            let g_head: Vec<f32> = (0..batch * NH).map(|_| next_f(1.5)).collect();
+            let mut sel_toks = vec![0u32; batch * MAX_SEL];
+            let mut sel_counts = vec![0u32; batch];
+            for t in 0..batch {
+                // Include a tiny sparse count (`5 < n_splits`) on row 0 of `b=6` to exercise empty splits.
+                let cnt = if batch == 6 && t == 0 { 5 } else { MAX_SEL - t * 11 };
+                sel_counts[t] = cnt as u32;
+                for k in 0..cnt {
+                    sel_toks[t * MAX_SEL + k] = ((k * 7 + t) % (POS + t + 1)) as u32;
+                }
+            }
+            let dq = upload_f32(&q_abs);
+            let dgh = upload_f32(&g_head);
+            let dst = upload_u32(&sel_toks);
+            let dsc = upload_u32(&sel_counts);
+            let dpctx = dev.alloc(batch * NH * n_splits * KVL * 4).unwrap();
+            let dpml = dev.alloc(batch * NH * n_splits * 2 * 4).unwrap();
+            let dout_ref = dev.alloc(batch * NH * VD * 4).unwrap();
+            let dout_sk = dev.alloc(batch * NH * VD * 4).unwrap();
+
+            for (kv_mode, &kv_h) in [dkv0.handle, dkv1.handle, dkv2.handle].iter().enumerate() {
+                for use_sparse in [0u32, 1u32] {
+                    let (mut qp, mut kvp, mut wvcp, mut ghp, mut stp, mut scp) =
+                        (dq.handle, kv_h, dwvc.handle, dgh.handle, dst.handle, dsc.handle);
+                    let (mut oref, mut osk, mut pctx, mut pml) =
+                        (dout_ref.handle, dout_sk.handle, dpctx.handle, dpml.handle);
+                    let (mut p_u, mut nh_u, mut ms_u, mut us_u, mut km_u, mut nsp_u) =
+                        (POS as u32, NH as u32, MAX_SEL as u32, use_sparse, kv_mode as u32, n_splits as u32);
+                    let mut scale = (192.0f32).powf(-0.5);
+                    let mut a_ref: [*mut c_void; 13] = [
+                        &mut qp as *mut _ as *mut c_void,
+                        &mut kvp as *mut _ as *mut c_void,
+                        &mut wvcp as *mut _ as *mut c_void,
+                        &mut ghp as *mut _ as *mut c_void,
+                        &mut stp as *mut _ as *mut c_void,
+                        &mut scp as *mut _ as *mut c_void,
+                        &mut oref as *mut _ as *mut c_void,
+                        &mut p_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut ms_u as *mut _ as *mut c_void,
+                        &mut us_u as *mut _ as *mut c_void,
+                        &mut scale as *mut _ as *mut c_void,
+                        &mut km_u as *mut _ as *mut c_void,
+                    ];
+                    let mut a_s1: [*mut c_void; 13] = [
+                        &mut qp as *mut _ as *mut c_void,
+                        &mut kvp as *mut _ as *mut c_void,
+                        &mut stp as *mut _ as *mut c_void,
+                        &mut scp as *mut _ as *mut c_void,
+                        &mut pctx as *mut _ as *mut c_void,
+                        &mut pml as *mut _ as *mut c_void,
+                        &mut p_u as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut ms_u as *mut _ as *mut c_void,
+                        &mut us_u as *mut _ as *mut c_void,
+                        &mut nsp_u as *mut _ as *mut c_void,
+                        &mut scale as *mut _ as *mut c_void,
+                        &mut km_u as *mut _ as *mut c_void,
+                    ];
+                    let mut a_s2: [*mut c_void; 7] = [
+                        &mut pctx as *mut _ as *mut c_void,
+                        &mut pml as *mut _ as *mut c_void,
+                        &mut wvcp as *mut _ as *mut c_void,
+                        &mut ghp as *mut _ as *mut c_void,
+                        &mut osk as *mut _ as *mut c_void,
+                        &mut nh_u as *mut _ as *mut c_void,
+                        &mut nsp_u as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: all device buffers match `(batch, NH=22, n_splits, KVL=512, ROPE=64, VD=128)`.
+                    unsafe {
+                        k_ref.launch((nh_u.div_ceil(8), batch as u32, 1), (256, 1, 1), &mut a_ref).unwrap();
+                        k_s1.launch((nh_u.div_ceil(8), batch as u32, nsp_u), (256, 1, 1), &mut a_s1).unwrap();
+                        k_s2.launch((nh_u, batch as u32, 1), (128, 1, 1), &mut a_s2).unwrap();
+                    }
+                    dev.synchronize().unwrap();
+                    let r_ref = download_f32(&dout_ref, batch * NH * VD);
+                    let r_sk = download_f32(&dout_sk, batch * NH * VD);
+                    let d = max_abs_diff(&r_ref, &r_sk);
+                    assert!(
+                        d < 1e-5,
+                        "split-K CSA MLA drift (b={batch}, sp={n_splits}, kv={kv_mode}, sparse={use_sparse}): {d}"
+                    );
+                }
+            }
+            for b in [dq, dgh, dst, dsc, dpctx, dpml, dout_ref, dout_sk] {
+                dev.free(b).unwrap();
+            }
+        }
+        for b in [dkv0, dkv1, dkv2, dwvc] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 2. Split-K DSpark bidirectional SWA MLA (`ctx_pos = 733` wrapped around `swa_window = 512`).
+    {
+        const KVL: usize = 512;
+        const KV_STRIDE: usize = 576;
+        const VD: usize = 128;
+        const NH: usize = 22;
+        const SWA_WIN: usize = 512;
+        const CTX_POS: usize = 733;
+        const BLK: usize = 6;
+        const NSPLITS: usize = 8;
+
+        let q_abs: Vec<f32> = (0..BLK * NH * KV_STRIDE).map(|_| next_f(0.4)).collect();
+        let swa_kv: Vec<f32> = (0..SWA_WIN * KV_STRIDE).map(|_| next_f(0.4)).collect();
+        let draft_kv: Vec<f32> = (0..BLK * KV_STRIDE).map(|_| next_f(0.4)).collect();
+        let w_vc: Vec<u16> = (0..NH * KVL * VD).map(|_| f32_to_bf16(next_f(0.12))).collect();
+        let g_head: Vec<f32> = (0..BLK * NH).map(|_| next_f(1.5)).collect();
+
+        let dq = upload_f32(&q_abs);
+        let dswa = upload_f32(&swa_kv);
+        let ddkv = upload_f32(&draft_kv);
+        let dwvc = upload_u16(&w_vc);
+        let dgh = upload_f32(&g_head);
+        let dpctx = dev.alloc(BLK * NH * NSPLITS * KVL * 4).unwrap();
+        let dpml = dev.alloc(BLK * NH * NSPLITS * 2 * 4).unwrap();
+        let dout_ref = dev.alloc(BLK * NH * VD * 4).unwrap();
+        let dout_sk = dev.alloc(BLK * NH * VD * 4).unwrap();
+
+        let (mut qp, mut swap, mut dkvp, mut wvcp, mut ghp) =
+            (dq.handle, dswa.handle, ddkv.handle, dwvc.handle, dgh.handle);
+        let (mut oref, mut osk, mut pctx, mut pml) = (dout_ref.handle, dout_sk.handle, dpctx.handle, dpml.handle);
+        let (mut cp_u, mut sw_u, mut bl_u, mut nh_u, mut nsp_u) =
+            (CTX_POS as u32, SWA_WIN as u32, BLK as u32, NH as u32, NSPLITS as u32);
+        let mut scale = (192.0f32).powf(-0.5);
+        let mut a_ref: [*mut c_void; 11] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut swap as *mut _ as *mut c_void,
+            &mut dkvp as *mut _ as *mut c_void,
+            &mut wvcp as *mut _ as *mut c_void,
+            &mut ghp as *mut _ as *mut c_void,
+            &mut oref as *mut _ as *mut c_void,
+            &mut cp_u as *mut _ as *mut c_void,
+            &mut sw_u as *mut _ as *mut c_void,
+            &mut bl_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let mut a_s1: [*mut c_void; 11] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut swap as *mut _ as *mut c_void,
+            &mut dkvp as *mut _ as *mut c_void,
+            &mut pctx as *mut _ as *mut c_void,
+            &mut pml as *mut _ as *mut c_void,
+            &mut cp_u as *mut _ as *mut c_void,
+            &mut sw_u as *mut _ as *mut c_void,
+            &mut bl_u as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut nsp_u as *mut _ as *mut c_void,
+            &mut scale as *mut _ as *mut c_void,
+        ];
+        let mut a_s2: [*mut c_void; 7] = [
+            &mut pctx as *mut _ as *mut c_void,
+            &mut pml as *mut _ as *mut c_void,
+            &mut wvcp as *mut _ as *mut c_void,
+            &mut ghp as *mut _ as *mut c_void,
+            &mut osk as *mut _ as *mut c_void,
+            &mut nh_u as *mut _ as *mut c_void,
+            &mut nsp_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: all device buffers cover `(BLK=6, NH=22, SWA_WIN=512, NSPLITS=8)`.
+        unsafe {
+            module
+                .kernel("l3_dspark_mla_attn_gate_d512")
+                .unwrap()
+                .launch((nh_u.div_ceil(8), bl_u, 1), (256, 1, 1), &mut a_ref)
+                .unwrap();
+            module
+                .kernel("l3_dspark_mla_attn_gate_d512_splitk_s1")
+                .unwrap()
+                .launch((nh_u.div_ceil(8), bl_u, nsp_u), (256, 1, 1), &mut a_s1)
+                .unwrap();
+            module
+                .kernel("l3_mla_splitk_reduce_wvc_d512")
+                .unwrap()
+                .launch((nh_u, bl_u, 1), (128, 1, 1), &mut a_s2)
+                .unwrap();
+        }
+        dev.synchronize().unwrap();
+        let r_ref = download_f32(&dout_ref, BLK * NH * VD);
+        let r_sk = download_f32(&dout_sk, BLK * NH * VD);
+        let d = max_abs_diff(&r_ref, &r_sk);
+        assert!(d < 1e-5, "split-K DSpark MLA drift vs single-CTA oracle: {d}");
+        for b in [dq, dswa, ddkv, dwvc, dgh, dpctx, dpml, dout_ref, dout_sk] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 3. Fused `l3_kda_conv1d_prep_d128` + `l3_kda_conv1d_save_state` vs serial oracle across 2 chunks (`b=37`, then `b=2`).
+    {
+        const NH: usize = 5;
+        const C: usize = NH * 128;
+        const KSZ: usize = 4;
+        const HIST: usize = 3;
+        let qw: Vec<u16> = (0..C * KSZ).map(|_| f32_to_bf16(next_f(0.4))).collect();
+        let kw: Vec<u16> = (0..C * KSZ).map(|_| f32_to_bf16(next_f(0.4))).collect();
+        let vw: Vec<u16> = (0..C * KSZ).map(|_| f32_to_bf16(next_f(0.4))).collect();
+        let a_log: Vec<f32> = (0..NH).map(|_| next_f(0.5)).collect();
+        let dt_bias: Vec<f32> = (0..C).map(|_| next_f(0.5)).collect();
+        let qs_init: Vec<f32> = (0..C * HIST).map(|_| next_f(0.8)).collect();
+        let ks_init: Vec<f32> = (0..C * HIST).map(|_| next_f(0.8)).collect();
+        let vs_init: Vec<f32> = (0..C * HIST).map(|_| next_f(0.8)).collect();
+
+        let dqw = upload_u16(&qw);
+        let dkw = upload_u16(&kw);
+        let dvw = upload_u16(&vw);
+        let dal = upload_f32(&a_log);
+        let ddt = upload_f32(&dt_bias);
+        let dqs_ref = upload_f32(&qs_init);
+        let dks_ref = upload_f32(&ks_init);
+        let dvs_ref = upload_f32(&vs_init);
+        let dqs_new = upload_f32(&qs_init);
+        let dks_new = upload_f32(&ks_init);
+        let dvs_new = upload_f32(&vs_init);
+
+        for batch in [37usize, 2usize] {
+            let qi: Vec<f32> = (0..batch * C).map(|_| next_f(1.2)).collect();
+            let ki: Vec<f32> = (0..batch * C).map(|_| next_f(1.2)).collect();
+            let vi: Vec<f32> = (0..batch * C).map(|_| next_f(1.2)).collect();
+            let fi: Vec<f32> = (0..batch * C).map(|_| next_f(1.0)).collect();
+            let bi: Vec<f32> = (0..batch * NH).map(|_| next_f(1.0)).collect();
+
+            let dqi = upload_f32(&qi);
+            let dki = upload_f32(&ki);
+            let dvi = upload_f32(&vi);
+            let df_ref = upload_f32(&fi);
+            let db_ref = upload_f32(&bi);
+            let df_new = upload_f32(&fi);
+            let db_new = upload_f32(&bi);
+            let dqo_ref = dev.alloc(batch * C * 4).unwrap();
+            let dko_ref = dev.alloc(batch * C * 4).unwrap();
+            let dvo_ref = dev.alloc(batch * C * 4).unwrap();
+            let dqo_new = dev.alloc(batch * C * 4).unwrap();
+            let dko_new = dev.alloc(batch * C * 4).unwrap();
+            let dvo_new = dev.alloc(batch * C * 4).unwrap();
+
+            let (mut qip, mut kip, mut vip) = (dqi.handle, dki.handle, dvi.handle);
+            let (mut qwp, mut kwp, mut vwp) = (dqw.handle, dkw.handle, dvw.handle);
+            let (mut qsr, mut ksr, mut vsr) = (dqs_ref.handle, dks_ref.handle, dvs_ref.handle);
+            let (mut qsn, mut ksn, mut vsn) = (dqs_new.handle, dks_new.handle, dvs_new.handle);
+            let (mut qor, mut kor, mut vor) = (dqo_ref.handle, dko_ref.handle, dvo_ref.handle);
+            let (mut qon, mut kon, mut von) = (dqo_new.handle, dko_new.handle, dvo_new.handle);
+            let (mut frp, mut brp, mut fnp, mut bnp) = (df_ref.handle, db_ref.handle, df_new.handle, db_new.handle);
+            let (mut alp, mut dtp) = (dal.handle, ddt.handle);
+            let (mut b_u, mut c_u, mut k_u, mut nh_u) = (batch as u32, C as u32, KSZ as u32, NH as u32);
+            let mut null_snap: u64 = 0;
+            let mut lb = -10.0f32;
+
+            let mut a_conv: [*mut c_void; 16] = [
+                &mut qip as *mut _ as *mut c_void,
+                &mut kip as *mut _ as *mut c_void,
+                &mut vip as *mut _ as *mut c_void,
+                &mut qwp as *mut _ as *mut c_void,
+                &mut kwp as *mut _ as *mut c_void,
+                &mut vwp as *mut _ as *mut c_void,
+                &mut qsr as *mut _ as *mut c_void,
+                &mut ksr as *mut _ as *mut c_void,
+                &mut vsr as *mut _ as *mut c_void,
+                &mut qor as *mut _ as *mut c_void,
+                &mut kor as *mut _ as *mut c_void,
+                &mut vor as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut c_u as *mut _ as *mut c_void,
+                &mut k_u as *mut _ as *mut c_void,
+                &mut null_snap as *mut _ as *mut c_void,
+            ];
+            let mut a_prep: [*mut c_void; 8] = [
+                &mut qor as *mut _ as *mut c_void,
+                &mut kor as *mut _ as *mut c_void,
+                &mut frp as *mut _ as *mut c_void,
+                &mut brp as *mut _ as *mut c_void,
+                &mut alp as *mut _ as *mut c_void,
+                &mut dtp as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut lb as *mut _ as *mut c_void,
+            ];
+            let mut a_fused: [*mut c_void; 18] = [
+                &mut qip as *mut _ as *mut c_void,
+                &mut kip as *mut _ as *mut c_void,
+                &mut vip as *mut _ as *mut c_void,
+                &mut qwp as *mut _ as *mut c_void,
+                &mut kwp as *mut _ as *mut c_void,
+                &mut vwp as *mut _ as *mut c_void,
+                &mut qsn as *mut _ as *mut c_void,
+                &mut ksn as *mut _ as *mut c_void,
+                &mut vsn as *mut _ as *mut c_void,
+                &mut qon as *mut _ as *mut c_void,
+                &mut kon as *mut _ as *mut c_void,
+                &mut von as *mut _ as *mut c_void,
+                &mut fnp as *mut _ as *mut c_void,
+                &mut bnp as *mut _ as *mut c_void,
+                &mut alp as *mut _ as *mut c_void,
+                &mut dtp as *mut _ as *mut c_void,
+                &mut nh_u as *mut _ as *mut c_void,
+                &mut lb as *mut _ as *mut c_void,
+            ];
+            let mut a_save: [*mut c_void; 8] = [
+                &mut qip as *mut _ as *mut c_void,
+                &mut kip as *mut _ as *mut c_void,
+                &mut vip as *mut _ as *mut c_void,
+                &mut qsn as *mut _ as *mut c_void,
+                &mut ksn as *mut _ as *mut c_void,
+                &mut vsn as *mut _ as *mut c_void,
+                &mut b_u as *mut _ as *mut c_void,
+                &mut c_u as *mut _ as *mut c_void,
+            ];
+            // SAFETY: all buffers match `(batch, NH=5, C=640, KSZ=4, HIST=3)`.
+            unsafe {
+                module
+                    .kernel("l3_kda_conv1d_silu_qkv_batch")
+                    .unwrap()
+                    .launch((c_u.div_ceil(256), 3, 1), (256, 1, 1), &mut a_conv)
+                    .unwrap();
+                module.kernel("l3_kda_prep_d128").unwrap().launch((nh_u, b_u, 1), (128, 1, 1), &mut a_prep).unwrap();
+                module
+                    .kernel("l3_kda_conv1d_prep_d128")
+                    .unwrap()
+                    .launch((nh_u, b_u, 1), (128, 1, 1), &mut a_fused)
+                    .unwrap();
+                module
+                    .kernel("l3_kda_conv1d_save_state")
+                    .unwrap()
+                    .launch((c_u.div_ceil(256), 3, 1), (256, 1, 1), &mut a_save)
+                    .unwrap();
+            }
+            dev.synchronize().unwrap();
+            assert_eq!(download_f32(&dqo_ref, batch * C), download_f32(&dqo_new, batch * C), "q_out b={batch}");
+            assert_eq!(download_f32(&dko_ref, batch * C), download_f32(&dko_new, batch * C), "k_out b={batch}");
+            assert_eq!(download_f32(&dvo_ref, batch * C), download_f32(&dvo_new, batch * C), "v_out b={batch}");
+            assert_eq!(download_f32(&df_ref, batch * C), download_f32(&df_new, batch * C), "f b={batch}");
+            assert_eq!(download_f32(&db_ref, batch * NH), download_f32(&db_new, batch * NH), "b_raw b={batch}");
+            assert_eq!(download_f32(&dqs_ref, C * HIST), download_f32(&dqs_new, C * HIST), "q_state b={batch}");
+            assert_eq!(download_f32(&dks_ref, C * HIST), download_f32(&dks_new, C * HIST), "k_state b={batch}");
+            assert_eq!(download_f32(&dvs_ref, C * HIST), download_f32(&dvs_new, C * HIST), "v_state b={batch}");
+
+            for b in
+                [dqi, dki, dvi, df_ref, db_ref, df_new, db_new, dqo_ref, dko_ref, dvo_ref, dqo_new, dko_new, dvo_new]
+            {
+                dev.free(b).unwrap();
+            }
+        }
+        for b in [dqw, dkw, dvw, dal, ddt, dqs_ref, dks_ref, dvs_ref, dqs_new, dks_new, dvs_new] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 4. Fused `l3_add_residual_bf16_rmsnorm_quant_e4m3_batch` vs separate norm + `l3_act_quant_fp8_g128`.
+    {
+        const B: usize = 35;
+        const DIM: usize = 4096;
+        const NG: usize = DIM / 128;
+        let h_init: Vec<f32> = (0..B * DIM).map(|_| next_f(1.5)).collect();
+        let src_bf16: Vec<u16> = (0..B * DIM).map(|_| f32_to_bf16(next_f(1.0))).collect();
+        let w_bf16: Vec<u16> = (0..DIM).map(|_| f32_to_bf16(next_f(0.8) + 1.0)).collect();
+
+        let dh_ref = upload_f32(&h_init);
+        let dh_new = upload_f32(&h_init);
+        let ds = upload_u16(&src_bf16);
+        let dw = upload_u16(&w_bf16);
+        let dn_ref = dev.alloc(B * DIM * 4).unwrap();
+        let dn_new = dev.alloc(B * DIM * 4).unwrap();
+        let dq_ref = dev.alloc(B * DIM).unwrap();
+        let dq_new = dev.alloc(B * DIM).unwrap();
+        let dsc_ref = dev.alloc(B * NG * 4).unwrap();
+        let dsc_new = dev.alloc(B * NG * 4).unwrap();
+
+        let (mut hr, mut hn, mut sp, mut wp) = (dh_ref.handle, dh_new.handle, ds.handle, dw.handle);
+        let (mut nr, mut nn, mut qr, mut qn) = (dn_ref.handle, dn_new.handle, dq_ref.handle, dq_new.handle);
+        let (mut scr, mut scn) = (dsc_ref.handle, dsc_new.handle);
+        let mut d_u = DIM as u32;
+        let mut eps = 1e-6f32;
+
+        let mut a_rn: [*mut c_void; 6] = [
+            &mut hr as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        let mut a_aq: [*mut c_void; 4] = [
+            &mut nr as *mut _ as *mut c_void,
+            &mut qr as *mut _ as *mut c_void,
+            &mut scr as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+        ];
+        let mut a_fused: [*mut c_void; 8] = [
+            &mut hn as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut wp as *mut _ as *mut c_void,
+            &mut nn as *mut _ as *mut c_void,
+            &mut qn as *mut _ as *mut c_void,
+            &mut scn as *mut _ as *mut c_void,
+            &mut d_u as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+        ];
+        // SAFETY: all buffers match `(B=35, DIM=4096, NG=32)`.
+        unsafe {
+            module
+                .kernel("l3_add_residual_bf16_rmsnorm_batch")
+                .unwrap()
+                .launch((B as u32, 1, 1), (256, 1, 1), &mut a_rn)
+                .unwrap();
+            module
+                .kernel("l3_act_quant_fp8_g128")
+                .unwrap()
+                .launch((NG as u32, B as u32, 1), (32, 1, 1), &mut a_aq)
+                .unwrap();
+            module
+                .kernel("l3_add_residual_bf16_rmsnorm_quant_e4m3_batch")
+                .unwrap()
+                .launch((B as u32, 1, 1), (256, 1, 1), &mut a_fused)
+                .unwrap();
+        }
+        dev.synchronize().unwrap();
+        assert_eq!(download_f32(&dh_ref, B * DIM), download_f32(&dh_new, B * DIM), "hidden must match bit-for-bit");
+        let dn = max_abs_diff(&download_f32(&dn_ref, B * DIM), &download_f32(&dn_new, B * DIM));
+        assert!(dn < 2e-6, "fused residual+rmsnorm+quant normed drift: {dn}");
+        let dsc = max_abs_diff(&download_f32(&dsc_ref, B * NG), &download_f32(&dsc_new, B * NG));
+        assert!(dsc < 1e-7, "fused residual+rmsnorm+quant scale drift: {dsc}");
+        let qr_b = download_u8(&dq_ref, B * DIM);
+        let qn_b = download_u8(&dq_new, B * DIM);
+        let mut max_e4m3_diff = 0.0f32;
+        for (&a, &b) in qr_b.iter().zip(&qn_b) {
+            max_e4m3_diff = max_e4m3_diff.max((dluth_core::e4m3_to_f32(a) - dluth_core::e4m3_to_f32(b)).abs());
+        }
+        assert!(max_e4m3_diff <= 1e-4, "fused e4m3 output drift: {max_e4m3_diff}");
+        for b in [dh_ref, dh_new, ds, dw, dn_ref, dn_new, dq_ref, dq_new, dsc_ref, dsc_new] {
+            dev.free(b).unwrap();
+        }
+    }
+
+    // 5. Direct-BF16 `l3_fp8_b128_tc_gemm_128x64_bf16` vs `l3_fp8_b128_tc_gemm_128x64` + `l3_f32_to_bf16_buf`.
+    {
+        const ROWS: usize = 256;
+        const COLS: usize = 256;
+        const B: usize = 70;
+        const SMEM: u32 = 49_664;
+        let w_e4m3: Vec<u8> = (0..ROWS * COLS).map(|_| dluth_core::f32_to_e4m3(next_f(10.0))).collect();
+        let w_sc: Vec<f32> = (0..(ROWS / 128) * (COLS / 128)).map(|_| next_f(0.05).abs() + 0.01).collect();
+        let x_e4m3: Vec<u8> = (0..B * COLS).map(|_| dluth_core::f32_to_e4m3(next_f(10.0))).collect();
+        let x_sc: Vec<f32> = (0..B * (COLS / 128)).map(|_| next_f(0.05).abs() + 0.01).collect();
+
+        let dw = upload_u8(&w_e4m3);
+        let dws = upload_f32(&w_sc);
+        let dx = upload_u8(&x_e4m3);
+        let dxs = upload_f32(&x_sc);
+        let df32 = dev.alloc(B * ROWS * 4).unwrap();
+        let dbf_ref = dev.alloc(B * ROWS * 2).unwrap();
+        let dbf_new = dev.alloc(B * ROWS * 2).unwrap();
+
+        let k_f32 = module.kernel("l3_fp8_b128_tc_gemm_128x64").unwrap();
+        k_f32.set_max_dynamic_shared_bytes(SMEM).unwrap();
+        let k_bf16 = module.kernel("l3_fp8_b128_tc_gemm_128x64_bf16").unwrap();
+        k_bf16.set_max_dynamic_shared_bytes(SMEM).unwrap();
+
+        let (mut wp, mut wsp, mut xp, mut xsp) = (dw.handle, dws.handle, dx.handle, dxs.handle);
+        let (mut f32p, mut bfrp, mut bfnp) = (df32.handle, dbf_ref.handle, dbf_new.handle);
+        let (mut r_u, mut c_u, mut b_u, mut n_u) = (ROWS as u32, COLS as u32, B as u32, (B * ROWS) as u32);
+        let mut a_f32: [*mut c_void; 8] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut wsp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut f32p as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+        ];
+        let mut a_cvt: [*mut c_void; 3] =
+            [&mut f32p as *mut _ as *mut c_void, &mut bfrp as *mut _ as *mut c_void, &mut n_u as *mut _ as *mut c_void];
+        let mut a_bf16: [*mut c_void; 8] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut wsp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut xsp as *mut _ as *mut c_void,
+            &mut bfnp as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: `ROWS=256, COLS=256, B=70`; all buffers match dimensions.
+        unsafe {
+            k_f32.launch_with_smem((r_u / 128, b_u.div_ceil(64), 1), (256, 1, 1), SMEM, &mut a_f32).unwrap();
+            module
+                .kernel("l3_f32_to_bf16_buf")
+                .unwrap()
+                .launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), &mut a_cvt)
+                .unwrap();
+            k_bf16.launch_with_smem((r_u / 128, b_u.div_ceil(64), 1), (256, 1, 1), SMEM, &mut a_bf16).unwrap();
+        }
+        dev.synchronize().unwrap();
+        assert_eq!(
+            download_u16(&dbf_ref, B * ROWS),
+            download_u16(&dbf_new, B * ROWS),
+            "l3_fp8_b128_tc_gemm_128x64_bf16 must match F32 + l3_f32_to_bf16_buf bit-for-bit"
+        );
+        for b in [dw, dws, dx, dxs, df32, dbf_ref, dbf_new] {
+            dev.free(b).unwrap();
+        }
+    }
+}

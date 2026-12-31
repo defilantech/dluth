@@ -60,8 +60,10 @@ pub trait Comm: Send + Sync {
     /// Blocks until every rank in the group reaches the barrier.
     fn barrier(&self) -> Result<(), ModelError>;
 
-    /// Optionally pins a host-accessible buffer `[ptr, ptr + len)` as a Direct Memory Region for
-    /// zero-copy RDMA sends. Default is a no-op for non-RDMA transports.
+    /// Collectively pins a host-accessible buffer `[ptr, ptr + len)` as a Direct Memory Region for
+    /// zero-copy RDMA sends and direct `RDMA_WRITE_WITH_IMM` AllGather. All ranks must invoke this
+    /// in the same order with matching `len` so peers can exchange remote keys. Default is a no-op
+    /// for non-RDMA transports.
     ///
     /// # Safety
     /// The caller must guarantee `[ptr, ptr + len)` stays valid and unmoved until

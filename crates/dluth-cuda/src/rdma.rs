@@ -37,7 +37,7 @@ pub struct RdmaConfig {
 
 impl Default for RdmaConfig {
     fn default() -> Self {
-        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 6 * 1024 * 1024 }
+        Self { devs: Vec::new(), gid_index: 3, traffic_class: 106, service_level: 0, max_bytes: 2 * 1024 * 1024 }
     }
 }
 
@@ -72,6 +72,15 @@ impl RdmaConfig {
                 .trim()
                 .parse::<u8>()
                 .map_err(|_| ModelError::Format(format!("DLUTH_RDMA_SL={raw:?} is not a valid u8")))?;
+        }
+        if let Ok(raw) = std::env::var("DLUTH_RDMA_MAX_BYTES") {
+            let v = raw.trim().parse::<usize>().map_err(|_| {
+                ModelError::Format(format!("DLUTH_RDMA_MAX_BYTES={raw:?} is not a valid positive integer"))
+            })?;
+            if v < 4096 {
+                return Err(ModelError::Format(format!("DLUTH_RDMA_MAX_BYTES={v} must be >= 4096")));
+            }
+            cfg.max_bytes = v;
         }
         Ok(cfg)
     }
@@ -560,7 +569,8 @@ mod imp {
     const PIPE_DEPTH: usize = 4;
     const SEND_RING: usize = PIPE_DEPTH;
     const RECV_RING: usize = 16;
-    const TRIANGLE_RECV_RING: usize = 4;
+    const TRIANGLE_PIPE: usize = 4;
+    const TRIANGLE_RECV_RING: usize = TRIANGLE_PIPE * 2;
     const DUAL_RAIL_MIN_BYTES: usize = 65_536;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -696,6 +706,8 @@ mod imp {
         addr: usize,
         len: usize,
         mr: *mut ibv::ibv_mr,
+        remote_addr: u64,
+        remote_rkey: u32,
     }
 
     /// Self-contained RC Queue Pair bound to the exact HCA facing one remote peer.
@@ -874,6 +886,20 @@ mod imp {
             }
             None
         }
+
+        fn find_direct_remote(&self, ptr: *const u8, byte_len: usize) -> Option<(u32, u64, u32)> {
+            let start = ptr as usize;
+            let end = start.checked_add(byte_len)?;
+            for d in &self.direct_mrs {
+                if start >= d.addr && end <= d.addr + d.len && d.remote_addr != 0 && d.remote_rkey != 0 {
+                    let off = (start - d.addr) as u64;
+                    // SAFETY: `d.mr` is non-null and valid until unregistered or `PeerLink::drop`.
+                    let lkey = unsafe { (*d.mr).lkey };
+                    return Some((lkey, d.remote_addr + off, d.remote_rkey));
+                }
+            }
+            None
+        }
     }
 
     impl Drop for PeerLink {
@@ -991,8 +1017,70 @@ mod imp {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn post_rdma_write_with_imm(
+        qp: *mut ibv::ibv_qp,
+        local_addr: u64,
+        lkey: u32,
+        remote_addr: u64,
+        remote_rkey: u32,
+        bytes: usize,
+        imm_data: u32,
+        wr_id: u64,
+    ) -> Result<(), ModelError> {
+        let mut sge = ibv::ibv_sge { addr: local_addr, length: bytes as u32, lkey };
+        // SAFETY: `ibv_send_wr` is a plain C struct with unions; zero-initialization sets unused
+        // union fields cleanly before setting explicit RDMA write fields below.
+        let mut wr: ibv::ibv_send_wr = unsafe { std::mem::zeroed() };
+        wr.wr_id = wr_id;
+        wr.sg_list = &mut sge;
+        wr.num_sge = 1;
+        wr.opcode = ibv::IBV_WR_RDMA_WRITE_WITH_IMM;
+        wr.send_flags = ibv::IBV_SEND_SIGNALED | if bytes <= 64 { ibv::IBV_SEND_INLINE } else { 0 };
+        wr.__bindgen_anon_1.imm_data = imm_data.to_be();
+        wr.wr.rdma.remote_addr = remote_addr;
+        wr.wr.rdma.rkey = remote_rkey;
+        let mut bad: *mut ibv::ibv_send_wr = std::ptr::null_mut();
+        // SAFETY: `qp` is a valid RTS RC QP, and both local `(local_addr, lkey)` and remote
+        // `(remote_addr, remote_rkey)` cover `bytes` bytes of live registered Memory Regions.
+        let rc = unsafe { ibv::dluth_ibv_post_send(qp, &mut wr, &mut bad) };
+        if rc != 0 {
+            return Err(ModelError::Device(format!("ibv_post_send(RDMA_WRITE_WITH_IMM) failed with errno {rc}")));
+        }
+        Ok(())
+    }
+
     fn post_send(qp: *mut ibv::ibv_qp, buf: &RegisteredBuf, bytes: usize, wr_id: u64) -> Result<(), ModelError> {
         post_send_raw(qp, buf.addr(), buf.lkey(), bytes, wr_id)
+    }
+
+    fn poll_one_recv_opcode(cq: *mut ibv::ibv_cq) -> Result<ibv::ibv_wc_opcode, ModelError> {
+        let mut empty_spins = 0u32;
+        // SAFETY: `ibv_wc` is a POD C struct initialized by `dluth_ibv_poll_cq`.
+        let mut wc: ibv::ibv_wc = unsafe { std::mem::zeroed() };
+        loop {
+            // SAFETY: `cq` is a valid Completion Queue and `wc` holds 1 entry.
+            let n = unsafe { ibv::dluth_ibv_poll_cq(cq, 1, &mut wc) };
+            if n < 0 {
+                return Err(ModelError::Device(format!("ibv_poll_cq failed with {n}")));
+            }
+            if n == 0 {
+                empty_spins = empty_spins.saturating_add(1);
+                if empty_spins > 200_000 {
+                    std::thread::sleep(Duration::from_micros(50));
+                } else {
+                    std::hint::spin_loop();
+                }
+                continue;
+            }
+            if wc.status != ibv::IBV_WC_SUCCESS {
+                return Err(ModelError::Device(format!(
+                    "RDMA work completion error: status={} wr_id={}",
+                    wc.status, wc.wr_id
+                )));
+            }
+            return Ok(wc.opcode);
+        }
     }
 
     fn poll_completions(cq: *mut ibv::ibv_cq, expected: usize) -> Result<(), ModelError> {
@@ -1697,15 +1785,67 @@ mod imp {
             let addr = ptr as usize;
             let access =
                 (ibv::IBV_ACCESS_LOCAL_WRITE | ibv::IBV_ACCESS_REMOTE_WRITE | ibv::IBV_ACCESS_REMOTE_READ) as i32;
+            let mut rkeys = Vec::with_capacity(inner.peers.len());
             for peer in &mut inner.peers {
-                if peer.direct_mrs.iter().any(|d| d.addr == addr && d.len == len) {
+                if let Some(existing) = peer.direct_mrs.iter().find(|d| d.addr == addr && d.len == len) {
+                    // SAFETY: `existing.mr` is non-null and valid until unregistered.
+                    rkeys.push(unsafe { (*existing.mr).rkey });
                     continue;
                 }
                 // SAFETY: caller upholds the `Comm::register_direct_buf` contract that `[ptr, ptr + len)`
                 // remains valid and unmoved until `unregister_direct_buf(ptr)` is called.
                 let mr = unsafe { ibv::dluth_ibv_reg_mr(peer.pd, ptr as *mut c_void, len, access) };
                 if !mr.is_null() {
-                    peer.direct_mrs.push(DirectMr { addr, len, mr });
+                    // SAFETY: `mr` was just returned non-null by `dluth_ibv_reg_mr`.
+                    let rk = unsafe { (*mr).rkey };
+                    rkeys.push(rk);
+                    peer.direct_mrs.push(DirectMr { addr, len, mr, remote_addr: 0, remote_rkey: 0 });
+                } else {
+                    rkeys.push(0);
+                }
+            }
+
+            // Exchange `(addr, len, rkeys)` across the 3-node triangle mesh so AllGather can issue
+            // zero-copy `IBV_WR_RDMA_WRITE_WITH_IMM` directly into each peer's mapped buffer.
+            if let Topology::Triangle { rank, n_rails } = inner.topo {
+                let disable_direct_ag = std::env::var_os("DLUTH_RDMA_NO_DIRECT_AG").is_some();
+                let slots = 2 * n_rails;
+                let mut wire = vec![0u8; 16 + slots * 4];
+                let adv_addr = if disable_direct_ag { 0u64 } else { addr as u64 };
+                wire[0..8].copy_from_slice(&adv_addr.to_le_bytes());
+                wire[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+                for (i, &rk) in rkeys.iter().take(slots).enumerate() {
+                    let v = if disable_direct_ag { 0u32 } else { rk };
+                    wire[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+                }
+                if let Ok(gathered) = self.bootstrap.allgather_bytes(&wire) {
+                    let others = other_ranks_3(rank);
+                    for (pi, &peer_rank) in others.iter().enumerate() {
+                        let remote_pi =
+                            other_ranks_3(peer_rank).iter().position(|&r| r == rank).expect("symmetric mesh");
+                        let raw = &gathered[peer_rank];
+                        let raddr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        let rlen = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                        if raddr == 0 || rlen != len as u64 {
+                            continue;
+                        }
+                        for rl in 0..n_rails {
+                            let local_slot = pi * n_rails + rl;
+                            let remote_slot = remote_pi * n_rails + rl;
+                            let rkey =
+                                u32::from_le_bytes(raw[16 + remote_slot * 4..20 + remote_slot * 4].try_into().unwrap());
+                            if rkey != 0 {
+                                if let Some(d) = inner.peers[local_slot]
+                                    .direct_mrs
+                                    .iter_mut()
+                                    .find(|d| d.addr == addr && d.len == len)
+                                {
+                                    d.remote_addr = raddr;
+                                    d.remote_rkey = rkey;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1751,40 +1891,56 @@ mod imp {
         let max_chunks = (0..3).map(|r| (cuts[r + 1] - cuts[r]).div_ceil(chunk_cap_elems)).max().unwrap_or(0);
 
         let RdmaInner { peers, reply_bufs, pool, .. } = inner;
-        for c in 0..max_chunks {
-            let mut rs_sent = [[false; 2]; 2];
-            let mut ag_sent = [false; 2];
+        let total_bytes = buf.len() * 4;
+        let all_direct_send = (0..2).all(|pi| {
+            (0..active_rails)
+                .all(|rl| peers[pi * n_rails + rl].find_direct_lkey(buf.as_ptr() as *const u8, total_bytes).is_some())
+        });
+        let wave_pipe = if all_direct_send { TRIANGLE_PIPE } else { 1 };
 
-            for (pi, &peer_rank) in others.iter().enumerate() {
-                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
-                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
-                if s0 >= s1 {
-                    continue;
-                }
-                let n = s1 - s0;
-                let splits = rail_split(n, active_rails);
-                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
-                    if r_lo >= r_hi {
+        for wave_start in (0..max_chunks).step_by(wave_pipe) {
+            let wave_end = (wave_start + wave_pipe).min(max_chunks);
+            let mut rs_sent = [[0usize; 2]; 2];
+            let mut ag_sent = [0usize; 2];
+
+            // Phase A: fire all ReduceScatter chunks in this wave so all rails saturate immediately.
+            for c in wave_start..wave_end {
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                    let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                    if s0 >= s1 {
                         continue;
                     }
-                    let byte_len = (r_hi - r_lo) * 4;
-                    let link = &mut peers[pi * n_rails + rl];
-                    let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
-                    if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
-                        post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 100 + (pi * 4 + rl) as u64)?;
-                    } else {
-                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
-                        let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
-                        pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
-                        post_send(link.qp, &link.send_bufs[0], byte_len, 100 + (pi * 4 + rl) as u64)?;
+                    let n = s1 - s0;
+                    let splits = rail_split(n, active_rails);
+                    for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                        if r_lo >= r_hi {
+                            continue;
+                        }
+                        let byte_len = (r_hi - r_lo) * 4;
+                        let link = &mut peers[pi * n_rails + rl];
+                        let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
+                        if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
+                            post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 100 + (c * 8 + pi * 4 + rl) as u64)?;
+                        } else {
+                            // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                            let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
+                            pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                            post_send(link.qp, &link.send_bufs[0], byte_len, 100 + (c * 8 + pi * 4 + rl) as u64)?;
+                        }
+                        rs_sent[pi][rl] += 1;
                     }
-                    rs_sent[pi][rl] = true;
                 }
             }
 
-            let m0 = cuts[rank] + c * chunk_cap_elems;
-            let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
-            if m0 < m1 {
+            // Phase B: receive ReduceScatter chunks in FIFO order, sum in-place, and issue
+            // zero-copy `IBV_WR_RDMA_WRITE_WITH_IMM` AllGather directly into remote peers' buffers.
+            for c in wave_start..wave_end {
+                let m0 = cuts[rank] + c * chunk_cap_elems;
+                let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
+                if m0 >= m1 {
+                    continue;
+                }
                 let n = m1 - m0;
                 let splits = rail_split(n, active_rails);
                 for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
@@ -1802,10 +1958,17 @@ mod imp {
                     let p0_ptr = peers[idx0].recv_bufs[rslot0].data.as_ptr();
                     let p1_ptr = peers[idx1].recv_bufs[rslot1].data.as_ptr();
                     let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
-                    let direct_ag = peers[idx0]
-                        .find_direct_lkey(local_ptr as *const u8, byte_len)
-                        .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len));
-                    let reply_ptr = if direct_ag.is_some() {
+                    let direct_remote = peers[idx0]
+                        .find_direct_remote(local_ptr as *const u8, byte_len)
+                        .zip(peers[idx1].find_direct_remote(local_ptr as *const u8, byte_len));
+                    let direct_lkey = if direct_remote.is_none() {
+                        peers[idx0]
+                            .find_direct_lkey(local_ptr as *const u8, byte_len)
+                            .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len))
+                    } else {
+                        None
+                    };
+                    let reply_ptr = if direct_remote.is_some() || direct_lkey.is_some() {
                         std::ptr::null_mut()
                     } else {
                         reply_bufs[rl].as_mut_ptr() as *mut f32
@@ -1846,10 +2009,33 @@ mod imp {
                     )?;
                     peers[idx1].recv_idx = (rslot1 + 1) % peers[idx1].recv_bufs.len();
 
-                    if let Some((lkey0, lkey1)) = direct_ag {
+                    if let Some(((lkey0, raddr0, rkey0), (lkey1, raddr1, rkey1))) = direct_remote {
                         let local_addr = local_ptr as u64;
-                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 200 + rl as u64)?;
-                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 210 + rl as u64)?;
+                        let imm = 0xA600_0000u32 | (c as u32);
+                        post_rdma_write_with_imm(
+                            peers[idx0].qp,
+                            local_addr,
+                            lkey0,
+                            raddr0,
+                            rkey0,
+                            byte_len,
+                            imm,
+                            200 + (c * 4 + rl) as u64,
+                        )?;
+                        post_rdma_write_with_imm(
+                            peers[idx1].qp,
+                            local_addr,
+                            lkey1,
+                            raddr1,
+                            rkey1,
+                            byte_len,
+                            imm,
+                            250 + (c * 4 + rl) as u64,
+                        )?;
+                    } else if let Some((lkey0, lkey1)) = direct_lkey {
+                        let local_addr = local_ptr as u64;
+                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 200 + (c * 4 + rl) as u64)?;
+                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 250 + (c * 4 + rl) as u64)?;
                     } else {
                         let reply_addr = reply_bufs[rl].as_ptr() as u64;
                         post_send_raw(
@@ -1857,24 +2043,28 @@ mod imp {
                             reply_addr,
                             peers[idx0].reply_lkey(rl),
                             byte_len,
-                            200 + rl as u64,
+                            200 + (c * 4 + rl) as u64,
                         )?;
                         post_send_raw(
                             peers[idx1].qp,
                             reply_addr,
                             peers[idx1].reply_lkey(rl),
                             byte_len,
-                            210 + rl as u64,
+                            250 + (c * 4 + rl) as u64,
                         )?;
                     }
-                    ag_sent[rl] = true;
+                    ag_sent[rl] += 1;
                 }
             }
 
-            for (pi, &peer_rank) in others.iter().enumerate() {
-                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
-                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
-                if s0 < s1 {
+            // Phase C: collect AllGather completions (zero CPU copy on `IBV_WC_RECV_RDMA_WITH_IMM`).
+            for c in wave_start..wave_end {
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                    let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                    if s0 >= s1 {
+                        continue;
+                    }
                     let n = s1 - s0;
                     let splits = rail_split(n, active_rails);
                     for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
@@ -1884,19 +2074,28 @@ mod imp {
                         let byte_len = (r_hi - r_lo) * 4;
                         let lidx = pi * n_rails + rl;
                         let link = &mut peers[lidx];
-                        poll_completions(link.recv_cq, 1)?;
+                        let opcode = poll_one_recv_opcode(link.recv_cq)?;
                         let rslot = link.recv_idx;
-                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8, byte_len)
-                        };
-                        pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        if opcode != ibv::IBV_WC_RECV_RDMA_WITH_IMM {
+                            // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8,
+                                    byte_len,
+                                )
+                            };
+                            pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        }
                         post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
                         link.recv_idx = (rslot + 1) % link.recv_bufs.len();
                     }
                 }
+            }
+
+            // Phase D: drain send completions for this wave before returning or starting the next wave.
+            for (pi, _) in others.iter().enumerate() {
                 for rl in 0..active_rails {
-                    let expected = usize::from(rs_sent[pi][rl]) + usize::from(ag_sent[rl]);
+                    let expected = rs_sent[pi][rl] + ag_sent[rl];
                     if expected > 0 {
                         poll_completions(peers[pi * n_rails + rl].send_cq, expected)?;
                     }
@@ -1922,40 +2121,56 @@ mod imp {
         let max_chunks = (0..3).map(|r| (cuts[r + 1] - cuts[r]).div_ceil(chunk_cap_elems)).max().unwrap_or(0);
 
         let RdmaInner { peers, reply_bufs, pool, .. } = inner;
-        for c in 0..max_chunks {
-            let mut rs_sent = [[false; 2]; 2];
-            let mut ag_sent = [false; 2];
+        let total_bytes = buf.len() * 2;
+        let all_direct_send = (0..2).all(|pi| {
+            (0..active_rails)
+                .all(|rl| peers[pi * n_rails + rl].find_direct_lkey(buf.as_ptr() as *const u8, total_bytes).is_some())
+        });
+        let wave_pipe = if all_direct_send { TRIANGLE_PIPE } else { 1 };
 
-            for (pi, &peer_rank) in others.iter().enumerate() {
-                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
-                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
-                if s0 >= s1 {
-                    continue;
-                }
-                let n = s1 - s0;
-                let splits = rail_split(n, active_rails);
-                for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
-                    if r_lo >= r_hi {
+        for wave_start in (0..max_chunks).step_by(wave_pipe) {
+            let wave_end = (wave_start + wave_pipe).min(max_chunks);
+            let mut rs_sent = [[0usize; 2]; 2];
+            let mut ag_sent = [0usize; 2];
+
+            // Phase A: fire all ReduceScatter chunks in this wave so all rails saturate immediately.
+            for c in wave_start..wave_end {
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                    let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                    if s0 >= s1 {
                         continue;
                     }
-                    let byte_len = (r_hi - r_lo) * 2;
-                    let link = &mut peers[pi * n_rails + rl];
-                    let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
-                    if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
-                        post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 300 + (pi * 4 + rl) as u64)?;
-                    } else {
-                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
-                        let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
-                        pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
-                        post_send(link.qp, &link.send_bufs[0], byte_len, 300 + (pi * 4 + rl) as u64)?;
+                    let n = s1 - s0;
+                    let splits = rail_split(n, active_rails);
+                    for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
+                        if r_lo >= r_hi {
+                            continue;
+                        }
+                        let byte_len = (r_hi - r_lo) * 2;
+                        let link = &mut peers[pi * n_rails + rl];
+                        let src_ptr = buf[s0 + r_lo..s0 + r_hi].as_ptr() as *const u8;
+                        if let Some(lkey) = link.find_direct_lkey(src_ptr, byte_len) {
+                            post_send_raw(link.qp, src_ptr as u64, lkey, byte_len, 300 + (c * 8 + pi * 4 + rl) as u64)?;
+                        } else {
+                            // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is a valid slice of `byte_len` bytes.
+                            let src = unsafe { std::slice::from_raw_parts(src_ptr, byte_len) };
+                            pool.copy_bytes(&mut link.send_bufs[0].as_bytes_mut()[..byte_len], src);
+                            post_send(link.qp, &link.send_bufs[0], byte_len, 300 + (c * 8 + pi * 4 + rl) as u64)?;
+                        }
+                        rs_sent[pi][rl] += 1;
                     }
-                    rs_sent[pi][rl] = true;
                 }
             }
 
-            let m0 = cuts[rank] + c * chunk_cap_elems;
-            let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
-            if m0 < m1 {
+            // Phase B: receive ReduceScatter chunks in FIFO order, sum in-place, and issue
+            // zero-copy `IBV_WR_RDMA_WRITE_WITH_IMM` AllGather directly into remote peers' buffers.
+            for c in wave_start..wave_end {
+                let m0 = cuts[rank] + c * chunk_cap_elems;
+                let m1 = cuts[rank + 1].min(m0 + chunk_cap_elems);
+                if m0 >= m1 {
+                    continue;
+                }
                 let n = m1 - m0;
                 let splits = rail_split(n, active_rails);
                 for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
@@ -1973,10 +2188,17 @@ mod imp {
                     let p0_ptr = peers[idx0].recv_bufs[rslot0].as_u16_slice().as_ptr();
                     let p1_ptr = peers[idx1].recv_bufs[rslot1].as_u16_slice().as_ptr();
                     let local_ptr = buf[m0 + r_lo..m0 + r_hi].as_mut_ptr();
-                    let direct_ag = peers[idx0]
-                        .find_direct_lkey(local_ptr as *const u8, byte_len)
-                        .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len));
-                    let reply_ptr = if direct_ag.is_some() {
+                    let direct_remote = peers[idx0]
+                        .find_direct_remote(local_ptr as *const u8, byte_len)
+                        .zip(peers[idx1].find_direct_remote(local_ptr as *const u8, byte_len));
+                    let direct_lkey = if direct_remote.is_none() {
+                        peers[idx0]
+                            .find_direct_lkey(local_ptr as *const u8, byte_len)
+                            .zip(peers[idx1].find_direct_lkey(local_ptr as *const u8, byte_len))
+                    } else {
+                        None
+                    };
+                    let reply_ptr = if direct_remote.is_some() || direct_lkey.is_some() {
                         std::ptr::null_mut()
                     } else {
                         reply_bufs[rl].as_mut_ptr() as *mut u16
@@ -2017,10 +2239,33 @@ mod imp {
                     )?;
                     peers[idx1].recv_idx = (rslot1 + 1) % peers[idx1].recv_bufs.len();
 
-                    if let Some((lkey0, lkey1)) = direct_ag {
+                    if let Some(((lkey0, raddr0, rkey0), (lkey1, raddr1, rkey1))) = direct_remote {
                         let local_addr = local_ptr as u64;
-                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 400 + rl as u64)?;
-                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 410 + rl as u64)?;
+                        let imm = 0xB600_0000u32 | (c as u32);
+                        post_rdma_write_with_imm(
+                            peers[idx0].qp,
+                            local_addr,
+                            lkey0,
+                            raddr0,
+                            rkey0,
+                            byte_len,
+                            imm,
+                            400 + (c * 4 + rl) as u64,
+                        )?;
+                        post_rdma_write_with_imm(
+                            peers[idx1].qp,
+                            local_addr,
+                            lkey1,
+                            raddr1,
+                            rkey1,
+                            byte_len,
+                            imm,
+                            450 + (c * 4 + rl) as u64,
+                        )?;
+                    } else if let Some((lkey0, lkey1)) = direct_lkey {
+                        let local_addr = local_ptr as u64;
+                        post_send_raw(peers[idx0].qp, local_addr, lkey0, byte_len, 400 + (c * 4 + rl) as u64)?;
+                        post_send_raw(peers[idx1].qp, local_addr, lkey1, byte_len, 450 + (c * 4 + rl) as u64)?;
                     } else {
                         let reply_addr = reply_bufs[rl].as_ptr() as u64;
                         post_send_raw(
@@ -2028,24 +2273,28 @@ mod imp {
                             reply_addr,
                             peers[idx0].reply_lkey(rl),
                             byte_len,
-                            400 + rl as u64,
+                            400 + (c * 4 + rl) as u64,
                         )?;
                         post_send_raw(
                             peers[idx1].qp,
                             reply_addr,
                             peers[idx1].reply_lkey(rl),
                             byte_len,
-                            410 + rl as u64,
+                            450 + (c * 4 + rl) as u64,
                         )?;
                     }
-                    ag_sent[rl] = true;
+                    ag_sent[rl] += 1;
                 }
             }
 
-            for (pi, &peer_rank) in others.iter().enumerate() {
-                let s0 = cuts[peer_rank] + c * chunk_cap_elems;
-                let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
-                if s0 < s1 {
+            // Phase C: collect AllGather completions (zero CPU copy on `IBV_WC_RECV_RDMA_WITH_IMM`).
+            for c in wave_start..wave_end {
+                for (pi, &peer_rank) in others.iter().enumerate() {
+                    let s0 = cuts[peer_rank] + c * chunk_cap_elems;
+                    let s1 = cuts[peer_rank + 1].min(s0 + chunk_cap_elems);
+                    if s0 >= s1 {
+                        continue;
+                    }
                     let n = s1 - s0;
                     let splits = rail_split(n, active_rails);
                     for (rl, &(r_lo, r_hi)) in splits.iter().enumerate().take(active_rails) {
@@ -2055,19 +2304,28 @@ mod imp {
                         let byte_len = (r_hi - r_lo) * 2;
                         let lidx = pi * n_rails + rl;
                         let link = &mut peers[lidx];
-                        poll_completions(link.recv_cq, 1)?;
+                        let opcode = poll_one_recv_opcode(link.recv_cq)?;
                         let rslot = link.recv_idx;
-                        // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8, byte_len)
-                        };
-                        pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        if opcode != ibv::IBV_WC_RECV_RDMA_WITH_IMM {
+                            // SAFETY: `buf[s0 + r_lo .. s0 + r_hi]` is uniquely borrowed and holds `byte_len` bytes.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    buf[s0 + r_lo..s0 + r_hi].as_mut_ptr() as *mut u8,
+                                    byte_len,
+                                )
+                            };
+                            pool.copy_bytes(dst, &link.recv_bufs[rslot].as_bytes()[..byte_len]);
+                        }
                         post_recv(link.qp, &link.recv_bufs[rslot], max_bytes, ((lidx << 5) | rslot) as u64)?;
                         link.recv_idx = (rslot + 1) % link.recv_bufs.len();
                     }
                 }
+            }
+
+            // Phase D: drain send completions for this wave before returning or starting the next wave.
+            for (pi, _) in others.iter().enumerate() {
                 for rl in 0..active_rails {
-                    let expected = usize::from(rs_sent[pi][rl]) + usize::from(ag_sent[rl]);
+                    let expected = rs_sent[pi][rl] + ag_sent[rl];
                     if expected > 0 {
                         poll_completions(peers[pi * n_rails + rl].send_cq, expected)?;
                     }

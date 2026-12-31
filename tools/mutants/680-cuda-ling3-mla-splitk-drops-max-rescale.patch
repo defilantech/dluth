@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7c_splitk_mla_fused_kda_and_epilogues_match_oracles
+# Bug: Split-K MLA reduce drops log-sum-exp max rescaling between splits.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -6706,7 +6706,7 @@
+     float scales[16];
+     for (unsigned int sp = 0u; sp < n_splits; ++sp) {
+         float ml = part_ml[(base + sp) * 2u + 1u];
+-        float sc = (ml > 0.0f) ? expf(part_ml[(base + sp) * 2u] - m_max) : 0.0f;
++        float sc = (ml > 0.0f) ? 1.0f : 0.0f;
+         scales[sp] = sc;
+         l_sum += ml * sc;
+     }
