@@ -5576,7 +5576,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let mut stopped = false;
         let mut listener_gone = false;
         let mut hit_eos = false;
-        let suffix_depth = if self.options.guesses > 0 { self.options.guesses.min(15) } else { 0 };
+        let suffix_depth = if self.options.guesses > 0 { 15 } else { 0 };
         let mut suffix_cooldown = 0usize;
 
         let gen_started = Instant::now();
@@ -5661,11 +5661,14 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 dspark_block.min(self.options.guesses).min(max_rem)
             };
 
-            let suffix_min_len = if dspark_want > 0 { 6 } else { 3 };
-            let (drafts, from_suffix) = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 4
+            let suffix_min_match = if dspark_want > 0 { 6 } else { 4 };
+            let suffix_min_len = if dspark_want > 0 { 8 } else { 3 };
+            let (drafts, from_suffix) = if suffix_cooldown == 0
+                && suffix_want >= suffix_min_len
+                && all_tokens.len() > suffix_min_match
             {
                 let hist = &all_tokens[..all_tokens.len() - 1];
-                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, 4);
+                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, suffix_min_match);
                 if cand.len() >= suffix_min_len {
                     (cand, true)
                 } else if dspark_want > 0 {
@@ -5750,9 +5753,9 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 continue;
             }
 
-            // Lossless speculative verification with O(1) `commit_verified` when supported, or
-            // snapshot + verify_tokens + exact rollback on mismatch otherwise.
-            let can_commit = self.model.supports_commit_verified();
+            // Lossless speculative verification with O(1) `commit_verified` when supported and within
+            // `verify_cap`, or snapshot + verify_tokens + exact rollback on mismatch otherwise.
+            let can_commit = self.model.supports_commit_verified() && (1 + drafts.len()) <= self.model.verify_cap();
             let pre_snap = if can_commit { None } else { Some(self.model.snapshot().map_err(refused)?) };
             let mut verify_seq = Vec::with_capacity(1 + drafts.len());
             verify_seq.push(last_tok);

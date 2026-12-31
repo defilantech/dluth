@@ -533,6 +533,7 @@ struct Ling3Kernels<'m> {
     add_residual_bf16: Kernel<'m>,
     add_residual_bf16_rmsnorm: Kernel<'m>,
     fp8_b2d_gemm_tile8: Kernel<'m>,
+    fp8_b2d_qkvfg_tile8: Kernel<'m>,
     moe_build_tiles: Kernel<'m>,
     moe_nvfp4_grouped_gate_up_swiglu: Kernel<'m>,
     moe_nvfp4_grouped_down_slots: Kernel<'m>,
@@ -606,6 +607,7 @@ impl<'m> Ling3Kernels<'m> {
             add_residual_bf16: k("l3_add_residual_bf16")?,
             add_residual_bf16_rmsnorm: k("l3_add_residual_bf16_rmsnorm_batch")?,
             fp8_b2d_gemm_tile8: k("l3_fp8_b2d_gemm_tile8")?,
+            fp8_b2d_qkvfg_tile8: k("l3_fp8_b2d_qkvfg_tile8")?,
             moe_build_tiles: k("l3_moe_build_tiles")?,
             moe_nvfp4_grouped_gate_up_swiglu: k("l3_moe_nvfp4_grouped_gate_up_swiglu")?,
             moe_nvfp4_grouped_down_slots: k("l3_moe_nvfp4_grouped_down_slots")?,
@@ -706,7 +708,7 @@ struct Scratch<'d> {
 const PREFILL_CHUNK: usize = 2048;
 const L3_NVFP4_JOB_WORDS: usize = 2 + 2 * 64;
 const L3_NEAR_CAP: usize = 512;
-const L3_GRAPH_MAX_BATCH: usize = 8;
+const L3_GRAPH_MAX_BATCH: usize = 16;
 const L3_VERIFY_CAP: usize = 6;
 
 /// GPU-side per-token state checkpoints captured during `verify_tokens*` so `commit_verified(keep)`
@@ -728,6 +730,8 @@ struct VerifyCheckpoints<'d> {
     pending_start_pos: usize,
     pending_start_rope_pos: u32,
     pending_len: usize,
+    pending_used_per_token_ckpts: bool,
+    pending_tokens: Vec<u32>,
 }
 
 /// One BF16 MLA+MoE layer of the official `Ling-3.3-flash-dspark` drafter, sharded TP+EP across ranks.
@@ -1680,13 +1684,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             moe_lslot_wt: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
             moe_num_jobs: DevBuf::alloc(dev, 4)?,
             moe_local_hits: DevBuf::alloc(dev, 4)?,
-            logits_local: DevBuf::alloc(dev, L3_VERIFY_CAP.max(1) * local_vocab_count.max(1) * 4)?,
-            lm_max_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_max_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_thresholds: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_near_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * L3_NEAR_CAP * 4)?,
-            lm_near_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * L3_NEAR_CAP * 4)?,
-            lm_near_counts: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
+            logits_local: DevBuf::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * local_vocab_count.max(1) * 4)?,
+            lm_max_vals: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_max_ids: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_thresholds: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_near_ids: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * L3_NEAR_CAP * 4)?,
+            lm_near_vals: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * L3_NEAR_CAP * 4)?,
+            lm_near_counts: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
         };
 
         if world_size > 1 {
@@ -1769,9 +1773,9 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 unsafe { self.k.bf16_matvec.launch((r_u.div_ceil(4), b, 1), (128, 1, 1), &mut args) }.map_err(cuda_err)
             }
             DevLinear::Fp8Block2d { w, scales, rows, cols, block_rows, block_cols } => {
-                // For bandwidth-bound speculative verification (`2 <= batch <= 8`), use full-BW
+                // For bandwidth-bound speculative verification (`2 <= batch <= 16`), use full-BW
                 // warp-tiled FP8 GEMM (`l3_fp8_b2d_gemm_tile8`): bit-exact FP32, zero activation quant.
-                if (2..=8).contains(&batch) && cols.is_multiple_of(16) && block_cols.is_multiple_of(16) {
+                if (2..=16).contains(&batch) && cols.is_multiple_of(16) && block_cols.is_multiple_of(16) {
                     let mut wp = w.ptr();
                     let mut sp = scales.ptr();
                     let mut xp = x_ptr;
@@ -2244,11 +2248,112 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let ksz = self.cfg.short_conv_kernel_size as u32;
         let b_u = batch as u32;
 
-        self.launch_linear(kw.q_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_q, batch)?;
-        self.launch_linear_cached(kw.k_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_k, batch)?;
-        self.launch_linear_cached(kw.v_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_v, batch)?;
-        self.launch_linear_cached(kw.f_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_f, batch)?;
-        self.launch_linear_cached(kw.g_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_g, batch)?;
+        // Fused 5-way FP8 projection for KDA `(q, k, v, f, g)` during speculative verification
+        // (`2 <= batch <= 16`): reads `normed` once across all 5 matrices and cuts 252 launches/round.
+        let fused_qkvfg = (2..=16).contains(&batch)
+            && matches!(
+                (
+                    kw.q_proj.as_ref().unwrap(),
+                    kw.k_proj.as_ref().unwrap(),
+                    kw.v_proj.as_ref().unwrap(),
+                    kw.f_proj.as_ref().unwrap(),
+                    kw.g_proj.as_ref().unwrap(),
+                ),
+                (
+                    DevLinear::Fp8Block2d { rows: rq, cols: cq, block_rows: brq, block_cols: bcq, .. },
+                    DevLinear::Fp8Block2d { rows: rk, cols: ck, block_rows: brk, block_cols: bck, .. },
+                    DevLinear::Fp8Block2d { rows: rv, cols: cv, block_rows: brv, block_cols: bcv, .. },
+                    DevLinear::Fp8Block2d { rows: rf, cols: cf, block_rows: brf, block_cols: bcf, .. },
+                    DevLinear::Fp8Block2d { rows: rg, cols: cg, block_rows: brg, block_cols: bcg, .. },
+                ) if *rq == kda_c
+                    && *rk == kda_c
+                    && *rv == kda_c
+                    && *rf == kda_c
+                    && *rg == kda_c
+                    && *cq == h
+                    && *ck == h
+                    && *cv == h
+                    && *cf == h
+                    && *cg == h
+                    && h.is_multiple_of(16)
+                    && bcq.is_multiple_of(16)
+                    && brq == brk
+                    && brq == brv
+                    && brq == brf
+                    && brq == brg
+                    && bcq == bck
+                    && bcq == bcv
+                    && bcq == bcf
+                    && bcq == bcg
+            );
+        if fused_qkvfg {
+            let (
+                DevLinear::Fp8Block2d { w: wq, scales: sq, block_rows, block_cols, .. },
+                DevLinear::Fp8Block2d { w: wk, scales: sk, .. },
+                DevLinear::Fp8Block2d { w: wv, scales: sv, .. },
+                DevLinear::Fp8Block2d { w: wf, scales: sf, .. },
+                DevLinear::Fp8Block2d { w: wg, scales: sg, .. },
+            ) = (
+                kw.q_proj.as_ref().unwrap(),
+                kw.k_proj.as_ref().unwrap(),
+                kw.v_proj.as_ref().unwrap(),
+                kw.f_proj.as_ref().unwrap(),
+                kw.g_proj.as_ref().unwrap(),
+            )
+            else {
+                unreachable!();
+            };
+            let (mut w0, mut s0) = (wq.ptr(), sq.ptr());
+            let (mut w1, mut s1) = (wk.ptr(), sk.ptr());
+            let (mut w2, mut s2) = (wv.ptr(), sv.ptr());
+            let (mut w3, mut s3) = (wf.ptr(), sf.ptr());
+            let (mut w4, mut s4) = (wg.ptr(), sg.ptr());
+            let mut xp = self.scratch.normed.ptr();
+            let mut o0 = self.scratch.kda_q.ptr();
+            let mut o1 = self.scratch.kda_k.ptr();
+            let mut o2 = self.scratch.kda_v.ptr();
+            let mut o3 = self.scratch.kda_f.ptr();
+            let mut o4 = self.scratch.kda_g.ptr();
+            let mut r_u = kda_c as u32;
+            let mut c_u = h as u32;
+            let mut br_u = *block_rows as u32;
+            let mut bc_u = *block_cols as u32;
+            let mut b_arg = b_u;
+            let mut args: [*mut c_void; 21] = [
+                &mut w0 as *mut _ as *mut c_void,
+                &mut s0 as *mut _ as *mut c_void,
+                &mut w1 as *mut _ as *mut c_void,
+                &mut s1 as *mut _ as *mut c_void,
+                &mut w2 as *mut _ as *mut c_void,
+                &mut s2 as *mut _ as *mut c_void,
+                &mut w3 as *mut _ as *mut c_void,
+                &mut s3 as *mut _ as *mut c_void,
+                &mut w4 as *mut _ as *mut c_void,
+                &mut s4 as *mut _ as *mut c_void,
+                &mut xp as *mut _ as *mut c_void,
+                &mut o0 as *mut _ as *mut c_void,
+                &mut o1 as *mut _ as *mut c_void,
+                &mut o2 as *mut _ as *mut c_void,
+                &mut o3 as *mut _ as *mut c_void,
+                &mut o4 as *mut _ as *mut c_void,
+                &mut r_u as *mut _ as *mut c_void,
+                &mut c_u as *mut _ as *mut c_void,
+                &mut br_u as *mut _ as *mut c_void,
+                &mut bc_u as *mut _ as *mut c_void,
+                &mut b_arg as *mut _ as *mut c_void,
+            ];
+            // SAFETY: all 5 FP8 matrices match `[kda_c, h]` (`h % 16 == 0`, `block_cols % 16 == 0`) and `batch`.
+            unsafe {
+                self.k.fp8_b2d_qkvfg_tile8.launch((r_u.div_ceil(4), b_arg.div_ceil(8), 1), (128, 1, 1), &mut args)
+            }
+            .map_err(cuda_err)?;
+        } else {
+            self.launch_linear(kw.q_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_q, batch)?;
+            self.launch_linear_cached(kw.k_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_k, batch)?;
+            self.launch_linear_cached(kw.v_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_v, batch)?;
+            self.launch_linear_cached(kw.f_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_f, batch)?;
+            self.launch_linear_cached(kw.g_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_g, batch)?;
+        }
         self.launch_bf16_matvec(kw.b_proj.as_ref().unwrap(), &self.scratch.normed, &self.scratch.kda_b, lnh, h, batch)?;
 
         let st = &self.kda_states[self.kda_idx_of_layer[l].unwrap()];
@@ -2307,7 +2412,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let mut lb = self.cfg.kda_lower_bound;
         let mut eps = self.cfg.rms_norm_eps;
 
-        if hd == 128 && batch >= 16 {
+        if hd == 128 && batch >= 32 {
             let mut p_args: [*mut c_void; 8] = [
                 &mut qp as *mut _ as *mut c_void,
                 &mut kp as *mut _ as *mut c_void,
@@ -2491,8 +2596,8 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                             && h.is_multiple_of(64)
                             && h <= 4096
                             && self.cfg.moe_intermediate_size <= 4096;
-                        if batch >= 16 && self.local_exp_count <= 512 && tc_moe_ok {
-                            // Blackwell `sm_121a` `m16n8k64` NVFP4 Tensor Core MoE (`batch >= 16`).
+                        if batch >= 32 && self.local_exp_count <= 512 && tc_moe_ok {
+                            // Blackwell `sm_121a` `m16n8k64` NVFP4 Tensor Core MoE (`batch >= 32`).
                             let total_slots = batch * self.cfg.num_experts_per_tok;
                             let max_jobs = total_slots.min(self.local_exp_count + total_slots / 64).max(1) as u32;
                             let mut jb_p = self.scratch.moe_jobs64.ptr();
@@ -2679,7 +2784,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                             // SAFETY: `max_tiles` upper-bounds `num_tiles` and kernel checks `tile_id < num_tiles`.
                             unsafe {
                                 self.k.moe_nvfp4_grouped_gate_up_swiglu.launch(
-                                    (ei_u.div_ceil(4), max_tiles, 1),
+                                    (ei_u.div_ceil(8), max_tiles, 1),
                                     (128, 1, 1),
                                     &mut g_args1,
                                 )
@@ -3067,6 +3172,8 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             pending_start_pos: 0,
             pending_start_rope_pos: 0,
             pending_len: 0,
+            pending_used_per_token_ckpts: true,
+            pending_tokens: Vec::new(),
         });
         Ok(())
     }
@@ -3127,9 +3234,10 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             )));
         }
 
-        let record_ckpts = record_verify && batch <= L3_VERIFY_CAP && multimodal.is_none();
+        let record_any = record_verify && batch <= L3_GRAPH_MAX_BATCH && multimodal.is_none();
+        let record_ckpts = record_any && batch <= L3_VERIFY_CAP;
         let t_ckpt0 = if self.profile { Some(std::time::Instant::now()) } else { None };
-        if record_ckpts {
+        if record_any {
             self.ensure_verify_ckpts()?;
             let ratio = self.cfg.index_compress_ratio;
             let idim = self.cfg.index_head_dim;
@@ -3139,8 +3247,26 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                 vc.pending_start_pos = self.pos;
                 vc.pending_start_rope_pos = self.rope_pos;
                 vc.pending_len = batch;
+                vc.pending_used_per_token_ckpts = record_ckpts;
+                vc.pending_tokens.clear();
+                if !record_ckpts {
+                    vc.pending_tokens.extend_from_slice(tokens);
+                }
             }
             let vc_ref = self.verify_ckpts.as_ref().expect("allocated above");
+            if !record_ckpts && self.local_head_count > 0 {
+                // For `7..=16`-token suffix verify, snapshot the single pre-verify KDA state into
+                // slot 0 of the existing `kda_rec`/`kda_conv` buffers on GPU (~0.36 ms, zero extra VRAM).
+                let rec_elems = self.local_head_count * self.cfg.head_dim * self.cfg.head_dim;
+                let conv_elems = self.local_head_count * self.cfg.head_dim * (self.cfg.short_conv_kernel_size - 1);
+                for (k_idx, st) in self.kda_states.iter().enumerate() {
+                    self.launch_copy_f32(st.recurrent.ptr(), vc_ref.kda_rec[k_idx].ptr(), rec_elems)?;
+                    for (which, src_conv) in [&st.q_conv, &st.k_conv, &st.v_conv].into_iter().enumerate() {
+                        let dst = vc_ref.kda_conv[k_idx].ptr() + (which * conv_elems * 4) as u64;
+                        self.launch_copy_f32(src_conv.ptr(), dst, conv_elems)?;
+                    }
+                }
+            }
             for (c_idx, st) in self.csa_states.iter().enumerate() {
                 self.launch_copy_u32(st.raw_pos0.ptr(), vc_ref.csa_pre_pos0[c_idx].ptr(), 1)?;
                 self.launch_copy_u32(st.raw_rope0.ptr(), vc_ref.csa_pre_rope0[c_idx].ptr(), 3)?;
@@ -4888,7 +5014,7 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
                                 // SAFETY: grouped NVFP4 reads each DSpark expert ONCE per block tile.
                                 unsafe {
                                     self.k.moe_nvfp4_grouped_gate_up_swiglu.launch(
-                                        (ei_u.div_ceil(4), max_tiles, 1),
+                                        (ei_u.div_ceil(8), max_tiles, 1),
                                         (128, 1, 1),
                                         &mut g_args1,
                                     )
@@ -5178,10 +5304,42 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
         let pending_len = vc.pending_len;
         let start_pos = vc.pending_start_pos;
         let start_rope_pos = vc.pending_start_rope_pos;
+        let used_per_token = vc.pending_used_per_token_ckpts;
+        let pending_tokens =
+            if keep < pending_len && !used_per_token { vc.pending_tokens[..keep].to_vec() } else { Vec::new() };
         if keep == 0 || keep > pending_len {
             return Err(ModelError::Format(format!("commit_verified keep={keep} out of range 1..={pending_len}")));
         }
         vc.pending_len = 0;
+
+        if keep < pending_len && !used_per_token {
+            // Partial rollback of a `7..=16`-token suffix verify: restore the pre-verify GPU state
+            // (~0.37 ms) and replay `pending_tokens[..keep]` (with `inject_dspark = true`).
+            let rec_elems = self.local_head_count.max(1) * self.cfg.head_dim * self.cfg.head_dim;
+            let conv_elems = self.local_head_count.max(1) * self.cfg.head_dim * (self.cfg.short_conv_kernel_size - 1);
+            let tail_elems = self.cfg.index_compress_ratio * self.cfg.index_head_dim;
+            let vc_ref = self.verify_ckpts.as_ref().unwrap();
+            if self.local_head_count > 0 {
+                for (k_idx, st) in self.kda_states.iter().enumerate() {
+                    self.launch_copy_f32(vc_ref.kda_rec[k_idx].ptr(), st.recurrent.ptr(), rec_elems)?;
+                    for (which, dst_conv) in [&st.q_conv, &st.k_conv, &st.v_conv].into_iter().enumerate() {
+                        let src = vc_ref.kda_conv[k_idx].ptr() + (which * conv_elems * 4) as u64;
+                        self.launch_copy_f32(src, dst_conv.ptr(), conv_elems)?;
+                    }
+                }
+            }
+            for (c_idx, st) in self.csa_states.iter().enumerate() {
+                self.launch_copy_u32(vc_ref.csa_pre_pos0[c_idx].ptr(), st.raw_pos0.ptr(), 1)?;
+                self.launch_copy_u32(vc_ref.csa_pre_rope0[c_idx].ptr(), st.raw_rope0.ptr(), 3)?;
+                self.launch_copy_u32(vc_ref.csa_pre_count[c_idx].ptr(), st.raw_count.ptr(), 1)?;
+                self.launch_copy_f32(vc_ref.csa_pre_wk[c_idx].ptr(), st.raw_wk.ptr(), tail_elems)?;
+                self.launch_copy_f32(vc_ref.csa_pre_wk_gate[c_idx].ptr(), st.raw_wk_gate.ptr(), tail_elems)?;
+            }
+            self.pos = start_pos;
+            self.rope_pos = start_rope_pos;
+            self.forward_chunk_body(&pending_tokens, false, true)?;
+            return Ok(());
+        }
 
         if keep < pending_len {
             let rec_elems = self.local_head_count.max(1) * self.cfg.head_dim * self.cfg.head_dim;
@@ -6103,13 +6261,13 @@ impl<'d, 'm> Ling3Cuda<'d, 'm> {
             moe_lslot_wt: DevBuf::alloc(dev, if tc_moe_ok { max_slots * 4 } else { 64 })?,
             moe_num_jobs: DevBuf::alloc(dev, 4)?,
             moe_local_hits: DevBuf::alloc(dev, 4)?,
-            logits_local: DevBuf::alloc(dev, L3_VERIFY_CAP.max(1) * local_vocab_count.max(1) * 4)?,
-            lm_max_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_max_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_thresholds: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
-            lm_near_ids: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * L3_NEAR_CAP * 4)?,
-            lm_near_vals: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * L3_NEAR_CAP * 4)?,
-            lm_near_counts: DevMapped::alloc(dev, L3_VERIFY_CAP.max(1) * 4)?,
+            logits_local: DevBuf::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * local_vocab_count.max(1) * 4)?,
+            lm_max_vals: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_max_ids: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_thresholds: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
+            lm_near_ids: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * L3_NEAR_CAP * 4)?,
+            lm_near_vals: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * L3_NEAR_CAP * 4)?,
+            lm_near_counts: DevMapped::alloc(dev, L3_GRAPH_MAX_BATCH.max(1) * 4)?,
         };
 
         if world_size > 1 {
@@ -6444,10 +6602,11 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         }
         let mut all = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
-        let step_cap = self.scratch.max_batch.min(L3_VERIFY_CAP);
+        let single_chunk = tokens.len() <= L3_GRAPH_MAX_BATCH;
+        let step_cap = self.scratch.max_batch.min(L3_GRAPH_MAX_BATCH);
         while offset < tokens.len() {
             let end = (offset + step_cap).min(tokens.len());
-            all.extend(self.forward_chunk(&tokens[offset..end], false, true)?);
+            all.extend(self.forward_chunk(&tokens[offset..end], false, single_chunk)?);
             offset = end;
         }
         Ok(all)
@@ -6482,8 +6641,8 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         }
         let mut all = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
-        let single_chunk = tokens.len() <= L3_VERIFY_CAP;
-        let step_cap = self.scratch.max_batch.min(L3_VERIFY_CAP);
+        let single_chunk = tokens.len() <= L3_GRAPH_MAX_BATCH;
+        let step_cap = self.scratch.max_batch.min(L3_GRAPH_MAX_BATCH);
         while offset < tokens.len() {
             let end = (offset + step_cap).min(tokens.len());
             self.forward_chunk_body(&tokens[offset..end], single_chunk, false)?;
@@ -6504,8 +6663,8 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
         }
         let mut all = Vec::with_capacity(tokens.len());
         let mut offset = 0usize;
-        let single_chunk = tokens.len() <= L3_VERIFY_CAP;
-        let step_cap = self.scratch.max_batch.min(L3_VERIFY_CAP);
+        let single_chunk = tokens.len() <= L3_GRAPH_MAX_BATCH;
+        let step_cap = self.scratch.max_batch.min(L3_GRAPH_MAX_BATCH);
         while offset < tokens.len() {
             let end = (offset + step_cap).min(tokens.len());
             self.forward_chunk_body(&tokens[offset..end], single_chunk, false)?;
@@ -6525,6 +6684,10 @@ impl Ling3Ops for Ling3Cuda<'_, '_> {
 
     fn supports_commit_verified(&self) -> bool {
         true
+    }
+
+    fn verify_cap(&self) -> usize {
+        L3_GRAPH_MAX_BATCH
     }
 
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {

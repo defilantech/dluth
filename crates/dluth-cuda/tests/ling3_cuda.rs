@@ -1509,7 +1509,7 @@ fn ling3_cuda_phase5a_tc_moe_fp8_64x64_and_kda_split4_match_oracles() {
             module
                 .kernel("l3_moe_nvfp4_grouped_gate_up_swiglu")
                 .unwrap()
-                .launch((ei_u.div_ceil(4), max_tiles, 1), (128, 1, 1), &mut g1)
+                .launch((ei_u.div_ceil(8), max_tiles, 1), (128, 1, 1), &mut g1)
                 .unwrap();
             module
                 .kernel("l3_moe_nvfp4_grouped_down_slots")
@@ -1884,4 +1884,168 @@ fn ling3_cuda_phase5b_vision_encoder_and_multimodal_mrope_match_cpu() {
         max_abs_diff(&cpu_l1, &results[0].1)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ling3_cuda_phase6a_qkvfg_fused_matches_separate_tile8() {
+    let dev = CudaDevice::open(0).expect("open CUDA device 0");
+    let module = Module::load_embedded(&dev).unwrap();
+    let k_sep = module.kernel("l3_fp8_b2d_gemm_tile8").unwrap();
+    let k_fused = module.kernel("l3_fp8_b2d_qkvfg_tile8").unwrap();
+
+    let (rows, cols, br, bc, batch) = (128usize, 256usize, 128usize, 128usize, 10usize);
+    let sc_len = rows.div_ceil(br) * cols.div_ceil(bc);
+    let mut rng1 = 0x6A6A_1234_u64;
+    let mut rng2 = 0x6A6A_5678_u64;
+    let mut next_u8 = || -> u8 {
+        rng1 = rng1.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        // Valid finite E4M3 codes (avoid 0x7f/0xff NaN).
+        let b = (rng1 >> 56) as u8;
+        if (b & 0x7f) == 0x7f {
+            0x38
+        } else {
+            b
+        }
+    };
+    let mut next_f = |scale: f32| -> f32 {
+        rng2 = rng2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (((rng2 >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0 * scale
+    };
+
+    let up_u8 = |v: &[u8]| {
+        let b = dev.alloc(v.len()).unwrap();
+        dev.upload(&b, v).unwrap();
+        b
+    };
+    let up_f32 = |v: &[f32]| {
+        let b = dev.alloc(v.len() * 4).unwrap();
+        // SAFETY: `f32` has no padding bytes.
+        dev.upload(&b, unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) }).unwrap();
+        b
+    };
+    let dl_f32 = |b: &dluth_core::Buffer, n: usize| {
+        let mut out = vec![0.0f32; n];
+        // SAFETY: `f32` has no padding bytes and `out` is exclusively borrowed.
+        unsafe { dev.download(b, std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4)) }.unwrap();
+        out
+    };
+
+    let x_h: Vec<f32> = (0..batch * cols).map(|_| next_f(0.5)).collect();
+    let dx = up_f32(&x_h);
+    let mut dws = Vec::new();
+    let mut dss = Vec::new();
+    let mut dos_sep = Vec::new();
+    let mut dos_fus = Vec::new();
+    for _ in 0..5 {
+        let w: Vec<u8> = (0..rows * cols).map(|_| next_u8()).collect();
+        let s: Vec<f32> = (0..sc_len).map(|_| 0.1 + next_f(0.05).abs()).collect();
+        dws.push(up_u8(&w));
+        dss.push(up_f32(&s));
+        dos_sep.push(dev.alloc(batch * rows * 4).unwrap());
+        dos_fus.push(dev.alloc(batch * rows * 4).unwrap());
+    }
+
+    let (mut r_u, mut c_u, mut br_u, mut bc_u, mut b_u) =
+        (rows as u32, cols as u32, br as u32, bc as u32, batch as u32);
+    let mut xp = dx.handle;
+    for i in 0..5 {
+        let (mut wp, mut sp, mut op) = (dws[i].handle, dss[i].handle, dos_sep[i].handle);
+        let mut args: [*mut c_void; 9] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut r_u as *mut _ as *mut c_void,
+            &mut c_u as *mut _ as *mut c_void,
+            &mut br_u as *mut _ as *mut c_void,
+            &mut bc_u as *mut _ as *mut c_void,
+            &mut b_u as *mut _ as *mut c_void,
+        ];
+        // SAFETY: buffers sized for `(rows=128, cols=256, batch=10)`.
+        unsafe { k_sep.launch((r_u.div_ceil(8), b_u.div_ceil(8), 1), (128, 1, 1), &mut args) }.unwrap();
+    }
+
+    let (mut w0, mut s0, mut o0) = (dws[0].handle, dss[0].handle, dos_fus[0].handle);
+    let (mut w1, mut s1, mut o1) = (dws[1].handle, dss[1].handle, dos_fus[1].handle);
+    let (mut w2, mut s2, mut o2) = (dws[2].handle, dss[2].handle, dos_fus[2].handle);
+    let (mut w3, mut s3, mut o3) = (dws[3].handle, dss[3].handle, dos_fus[3].handle);
+    let (mut w4, mut s4, mut o4) = (dws[4].handle, dss[4].handle, dos_fus[4].handle);
+    let mut fargs: [*mut c_void; 21] = [
+        &mut w0 as *mut _ as *mut c_void,
+        &mut s0 as *mut _ as *mut c_void,
+        &mut w1 as *mut _ as *mut c_void,
+        &mut s1 as *mut _ as *mut c_void,
+        &mut w2 as *mut _ as *mut c_void,
+        &mut s2 as *mut _ as *mut c_void,
+        &mut w3 as *mut _ as *mut c_void,
+        &mut s3 as *mut _ as *mut c_void,
+        &mut w4 as *mut _ as *mut c_void,
+        &mut s4 as *mut _ as *mut c_void,
+        &mut xp as *mut _ as *mut c_void,
+        &mut o0 as *mut _ as *mut c_void,
+        &mut o1 as *mut _ as *mut c_void,
+        &mut o2 as *mut _ as *mut c_void,
+        &mut o3 as *mut _ as *mut c_void,
+        &mut o4 as *mut _ as *mut c_void,
+        &mut r_u as *mut _ as *mut c_void,
+        &mut c_u as *mut _ as *mut c_void,
+        &mut br_u as *mut _ as *mut c_void,
+        &mut bc_u as *mut _ as *mut c_void,
+        &mut b_u as *mut _ as *mut c_void,
+    ];
+    // SAFETY: all 5 FP8 matrices match `(rows=128, cols=256, batch=10)`.
+    unsafe { k_fused.launch((r_u.div_ceil(4), b_u.div_ceil(8), 1), (128, 1, 1), &mut fargs) }.unwrap();
+    dev.synchronize().unwrap();
+
+    for i in 0..5 {
+        let a = dl_f32(&dos_sep[i], batch * rows);
+        let b = dl_f32(&dos_fus[i], batch * rows);
+        let d = max_abs_diff(&a, &b);
+        assert!(d < 1e-4, "fused QKVFG output #{i} drift vs separate tile8: {d}");
+    }
+    dev.free(dx).unwrap();
+    for b in dws.into_iter().chain(dss).chain(dos_sep).chain(dos_fus) {
+        dev.free(b).unwrap();
+    }
+
+    // Also verify GPU-side pre-verify checkpoint + `commit_verified` for `7..=16`-token suffix bursts
+    // (both full accept `keep == 10` and partial rollback `keep == 4`) against `Ling3Cpu`.
+    let dir = fixture_dir();
+    let prompt = [1u32, 2, 3, 4, 5];
+    let suffix10 = [6u32, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut cpu = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+    let _ = cpu.prefill(&prompt).unwrap();
+    let cpu_keep4 = {
+        let mut c = Ling3Cpu::load(&dir, 64, Ling3ExpertQuant::Native).unwrap();
+        let _ = c.prefill(&prompt).unwrap();
+        let _ = c.prefill(&suffix10[..4]).unwrap();
+        c.step(20).unwrap()
+    };
+    let _ = cpu.prefill(&suffix10).unwrap();
+    let cpu_keep10 = cpu.step(20).unwrap();
+
+    let mut gpu = Ling3Cuda::load(&dev, &module, &dir, 64, Ling3ExpertQuant::Native).unwrap();
+    assert_eq!(gpu.verify_cap(), 16);
+    let _ = gpu.prefill(&prompt).unwrap();
+    let _ = gpu.verify_tokens_greedy(&suffix10).unwrap();
+    gpu.commit_verified(4).unwrap();
+    assert_eq!(gpu.pos(), prompt.len() + 4);
+    let gpu_keep4 = gpu.step(20).unwrap();
+    assert!(
+        max_abs_diff(&cpu_keep4, &gpu_keep4) < 1e-3,
+        "GPU 10-token suffix partial rollback (keep=4) drift vs CPU: {}",
+        max_abs_diff(&cpu_keep4, &gpu_keep4)
+    );
+
+    gpu.reset();
+    let _ = gpu.prefill(&prompt).unwrap();
+    let _ = gpu.verify_tokens_greedy(&suffix10).unwrap();
+    gpu.commit_verified(10).unwrap();
+    assert_eq!(gpu.pos(), prompt.len() + 10);
+    let gpu_keep10 = gpu.step(20).unwrap();
+    assert!(
+        max_abs_diff(&cpu_keep10, &gpu_keep10) < 1e-3,
+        "GPU 10-token suffix full commit (keep=10) drift vs CPU: {}",
+        max_abs_diff(&cpu_keep10, &gpu_keep10)
+    );
 }
