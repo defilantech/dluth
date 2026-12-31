@@ -391,6 +391,10 @@ pub trait Ling3Ops {
     fn supports_commit_verified(&self) -> bool {
         false
     }
+    /// Maximum number of tokens in a `verify_tokens*` sequence supported by O(1) `commit_verified`.
+    fn verify_cap(&self) -> usize {
+        usize::MAX
+    }
     /// Commits the first `keep` (`1..=verified_len`) tokens from the immediately preceding
     /// `verify_tokens*` call without recomputing target layers.
     fn commit_verified(&mut self, _keep: usize) -> Result<(), ModelError> {

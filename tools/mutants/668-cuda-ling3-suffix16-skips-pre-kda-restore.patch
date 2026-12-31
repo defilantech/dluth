@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6a_qkvfg_fused_matches_separate_tile8
+# Bug: Partial rollback of 7..=16-token suffix verify skips restoring pre-verify KDA state on GPU.
+diff --git a/crates/dluth-cuda/src/ling3.rs b/crates/dluth-cuda/src/ling3.rs
+--- a/crates/dluth-cuda/src/ling3.rs
++++ b/crates/dluth-cuda/src/ling3.rs
+@@ -5323,7 +5323,7 @@
+             let tail_elems = self.cfg.index_compress_ratio * self.cfg.index_head_dim;
+             let vc_ref = self.verify_ckpts.as_ref().unwrap();
+             if self.local_head_count > 0 {
+-                for (k_idx, st) in self.kda_states.iter().enumerate() {
++                for (k_idx, st) in self.kda_states.iter().enumerate().take(0) {
+                     self.launch_copy_f32(vc_ref.kda_rec[k_idx].ptr(), st.recurrent.ptr(), rec_elems)?;
+                     for (which, dst_conv) in [&st.q_conv, &st.k_conv, &st.v_conv].into_iter().enumerate() {
+                         let src = vc_ref.kda_conv[k_idx].ptr() + (which * conv_elems * 4) as u64;

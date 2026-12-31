@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase6a_qkvfg_fused_matches_separate_tile8
+# Bug: Fused 5-way KDA QKVFG FP8 kernel drops the block scale on the fifth output (g_proj).
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -2947,7 +2947,7 @@
+         float c1 = __ldg(&s1[srow + bc]);
+         float c2 = __ldg(&s2[srow + bc]);
+         float c3 = __ldg(&s3[srow + bc]);
+-        float c4 = __ldg(&s4[srow + bc]);
++        float c4 = 1.0f;
+         uint4 wb0 = __ldg(&wp0[i]);
+         uint4 wb1 = __ldg(&wp1[i]);
+         uint4 wb2 = __ldg(&wp2[i]);

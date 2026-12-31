@@ -121,9 +121,11 @@ checked against.
   pre-sharded NVFP4 + DSpark + vision in `118.8 s`, prefills cold prompts at `520.1` server prompt tokens/s
   at 5.1K (`9.84 s`), `515.5` tokens/s at 10.2K (`19.70 s`), and `493.8` tokens/s at 20.2K (`40.98 s`) with
   exact needle recall (a `3.4x` prefill speedup over the initial `151` tokens/s baseline), decodes Rust
-  code at `42.8` server tokens/s (`105 ms/sweep`, `72%` DSpark acceptance), `<tool_call>` JSON at `40.6`
-  tokens/s (`80%` acceptance), and multimodal image reasoning at `46.2` tokens/s (`81%` acceptance), with
-  end-to-end image and 8-frame temporal video recognition under `1 s` multimodal prompt time.
+  code at `44.4` server tokens/s (`109.6 ms/sweep`, `73%` DSpark acceptance), code edits at `81.6`
+  tokens/s with lossless 15-token suffix verification (`100%` acceptance, GPU pre-verify checkpointing),
+  `<tool_call>` JSON at `40.6` tokens/s (`80%` acceptance), and multimodal image replies at `48.1`
+  tokens/s (`69.2 ms/sweep`, `80%` acceptance), with end-to-end image and 8-frame temporal video
+  recognition under `1 s` multimodal prompt time.
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that

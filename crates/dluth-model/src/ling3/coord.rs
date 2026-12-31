@@ -373,6 +373,10 @@ impl<M: Ling3Ops> Ling3Ops for CoordinatedLing3<M> {
         self.inner.supports_commit_verified()
     }
 
+    fn verify_cap(&self) -> usize {
+        self.inner.verify_cap()
+    }
+
     fn commit_verified(&mut self, keep: usize) -> Result<(), ModelError> {
         if self.comm.world_size() > 1 {
             let mut cmd = [0u32; CMD_LEN];

@@ -4897,3 +4897,156 @@ fn ling3_engine_preserves_live_prefix_when_drafted_eos_is_accepted() {
         "follow-up turn must reuse the live prefix after a drafted EOS"
     );
 }
+
+#[test]
+fn ling3_engine_decouples_15_token_suffix_speculation_from_dspark_guesses_5() {
+    use dluth_model::ling3::{Ling3Config, Ling3Cpu, Ling3ExpertQuant, Ling3Ops, Ling3Snapshot};
+    use dluth_serve::engine::Ling3Engine;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct GuidedSuffixWithDspark {
+        inner: Ling3Cpu,
+        guide: Vec<u32>,
+        prompt_len: usize,
+        max_verify_len: Arc<AtomicUsize>,
+    }
+    impl GuidedSuffixWithDspark {
+        fn steer(&self, logits: &mut [f32], pos_after: usize) {
+            let step = pos_after.saturating_sub(self.prompt_len);
+            if let Some(&tok) = self.guide.get(step) {
+                if (tok as usize) < logits.len() {
+                    logits[tok as usize] = 1e6;
+                }
+            }
+        }
+    }
+    impl Ling3Ops for GuidedSuffixWithDspark {
+        fn config(&self) -> &Ling3Config {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn max_seq(&self) -> usize {
+            self.inner.max_seq()
+        }
+        fn reset(&mut self) {
+            self.inner.reset();
+        }
+        fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+            let mut l = self.inner.step(token)?;
+            self.steer(&mut l, self.inner.pos());
+            Ok(l)
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+            let mut l = self.inner.prefill(tokens)?;
+            self.prompt_len = self.inner.pos();
+            self.steer(&mut l, self.inner.pos());
+            Ok(l)
+        }
+        fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+            self.max_verify_len.fetch_max(tokens.len(), Ordering::SeqCst);
+            let start = self.inner.pos();
+            let mut rows = self.inner.verify_tokens(tokens)?;
+            for (i, r) in rows.iter_mut().enumerate() {
+                self.steer(r, start + i + 1);
+            }
+            Ok(rows)
+        }
+        fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+            self.inner.restore(snap)
+        }
+        fn dspark_block_size(&self) -> usize {
+            5
+        }
+        fn dspark_draft(
+            &mut self,
+            _last_token: u32,
+            _max_drafts: usize,
+        ) -> Result<(Vec<u32>, Vec<f32>), dluth_model::ModelError> {
+            Ok((vec![65, 66, 67, 68, 69], vec![0.9; 5]))
+        }
+        fn supports_commit_verified(&self) -> bool {
+            true
+        }
+        fn verify_cap(&self) -> usize {
+            6
+        }
+        fn commit_verified(&mut self, keep: usize) -> Result<(), dluth_model::ModelError> {
+            self.inner.commit_verified(keep)
+        }
+    }
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+    let tok = Tokenizer::from_dir(&dir).unwrap();
+    let phrase = "alpha_beta_gamma_delta_epsilon";
+    let guide = tok.encode(phrase).unwrap();
+    assert!(guide.len() >= 18);
+
+    let max_v = Arc::new(AtomicUsize::new(0));
+    let mut eng_spec = Ling3Engine::new(
+        GuidedSuffixWithDspark {
+            inner: Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(),
+            guide: guide.clone(),
+            prompt_len: 0,
+            max_verify_len: Arc::clone(&max_v),
+        },
+        &tok,
+        Options { prompt_batch: 64, guesses: 5, cache_bytes: 0, ..Options::default() },
+    );
+    let mut eng_plain = Ling3Engine::new(
+        GuidedSuffixWithDspark {
+            inner: Ling3Cpu::load(&dir, 256, Ling3ExpertQuant::Native).unwrap(),
+            guide,
+            prompt_len: 0,
+            max_verify_len: Arc::new(AtomicUsize::new(0)),
+        },
+        &tok,
+        Options { prompt_batch: 64, guesses: 0, cache_bytes: 0, ..Options::default() },
+    );
+
+    let req = ChatRequest {
+        model: None,
+        messages: vec![user(&format!("Repeat verbatim: {phrase}"))],
+        tools: Vec::new(),
+        max_tokens: Some(18),
+        temperature: Some(0.0),
+        top_p: None,
+        top_k: None,
+        presence_penalty: None,
+        thinking_budget: None,
+        seed: None,
+        stop: Vec::new(),
+        stream: true,
+        include_usage: true,
+        effort: Some(Effort::None),
+    };
+    let mut out_plain = String::new();
+    let _ = eng_plain
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_plain.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    let mut out_spec = String::new();
+    let _ = eng_spec
+        .chat(&req, &mut |d| {
+            if let Delta::Content(s) = d {
+                out_spec.push_str(&s);
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(out_spec, out_plain, "15-token suffix verify must remain lossless vs plain decode");
+    assert!(
+        max_v.load(Ordering::SeqCst) > 6,
+        "15-token suffix speculation must fire beyond DSpark guesses=5 (max_verify_len={})",
+        max_v.load(Ordering::SeqCst)
+    );
+}

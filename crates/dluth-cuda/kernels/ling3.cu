@@ -2894,6 +2894,112 @@ extern "C" __global__ void l3_fp8_b2d_gemm_tile8(
     }
 }
 
+// Fused 5-output FP8 block-2D tiled GEMM for KDA `(q, k, v, f, g)` projections sharing the same
+// `normed` input `x[batch, cols]`: reads `x` ONCE per 5 weight rows instead of 5x across 5 kernels.
+// Grid: ((rows + 3) / 4, (batch + 7) / 8, 1), Block: (128, 1, 1)
+extern "C" __global__ void l3_fp8_b2d_qkvfg_tile8(
+    const unsigned char* __restrict__ w0, const float* __restrict__ s0,
+    const unsigned char* __restrict__ w1, const float* __restrict__ s1,
+    const unsigned char* __restrict__ w2, const float* __restrict__ s2,
+    const unsigned char* __restrict__ w3, const float* __restrict__ s3,
+    const unsigned char* __restrict__ w4, const float* __restrict__ s4,
+    const float* __restrict__ x,
+    float* __restrict__ o0,
+    float* __restrict__ o1,
+    float* __restrict__ o2,
+    float* __restrict__ o3,
+    float* __restrict__ o4,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int block_rows,
+    unsigned int block_cols,
+    unsigned int batch
+) {
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int r = blockIdx.x * 4u + warp;
+    if (r >= rows) return;
+
+    unsigned int b0 = blockIdx.y * 8u;
+    unsigned int bn = batch - b0;
+    if (bn > 8u) bn = 8u;
+
+    unsigned int sc_cols = (cols + block_cols - 1u) / block_cols;
+    size_t srow = (size_t)(r / block_rows) * sc_cols;
+    const uint4* wp0 = reinterpret_cast<const uint4*>(w0 + (size_t)r * cols);
+    const uint4* wp1 = reinterpret_cast<const uint4*>(w1 + (size_t)r * cols);
+    const uint4* wp2 = reinterpret_cast<const uint4*>(w2 + (size_t)r * cols);
+    const uint4* wp3 = reinterpret_cast<const uint4*>(w3 + (size_t)r * cols);
+    const uint4* wp4 = reinterpret_cast<const uint4*>(w4 + (size_t)r * cols);
+    unsigned int n16 = cols >> 4;
+    unsigned int bc16 = block_cols >> 4;
+
+    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a3[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a4[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (unsigned int i = lane; i < n16; i += 32u) {
+        unsigned int bc = i / bc16;
+        float c0 = __ldg(&s0[srow + bc]);
+        float c1 = __ldg(&s1[srow + bc]);
+        float c2 = __ldg(&s2[srow + bc]);
+        float c3 = __ldg(&s3[srow + bc]);
+        float c4 = __ldg(&s4[srow + bc]);
+        uint4 wb0 = __ldg(&wp0[i]);
+        uint4 wb1 = __ldg(&wp1[i]);
+        uint4 wb2 = __ldg(&wp2[i]);
+        uint4 wb3 = __ldg(&wp3[i]);
+        uint4 wb4 = __ldg(&wp4[i]);
+        unsigned int m0[4] = {wb0.x, wb0.y, wb0.z, wb0.w};
+        unsigned int m1[4] = {wb1.x, wb1.y, wb1.z, wb1.w};
+        unsigned int m2[4] = {wb2.x, wb2.y, wb2.z, wb2.w};
+        unsigned int m3[4] = {wb3.x, wb3.y, wb3.z, wb3.w};
+        unsigned int m4[4] = {wb4.x, wb4.y, wb4.z, wb4.w};
+
+        #pragma unroll
+        for (unsigned int sub = 0u; sub < 4u; ++sub) {
+            float2 p0, p1, q0, q1, r0, r1, t0, t1, u0, u1;
+            l3_decode_e4m3x4(m0[sub], p0, p1);
+            l3_decode_e4m3x4(m1[sub], q0, q1);
+            l3_decode_e4m3x4(m2[sub], r0, r1);
+            l3_decode_e4m3x4(m3[sub], t0, t1);
+            l3_decode_e4m3x4(m4[sub], u0, u1);
+            #pragma unroll
+            for (unsigned int t = 0u; t < 8u; ++t) {
+                if (t < bn) {
+                    float4 xv = __ldg(reinterpret_cast<const float4*>(x + (size_t)(b0 + t) * cols) + i * 4u + sub);
+                    a0[t] = fmaf(c0, fmaf(p0.x, xv.x, fmaf(p0.y, xv.y, fmaf(p1.x, xv.z, p1.y * xv.w))), a0[t]);
+                    a1[t] = fmaf(c1, fmaf(q0.x, xv.x, fmaf(q0.y, xv.y, fmaf(q1.x, xv.z, q1.y * xv.w))), a1[t]);
+                    a2[t] = fmaf(c2, fmaf(r0.x, xv.x, fmaf(r0.y, xv.y, fmaf(r1.x, xv.z, r1.y * xv.w))), a2[t]);
+                    a3[t] = fmaf(c3, fmaf(t0.x, xv.x, fmaf(t0.y, xv.y, fmaf(t1.x, xv.z, t1.y * xv.w))), a3[t]);
+                    a4[t] = fmaf(c4, fmaf(u0.x, xv.x, fmaf(u0.y, xv.y, fmaf(u1.x, xv.z, u1.y * xv.w))), a4[t]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (unsigned int t = 0u; t < 8u; ++t) {
+        if (t < bn) {
+            float v0 = l3_warp_sum(a0[t]);
+            float v1 = l3_warp_sum(a1[t]);
+            float v2 = l3_warp_sum(a2[t]);
+            float v3 = l3_warp_sum(a3[t]);
+            float v4 = l3_warp_sum(a4[t]);
+            if (lane == 0u) {
+                size_t idx = (size_t)(b0 + t) * rows + r;
+                o0[idx] = v0;
+                o1[idx] = v1;
+                o2[idx] = v2;
+                o3[idx] = v3;
+                o4[idx] = v4;
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 9. Grouped / Token-Tiled NVFP4 MoE (Prefill & Speculative Verify)
 // ============================================================================
@@ -3006,158 +3112,144 @@ extern "C" __global__ void l3_moe_nvfp4_grouped_gate_up_swiglu(
 
     unsigned int warp = threadIdx.x >> 5;
     unsigned int lane = threadIdx.x & 31u;
-    unsigned int r = blockIdx.x * 4u + warp;
-    if (r >= inter) return;
+    unsigned int r0 = (blockIdx.x * 4u + warp) * 2u;
+    if (r0 >= inter) return;
+    unsigned int r1 = r0 + 1u;
+    bool has1 = r1 < inter;
 
     size_t c_exp_stride = (size_t)inter * (hidden >> 1);
     size_t s_exp_stride = (size_t)inter * (hidden >> 4);
-    const uint2* gcv = reinterpret_cast<const uint2*>(gate_codes + le * c_exp_stride + (size_t)r * (hidden >> 1));
-    const unsigned char* gsv = gate_scales + le * s_exp_stride + (size_t)r * (hidden >> 4);
-    const uint2* ucv = reinterpret_cast<const uint2*>(up_codes + le * c_exp_stride + (size_t)r * (hidden >> 1));
-    const unsigned char* usv = up_scales + le * s_exp_stride + (size_t)r * (hidden >> 4);
-
     unsigned int n16 = hidden >> 4;
-    float ga[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float ua[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ga0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ga1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ua0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float ua1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     if ((n16 & 1u) == 0u) {
-        // 128-bit coalesced `uint4` weight loads (2 NVFP4 blocks = 32 weights/lane) + single-pass `x` load
-        // shared across both `gate` and `up` accumulators.
+        // 2-row-per-warp 128-bit `uint4` NVFP4 loads sharing `x` across 4 matrix rows (gate0/1 + up0/1)
+        // with block scales factored outside the 8-element dot product.
         unsigned int n32 = n16 >> 1;
-        const uint4* gcv4 = reinterpret_cast<const uint4*>(gate_codes + le * c_exp_stride + (size_t)r * (hidden >> 1));
-        const uint4* ucv4 = reinterpret_cast<const uint4*>(up_codes + le * c_exp_stride + (size_t)r * (hidden >> 1));
-        const unsigned short* gsv2 =
-            reinterpret_cast<const unsigned short*>(gate_scales + le * s_exp_stride + (size_t)r * (hidden >> 4));
-        const unsigned short* usv2 =
-            reinterpret_cast<const unsigned short*>(up_scales + le * s_exp_stride + (size_t)r * (hidden >> 4));
+        unsigned int rr1 = has1 ? r1 : r0;
+        const uint4* gcv0 = reinterpret_cast<const uint4*>(gate_codes + le * c_exp_stride + (size_t)r0 * (hidden >> 1));
+        const uint4* gcv1 = reinterpret_cast<const uint4*>(gate_codes + le * c_exp_stride + (size_t)rr1 * (hidden >> 1));
+        const uint4* ucv0 = reinterpret_cast<const uint4*>(up_codes + le * c_exp_stride + (size_t)r0 * (hidden >> 1));
+        const uint4* ucv1 = reinterpret_cast<const uint4*>(up_codes + le * c_exp_stride + (size_t)rr1 * (hidden >> 1));
+        const unsigned short* gsv0 =
+            reinterpret_cast<const unsigned short*>(gate_scales + le * s_exp_stride + (size_t)r0 * (hidden >> 4));
+        const unsigned short* gsv1 =
+            reinterpret_cast<const unsigned short*>(gate_scales + le * s_exp_stride + (size_t)rr1 * (hidden >> 4));
+        const unsigned short* usv0 =
+            reinterpret_cast<const unsigned short*>(up_scales + le * s_exp_stride + (size_t)r0 * (hidden >> 4));
+        const unsigned short* usv1 =
+            reinterpret_cast<const unsigned short*>(up_scales + le * s_exp_stride + (size_t)rr1 * (hidden >> 4));
 
         for (unsigned int b = lane; b < n32; b += 32u) {
-            uint4 gw = __ldg(&gcv4[b]);
-            uint4 uw = __ldg(&ucv4[b]);
-            unsigned short gs_p = __ldg(&gsv2[b]);
-            unsigned short us_p = __ldg(&usv2[b]);
-            float gsc0 = l3_e4m3_to_f32((unsigned char)(gs_p & 0xffu));
-            float gsc1 = l3_e4m3_to_f32((unsigned char)(gs_p >> 8));
-            float usc0 = l3_e4m3_to_f32((unsigned char)(us_p & 0xffu));
-            float usc1 = l3_e4m3_to_f32((unsigned char)(us_p >> 8));
+            uint4 gw0 = __ldg(&gcv0[b]);
+            uint4 gw1 = __ldg(&gcv1[b]);
+            uint4 uw0 = __ldg(&ucv0[b]);
+            uint4 uw1 = __ldg(&ucv1[b]);
+            unsigned short gs0p = __ldg(&gsv0[b]);
+            unsigned short gs1p = __ldg(&gsv1[b]);
+            unsigned short us0p = __ldg(&usv0[b]);
+            unsigned short us1p = __ldg(&usv1[b]);
+            float g0a = l3_e4m3_to_f32((unsigned char)(gs0p & 0xffu));
+            float g0b = l3_e4m3_to_f32((unsigned char)(gs0p >> 8));
+            float g1a = l3_e4m3_to_f32((unsigned char)(gs1p & 0xffu));
+            float g1b = l3_e4m3_to_f32((unsigned char)(gs1p >> 8));
+            float u0a = l3_e4m3_to_f32((unsigned char)(us0p & 0xffu));
+            float u0b = l3_e4m3_to_f32((unsigned char)(us0p >> 8));
+            float u1a = l3_e4m3_to_f32((unsigned char)(us1p & 0xffu));
+            float u1b = l3_e4m3_to_f32((unsigned char)(us1p >> 8));
+            unsigned int gw0w[4] = {gw0.x, gw0.y, gw0.z, gw0.w};
+            unsigned int gw1w[4] = {gw1.x, gw1.y, gw1.z, gw1.w};
+            unsigned int uw0w[4] = {uw0.x, uw0.y, uw0.z, uw0.w};
+            unsigned int uw1w[4] = {uw1.x, uw1.y, uw1.z, uw1.w};
 
-            float2 gp0, gp1, gp2, gp3, up0, up1, up2, up3;
-            // Sub-chunk 0 (8 weights)
-            l3_decode_e2m1x8(gw.x, gp0, gp1, gp2, gp3);
-            l3_decode_e2m1x8(uw.x, up0, up1, up2, up3);
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 8u;
-                float4 x0 = __ldg(&xb[0]);
-                float4 x1 = __ldg(&xb[1]);
-                ga[k] = fmaf(gp0.x * gsc0, x0.x, fmaf(gp0.y * gsc0, x0.y, fmaf(gp1.x * gsc0, x0.z, fmaf(gp1.y * gsc0, x0.w,
-                        fmaf(gp2.x * gsc0, x1.x, fmaf(gp2.y * gsc0, x1.y, fmaf(gp3.x * gsc0, x1.z, fmaf(gp3.y * gsc0, x1.w, ga[k]))))))));
-                ua[k] = fmaf(up0.x * usc0, x0.x, fmaf(up0.y * usc0, x0.y, fmaf(up1.x * usc0, x0.z, fmaf(up1.y * usc0, x0.w,
-                        fmaf(up2.x * usc0, x1.x, fmaf(up2.y * usc0, x1.y, fmaf(up3.x * usc0, x1.z, fmaf(up3.y * usc0, x1.w, ua[k]))))))));
-            }
-            // Sub-chunk 1 (8 weights)
-            l3_decode_e2m1x8(gw.y, gp0, gp1, gp2, gp3);
-            l3_decode_e2m1x8(uw.y, up0, up1, up2, up3);
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 8u;
-                float4 x2 = __ldg(&xb[2]);
-                float4 x3 = __ldg(&xb[3]);
-                ga[k] = fmaf(gp0.x * gsc0, x2.x, fmaf(gp0.y * gsc0, x2.y, fmaf(gp1.x * gsc0, x2.z, fmaf(gp1.y * gsc0, x2.w,
-                        fmaf(gp2.x * gsc0, x3.x, fmaf(gp2.y * gsc0, x3.y, fmaf(gp3.x * gsc0, x3.z, fmaf(gp3.y * gsc0, x3.w, ga[k]))))))));
-                ua[k] = fmaf(up0.x * usc0, x2.x, fmaf(up0.y * usc0, x2.y, fmaf(up1.x * usc0, x2.z, fmaf(up1.y * usc0, x2.w,
-                        fmaf(up2.x * usc0, x3.x, fmaf(up2.y * usc0, x3.y, fmaf(up3.x * usc0, x3.z, fmaf(up3.y * usc0, x3.w, ua[k]))))))));
-            }
-            // Sub-chunk 2 (8 weights)
-            l3_decode_e2m1x8(gw.z, gp0, gp1, gp2, gp3);
-            l3_decode_e2m1x8(uw.z, up0, up1, up2, up3);
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 8u;
-                float4 x4 = __ldg(&xb[4]);
-                float4 x5 = __ldg(&xb[5]);
-                ga[k] = fmaf(gp0.x * gsc1, x4.x, fmaf(gp0.y * gsc1, x4.y, fmaf(gp1.x * gsc1, x4.z, fmaf(gp1.y * gsc1, x4.w,
-                        fmaf(gp2.x * gsc1, x5.x, fmaf(gp2.y * gsc1, x5.y, fmaf(gp3.x * gsc1, x5.z, fmaf(gp3.y * gsc1, x5.w, ga[k]))))))));
-                ua[k] = fmaf(up0.x * usc1, x4.x, fmaf(up0.y * usc1, x4.y, fmaf(up1.x * usc1, x4.z, fmaf(up1.y * usc1, x4.w,
-                        fmaf(up2.x * usc1, x5.x, fmaf(up2.y * usc1, x5.y, fmaf(up3.x * usc1, x5.z, fmaf(up3.y * usc1, x5.w, ua[k]))))))));
-            }
-            // Sub-chunk 3 (8 weights)
-            l3_decode_e2m1x8(gw.w, gp0, gp1, gp2, gp3);
-            l3_decode_e2m1x8(uw.w, up0, up1, up2, up3);
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 8u;
-                float4 x6 = __ldg(&xb[6]);
-                float4 x7 = __ldg(&xb[7]);
-                ga[k] = fmaf(gp0.x * gsc1, x6.x, fmaf(gp0.y * gsc1, x6.y, fmaf(gp1.x * gsc1, x6.z, fmaf(gp1.y * gsc1, x6.w,
-                        fmaf(gp2.x * gsc1, x7.x, fmaf(gp2.y * gsc1, x7.y, fmaf(gp3.x * gsc1, x7.z, fmaf(gp3.y * gsc1, x7.w, ga[k]))))))));
-                ua[k] = fmaf(up0.x * usc1, x6.x, fmaf(up0.y * usc1, x6.y, fmaf(up1.x * usc1, x6.z, fmaf(up1.y * usc1, x6.w,
-                        fmaf(up2.x * usc1, x7.x, fmaf(up2.y * usc1, x7.y, fmaf(up3.x * usc1, x7.z, fmaf(up3.y * usc1, x7.w, ua[k]))))))));
+            #pragma unroll
+            for (unsigned int sub = 0u; sub < 4u; ++sub) {
+                float sg0 = (sub < 2u) ? g0a : g0b;
+                float sg1 = (sub < 2u) ? g1a : g1b;
+                float su0 = (sub < 2u) ? u0a : u0b;
+                float su1 = (sub < 2u) ? u1a : u1b;
+                float2 p0, p1, p2, p3, q0, q1, q2, q3, c0, c1, c2, c3, d0, d1, d2, d3;
+                l3_decode_e2m1x8(gw0w[sub], p0, p1, p2, p3);
+                l3_decode_e2m1x8(gw1w[sub], q0, q1, q2, q3);
+                l3_decode_e2m1x8(uw0w[sub], c0, c1, c2, c3);
+                l3_decode_e2m1x8(uw1w[sub], d0, d1, d2, d3);
+                for (unsigned int k = 0u; k < nt; ++k) {
+                    const float4* xb =
+                        reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 8u + sub * 2u;
+                    float4 x0 = __ldg(&xb[0]);
+                    float4 x1 = __ldg(&xb[1]);
+                    ga0[k] = fmaf(sg0, fmaf(p0.x, x0.x, fmaf(p0.y, x0.y, fmaf(p1.x, x0.z, fmaf(p1.y, x0.w,
+                             fmaf(p2.x, x1.x, fmaf(p2.y, x1.y, fmaf(p3.x, x1.z, p3.y * x1.w))))))), ga0[k]);
+                    ga1[k] = fmaf(sg1, fmaf(q0.x, x0.x, fmaf(q0.y, x0.y, fmaf(q1.x, x0.z, fmaf(q1.y, x0.w,
+                             fmaf(q2.x, x1.x, fmaf(q2.y, x1.y, fmaf(q3.x, x1.z, q3.y * x1.w))))))), ga1[k]);
+                    ua0[k] = fmaf(su0, fmaf(c0.x, x0.x, fmaf(c0.y, x0.y, fmaf(c1.x, x0.z, fmaf(c1.y, x0.w,
+                             fmaf(c2.x, x1.x, fmaf(c2.y, x1.y, fmaf(c3.x, x1.z, c3.y * x1.w))))))), ua0[k]);
+                    ua1[k] = fmaf(su1, fmaf(d0.x, x0.x, fmaf(d0.y, x0.y, fmaf(d1.x, x0.z, fmaf(d1.y, x0.w,
+                             fmaf(d2.x, x1.x, fmaf(d2.y, x1.y, fmaf(d3.x, x1.z, d3.y * x1.w))))))), ua1[k]);
+                }
             }
         }
     } else {
+        unsigned int rr1 = has1 ? r1 : r0;
+        const uint2* gcv0 = reinterpret_cast<const uint2*>(gate_codes + le * c_exp_stride + (size_t)r0 * (hidden >> 1));
+        const uint2* gcv1 = reinterpret_cast<const uint2*>(gate_codes + le * c_exp_stride + (size_t)rr1 * (hidden >> 1));
+        const unsigned char* gsv0 = gate_scales + le * s_exp_stride + (size_t)r0 * (hidden >> 4);
+        const unsigned char* gsv1 = gate_scales + le * s_exp_stride + (size_t)rr1 * (hidden >> 4);
+        const uint2* ucv0 = reinterpret_cast<const uint2*>(up_codes + le * c_exp_stride + (size_t)r0 * (hidden >> 1));
+        const uint2* ucv1 = reinterpret_cast<const uint2*>(up_codes + le * c_exp_stride + (size_t)rr1 * (hidden >> 1));
+        const unsigned char* usv0 = up_scales + le * s_exp_stride + (size_t)r0 * (hidden >> 4);
+        const unsigned char* usv1 = up_scales + le * s_exp_stride + (size_t)rr1 * (hidden >> 4);
         for (unsigned int b = lane; b < n16; b += 32u) {
-            uint2 gw = __ldg(&gcv[b]);
-            float gsc = l3_e4m3_to_f32(__ldg(&gsv[b]));
-            float2 p0, p1, p2, p3;
-
-            l3_decode_e2m1x8(gw.x, p0, p1, p2, p3);
-            float w0 = p0.x * gsc, w1 = p0.y * gsc, w2 = p1.x * gsc, w3 = p1.y * gsc;
-            float w4 = p2.x * gsc, w5 = p2.y * gsc, w6 = p3.x * gsc, w7 = p3.y * gsc;
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 4u;
-                float4 x0 = __ldg(&xb[0]);
-                float4 x1 = __ldg(&xb[1]);
-                ga[k] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w,
-                        fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, ga[k]))))))));
-            }
-
-            l3_decode_e2m1x8(gw.y, p0, p1, p2, p3);
-            w0 = p0.x * gsc; w1 = p0.y * gsc; w2 = p1.x * gsc; w3 = p1.y * gsc;
-            w4 = p2.x * gsc; w5 = p2.y * gsc; w6 = p3.x * gsc; w7 = p3.y * gsc;
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 4u;
-                float4 x2 = __ldg(&xb[2]);
-                float4 x3 = __ldg(&xb[3]);
-                ga[k] = fmaf(w0, x2.x, fmaf(w1, x2.y, fmaf(w2, x2.z, fmaf(w3, x2.w,
-                        fmaf(w4, x3.x, fmaf(w5, x3.y, fmaf(w6, x3.z, fmaf(w7, x3.w, ga[k]))))))));
-            }
-
-            uint2 uw = __ldg(&ucv[b]);
-            float usc = l3_e4m3_to_f32(__ldg(&usv[b]));
-            l3_decode_e2m1x8(uw.x, p0, p1, p2, p3);
-            w0 = p0.x * usc; w1 = p0.y * usc; w2 = p1.x * usc; w3 = p1.y * usc;
-            w4 = p2.x * usc; w5 = p2.y * usc; w6 = p3.x * usc; w7 = p3.y * usc;
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 4u;
-                float4 x0 = __ldg(&xb[0]);
-                float4 x1 = __ldg(&xb[1]);
-                ua[k] = fmaf(w0, x0.x, fmaf(w1, x0.y, fmaf(w2, x0.z, fmaf(w3, x0.w,
-                        fmaf(w4, x1.x, fmaf(w5, x1.y, fmaf(w6, x1.z, fmaf(w7, x1.w, ua[k]))))))));
-            }
-
-            l3_decode_e2m1x8(uw.y, p0, p1, p2, p3);
-            w0 = p0.x * usc; w1 = p0.y * usc; w2 = p1.x * usc; w3 = p1.y * usc;
-            w4 = p2.x * usc; w5 = p2.y * usc; w6 = p3.x * usc; w7 = p3.y * usc;
-            for (unsigned int k = 0; k < nt; ++k) {
-                const float4* xb = reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 4u;
-                float4 x2 = __ldg(&xb[2]);
-                float4 x3 = __ldg(&xb[3]);
-                ua[k] = fmaf(w0, x2.x, fmaf(w1, x2.y, fmaf(w2, x2.z, fmaf(w3, x2.w,
-                        fmaf(w4, x3.x, fmaf(w5, x3.y, fmaf(w6, x3.z, fmaf(w7, x3.w, ua[k]))))))));
+            uint2 gw0 = __ldg(&gcv0[b]), gw1 = __ldg(&gcv1[b]);
+            uint2 uw0 = __ldg(&ucv0[b]), uw1 = __ldg(&ucv1[b]);
+            float sg0 = l3_e4m3_to_f32(__ldg(&gsv0[b])), sg1 = l3_e4m3_to_f32(__ldg(&gsv1[b]));
+            float su0 = l3_e4m3_to_f32(__ldg(&usv0[b])), su1 = l3_e4m3_to_f32(__ldg(&usv1[b]));
+            unsigned int gw0w[2] = {gw0.x, gw0.y}, gw1w[2] = {gw1.x, gw1.y};
+            unsigned int uw0w[2] = {uw0.x, uw0.y}, uw1w[2] = {uw1.x, uw1.y};
+            #pragma unroll
+            for (unsigned int sub = 0u; sub < 2u; ++sub) {
+                float2 p0, p1, p2, p3, q0, q1, q2, q3, c0, c1, c2, c3, d0, d1, d2, d3;
+                l3_decode_e2m1x8(gw0w[sub], p0, p1, p2, p3);
+                l3_decode_e2m1x8(gw1w[sub], q0, q1, q2, q3);
+                l3_decode_e2m1x8(uw0w[sub], c0, c1, c2, c3);
+                l3_decode_e2m1x8(uw1w[sub], d0, d1, d2, d3);
+                for (unsigned int k = 0u; k < nt; ++k) {
+                    const float4* xb =
+                        reinterpret_cast<const float4*>(x + (size_t)s_toks[k] * hidden) + b * 4u + sub * 2u;
+                    float4 x0 = __ldg(&xb[0]), x1 = __ldg(&xb[1]);
+                    ga0[k] = fmaf(sg0, fmaf(p0.x, x0.x, fmaf(p0.y, x0.y, fmaf(p1.x, x0.z, fmaf(p1.y, x0.w,
+                             fmaf(p2.x, x1.x, fmaf(p2.y, x1.y, fmaf(p3.x, x1.z, p3.y * x1.w))))))), ga0[k]);
+                    ga1[k] = fmaf(sg1, fmaf(q0.x, x0.x, fmaf(q0.y, x0.y, fmaf(q1.x, x0.z, fmaf(q1.y, x0.w,
+                             fmaf(q2.x, x1.x, fmaf(q2.y, x1.y, fmaf(q3.x, x1.z, q3.y * x1.w))))))), ga1[k]);
+                    ua0[k] = fmaf(su0, fmaf(c0.x, x0.x, fmaf(c0.y, x0.y, fmaf(c1.x, x0.z, fmaf(c1.y, x0.w,
+                             fmaf(c2.x, x1.x, fmaf(c2.y, x1.y, fmaf(c3.x, x1.z, c3.y * x1.w))))))), ua0[k]);
+                    ua1[k] = fmaf(su1, fmaf(d0.x, x0.x, fmaf(d0.y, x0.y, fmaf(d1.x, x0.z, fmaf(d1.y, x0.w,
+                             fmaf(d2.x, x1.x, fmaf(d2.y, x1.y, fmaf(d3.x, x1.z, d3.y * x1.w))))))), ua1[k]);
+                }
             }
         }
     }
 
     float gf = gate_factors[le];
     float uf = up_factors[le];
-    for (unsigned int k = 0; k < nt; ++k) {
-        float gv = l3_warp_sum(ga[k]) * gf;
-        float uv = l3_warp_sum(ua[k]) * uf;
+    for (unsigned int k = 0u; k < nt; ++k) {
+        float gv0 = l3_warp_sum(ga0[k]) * gf;
+        float uv0 = l3_warp_sum(ua0[k]) * uf;
+        float gv1 = l3_warp_sum(ga1[k]) * gf;
+        float uv1 = l3_warp_sum(ua1[k]) * uf;
         if (lane == 0u) {
-            float g = l3_silu(gv);
-            float u = uv;
-            if (limit > 0.0f) {
-                g = fminf(g, limit);
-                u = fmaxf(-limit, fminf(limit, u));
+            size_t base = ((size_t)s_toks[k] * top_k + s_slots[k]) * inter;
+            float g0 = l3_silu(gv0), u0 = uv0;
+            if (limit > 0.0f) { g0 = fminf(g0, limit); u0 = fmaxf(-limit, fminf(limit, u0)); }
+            act_out[base + r0] = g0 * u0;
+            if (has1) {
+                float g1 = l3_silu(gv1), u1 = uv1;
+                if (limit > 0.0f) { g1 = fminf(g1, limit); u1 = fmaxf(-limit, fminf(limit, u1)); }
+                act_out[base + r1] = g1 * u1;
             }
-            act_out[((size_t)s_toks[k] * top_k + s_slots[k]) * inter + r] = g * u;
         }
     }
 }
@@ -3241,10 +3333,10 @@ extern "C" __global__ void l3_moe_nvfp4_grouped_down_slots(
                             reinterpret_cast<const float4*>(act_in + ((size_t)s_toks[k] * top_k + s_slots[k]) * inter)
                             + b * 8u + sub * 2u;
                         float4 v0 = __ldg(&ab[0]), v1 = __ldg(&ab[1]);
-                        a0[k] = fmaf(p0.x * sc0, v0.x, fmaf(p0.y * sc0, v0.y, fmaf(p1.x * sc0, v0.z, fmaf(p1.y * sc0, v0.w,
-                                fmaf(p2.x * sc0, v1.x, fmaf(p2.y * sc0, v1.y, fmaf(p3.x * sc0, v1.z, fmaf(p3.y * sc0, v1.w, a0[k]))))))));
-                        a1[k] = fmaf(q0.x * sc1, v0.x, fmaf(q0.y * sc1, v0.y, fmaf(q1.x * sc1, v0.z, fmaf(q1.y * sc1, v0.w,
-                                fmaf(q2.x * sc1, v1.x, fmaf(q2.y * sc1, v1.y, fmaf(q3.x * sc1, v1.z, fmaf(q3.y * sc1, v1.w, a1[k]))))))));
+                        a0[k] = fmaf(sc0, fmaf(p0.x, v0.x, fmaf(p0.y, v0.y, fmaf(p1.x, v0.z, fmaf(p1.y, v0.w,
+                                fmaf(p2.x, v1.x, fmaf(p2.y, v1.y, fmaf(p3.x, v1.z, p3.y * v1.w))))))), a0[k]);
+                        a1[k] = fmaf(sc1, fmaf(q0.x, v0.x, fmaf(q0.y, v0.y, fmaf(q1.x, v0.z, fmaf(q1.y, v0.w,
+                                fmaf(q2.x, v1.x, fmaf(q2.y, v1.y, fmaf(q3.x, v1.z, q3.y * v1.w))))))), a1[k]);
                     }
                 }
             }
@@ -3274,10 +3366,10 @@ extern "C" __global__ void l3_moe_nvfp4_grouped_down_slots(
                             reinterpret_cast<const float4*>(act_in + ((size_t)s_toks[k] * top_k + s_slots[k]) * inter)
                             + b * 4u + sub * 2u;
                         float4 v0 = __ldg(&ab[0]), v1 = __ldg(&ab[1]);
-                        a0[k] = fmaf(p0.x * sc0, v0.x, fmaf(p0.y * sc0, v0.y, fmaf(p1.x * sc0, v0.z, fmaf(p1.y * sc0, v0.w,
-                                fmaf(p2.x * sc0, v1.x, fmaf(p2.y * sc0, v1.y, fmaf(p3.x * sc0, v1.z, fmaf(p3.y * sc0, v1.w, a0[k]))))))));
-                        a1[k] = fmaf(q0.x * sc1, v0.x, fmaf(q0.y * sc1, v0.y, fmaf(q1.x * sc1, v0.z, fmaf(q1.y * sc1, v0.w,
-                                fmaf(q2.x * sc1, v1.x, fmaf(q2.y * sc1, v1.y, fmaf(q3.x * sc1, v1.z, fmaf(q3.y * sc1, v1.w, a1[k]))))))));
+                        a0[k] = fmaf(sc0, fmaf(p0.x, v0.x, fmaf(p0.y, v0.y, fmaf(p1.x, v0.z, fmaf(p1.y, v0.w,
+                                fmaf(p2.x, v1.x, fmaf(p2.y, v1.y, fmaf(p3.x, v1.z, p3.y * v1.w))))))), a0[k]);
+                        a1[k] = fmaf(sc1, fmaf(q0.x, v0.x, fmaf(q0.y, v0.y, fmaf(q1.x, v0.z, fmaf(q1.y, v0.w,
+                                fmaf(q2.x, v1.x, fmaf(q2.y, v1.y, fmaf(q3.x, v1.z, q3.y * v1.w))))))), a1[k]);
                     }
                 }
             }
