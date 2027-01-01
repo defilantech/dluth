@@ -223,7 +223,7 @@ which is only good for trying the interface). It answers `POST /v1/chat/completi
 | `--top-p <p>` | nucleus sampling threshold in `(0, 1]` when a request does not set `top_p` | 1 (or checkpoint `generation_config.json` for Qwen4) |
 | `--top-k <k>` | keep at most `k` highest-scoring tokens before `top_p`; 0 disables | 0 (or checkpoint `generation_config.json` for Qwen4) |
 | `--presence-penalty <p>` | subtract `p` in `[-2, 2]` from logits of tokens already emitted in the reply (resets at `</think>` on Qwen4); 0 disables | 0 |
-| `--thinking-budget <n>` | cap Qwen4 or Ling-3.3 `<think>` tokens and force `</think>` to continue with the answer; 0 disables | 0 |
+| `--thinking-budget <n>` | cap Qwen4 or Ling-3.3 `<think>` tokens and force `</think>` to continue with the answer; 0 uses the model default (for Ling-3.3, `reasoning_effort` maps `minimal`/`low`/`medium`/`high` to `512`/`1536`/`4096`/`8192` and `xhigh`/`max` to unbounded; `chat_template_kwargs.enable_thinking` is also accepted) | 0 |
 | `--effort <level>` | reasoning effort when a request does not set `reasoning_effort` (`off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) | high |
 | `--queue <n>` | requests that may wait for the model | 8 |
 | `--max-batch <n>` | concurrent active sequences for Qwen4 (values above 1 enable continuous batching; refused for other models) | 1 |

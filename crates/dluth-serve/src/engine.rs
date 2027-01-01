@@ -5591,6 +5591,21 @@ impl<'t, M: Ling3Ops> Ling3Engine<'t, M> {
     }
 }
 
+/// Default per-turn thinking token cap for Ling-3.3-flash when neither the request nor the
+/// server sets an explicit `thinking_budget`. Ling-3.3's native chat template is binary
+/// (`detailed thinking on` / `off`), so intermediate `reasoning_effort` levels map to bounded
+/// reasoning budgets while `xhigh` / `max` remains unbounded (`0`).
+pub(crate) fn ling3_effort_thinking_budget(effort: Effort) -> usize {
+    match effort {
+        Effort::None => 0,
+        Effort::Minimal => 512,
+        Effort::Low => 1_536,
+        Effort::Medium => 4_096,
+        Effort::High => 8_192,
+        Effort::XHigh => 0,
+    }
+}
+
 impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
     fn name(&self) -> &str {
         &self.options.name
@@ -5663,7 +5678,15 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             sampler.reset_seen_on(self.markers.think_close);
         }
 
-        let thinking_budget = request.thinking_budget.unwrap_or(self.options.thinking_budget);
+        let thinking_budget = if !thinking {
+            0
+        } else if let Some(budget) = request.thinking_budget {
+            budget
+        } else if self.options.thinking_budget > 0 {
+            self.options.thinking_budget
+        } else {
+            ling3_effort_thinking_budget(effort)
+        };
         let tools_enabled = !request.tools.is_empty();
         let call_prefix = format!("call_{}", self.requests);
         let mut reader = Ling3ReplyReader::new(self.tokenizer, self.markers, thinking, tools_enabled, call_prefix);
@@ -6514,6 +6537,93 @@ mod tests {
             m.max_verify_len > 4,
             "hybrid suffix extension must extend 3-token DSpark draft in same verify sweep (max_verify_len={})",
             m.max_verify_len
+        );
+    }
+
+    #[test]
+    fn ling3_effort_thinking_budget_and_forced_think_close_respect_overrides() {
+        use crate::api::ChatRequest;
+        use crate::engine::{ling3_effort_thinking_budget, Delta, Engine, Ling3Engine, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::tokenizer::Tokenizer;
+
+        assert_eq!(ling3_effort_thinking_budget(Effort::None), 0);
+        assert_eq!(ling3_effort_thinking_budget(Effort::Minimal), 512);
+        assert_eq!(ling3_effort_thinking_budget(Effort::Low), 1_536);
+        assert_eq!(ling3_effort_thinking_budget(Effort::Medium), 4_096);
+        assert_eq!(ling3_effort_thinking_budget(Effort::High), 8_192);
+        assert_eq!(ling3_effort_thinking_budget(Effort::XHigh), 0);
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let base_req = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: Some(8),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: Some(2),
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: false,
+            effort: Some(Effort::Low),
+        };
+
+        // Explicit `thinking_budget = Some(2)` forces `</think>` after 2 reasoning tokens and emits content.
+        let cpu_cap =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let mut eng_cap = Ling3Engine::new(
+            cpu_cap,
+            &tok,
+            Options {
+                name: "tiny-ling3".into(),
+                guesses: 0,
+                temperature: 0.0,
+                effort: Effort::Low,
+                ..Options::default()
+            },
+        );
+        let mut saw_reasoning = false;
+        let mut saw_content = false;
+        let (_f, u_cap) = eng_cap
+            .chat(&base_req, &mut |d| {
+                match d {
+                    Delta::Reasoning(s) if !s.is_empty() => saw_reasoning = true,
+                    Delta::Content(s) if !s.is_empty() => saw_content = true,
+                    _ => {}
+                }
+                true
+            })
+            .unwrap();
+        assert!(saw_reasoning, "thinking mode must produce reasoning tokens before cap");
+        assert!(saw_content, "forced </think> at budget=2 must transition to content");
+        assert!(u_cap.reasoning_tokens <= 2, "reasoning_tokens={} exceeded cap=2", u_cap.reasoning_tokens);
+
+        // Explicit `thinking_budget = Some(0)` overrides server default `thinking_budget = 2` back to unbounded.
+        let cpu_unb =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let mut eng_unb = Ling3Engine::new(
+            cpu_unb,
+            &tok,
+            Options {
+                name: "tiny-ling3".into(),
+                guesses: 0,
+                temperature: 0.0,
+                effort: Effort::Low,
+                thinking_budget: 2,
+                ..Options::default()
+            },
+        );
+        let req_unb = ChatRequest { thinking_budget: Some(0), ..base_req };
+        let (_f2, u_unb) = eng_unb.chat(&req_unb, &mut |_| true).unwrap();
+        assert!(
+            u_unb.reasoning_tokens > 2,
+            "explicit thinking_budget=0 must override server cap=2 (got {})",
+            u_unb.reasoning_tokens
         );
     }
 
