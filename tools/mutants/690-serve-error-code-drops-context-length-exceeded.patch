@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server failures_get_a_status_while_one_can_still_be_sent
+# Bug: context-length overflow reports generic invalid_request_error code instead of context_length_exceeded.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -361,7 +361,7 @@ fn error_code_for_status(status: u16) -> &'static str {
+ 
+ fn engine_error_parts(e: &EngineError) -> (u16, &'static str, &'static str, &str) {
+     match e {
+-        EngineError::ContextLengthExceeded(m) => (400, "invalid_request_error", "context_length_exceeded", m.as_str()),
++        EngineError::ContextLengthExceeded(m) => (400, "invalid_request_error", "invalid_request_error", m.as_str()),
+         EngineError::Refused(m) => (400, "invalid_request_error", "invalid_request_error", m.as_str()),
+         EngineError::Failed(m) => (500, "server_error", "internal_error", m.as_str()),
+     }

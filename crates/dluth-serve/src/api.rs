@@ -476,8 +476,8 @@ pub fn usage_chunk(e: &Envelope, usage: &Usage) -> String {
     .to_string()
 }
 
-pub fn error(message: &str, kind: &str) -> String {
-    json!({"error": {"message": message, "type": kind}}).to_string()
+pub fn error(message: &str, kind: &str, code: &str) -> String {
+    json!({"error": {"message": message, "type": kind, "code": code}}).to_string()
 }
 
 pub fn models(name: &str, created: u64) -> String {
@@ -778,8 +778,12 @@ mod tests {
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
         let v: Value = serde_json::from_str(&usage_chunk(&e, &usage)).unwrap();
         assert!(v["choices"].as_array().unwrap().is_empty() && v["usage"]["completion_tokens"] == 4);
-        let v: Value = serde_json::from_str(&error("no \"such\" thing", "invalid_request_error")).unwrap();
+        let v: Value =
+            serde_json::from_str(&error("no \"such\" thing", "invalid_request_error", "context_length_exceeded"))
+                .unwrap();
         assert_eq!(v["error"]["message"], "no \"such\" thing");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
         let v: Value = serde_json::from_str(&models("inkling-2-mini", 5)).unwrap();
         assert_eq!(v["data"][0]["id"], "inkling-2-mini");
     }

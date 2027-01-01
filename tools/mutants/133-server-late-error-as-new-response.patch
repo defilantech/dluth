@@ -3,12 +3,12 @@
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -261,7 +261,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration) -
-                 EngineError::Refused(m) => (400, m.as_str()),
-                 EngineError::Failed(m) => (500, m.as_str()),
-             };
+@@ -603,7 +603,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
+                 EngineError::Failed(_) => Outcome::Failed,
+             });
+             let (status, kind, code, message) = engine_error_parts(&e);
 -            if s.started {
 +            if s.started && false {
-                 let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
-                 let _ = http::write_event(&mut s.stream, &api::error(message, kind));
+                 let _ = http::write_event(&mut s.stream, &api::error(message, kind, code));
              } else {
+                 refuse_with_code(&mut s.stream, status, code, message);

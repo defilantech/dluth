@@ -85,6 +85,8 @@ impl Finish {
 pub enum EngineError {
     /// The request cannot be answered as asked: the client's to fix.
     Refused(String),
+    /// The prompt exceeds the model's active context limit.
+    ContextLengthExceeded(String),
     /// Something went wrong on this side.
     Failed(String),
 }
@@ -243,7 +245,8 @@ pub struct InklingEngine<'w, 't, O: Ops> {
 
 fn refused(e: ModelError) -> EngineError {
     match e {
-        ModelError::Capacity(m) | ModelError::Unsupported(m) => EngineError::Refused(m),
+        ModelError::Capacity(m) => EngineError::ContextLengthExceeded(m),
+        ModelError::Unsupported(m) => EngineError::Refused(m),
         other => EngineError::Failed(other.to_string()),
     }
 }
@@ -355,7 +358,7 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
         let tokens = self.prompt(request, effort)?;
         let capacity = self.model.capacity();
         if tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
                 tokens.len()
             )));
@@ -1447,7 +1450,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let tokens = &prepared.tokens;
         let capacity = self.model.capacity();
         if tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
                 tokens.len()
             )));
@@ -1761,7 +1764,7 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
         let prepared = self.prepare_prompt(&request, effort)?;
         let capacity = self.model.capacity();
         if prepared.tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
                 prepared.tokens.len()
             )));
@@ -2766,7 +2769,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let prompt = self.prepare_prompt(request, effort)?;
         let capacity = self.model.capacity();
         if prompt.tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
                 prompt.tokens.len()
             )));
@@ -3748,7 +3751,7 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let prompt_tokens = &prepared.tokens;
         let capacity = self.model.max_seq();
         if prompt_tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "prompt is {} tokens; context limit is {capacity}",
                 prompt_tokens.len()
             )));
@@ -4548,7 +4551,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
         }
         let max_seq = self.model.ops().max_seq();
         if prompt_tokens.len() >= max_seq {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "prompt ({} tokens) reaches or exceeds context limit ({max_seq})",
                 prompt_tokens.len()
             )));
@@ -5660,7 +5663,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let prompt = self.prepare_prompt(request, thinking)?;
         let capacity = self.model.max_seq();
         if prompt.tokens.len() >= capacity {
-            return Err(EngineError::Refused(format!(
+            return Err(EngineError::ContextLengthExceeded(format!(
                 "the conversation is {} tokens long, and the context holds {capacity}",
                 prompt.tokens.len()
             )));

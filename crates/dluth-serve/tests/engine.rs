@@ -253,7 +253,10 @@ fn stop_strings_limits_and_refusals() {
 
     // What does not fit, or asks for nothing, is refused, and the engine goes on working.
     let long = request(vec![user(&"word ".repeat(80))], 5, 0.0, 0);
-    assert!(matches!(engine.chat(&long, &mut |_| true), Err(EngineError::Refused(m)) if m.contains("context")));
+    assert!(matches!(
+        engine.chat(&long, &mut |_| true),
+        Err(EngineError::ContextLengthExceeded(m)) if m.contains("context")
+    ));
     let none = request(messages.clone(), 0, 0.0, 0);
     assert!(matches!(engine.chat(&none, &mut |_| true), Err(EngineError::Refused(_))));
     let (got, _, _) = ask(&mut engine, &request(messages, 30, 0.0, 0));
@@ -473,7 +476,7 @@ fn qwen4_engine_refuses_prompt_exceeding_context() {
 
     let too_long = request(vec![user(&"word ".repeat(20))], 5, 0.0, 0);
     let err = engine.chat(&too_long, &mut |_| true).unwrap_err();
-    assert!(matches!(err, EngineError::Refused(ref m) if m.contains("context")), "{err:?}");
+    assert!(matches!(err, EngineError::ContextLengthExceeded(ref m) if m.contains("context")), "{err:?}");
 
     let zero_new = request(vec![user("hi")], 0, 0.0, 0);
     assert!(matches!(engine.chat(&zero_new, &mut |_| true), Err(EngineError::Refused(_))));
