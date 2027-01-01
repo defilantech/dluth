@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.15](https://github.com/defilantech/dluth/compare/v0.1.14...v0.1.15) (2027-01-01)
+
+
+### Features
+
+* **ling3:** add config loader, Bailing BPE prompt/parser, weight validator, and tiny fixture ([#256](https://github.com/defilantech/dluth/issues/256)) ([e5d2cd6](https://github.com/defilantech/dluth/commit/e5d2cd6f0409ab919893291babcb180f313ffe93))
+* **ling3:** add vision/video serving, 512K FP8 KV, and 1,100+ tok/s GB10 prefill ([#267](https://github.com/defilantech/dluth/issues/267)) ([90d073c](https://github.com/defilantech/dluth/commit/90d073c303eb1ef849b5433acd68d840d634e02e))
+* **model:** implement Ling-3.3-flash CPU reference forward pass ([#257](https://github.com/defilantech/dluth/issues/257)) ([43e3baa](https://github.com/defilantech/dluth/commit/43e3baa81b611fe5bed5e28330bcaf09eccae78a))
+* **serve:** add Ling-3.3-flash multi-node serving, DSpark drafting, and GB10 optimizations ([#260](https://github.com/defilantech/dluth/issues/260)) ([782d758](https://github.com/defilantech/dluth/commit/782d758c5cd0486aad1dd5298bb0c015d2bab73e))
+
+
+### Performance Improvements
+
+* **ling3:** add 512K suffix index, batched CSA indexer, interleaved EP=3 shards, and zero-snapshot KDA replay ([#269](https://github.com/defilantech/dluth/issues/269)) ([aae6259](https://github.com/defilantech/dluth/commit/aae62599be72a038ba70330c7eda4633d84874ec))
+* **ling3:** add split-K MLA decode, zero-copy RDMA_WRITE_WITH_IMM AllGather, and fused prefill kernels ([#268](https://github.com/defilantech/dluth/issues/268)) ([9f9b2bf](https://github.com/defilantech/dluth/commit/9f9b2bf84c7f7c78ca2343157109c2bffea00233))
+
 ## [0.1.14](https://github.com/defilantech/dluth/compare/v0.1.13...v0.1.14) (2026-12-30)
 
 
