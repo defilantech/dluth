@@ -72,6 +72,35 @@ pub trait Comm: Send + Sync {
 
     /// Unregisters a buffer previously registered with [`register_direct_buf`](Self::register_direct_buf).
     fn unregister_direct_buf(&self, _ptr: *const u8) {}
+
+    /// Gathers `send` (identical length `n` on every rank) from all ranks in ascending rank order
+    /// into `recv` of length `world_size * n`, writing identical results on every rank.
+    fn allgather_u32(&self, send: &[u32], recv: &mut [u32]) -> Result<(), ModelError> {
+        let ws = self.world_size();
+        let n = send.len();
+        if recv.len() != ws * n {
+            return Err(ModelError::Format(format!(
+                "allgather_u32 recv len {} != world_size ({ws}) * send len ({n})",
+                recv.len()
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        if ws == 1 {
+            recv.copy_from_slice(send);
+            return Ok(());
+        }
+        let my_rank = self.rank();
+        for r in 0..ws {
+            let slot = &mut recv[r * n..(r + 1) * n];
+            if r == my_rank {
+                slot.copy_from_slice(send);
+            }
+            self.broadcast_u32(r, slot)?;
+        }
+        Ok(())
+    }
 }
 
 /// Zero-overhead collective for a single-rank process.
@@ -554,6 +583,32 @@ impl Comm for TcpBootstrap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comm_allgather_u32_orders_ranks_deterministically() {
+        let single = SingleRankComm;
+        let mut single_out = vec![0u32; 3];
+        single.allgather_u32(&[7, 8, 9], &mut single_out).unwrap();
+        assert_eq!(single_out, vec![7, 8, 9]);
+        assert!(single.allgather_u32(&[1, 2], &mut single_out).is_err());
+
+        let group = InProcessComm::new_group(3).unwrap();
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|c| {
+                std::thread::spawn(move || {
+                    let base = (c.rank() as u32 + 1) * 100;
+                    let send = [base, base + 1, base + 2];
+                    let mut recv = vec![0u32; 9];
+                    c.allgather_u32(&send, &mut recv).unwrap();
+                    recv
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), vec![100, 101, 102, 200, 201, 202, 300, 301, 302]);
+        }
+    }
 
     #[test]
     fn in_process_comm_allreduce_and_broadcast_are_deterministic() {

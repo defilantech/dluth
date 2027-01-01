@@ -63,6 +63,16 @@ fn u32_as_bytes(s: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
 }
 
+fn u32_as_bytes_mut(s: &mut [u32]) -> &mut [u8] {
+    // SAFETY: `u32` has no padding bytes and `s` is exclusively borrowed; lifetime matches `s`.
+    unsafe { std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s)) }
+}
+
+fn i32_as_bytes(s: &[i32]) -> &[u8] {
+    // SAFETY: `i32` has no padding bytes and any bit pattern is valid as `u8`; lifetime matches `s`.
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
+
 fn u64_as_bytes(s: &[u64]) -> &[u8] {
     // SAFETY: `u64` has no padding bytes; lifetime matches `s`.
     unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
@@ -178,6 +188,132 @@ pub fn estimate_device_bytes(cfg: &DeepseekV41Config, max_seq: usize, world_size
         0
     };
     expert_bytes + n_layers * (attn_per_layer + shared_per_layer) + embed_and_head + win_kv + comp_kv + dspark_bytes
+}
+
+fn scores_scratch_elems(score_stride: usize) -> usize {
+    (INDEX_SCORE_LARGE_SUB_BATCH * score_stride)
+        .max(INDEX_SCORE_SUB_BATCH * score_stride.min(INDEX_SCORE_LARGE_THRESHOLD + 4))
+}
+
+fn block_scores_scratch_elems(block_score_stride: usize, block_size: usize) -> usize {
+    let small_stride =
+        (INDEX_SCORE_LARGE_THRESHOLD.div_ceil(block_size.max(1)).max(4).next_multiple_of(4)).min(block_score_stride);
+    (INDEX_SCORE_LARGE_SUB_BATCH * block_score_stride).max(INDEX_SCORE_SUB_BATCH * small_stride)
+}
+
+/// Estimates CUDA scratch + DSpark working-set bytes allocated per rank (worst-case rank 0)
+/// at `world_size` and `max_seq`.
+pub fn estimate_scratch_bytes(cfg: &DeepseekV41Config, max_seq: usize, world_size: usize) -> usize {
+    let w = world_size.max(1);
+    let h = cfg.hidden_size;
+    let d = cfg.head_dim;
+    let hc = cfg.hc_mult;
+    let inter = cfg.moe_intermediate_size;
+    let mb = MAX_PREFILL_BATCH.min(max_seq).max(1);
+    let (_, local_o_groups) = balanced_partition(cfg.o_groups, 0, w);
+    let local_heads = local_o_groups * cfg.heads_per_o_group();
+    let local_wo_rows = local_o_groups * cfg.o_lora_rank;
+    let (_, shared_blocks) = balanced_partition(inter / 32, 0, w);
+    let shared_count = shared_blocks * 32;
+    let (_, vocab_count) = balanced_partition(cfg.vocab_size, 0, w);
+    let use_tp_moe = w > 1
+        && cfg.n_routed_experts.is_multiple_of(w)
+        && inter.is_multiple_of(32)
+        && std::env::var_os("DLUTH_EP_MOE").is_none();
+    let routed_local_inter = if use_tp_moe { balanced_partition(inter / 32, 0, w).1 * 32 } else { inter };
+
+    let packed_fp4_kv = d == 512 && cfg.index_head_dim == 128 && cfg.index_n_heads <= 32;
+    let ik_row_bytes = if packed_fp4_kv { 80 } else { cfg.index_head_dim * 2 };
+    let max_engram_in = if cfg.engram_layer_ids.is_empty() {
+        1
+    } else {
+        cfg.engram_max_ngram_size.saturating_sub(1).max(1) * cfg.engram_n_heads * cfg.engram_head_dim
+    };
+    let max_main_hidden = cfg.dspark_target_layer_ids.len() * h;
+    let max_quant_len = h
+        .max(inter)
+        .max(cfg.q_lora_rank)
+        .max(local_heads * d)
+        .max(local_wo_rows)
+        .max(max_engram_in)
+        .max(max_main_hidden);
+    let top_k = cfg.num_experts_per_tok.max(cfg.dspark_num_experts_per_tok);
+    let max_gate_experts = cfg.n_routed_experts.max(cfg.dspark_n_routed_experts);
+    let max_comp_slots =
+        cfg.kv_source_layer_ids.iter().map(|&l| max_seq / cfg.compress_ratios[l].max(1) + 1).max().unwrap_or(1);
+    let cand_cap = cfg.candidate_topk_blocks.saturating_mul(cfg.candidate_block_size).min(max_comp_slots).max(1);
+    let score_stride = max_comp_slots.max(cand_cap).next_multiple_of(4);
+    let block_score_stride = (max_comp_slots / cfg.candidate_block_size.max(1) + 2).max(1).next_multiple_of(4);
+    let all_idxs_stride = cfg.sliding_window + cfg.index_topk.max(cfg.dspark_block_size) + 1;
+    let can_smem_mxf4 = matches!(cfg.weight_format, DeepseekV41WeightFormat::Fp8Mxfp4)
+        && h.is_multiple_of(128)
+        && routed_local_inter.is_multiple_of(128);
+    let moe_partials_b = if can_smem_mxf4 { mb.min(16) } else { mb };
+    let moe_act_elems = if can_smem_mxf4 {
+        (mb * shared_count).max(mb.min(16) * top_k * routed_local_inter).max(1)
+    } else {
+        mb * top_k * routed_local_inter.max(shared_count).max(1)
+    };
+    let max_t32 = max_gate_experts + (mb * top_k) / 32 + 1;
+    let max_t64 = max_gate_experts + (mb * top_k) / 64 + 1;
+    let shard_pairs_per_tok = cfg.index_topk.max(cfg.dspark_block_size)
+        + if cfg.candidate_source_layer_id.is_some() { cfg.candidate_topk_blocks } else { 0 };
+
+    let mut total = 0usize;
+    total += mb * 4; // tokens_u32
+    total += 2 * mb * hc * h * 4; // streams + next_streams
+    total += 2 * mb * h * 4; // collapsed + normed
+    total += mb * max_quant_len * 4; // quant_tmp
+    total += mb * max_quant_len; // quant_e4m3
+    total += mb * (max_quant_len / 32).max(1) * 4; // quant_scales
+    total += 2 * mb * cfg.q_lora_rank * 4; // qr_raw + qr
+    total += 2 * mb * (local_heads * d).max(1) * 4; // q + attn_o
+    total += 2 * mb * d * 4; // wkv_raw + wkv
+    total += MAX_ATTN_PARTIAL_SLOTS * ((local_heads * d).max(1) + 2 * local_heads.max(1)) * 4; // attn_partial_*
+    total += mb * local_wo_rows.max(1) * 4; // wo_mid
+    total += mb * h * 4; // attn_out
+    total += mb * max_gate_experts * 4; // gate_logits
+    total += 2 * mb * top_k * 4; // chosen_ids + chosen_weights
+    total += 2 * mb * shared_count.max(1) * 4; // moe_g + moe_u
+    total += moe_act_elems * 4; // moe_act
+    let moe_q = mb * top_k * routed_local_inter.max(shared_count).max(1);
+    total += moe_q + (moe_q / 32).max(1); // moe_act_e4m3 + moe_act_scales
+    total += mb * h * 4; // moe_out
+    total += moe_partials_b * top_k * h * 4; // moe_partials
+    total += 4 * MAX_MOE_GROUP_SLOTS * 4 + 4; // moe_grp_*
+    total += (3 * max_t32 + 1 + 3 * max_t64 + 1) * 4; // moe_t32_* + moe_t64_*
+    total += mb * (3 * hc + hc * hc + (2 + hc) * hc + 1) * 4; // hc_*
+    total += mb * cfg.index_n_heads * cfg.index_head_dim * 4; // iq
+    total += mb * cfg.index_n_heads * ik_row_bytes; // iq_bf16
+    total += mb * cfg.index_n_heads * 4; // iw
+    total += mb * cfg.index_head_dim * 4; // ik_tmp
+    total += 3 * mb * d * 4; // comp_*_tmp
+    total += scores_scratch_elems(score_stride) * 4; // scores
+    total += block_scores_scratch_elems(block_score_stride, cfg.candidate_block_size) * 4; // block_scores
+    total += INDEX_SCORE_SUB_BATCH * shard_pairs_per_tok.max(1) * 8; // shard_pairs
+    total += mb * cand_cap * 4 + mb * 4; // cand_idxs + cand_counts
+    total += mb * all_idxs_stride * 4; // all_idxs
+    total += mb * max_engram_in * 6; // engram_in_bf16 + engram_in
+    total += mb * (hc + 1) * h * 4; // engram_kv
+    total += vocab_count.max(1) * 4 + 4; // logits + pos_u32
+
+    if cfg.num_nextn_predict_layers > 0 && cfg.dspark_block_size > 0 {
+        let verify_batch = (cfg.dspark_block_size + 1).max(MAX_MAPPED_F32_BATCH).min(mb);
+        total += mb * cfg.dspark_target_layer_ids.len() * h * 4; // main_hidden
+        total += 2 * mb * h * 4; // main_x_raw + main_x
+        total += cfg.dspark_markov_rank * 4; // markov_emb_tmp
+        total += mb.max(3) * 8; // argmax_pair
+        total += verify_batch.max(1) * (6 * 4 + 4 + 4 + NEAR_LOGITS_CAP * 8 + 4);
+        total += (cfg.dspark_block_size + verify_batch) * vocab_count.max(1) * 4; // draft_logits + verify_logits
+        total += cfg.num_hidden_layers * verify_batch * d * 4; // verify_win_backup
+        for &l in &cfg.kv_source_layer_ids {
+            total += 2 * verify_batch * cfg.compress_ratios[l] * d * 4;
+        }
+    }
+    if w > 1 {
+        total += MAX_MAPPED_F32_BATCH * h * 4 + mb * h * 2;
+    }
+    total
 }
 
 enum DevLinear {
@@ -840,10 +976,13 @@ enum LogitsMode {
     All,
 }
 
-const MAX_PREFILL_BATCH: usize = 4096;
+const MAX_PREFILL_BATCH: usize = 2048;
 const MAX_MOE_GROUP_SLOTS: usize = 32768;
 const MAX_ATTN_PARTIAL_SLOTS: usize = 256;
 const INDEX_SCORE_SUB_BATCH: usize = 96;
+const INDEX_SCORE_LARGE_SUB_BATCH: usize = 48;
+const INDEX_SCORE_LARGE_THRESHOLD: usize = 48_000;
+const SHARD_INDEXER_MIN_COMP: usize = 8192;
 
 struct Kernels<'m> {
     embed_replicate: Kernel<'m>,
@@ -906,8 +1045,14 @@ struct Kernels<'m> {
     indexer_scores_mxf4_tc: Kernel<'m>,
     indexer_scores_mxf4_tc_cands: Kernel<'m>,
     indexer_scores_bf16_batch: Kernel<'m>,
+    indexer_scores_mxf4_tc_shard: Kernel<'m>,
+    indexer_scores_bf16_tc_shard: Kernel<'m>,
+    indexer_scores_bf16_batch_shard: Kernel<'m>,
     select_candidate_blocks_batch: Kernel<'m>,
     select_topk_compressed_batch: Kernel<'m>,
+    select_cand_block_pairs_shard_batch: Kernel<'m>,
+    select_topk_pairs_shard_batch: Kernel<'m>,
+    scatter_i32_rows: Kernel<'m>,
     sparse_attn_splitk: Kernel<'m>,
     sparse_attn_splitk_fp4: Kernel<'m>,
     sparse_attn_combine: Kernel<'m>,
@@ -1010,8 +1155,14 @@ impl<'m> Kernels<'m> {
             indexer_scores_mxf4_tc: k("ds_indexer_scores_mxf4_tc")?,
             indexer_scores_mxf4_tc_cands: k("ds_indexer_scores_mxf4_tc_cands")?,
             indexer_scores_bf16_batch: k("ds_indexer_scores_bf16_batch")?,
+            indexer_scores_mxf4_tc_shard: k("ds_indexer_scores_mxf4_tc_shard")?,
+            indexer_scores_bf16_tc_shard: k("ds_indexer_scores_bf16_tc_shard")?,
+            indexer_scores_bf16_batch_shard: k("ds_indexer_scores_bf16_batch_shard")?,
             select_candidate_blocks_batch: k("ds_select_candidate_blocks_batch")?,
             select_topk_compressed_batch: k("ds_select_topk_compressed_batch")?,
+            select_cand_block_pairs_shard_batch: k("ds_select_cand_block_pairs_shard_batch")?,
+            select_topk_pairs_shard_batch: k("ds_select_topk_pairs_shard_batch")?,
+            scatter_i32_rows: k("ds_scatter_i32_rows")?,
             sparse_attn_splitk: k("ds_sparse_attn_splitk")?,
             sparse_attn_splitk_fp4: k("ds_sparse_attn_splitk_fp4")?,
             sparse_attn_combine: k("ds_sparse_attn_combine")?,
@@ -1110,6 +1261,7 @@ struct Scratch {
     comp_lat_tmp: Buffer,
     scores: Buffer,
     block_scores: Buffer,
+    shard_pairs: Buffer,
     cand_idxs: Buffer,
     cand_counts: Buffer,
     all_idxs: Buffer,
@@ -1223,6 +1375,7 @@ pub struct DeepseekV41Cuda<'d, 'm> {
     reduce_mapped_f32: Option<MappedBuffer>,
     reduce_mapped_bf16: Option<MappedBuffer>,
     graphs_enabled: bool,
+    shard_indexer_min_comp: usize,
     dspark_stop_ratio_greedy: f32,
     dspark_stop_ratio_sampled: f32,
     verify_graphs: HashMap<usize, LayerBatchGraphs>,
@@ -1761,6 +1914,10 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         };
         let max_t32 = max_gate_experts + (mb * top_k) / 32 + 1;
         let max_t64 = max_gate_experts + (mb * top_k) / 64 + 1;
+        let scores_elems = scores_scratch_elems(score_stride);
+        let block_scores_elems = block_scores_scratch_elems(block_score_stride, cfg.candidate_block_size);
+        let shard_pairs_per_tok = cfg.index_topk.max(cfg.dspark_block_size)
+            + if cfg.candidate_source_layer_id.is_some() { cfg.candidate_topk_blocks } else { 0 };
         let scratch = Scratch {
             tokens_u32: alloc_zeroed(dev, mb * 4)?,
             streams: alloc_zeroed(dev, mb * hc * h * 4)?,
@@ -1817,8 +1974,9 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             comp_kv_tmp: alloc_zeroed(dev, mb * d * 4)?,
             comp_score_tmp: alloc_zeroed(dev, mb * d * 4)?,
             comp_lat_tmp: alloc_zeroed(dev, mb * d * 4)?,
-            scores: alloc_zeroed(dev, INDEX_SCORE_SUB_BATCH * score_stride * 4)?,
-            block_scores: alloc_zeroed(dev, INDEX_SCORE_SUB_BATCH * block_score_stride * 4)?,
+            scores: alloc_zeroed(dev, scores_elems * 4)?,
+            block_scores: alloc_zeroed(dev, block_scores_elems * 4)?,
+            shard_pairs: alloc_zeroed(dev, INDEX_SCORE_SUB_BATCH * shard_pairs_per_tok.max(1) * 8)?,
             cand_idxs: alloc_zeroed(dev, mb * cand_cap * 4)?,
             cand_counts: alloc_zeroed(dev, mb * 4)?,
             all_idxs: alloc_zeroed(dev, mb * all_idxs_stride * 4)?,
@@ -1881,6 +2039,7 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
             },
             reduce_host: vec![0.0f32; mb * h],
             graphs_enabled: std::env::var_os("DLUTH_NO_GRAPHS").is_none(),
+            shard_indexer_min_comp: SHARD_INDEXER_MIN_COMP,
             // On large sparse MoE checkpoints (`n_routed_experts >= 64`), each extra draft token
             // activates ~5.5 additional unique experts (~7 ms DRAM), so optimal stopping drops
             // low-confidence DSpark tail slots early. Small dense/test fixtures stay unpruned
@@ -1912,6 +2071,12 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         } else {
             self.cfg.head_dim * 2
         }
+    }
+
+    /// Overrides the minimum compressed length (`max_comp`) at which multi-rank DSA indexer scans
+    /// shard across ranks. Defaults to `8192`. Primarily used by oracle parity tests.
+    pub fn set_shard_indexer_min_comp(&mut self, min_comp: usize) {
+        self.shard_indexer_min_comp = min_comp;
     }
 
     #[inline]
@@ -3151,13 +3316,300 @@ impl<'d, 'm> DeepseekV41Cuda<'d, 'm> {
         // 48 SMs (48 blocks = 1 full wave for `select_topk_compressed_batch`, 96 = 2 full waves).
         let max_comp_end = (pos0 + batch) / ratio;
         let eff_len = if use_cands { self.cand_cap.min(max_comp_end) } else { max_comp_end };
-        let sub_limit = if eff_len > 48_000 { 48 } else { INDEX_SCORE_SUB_BATCH };
+        let sub_limit =
+            if eff_len > INDEX_SCORE_LARGE_THRESHOLD { INDEX_SCORE_LARGE_SUB_BATCH } else { INDEX_SCORE_SUB_BATCH };
+
+        let mut local_pairs_u32: Vec<u32> = Vec::new();
+        let mut all_pairs_u32: Vec<u32> = Vec::new();
+        let mut merged_cand_idxs: Vec<i32> = Vec::new();
+        let mut merged_cand_counts: Vec<u32> = Vec::new();
+        let mut merged_topk: Vec<i32> = Vec::new();
 
         let mut t0 = 0usize;
         while t0 < batch {
             let sub = (batch - t0).min(sub_limit);
             let sub_pos0 = pos0 + t0;
             let max_comp = (sub_pos0 + sub) / ratio;
+            let use_sharded = self.comm.world_size() > 1 && !use_cands && max_comp >= self.shard_indexer_min_comp;
+            if use_sharded {
+                let ws = self.comm.world_size();
+                let rank = self.comm.rank();
+                let blk_align = if is_cand_src { self.cfg.candidate_block_size.max(1) } else { 1 };
+                let total_units = max_comp.div_ceil(blk_align);
+                let (unit_start, unit_count) = balanced_partition(total_units, rank, ws);
+                let k_start = (unit_start * blk_align).min(max_comp);
+                let k_end = ((unit_start + unit_count) * blk_align).min(max_comp);
+                let local_max = k_end - k_start;
+
+                let mut dyn_score_stride = local_max.max(4).next_multiple_of(4);
+                if dyn_score_stride.is_multiple_of(1024) && dyn_score_stride + 4 <= self.score_stride {
+                    dyn_score_stride += 4;
+                }
+                dyn_score_stride = dyn_score_stride.min(self.score_stride);
+                let dyn_block_stride = unit_count.max(4).next_multiple_of(4).min(self.block_score_stride);
+
+                let iq_sub = self.scratch.iq_bf16.handle + (t0 * ih * self.ik_row_bytes()) as u64;
+                let iw_sub = self.scratch.iw.handle + (t0 * ih * 4) as u64;
+                let out_sub = self.scratch.all_idxs.handle + ((t0 * out_stride + win) * 4) as u64;
+
+                let t_sc = if prof_idx {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                if local_max > 0 {
+                    let mut ks_u = k_start as u32;
+                    let mut ke_u = k_end as u32;
+                    if self.use_packed_fp4_kv {
+                        let mut iq_p = iq_sub;
+                        let mut ik_p = ik_ptr_base;
+                        let mut iw_p = iw_sub;
+                        let mut sc_p = self.scratch.scores.handle;
+                        let mut ihu = ih as u32;
+                        let mut subu = sub as u32;
+                        let mut ssu = dyn_score_stride as u32;
+                        let mut p0u = sub_pos0 as u32;
+                        let mut ratu = ratio as u32;
+                        let mut args: [*mut c_void; 11] = [
+                            &mut iq_p as *mut _ as *mut c_void,
+                            &mut ik_p as *mut _ as *mut c_void,
+                            &mut iw_p as *mut _ as *mut c_void,
+                            &mut sc_p as *mut _ as *mut c_void,
+                            &mut ihu as *mut _ as *mut c_void,
+                            &mut subu as *mut _ as *mut c_void,
+                            &mut ssu as *mut _ as *mut c_void,
+                            &mut p0u as *mut _ as *mut c_void,
+                            &mut ratu as *mut _ as *mut c_void,
+                            &mut ks_u as *mut _ as *mut c_void,
+                            &mut ke_u as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `iq_bf16`, `index_k`, and `scores` cover `[sub, local_max]` at `[k_start, k_end)`.
+                        unsafe {
+                            self.k.indexer_scores_mxf4_tc_shard.launch(
+                                ((local_max as u32).div_ceil(128), 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                            )
+                        }
+                        .map_err(cuda_err)?;
+                    } else if use_tc {
+                        let mut iq_p = iq_sub;
+                        let mut ik_p = ik_ptr_base;
+                        let mut iw_p = iw_sub;
+                        let mut sc_p = self.scratch.scores.handle;
+                        let mut ihu = ih as u32;
+                        let mut idu = idim as u32;
+                        let mut subu = sub as u32;
+                        let mut ssu = dyn_score_stride as u32;
+                        let mut p0u = sub_pos0 as u32;
+                        let mut ratu = ratio as u32;
+                        let mut args: [*mut c_void; 12] = [
+                            &mut iq_p as *mut _ as *mut c_void,
+                            &mut ik_p as *mut _ as *mut c_void,
+                            &mut iw_p as *mut _ as *mut c_void,
+                            &mut sc_p as *mut _ as *mut c_void,
+                            &mut ihu as *mut _ as *mut c_void,
+                            &mut idu as *mut _ as *mut c_void,
+                            &mut subu as *mut _ as *mut c_void,
+                            &mut ssu as *mut _ as *mut c_void,
+                            &mut p0u as *mut _ as *mut c_void,
+                            &mut ratu as *mut _ as *mut c_void,
+                            &mut ks_u as *mut _ as *mut c_void,
+                            &mut ke_u as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `iq_bf16`, `index_k`, and `scores` cover `[sub, local_max]` at `[k_start, k_end)`.
+                        unsafe {
+                            self.k.indexer_scores_bf16_tc_shard.launch(
+                                ((local_max as u32).div_ceil(64), 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                            )
+                        }
+                        .map_err(cuda_err)?;
+                    } else {
+                        let mut iq_p = iq_sub;
+                        let mut ik_p = ik_ptr_base;
+                        let mut iw_p = iw_sub;
+                        let mut sc_p = self.scratch.scores.handle;
+                        let mut ihu = ih as u32;
+                        let mut idu = idim as u32;
+                        let mut ssu = dyn_score_stride as u32;
+                        let mut p0u = sub_pos0 as u32;
+                        let mut ratu = ratio as u32;
+                        let mut args: [*mut c_void; 11] = [
+                            &mut iq_p as *mut _ as *mut c_void,
+                            &mut ik_p as *mut _ as *mut c_void,
+                            &mut iw_p as *mut _ as *mut c_void,
+                            &mut sc_p as *mut _ as *mut c_void,
+                            &mut ihu as *mut _ as *mut c_void,
+                            &mut idu as *mut _ as *mut c_void,
+                            &mut ssu as *mut _ as *mut c_void,
+                            &mut p0u as *mut _ as *mut c_void,
+                            &mut ratu as *mut _ as *mut c_void,
+                            &mut ks_u as *mut _ as *mut c_void,
+                            &mut ke_u as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `iq_bf16`, `index_k`, and `scores` cover `[sub, local_max]` at `[k_start, k_end)`.
+                        unsafe {
+                            self.k.indexer_scores_bf16_batch_shard.launch(
+                                ((local_max as u32).div_ceil(8), sub as u32, 1),
+                                (32, 8, 1),
+                                &mut args,
+                            )
+                        }
+                        .map_err(cuda_err)?;
+                    }
+                }
+                if let Some(t0_sc) = t_sc {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    sc_us += t0_sc.elapsed().as_micros() as u64;
+                }
+
+                let cand_pairs_u32 = if is_cand_src { sub * self.cfg.candidate_topk_blocks * 2 } else { 0 };
+                let topk_pairs_u32 = sub * self.cfg.index_topk * 2;
+                let total_pairs_u32 = cand_pairs_u32 + topk_pairs_u32;
+
+                let t_cb = if prof_idx && is_cand_src { Some(Instant::now()) } else { None };
+                if is_cand_src {
+                    let mut sc_p = self.scratch.scores.handle;
+                    let mut bs_p = self.scratch.block_scores.handle;
+                    let mut out_p = self.scratch.shard_pairs.handle;
+                    let mut ssu = dyn_score_stride as u32;
+                    let mut bsu = dyn_block_stride as u32;
+                    let mut p0u = sub_pos0 as u32;
+                    let mut ratu = ratio as u32;
+                    let mut tkb = self.cfg.candidate_topk_blocks as u32;
+                    let mut bsz = self.cfg.candidate_block_size as u32;
+                    let mut ks_u = k_start as u32;
+                    let mut ke_u = k_end as u32;
+                    let mut args: [*mut c_void; 11] = [
+                        &mut sc_p as *mut _ as *mut c_void,
+                        &mut bs_p as *mut _ as *mut c_void,
+                        &mut out_p as *mut _ as *mut c_void,
+                        &mut ssu as *mut _ as *mut c_void,
+                        &mut bsu as *mut _ as *mut c_void,
+                        &mut p0u as *mut _ as *mut c_void,
+                        &mut ratu as *mut _ as *mut c_void,
+                        &mut tkb as *mut _ as *mut c_void,
+                        &mut bsz as *mut _ as *mut c_void,
+                        &mut ks_u as *mut _ as *mut c_void,
+                        &mut ke_u as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `scores`, `block_scores`, and `shard_pairs[0..cand_pairs_u32]` cover `sub` rows.
+                    unsafe {
+                        self.k.select_cand_block_pairs_shard_batch.launch((sub as u32, 1, 1), (512, 1, 1), &mut args)
+                    }
+                    .map_err(cuda_err)?;
+                }
+                if let Some(t0_cb) = t_cb {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    cb_us += t0_cb.elapsed().as_micros() as u64;
+                }
+
+                let t_tk = if prof_idx { Some(Instant::now()) } else { None };
+                {
+                    let mut sc_p = self.scratch.scores.handle;
+                    let mut out_p = self.scratch.shard_pairs.handle + (cand_pairs_u32 * 4) as u64;
+                    let mut ssu = dyn_score_stride as u32;
+                    let mut p0u = sub_pos0 as u32;
+                    let mut ratu = ratio as u32;
+                    let mut tku = self.cfg.index_topk as u32;
+                    let mut ks_u = k_start as u32;
+                    let mut ke_u = k_end as u32;
+                    let mut args: [*mut c_void; 8] = [
+                        &mut sc_p as *mut _ as *mut c_void,
+                        &mut out_p as *mut _ as *mut c_void,
+                        &mut ssu as *mut _ as *mut c_void,
+                        &mut p0u as *mut _ as *mut c_void,
+                        &mut ratu as *mut _ as *mut c_void,
+                        &mut tku as *mut _ as *mut c_void,
+                        &mut ks_u as *mut _ as *mut c_void,
+                        &mut ke_u as *mut _ as *mut c_void,
+                    ];
+                    // SAFETY: `scores` and `shard_pairs[cand_pairs_u32..total_pairs_u32]` cover `sub` rows.
+                    unsafe { self.k.select_topk_pairs_shard_batch.launch((sub as u32, 1, 1), (512, 1, 1), &mut args) }
+                        .map_err(cuda_err)?;
+                }
+
+                local_pairs_u32.resize(total_pairs_u32, 0);
+                self.dev
+                    .download_offset(&self.scratch.shard_pairs, 0, u32_as_bytes_mut(&mut local_pairs_u32))
+                    .map_err(cuda_err)?;
+                all_pairs_u32.resize(ws * total_pairs_u32, 0);
+                self.comm.allgather_u32(&local_pairs_u32, &mut all_pairs_u32)?;
+
+                if is_cand_src {
+                    merge_sharded_cand_blocks(
+                        &all_pairs_u32,
+                        ws,
+                        sub,
+                        total_pairs_u32,
+                        self.cfg.candidate_topk_blocks,
+                        self.cfg.candidate_block_size,
+                        self.cand_cap,
+                        sub_pos0,
+                        ratio,
+                        &mut merged_cand_idxs,
+                        &mut merged_cand_counts,
+                    );
+                    self.dev
+                        .upload_offset(&self.scratch.cand_idxs, t0 * self.cand_cap * 4, i32_as_bytes(&merged_cand_idxs))
+                        .map_err(cuda_err)?;
+                    self.dev
+                        .upload_offset(&self.scratch.cand_counts, t0 * 4, u32_as_bytes(&merged_cand_counts))
+                        .map_err(cuda_err)?;
+                }
+
+                let out_cols = self.cfg.index_topk.min(max_comp).max(pad_to);
+                if out_cols > 0 {
+                    merge_sharded_topk_slots(
+                        &all_pairs_u32,
+                        ws,
+                        sub,
+                        total_pairs_u32,
+                        cand_pairs_u32,
+                        self.cfg.index_topk,
+                        sub_pos0,
+                        ratio,
+                        idx_offset,
+                        out_cols,
+                        &mut merged_topk,
+                    );
+                    if sub == 1 {
+                        self.dev
+                            .upload_offset(
+                                &self.scratch.all_idxs,
+                                (t0 * out_stride + win) * 4,
+                                i32_as_bytes(&merged_topk),
+                            )
+                            .map_err(cuda_err)?;
+                    } else {
+                        self.dev
+                            .upload_offset(&self.scratch.shard_pairs, 0, i32_as_bytes(&merged_topk))
+                            .map_err(cuda_err)?;
+                        let mut src_p = self.scratch.shard_pairs.handle;
+                        let mut dst_p = out_sub;
+                        let mut cols_u = out_cols as u32;
+                        let mut dst_su = out_stride as u32;
+                        let mut args: [*mut c_void; 4] = [
+                            &mut src_p as *mut _ as *mut c_void,
+                            &mut dst_p as *mut _ as *mut c_void,
+                            &mut cols_u as *mut _ as *mut c_void,
+                            &mut dst_su as *mut _ as *mut c_void,
+                        ];
+                        // SAFETY: `shard_pairs` holds `[sub, out_cols]` i32s and `all_idxs` holds `sub` rows of `out_stride`.
+                        unsafe { self.k.scatter_i32_rows.launch((sub as u32, 1, 1), (256, 1, 1), &mut args) }
+                            .map_err(cuda_err)?;
+                    }
+                }
+                if let Some(t0_tk) = t_tk {
+                    self.dev.synchronize().map_err(cuda_err)?;
+                    tk_us += t0_tk.elapsed().as_micros() as u64;
+                }
+                t0 += sub;
+                continue;
+            }
             let cand_grid = self.cand_cap.min(max_comp);
             let active_cols = if use_cands { cand_grid } else { max_comp };
             // Compact 16-byte-aligned row stride avoids 2 MiB power-of-2 L2 set aliasing while
@@ -8068,6 +8520,7 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
             s.comp_lat_tmp,
             s.scores,
             s.block_scores,
+            s.shard_pairs,
             s.cand_idxs,
             s.cand_counts,
             s.all_idxs,
@@ -8079,5 +8532,238 @@ impl Drop for DeepseekV41Cuda<'_, '_> {
         ] {
             let _ = self.dev.free(b);
         }
+    }
+}
+
+/// Merges `world_size` per-rank local top-`topk` `(score_bits, global_slot)` pairs into the exact
+/// global top-`topk` ascending slot list per token, matching `deepseek_attn::select_topk_compressed`
+/// bit-for-bit (including lower-index tie-breaking and `-1` padding up to `out_cols`).
+#[allow(clippy::too_many_arguments)]
+fn merge_sharded_topk_slots(
+    all_pairs: &[u32],
+    world_size: usize,
+    sub: usize,
+    rank_stride_u32: usize,
+    rank_offset_u32: usize,
+    topk: usize,
+    sub_pos0: usize,
+    ratio: usize,
+    idx_offset: usize,
+    out_cols: usize,
+    out: &mut Vec<i32>,
+) {
+    out.clear();
+    out.resize(sub * out_cols, -1);
+    let mut cand: Vec<(f32, u32)> = Vec::with_capacity(world_size * topk);
+    for b in 0..sub {
+        let comp_b = (sub_pos0 + b + 1) / ratio;
+        let k = topk.min(comp_b);
+        if k == 0 {
+            continue;
+        }
+        cand.clear();
+        for r in 0..world_size {
+            let base = r * rank_stride_u32 + rank_offset_u32 + b * topk * 2;
+            for i in 0..topk {
+                let gidx = all_pairs[base + i * 2 + 1];
+                if gidx == u32::MAX {
+                    continue;
+                }
+                let score = f32::from_bits(all_pairs[base + i * 2]);
+                cand.push((score, gidx));
+            }
+        }
+        let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        if cand.len() > k {
+            cand.select_nth_unstable_by(k, cmp);
+            cand.truncate(k);
+        }
+        cand.sort_unstable_by_key(|&(_, idx)| idx);
+        let dst = &mut out[b * out_cols..b * out_cols + k.min(out_cols)];
+        for (slot, &(score, gidx)) in dst.iter_mut().zip(&cand) {
+            *slot = if score > f32::NEG_INFINITY { (gidx as usize + idx_offset) as i32 } else { -1 };
+        }
+    }
+}
+
+/// Merges `world_size` per-rank local top-`topk_blocks` `(score_bits, global_blk)` pairs into
+/// compact ascending `cand_idxs[b, 0..cand_counts[b]]`, matching `deepseek_attn::select_candidate_blocks`
+/// bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+fn merge_sharded_cand_blocks(
+    all_pairs: &[u32],
+    world_size: usize,
+    sub: usize,
+    rank_stride_u32: usize,
+    topk_blocks: usize,
+    block_size: usize,
+    cand_cap: usize,
+    sub_pos0: usize,
+    ratio: usize,
+    out_idxs: &mut Vec<i32>,
+    out_counts: &mut Vec<u32>,
+) {
+    out_idxs.clear();
+    out_idxs.resize(sub * cand_cap, -1);
+    out_counts.clear();
+    out_counts.resize(sub, 0);
+    let mut cand: Vec<(f32, u32)> = Vec::with_capacity(world_size * topk_blocks);
+    for b in 0..sub {
+        let comp_b = (sub_pos0 + b + 1) / ratio;
+        if comp_b == 0 || block_size == 0 || topk_blocks == 0 {
+            continue;
+        }
+        let num_blocks = comp_b.div_ceil(block_size);
+        let k = topk_blocks.min(num_blocks);
+        cand.clear();
+        for r in 0..world_size {
+            let base = r * rank_stride_u32 + b * topk_blocks * 2;
+            for i in 0..topk_blocks {
+                let gblk = all_pairs[base + i * 2 + 1];
+                if gblk == u32::MAX {
+                    continue;
+                }
+                let score = f32::from_bits(all_pairs[base + i * 2]);
+                cand.push((score, gblk));
+            }
+        }
+        let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        if cand.len() > k {
+            cand.select_nth_unstable_by(k, cmp);
+            cand.truncate(k);
+        }
+        cand.retain(|&(score, _)| score > f32::NEG_INFINITY);
+        cand.sort_unstable_by_key(|&(_, gblk)| gblk);
+        let dst = &mut out_idxs[b * cand_cap..(b + 1) * cand_cap];
+        let mut count = 0usize;
+        for &(_, gblk) in &cand {
+            let start = (gblk as usize) * block_size;
+            let end = (start + block_size).min(comp_b);
+            for slot in start..end {
+                if count >= cand_cap {
+                    break;
+                }
+                dst[count] = slot as i32;
+                count += 1;
+            }
+            if count >= cand_cap {
+                break;
+            }
+        }
+        out_counts[b] = count as u32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharded_topk_and_cand_block_merges_match_cpu_oracle_with_ties_and_neg_inf() {
+        let comp_len = 75usize;
+        let topk = 12usize;
+        let block_size = 8usize;
+        let topk_blocks = 4usize;
+        let cand_cap = topk_blocks * block_size;
+        let ws = 3usize;
+        // Include ties across shard boundaries, -inf entries, and varied magnitudes.
+        let mut scores = vec![0.0f32; comp_len];
+        for (i, s) in scores.iter_mut().enumerate() {
+            *s = match i % 11 {
+                0 => 5.0,
+                3 => f32::NEG_INFINITY,
+                7 => 5.0,
+                _ => ((i * 37) % 29) as f32 * 0.25 - 2.0,
+            };
+        }
+        let want_topk = deepseek_attn::select_topk_compressed(&scores, comp_len, None, topk, 128);
+        let want_mask = deepseek_attn::select_candidate_blocks(&scores, comp_len, topk_blocks, block_size);
+        let want_cands: Vec<i32> =
+            want_mask.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i as i32)).collect();
+
+        // Simulate 3-way block-aligned shard local top-k + cand-block pairs.
+        let total_blks = comp_len.div_ceil(block_size);
+        let rank_stride = (topk_blocks + topk) * 2;
+        let mut all_pairs = vec![0u32; ws * rank_stride];
+        for r in 0..ws {
+            let (b_start, b_count) = balanced_partition(total_blks, r, ws);
+            let k_start = (b_start * block_size).min(comp_len);
+            let k_end = ((b_start + b_count) * block_size).min(comp_len);
+
+            // Local block pairs
+            let mut blk_pairs: Vec<(f32, u32)> = (b_start..b_start + b_count)
+                .map(|gb| {
+                    let s = if gb == total_blks - 1 {
+                        f32::INFINITY
+                    } else {
+                        let lo = gb * block_size;
+                        let hi = ((gb + 1) * block_size).min(comp_len);
+                        scores[lo..hi].iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                    };
+                    (s, gb as u32)
+                })
+                .collect();
+            blk_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            blk_pairs.truncate(topk_blocks);
+            for i in 0..topk_blocks {
+                let off = r * rank_stride + i * 2;
+                if let Some(&(s, gb)) = blk_pairs.get(i) {
+                    all_pairs[off] = s.to_bits();
+                    all_pairs[off + 1] = gb;
+                } else {
+                    all_pairs[off] = f32::NEG_INFINITY.to_bits();
+                    all_pairs[off + 1] = u32::MAX;
+                }
+            }
+
+            // Local slot pairs
+            let mut slot_pairs: Vec<(f32, u32)> = (k_start..k_end).map(|i| (scores[i], i as u32)).collect();
+            slot_pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            slot_pairs.truncate(topk);
+            for i in 0..topk {
+                let off = r * rank_stride + topk_blocks * 2 + i * 2;
+                if let Some(&(s, gidx)) = slot_pairs.get(i) {
+                    all_pairs[off] = s.to_bits();
+                    all_pairs[off + 1] = gidx;
+                } else {
+                    all_pairs[off] = f32::NEG_INFINITY.to_bits();
+                    all_pairs[off + 1] = u32::MAX;
+                }
+            }
+        }
+
+        let mut got_cands = Vec::new();
+        let mut got_counts = Vec::new();
+        merge_sharded_cand_blocks(
+            &all_pairs,
+            ws,
+            1,
+            rank_stride,
+            topk_blocks,
+            block_size,
+            cand_cap,
+            comp_len - 1,
+            1,
+            &mut got_cands,
+            &mut got_counts,
+        );
+        assert_eq!(got_counts, vec![want_cands.len() as u32]);
+        assert_eq!(&got_cands[..want_cands.len()], want_cands.as_slice());
+
+        let mut got_topk = Vec::new();
+        merge_sharded_topk_slots(
+            &all_pairs,
+            ws,
+            1,
+            rank_stride,
+            topk_blocks * 2,
+            topk,
+            comp_len - 1,
+            1,
+            128,
+            topk,
+            &mut got_topk,
+        );
+        assert_eq!(got_topk, want_topk);
     }
 }

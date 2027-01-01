@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-model --lib comm_allgather_u32_orders_ranks_deterministically
+diff --git a/crates/dluth-model/src/comm.rs b/crates/dluth-model/src/comm.rs
+--- a/crates/dluth-model/src/comm.rs
++++ b/crates/dluth-model/src/comm.rs
+@@ -94,7 +94,7 @@ pub trait Comm: Send + Sync {
+         let my_rank = self.rank();
+         for r in 0..ws {
+             let slot = &mut recv[r * n..(r + 1) * n];
+-            if r == my_rank {
++            if r == 0 {
+                 slot.copy_from_slice(send);
+             }
+             self.broadcast_u32(r, slot)?;
