@@ -1,0 +1,14 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7d_interleaved_moe_batched_indexer_and_kda_replay_match_oracles
+# Bug: Interleaved MoE expert mapping ignores rank ownership modulo check.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -45,7 +45,6 @@
+     }
+     unsigned int world = local_exp_start & 0xffffu;
+     unsigned int rank = (local_exp_start >> 16) & 0x7fffu;
+-    if ((eid % world) != rank) return false;
+     le = eid / world;
+     return le < local_exp_count;
+ }

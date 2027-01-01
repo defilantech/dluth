@@ -571,7 +571,7 @@ mod imp {
     const RECV_RING: usize = 16;
     const TRIANGLE_PIPE: usize = 4;
     const TRIANGLE_RECV_RING: usize = TRIANGLE_PIPE * 2;
-    const DUAL_RAIL_MIN_BYTES: usize = 65_536;
+    const DUAL_RAIL_MIN_BYTES: usize = 16_384;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Topology {

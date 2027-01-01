@@ -4180,6 +4180,103 @@ fn ngram_suffix_draft(history: &[u32], anchor: u32, max_drafts: usize, min_ngram
     Vec::new()
 }
 
+/// Flat O(1) hash-chained 3-gram index covering the full context window (up to 512K+ tokens)
+/// without any 32K scan cap. Every token position `pos >= 2` is chained by `(t[pos-2], t[pos-1],
+/// t[pos])` in strictly descending recency order so lookups inspect the newest matches first and
+/// finish in microseconds regardless of prompt length.
+struct SuffixIndex {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    mask: usize,
+}
+
+impl SuffixIndex {
+    const MAX_CHAIN: usize = 64;
+
+    fn new(expected_tokens: usize) -> Self {
+        let buckets = (expected_tokens.saturating_mul(2)).next_power_of_two().clamp(4096, 1 << 19);
+        Self { head: vec![u32::MAX; buckets], prev: Vec::with_capacity(expected_tokens + 256), mask: buckets - 1 }
+    }
+
+    #[inline]
+    fn hash3(&self, a: u32, b: u32, c: u32) -> usize {
+        let x = (a as u64).wrapping_mul(0x9E37_79B1_85EB_CA87)
+            ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ (c as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+        ((x ^ (x >> 32)) as usize) & self.mask
+    }
+
+    /// Incrementally indexes any tokens appended to `tokens` since the previous `sync`.
+    fn sync(&mut self, tokens: &[u32]) {
+        let start = self.prev.len();
+        if tokens.len() <= start {
+            return;
+        }
+        self.prev.reserve(tokens.len() - start);
+        for pos in start..tokens.len() {
+            if pos >= 2 {
+                let h = self.hash3(tokens[pos - 2], tokens[pos - 1], tokens[pos]);
+                let old = self.head[h];
+                self.prev.push(old);
+                self.head[h] = pos as u32;
+            } else {
+                self.prev.push(u32::MAX);
+            }
+        }
+    }
+
+    /// Finds the longest matching n-gram (`min_ngram..=6`) in `history` ending with
+    /// `[ctx_tail.., anchor]` across the entire indexed context, breaking ties by most recent
+    /// occurrence. Returns up to `max_drafts` continuation tokens when at least 2 follow.
+    fn draft(&self, history: &[u32], ctx_tail: &[u32], anchor: u32, max_drafts: usize, min_ngram: usize) -> Vec<u32> {
+        let min_n = min_ngram.clamp(3, 6);
+        let max_n = 6.min(ctx_tail.len() + 1);
+        let len = history.len();
+        if max_drafts < 2 || max_n < min_n || len < min_n + 2 || ctx_tail.len() < 2 {
+            return Vec::new();
+        }
+        let tlen = ctx_tail.len();
+        let a = ctx_tail[tlen - 2];
+        let b = ctx_tail[tlen - 1];
+        let mut cur = self.head[self.hash3(a, b, anchor)];
+        let latest = len - 3;
+        let mut best_n = 0usize;
+        let mut best_idx = 0usize;
+        let mut inspected = 0usize;
+
+        while cur != u32::MAX && inspected < Self::MAX_CHAIN {
+            let idx = cur as usize;
+            cur = self.prev[idx];
+            if idx > latest || idx < 2 {
+                continue;
+            }
+            inspected += 1;
+            if history[idx] != anchor || history[idx - 1] != b || history[idx - 2] != a {
+                continue;
+            }
+            let mut matched = 3usize;
+            let cap = max_n.min(idx + 1);
+            while matched < cap && history[idx - matched] == ctx_tail[tlen - matched] {
+                matched += 1;
+            }
+            if matched >= min_n && matched > best_n {
+                best_n = matched;
+                best_idx = idx;
+                if best_n == max_n {
+                    break;
+                }
+            }
+        }
+
+        if best_n >= min_n {
+            let end = (best_idx + 1 + max_drafts).min(len);
+            history[best_idx + 1..end].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 struct NemoChonkServed {
     messages: Vec<Message>,
     tools: Vec<Tool>,
@@ -5586,6 +5683,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let mut hit_eos = false;
         let suffix_depth = if self.options.guesses > 0 { 15 } else { 0 };
         let mut suffix_cooldown = 0usize;
+        let mut suffix_idx = if suffix_depth > 0 { Some(SuffixIndex::new(prompt.tokens.len())) } else { None };
 
         let gen_started = Instant::now();
         let mut emit_deltas = |deltas: &mut Vec<Delta>,
@@ -5669,14 +5767,45 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 dspark_block.min(self.options.guesses).min(max_rem)
             };
 
+            if let Some(sidx) = suffix_idx.as_mut() {
+                sidx.sync(&all_tokens);
+            }
             let suffix_min_match = if dspark_want > 0 { 6 } else { 4 };
             let suffix_min_len = if dspark_want > 0 { 8 } else { 3 };
+            let extend_dspark_with_suffix = |ds_toks: &mut Vec<u32>, sidx: Option<&SuffixIndex>| {
+                let Some(sidx) = sidx else { return };
+                let rem = suffix_want.saturating_sub(ds_toks.len());
+                if rem < 4 || ds_toks.is_empty() || all_tokens.len() < 8 {
+                    return;
+                }
+                // Build the 5-token context tail immediately preceding `ds_toks.last()` across
+                // `[all_tokens.., ds_toks[..ds_toks.len() - 1]]` and extend on a 6-gram hit with
+                // >= 4 continuation tokens (avoiding 2-tile MoE overhead on short boilerplate hits).
+                let ds_anchor = *ds_toks.last().expect("checked non-empty");
+                let ds_prefix = &ds_toks[..ds_toks.len() - 1];
+                let mut tail_buf = [0u32; 5];
+                let total_pre = all_tokens.len() + ds_prefix.len();
+                let take = total_pre.min(5);
+                let start = total_pre - take;
+                for (k, slot) in tail_buf[..take].iter_mut().enumerate() {
+                    let p = start + k;
+                    *slot = if p < all_tokens.len() { all_tokens[p] } else { ds_prefix[p - all_tokens.len()] };
+                }
+                let ext = sidx.draft(&all_tokens, &tail_buf[..take], ds_anchor, rem, 6);
+                if ext.len() >= 4 {
+                    ds_toks.extend_from_slice(&ext);
+                }
+            };
             let (drafts, from_suffix) = if suffix_cooldown == 0
                 && suffix_want >= suffix_min_len
                 && all_tokens.len() > suffix_min_match
             {
                 let hist = &all_tokens[..all_tokens.len() - 1];
-                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, suffix_min_match);
+                let ctx_tail = &hist[hist.len().saturating_sub(5)..];
+                let cand = suffix_idx
+                    .as_ref()
+                    .map(|s| s.draft(hist, ctx_tail, last_tok, suffix_want, suffix_min_match))
+                    .unwrap_or_default();
                 if cand.len() >= suffix_min_len {
                     (cand, true)
                 } else if dspark_want > 0 {
@@ -5696,6 +5825,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                         }
                         ds_toks.truncate(keep_n);
                     }
+                    extend_dspark_with_suffix(&mut ds_toks, suffix_idx.as_ref());
                     (ds_toks, false)
                 } else {
                     (Vec::new(), false)
@@ -5715,6 +5845,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                     }
                     ds_toks.truncate(keep_n);
                 }
+                extend_dspark_with_suffix(&mut ds_toks, suffix_idx.as_ref());
                 (ds_toks, false)
             } else {
                 (Vec::new(), false)
@@ -6173,6 +6304,217 @@ mod tests {
         assert!(ngram_suffix_draft(&h3, 12, 1, 3).is_empty());
         let h4 = vec![1, 2, 3, 10, 11];
         assert!(ngram_suffix_draft(&h4, 12, 5, 3).is_empty());
+    }
+
+    #[test]
+    fn suffix_index_matches_full_context_beyond_32k_and_matches_oracle() {
+        use crate::engine::{ngram_suffix_draft, SuffixIndex};
+
+        // 1. Matches oracle identically across longest-match and most-recent tie-breaking cases.
+        let history = vec![
+            1, 2, 10, 11, 12, 99, 98, 97, // older 3-gram
+            8, 9, 10, 11, 12, 40, 41, 42, 43, // 5-gram match
+            5, 6, 10, 11, 12, 70, 71, 72, // newer 3-gram
+            8, 9, 10, 11, // trailing prefix before anchor=12
+        ];
+        let mut idx = SuffixIndex::new(history.len());
+        idx.sync(&history);
+        let tail = &history[history.len() - 5..];
+        assert_eq!(idx.draft(&history, tail, 12, 7, 3), ngram_suffix_draft(&history, 12, 7, 3));
+        assert_eq!(idx.draft(&history, tail, 12, 2, 3), vec![40, 41]);
+        assert!(idx.draft(&history, tail, 12, 7, 6).is_empty());
+
+        // 2. Finds a match placed 100K tokens back (well past the legacy 32K scan cap).
+        let mut long_hist: Vec<u32> = (0..100_000u32).map(|i| 1000 + (i % 50_000)).collect();
+        let needle = [77, 78, 79, 80, 81];
+        let continuation = [901, 902, 903, 904, 905, 906];
+        long_hist[40..45].copy_from_slice(&needle);
+        long_hist[45..51].copy_from_slice(&continuation);
+        // Append the prefix `[77, 78, 79, 80]` at the very end; anchor is `81`.
+        long_hist.extend_from_slice(&needle[..4]);
+        let mut long_idx = SuffixIndex::new(long_hist.len());
+        long_idx.sync(&long_hist);
+        assert!(ngram_suffix_draft(&long_hist, 81, 6, 5).is_empty(), "legacy 32K scan cannot see pos 40");
+        let got = long_idx.draft(&long_hist, &needle[..4], 81, 6, 5);
+        assert_eq!(got, continuation);
+
+        // 3. Incremental `sync` after appending a newer occurrence prefers the newer one.
+        let newer = [888, 889, 890];
+        long_hist.push(81);
+        long_hist.extend_from_slice(&newer);
+        long_hist.extend_from_slice(&needle[..4]);
+        long_idx.sync(&long_hist);
+        let got2 = long_idx.draft(&long_hist, &needle[..4], 81, 6, 5);
+        assert_eq!(got2[..3], newer);
+    }
+
+    #[test]
+    fn ling3_engine_hybrid_dspark_suffix_extension_is_lossless() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Engine, Ling3Engine, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::ling3::{Ling3Config, Ling3Ops, Ling3Snapshot};
+        use dluth_model::tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let cpu_plain =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let cpu_hybrid =
+            dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+
+        let user_text = "alpha beta gamma delta epsilon zeta";
+        let full_prompt = dluth_model::ling3::encode_chat(
+            &tok,
+            &[Message::text(Role::User, user_text)],
+            &[],
+            dluth_model::ling3::Ling3ChatOptions { enable_thinking: false, ..Default::default() },
+        )
+        .unwrap();
+        // Force target logits to follow a 16-token span from the user message. Mock DSpark drafts
+        // 3 tokens whose tail completes a 6-gram in `full_prompt` with >=4 continuation tokens,
+        // triggering hybrid suffix extension in the same verify sweep.
+        let guide = full_prompt[4..20].to_vec();
+        let prompt_len = full_prompt.len();
+        struct HybridMockLing3 {
+            inner: dluth_model::ling3::Ling3Cpu,
+            prompt_len: usize,
+            guide: Vec<u32>,
+            dspark_calls: usize,
+            max_verify_len: usize,
+        }
+        impl HybridMockLing3 {
+            fn apply_guide(&self, pos_after: usize, logits: &mut [f32]) {
+                let step = pos_after.saturating_sub(self.prompt_len);
+                if let Some(&t) = self.guide.get(step) {
+                    if (t as usize) < logits.len() {
+                        logits[t as usize] += 1000.0;
+                    }
+                }
+            }
+        }
+        impl Ling3Ops for HybridMockLing3 {
+            fn config(&self) -> &Ling3Config {
+                self.inner.config()
+            }
+            fn pos(&self) -> usize {
+                self.inner.pos()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.step(token)?;
+                self.apply_guide(self.inner.pos(), &mut l);
+                Ok(l)
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.prefill(tokens)?;
+                self.apply_guide(self.inner.pos(), &mut l);
+                Ok(l)
+            }
+            fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+                self.max_verify_len = self.max_verify_len.max(tokens.len());
+                let start_pos = self.inner.pos();
+                let mut out = self.inner.verify_tokens(tokens)?;
+                for (i, l) in out.iter_mut().enumerate() {
+                    self.apply_guide(start_pos + i + 1, l);
+                }
+                Ok(out)
+            }
+            fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+                self.inner.restore(snap)
+            }
+            fn dspark_block_size(&self) -> usize {
+                3
+            }
+            fn dspark_draft(
+                &mut self,
+                _last_token: u32,
+                max_drafts: usize,
+            ) -> Result<(Vec<u32>, Vec<f32>), dluth_model::ModelError> {
+                self.dspark_calls += 1;
+                let step = self.inner.pos().saturating_sub(self.prompt_len) + 1;
+                let end = (step + max_drafts.min(3)).min(self.guide.len());
+                if step < end {
+                    let toks = self.guide[step..end].to_vec();
+                    let confs = vec![0.99; toks.len()];
+                    Ok((toks, confs))
+                } else {
+                    Ok((Vec::new(), Vec::new()))
+                }
+            }
+        }
+
+        let opts_plain = Options {
+            name: "tiny-ling3".into(),
+            guesses: 0,
+            temperature: 0.0,
+            effort: Effort::None,
+            cache_bytes: 64 * 1024 * 1024,
+            ..Options::default()
+        };
+        let opts_hybrid = Options { guesses: 5, ..opts_plain.clone() };
+        let mut e_plain = Ling3Engine::new(
+            HybridMockLing3 { inner: cpu_plain, prompt_len, guide: guide.clone(), dspark_calls: 0, max_verify_len: 0 },
+            &tok,
+            opts_plain,
+        );
+        let mut e_hybrid = Ling3Engine::new(
+            HybridMockLing3 { inner: cpu_hybrid, prompt_len, guide, dspark_calls: 0, max_verify_len: 0 },
+            &tok,
+            opts_hybrid,
+        );
+        let req = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, user_text)],
+            tools: Vec::new(),
+            max_tokens: Some(18),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: None,
+            seed: Some(7),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: false,
+            effort: Some(Effort::None),
+        };
+        let mut out_plain = String::new();
+        let mut out_hybrid = String::new();
+        let (f_plain, u_plain) = e_plain
+            .chat(&req, &mut |d| {
+                if let crate::engine::Delta::Content(s) = d {
+                    out_plain.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        let (f_hybrid, u_hybrid) = e_hybrid
+            .chat(&req, &mut |d| {
+                if let crate::engine::Delta::Content(s) = d {
+                    out_hybrid.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(f_plain, f_hybrid);
+        assert_eq!(out_plain, out_hybrid, "hybrid DSpark + suffix extension must be lossless");
+        assert_eq!(u_plain.completion_tokens, u_hybrid.completion_tokens);
+        let m = e_hybrid.into_model();
+        assert!(m.dspark_calls >= 1, "mock DSpark must run");
+        assert!(
+            m.max_verify_len > 4,
+            "hybrid suffix extension must extend 3-token DSpark draft in same verify sweep (max_verify_len={})",
+            m.max_verify_len
+        );
     }
 
     #[test]

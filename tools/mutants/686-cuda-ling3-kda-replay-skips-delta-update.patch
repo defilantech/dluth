@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7d_interleaved_moe_batched_indexer_and_kda_replay_match_oracles
+# Bug: KDA recurrent replay drops the rank-1 delta-rule state update.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -7197,7 +7197,7 @@
+         float delta_j = spred_qtr[0][j];
+         #pragma unroll
+         for (unsigned int i = 0u; i < QTR; ++i) {
+-            s_reg[i] = fmaf(sk[row0 + i], delta_j, s_reg[i]);
++            s_reg[i] = s_reg[i];
+         }
+         __syncthreads();
+     }

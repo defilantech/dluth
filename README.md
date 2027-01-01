@@ -108,29 +108,33 @@ checked against.
   `ffmpeg`-decoded video containers). Runs on the CPU reference oracle (`dluth generate` with `--image` /
   `--video` and `dluth serve`, verified against seeded tiny BF16/FP8/NVFP4/MXFP4 fixtures and CPU DSpark +
   vision oracles) and across NVIDIA GB10 clusters via `dluth-cuda serve` (`--world-size`, `EP=3`/`TP=3` over
-  direct-mesh `libibverbs` RoCE v2 or TCP) using offline NVFP4 expert pre-sharding (`dluth-cuda shard-ling3`),
-  full-cacheline `K=256` Blackwell `m16n8k64` NVFP4 Tensor Core MoE, 2-row-per-warp FP8 and BF16 tiled GEMMs,
-  2-stage `cp.async` XOR-swizzled `128x64 K=128` `sm_121a` FP8 Tensor Core prefill, `64x64` `m16n8k16` BF16
-  Tensor Core prefill (MoE routers, CSA indexer, DSpark KV injection), 3-stage split-KDA prefill, 8-head
-  shared-KV tiled MLA (`l3_csa_mla_attn_gate_d512`), 4-pass 256-bucket IEEE-754 radix top-k CSA block
-  selection with 64-query tiled scoring, vocab-sharded `embed_tokens`, disjoint `work_arena` scratch aliasing,
-  compact BF16 or FP8 (`--kv-cache bf16|fp8`) CSA KV cache, BF16 prefill AllReduce, per-segment CUDA Graph
-  replay, rank-0-only GPU vision encoding (`vision.safetensors` or `DLUTH_LING3_VISION`, BF16 broadcast to
-  workers, SHA-256 visual-embedding and prefix cache isolation), and an optional GPU-resident 3-layer
-  bidirectional SWA-2048 MLA + NVFP4 routed-expert DSpark speculative drafter (`--draft`, O(1) GPU verify
-  rollback, lossless exact greedy match against `--guesses 0`). On a 3-node NVIDIA GB10 cluster (200GbE
-  dual-rail RoCE v2, `--context 524288`, `--kv-cache fp8`, `--prompt-batch 2048`, `--guesses 5`,
-  `--cache-mb 256`, `~104.6 GiB` estimated device footprint per node plus `862 MiB` rank-0 vision shard,
-  leaving `~3.2 GiB` free headroom per node), it boots from pre-sharded NVFP4 + DSpark + vision in `115.4 s`,
-  prefills cold prompts at `586.0` server prompt tokens/s at 5.8K (`9.88 s`), `573.3` tokens/s at 11.5K
-  (`20.04 s`), `550.7` tokens/s at 22.9K (`41.56 s`), `469.2` tokens/s at 72.1K (`153.66 s`), and `384.5`
-  tokens/s at 144.1K (`374.79 s`) with exact needle recall at every depth (a `3.9x` prefill speedup over the
-  initial `151` tokens/s baseline), decodes Rust code at `37.0` to `44.4` server tokens/s, code edits at
-  `55.9` to `81.6` tokens/s with lossless 15-token suffix verification (GPU pre-verify checkpointing),
-  `<tool_call>` JSON at `43.0` tokens/s (`77%` acceptance), multimodal image replies at `53.5` tokens/s
-  (`90%` acceptance, cached multi-turn image reuse in `0.25 s`), and flat long-context decode at 72K (`21.4`
-  tokens/s) and 144K (`19.3` tokens/s) vs 5.8K (`21.7` tokens/s), with end-to-end image and 8-frame temporal
-  video recognition under `1 s` multimodal prompt time.
+  direct-mesh `libibverbs` RoCE v2 or TCP) using offline group-balanced interleaved NVFP4 expert pre-sharding
+  (`dluth-cuda shard-ling3`, shard v2 `e % world_size == rank` with v1 backward compatibility), full-cacheline
+  `K=256` Blackwell `m16n8k64` NVFP4 Tensor Core MoE, 2-row-per-warp FP8 and BF16 tiled GEMMs, 2-stage
+  `cp.async` XOR-swizzled `128x64 K=128` `sm_121a` FP8 Tensor Core prefill with direct-BF16 epilogue, `64x64`
+  `m16n8k16` BF16 Tensor Core prefill (MoE routers, CSA indexer, DSpark KV injection), fused KDA conv1d+prep
+  and 3-stage split-KDA prefill, fused residual+RMSNorm+FP8 quantization, split-K and 8-head shared-KV tiled
+  MLA (`l3_csa_mla_attn_gate_d512_splitk_s1`), multi-query batched CSA indexer scoring
+  (`l3_csa_indexer_score_blocks_tc_batch`) with 4-pass 256-bucket IEEE-754 radix top-k block selection,
+  vocab-sharded `embed_tokens`, disjoint `work_arena` scratch aliasing, compact BF16 or FP8
+  (`--kv-cache bf16|fp8`) CSA KV cache, zero-copy `IBV_WR_RDMA_WRITE_WITH_IMM` AllGather with 16 KiB dual-rail
+  threshold, per-segment CUDA Graph replay (with folded `ar_f32` copy and captured pre-verify checkpoints),
+  rank-0-only GPU vision encoding (`vision.safetensors` or `DLUTH_LING3_VISION`, BF16 broadcast to workers,
+  SHA-256 visual-embedding and prefix cache isolation), an O(1) 512K-wide hash-indexed suffix matcher with
+  hybrid DSpark-tail extension, and an optional GPU-resident 3-layer bidirectional SWA-2048 MLA + NVFP4
+  routed-expert DSpark speculative drafter (`--draft`, zero-snapshot O(1) KDA replay rollback across
+  `batch = 2..=16`, lossless exact greedy match against `--guesses 0`). On a 3-node NVIDIA GB10 cluster (200GbE
+  dual-rail RoCE v2, `--context 524288`, `--kv-cache fp8`, `--prompt-batch 4096`, `--guesses 5`,
+  `--cache-mb 256`, `~104.6 GiB` estimated device footprint per node plus `862 MiB` rank-0 vision shard), it
+  boots from v2 interleaved NVFP4 + DSpark + vision in `85.2 s`, prefills cold prompts at `1,210.4` server
+  prompt tokens/s at 87.5K (`72.26 s`), `1,152.3` tokens/s at 179.4K (`155.73 s`), and `1,103.5` tokens/s at
+  260.7K (`236.27 s`) with exact needle recall at every depth (an `8.0x` prefill speedup over the initial `151`
+  tokens/s baseline), decodes Rust code at `43.3` server tokens/s (`97.0 ms/sweep`), short-context code edits
+  at `71.4` tokens/s (`83.2%` acceptance), `<tool_call>` JSON at `47.7` tokens/s (`94.2 ms/sweep`), long-context
+  prose at `30.2` to `33.4` tokens/s (`99.8` to `105.1 ms/sweep`, staying flat at `101.9 ms/sweep` / `33.4`
+  tokens/s at 260.7K context), and 145.2K long-context code edits (matching code ~144K tokens back via the
+  512K suffix index) at `65.8` tokens/s (`79.4%` acceptance), with cold image prefill in `0.43 s` (`0.17 s`
+  cached multi-turn reuse).
 
 On the GB10, Inkling 2 Mini generates about 28 tokens per second one token at a time and reads a prompt at
 about 135 to 270 tokens per second, depending on how much text is already there. With the draft head that

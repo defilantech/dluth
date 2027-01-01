@@ -1,0 +1,15 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --test ling3_cuda ling3_cuda_phase7d_interleaved_moe_batched_indexer_and_kda_replay_match_oracles
+# Bug: Batched CSA indexer reads query 0 for every query token t.
+diff --git a/crates/dluth-cuda/kernels/ling3.cu b/crates/dluth-cuda/kernels/ling3.cu
+--- a/crates/dluth-cuda/kernels/ling3.cu
++++ b/crates/dluth-cuda/kernels/ling3.cu
+@@ -7039,7 +7039,7 @@
+             for (unsigned int idx = tid; idx < INH * G8_PER_ROW; idx += 128u) {
+                 unsigned int hh = idx >> 4;
+                 unsigned int g8 = idx & 15u;
+-                const float4* qf = reinterpret_cast<const float4*>(iq + ((size_t)t * INH + hh) * IDIM + g8 * 8u);
++                const float4* qf = reinterpret_cast<const float4*>(iq + ((size_t)hh) * IDIM + g8 * 8u);
+                 float4 v0 = __ldg(&qf[0]);
+                 float4 v1 = __ldg(&qf[1]);
+                 uint4 packed;
