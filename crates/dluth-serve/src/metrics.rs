@@ -72,6 +72,7 @@ pub struct Metrics {
     cached_tokens: AtomicU64,
     guessed: AtomicU64,
     guessed_accepted: AtomicU64,
+    cancel_reclaims: AtomicU64,
     prompt_nanos: AtomicU64,
     generation_nanos: AtomicU64,
     ttft_nanos: AtomicU64,
@@ -150,6 +151,11 @@ impl Metrics {
         self.ttft_nanos.fetch_add(nanos(ttft.as_secs_f64()), Ordering::Relaxed);
     }
 
+    /// A cancelled active session whose slot was reclaimed before releasing its connection.
+    pub fn cancel_reclaim(&self) {
+        self.cancel_reclaims.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The whole body of `/metrics`, in the Prometheus text format 0.0.4. Buckets are
     /// stored per bound and cumulated here, so every series is rendered even at zero.
     pub fn render(&self) -> String {
@@ -204,6 +210,12 @@ impl Metrics {
             "dluth_guessed_accepted_total",
             "Drafted tokens the model kept.",
             self.guessed_accepted.load(Ordering::Relaxed),
+        );
+        counter(
+            &mut out,
+            "dluth_cancel_reclaim_total",
+            "Cancelled active sessions whose KV slots were reclaimed.",
+            self.cancel_reclaims.load(Ordering::Relaxed),
         );
         counter_secs(
             &mut out,
@@ -285,6 +297,9 @@ dluth_guessed_total 0
 # HELP dluth_guessed_accepted_total Drafted tokens the model kept.
 # TYPE dluth_guessed_accepted_total counter
 dluth_guessed_accepted_total 0
+# HELP dluth_cancel_reclaim_total Cancelled active sessions whose KV slots were reclaimed.
+# TYPE dluth_cancel_reclaim_total counter
+dluth_cancel_reclaim_total 0
 # HELP dluth_prompt_seconds_total Seconds spent reading prompts.
 # TYPE dluth_prompt_seconds_total counter
 dluth_prompt_seconds_total 0.000000
@@ -334,6 +349,7 @@ dluth_time_to_first_token_seconds_count 0
             ..Usage::default()
         };
         metrics.reply(&usage, Some(Duration::from_millis(300)));
+        metrics.cancel_reclaim();
         let rendered = metrics.render();
         for line in [
             "dluth_requests_total{outcome=\"success\"} 2",
@@ -346,6 +362,7 @@ dluth_time_to_first_token_seconds_count 0
             "dluth_cached_tokens_total 2",
             "dluth_guessed_total 5",
             "dluth_guessed_accepted_total 4",
+            "dluth_cancel_reclaim_total 1",
             "dluth_prompt_seconds_total 1.500000",
             "dluth_generation_seconds_total 2.000000",
             "dluth_time_to_first_token_seconds_bucket{le=\"0.25\"} 0",

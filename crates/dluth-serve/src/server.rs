@@ -791,7 +791,42 @@ fn finish_cancelled_conn(engine: &mut dyn Engine, conn: ActiveConn, metrics: &Me
         metrics.reply(&usage, Some(first.saturating_duration_since(conn.picked_up)));
     }
     log(&log_line(conn.number, &usage, Finish::Stop.name(), false));
+    metrics.cancel_reclaim();
     metrics.answered();
+}
+
+/// Reclaims any disconnected or stalled active sessions and writes SSE keepalives before
+/// queued follow-up requests are admitted, so a rapid cancel-and-resend reuses the warm KV
+/// slot instead of allocating a cold slot or hitting max-batch saturation.
+fn reclaim_cancelled_conns(
+    engine: &mut dyn Engine,
+    active: &mut Vec<ActiveConn>,
+    config: &Config,
+    log: &mut dyn FnMut(&str),
+) {
+    let mut idx = 0;
+    while idx < active.len() {
+        let mut drop_conn = peer_closed_nonblocking(&active[idx].stream);
+        if !drop_conn
+            && active[idx].request.stream
+            && active[idx].first_token.is_none()
+            && !config.keepalive.is_zero()
+            && active[idx].last_ping.elapsed() >= config.keepalive
+        {
+            active[idx].last_ping = Instant::now();
+            active[idx].start_stream();
+            let _ = http::write_comment(&mut active[idx].out_buf, "keepalive");
+        }
+        if !drop_conn && active[idx].flush(config.patience) == FlushState::Dead {
+            drop_conn = true;
+        }
+        if drop_conn {
+            let conn = active.remove(idx);
+            finish_cancelled_conn(engine, conn, &config.metrics, log);
+        } else {
+            idx += 1;
+        }
+    }
 }
 
 fn admit_batched_job(
@@ -872,7 +907,12 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
     let mut channel_closed = false;
 
     loop {
-        // 1. Drain newly arrived jobs up to `max_batch`. When idle, block on `queue`.
+        // 1. Reclaim disconnected/stalled active peers BEFORE admitting queued follow-ups so
+        // rapid cancel-and-retry loops reuse the hot KV slot instead of cold-starting another.
+        reclaim_cancelled_conns(engine, &mut active, config, log);
+        draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
+
+        // 2. Drain newly arrived jobs up to `max_batch`. When idle, block on `queue`.
         if active.is_empty() {
             if channel_closed {
                 break;
@@ -908,31 +948,8 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
             }
         }
 
-        // 2. Check active peers for disconnect, SSE prefill keepalive, and non-blocking flush.
-        let mut idx = 0;
-        while idx < active.len() {
-            let mut drop_conn = peer_closed_nonblocking(&active[idx].stream);
-            if !drop_conn
-                && active[idx].request.stream
-                && active[idx].first_token.is_none()
-                && !config.keepalive.is_zero()
-                && active[idx].last_ping.elapsed() >= config.keepalive
-            {
-                active[idx].last_ping = Instant::now();
-                active[idx].start_stream();
-                let _ = http::write_comment(&mut active[idx].out_buf, "keepalive");
-            }
-            if !drop_conn && active[idx].flush(config.patience) == FlushState::Dead {
-                drop_conn = true;
-            }
-            if drop_conn {
-                let conn = active.remove(idx);
-                finish_cancelled_conn(engine, conn, &config.metrics, log);
-            } else {
-                idx += 1;
-            }
-        }
-
+        // Check newly admitted peers too before launching a step.
+        reclaim_cancelled_conns(engine, &mut active, config, log);
         draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
 
         if active.is_empty() {
