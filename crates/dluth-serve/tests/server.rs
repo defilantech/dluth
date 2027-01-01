@@ -1528,3 +1528,149 @@ fn queued_streaming_requests_receive_keepalives_and_drop_when_client_leaves() {
     );
     server.finish();
 }
+
+/// Verifies that `serve_batched` reclaims a cancelled active session's hot KV slot BEFORE
+/// admitting a queued follow-up request, and leaks zero slots across repeated abort-and-retry
+/// cycles.
+#[test]
+fn batched_scheduler_reclaims_cancelled_slot_before_admitting_followup() {
+    struct ReclaimOrderEngine {
+        next_id: u64,
+        active: Vec<(SessionId, String, usize)>,
+        hot_reclaimed: bool,
+        reclaimed_hits: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        step_entered: Arc<AtomicBool>,
+    }
+
+    impl Engine for ReclaimOrderEngine {
+        fn name(&self) -> &str {
+            "reclaim-order"
+        }
+
+        fn chat(
+            &mut self,
+            _request: &ChatRequest,
+            _sink: &mut dyn FnMut(Delta) -> bool,
+        ) -> Result<(Finish, Usage), EngineError> {
+            unreachable!("max_batch > 1 must use batched scheduler")
+        }
+
+        fn max_batch(&self) -> usize {
+            2
+        }
+
+        fn admit(&mut self, request: ChatRequest) -> Result<SessionId, EngineError> {
+            let asked = request.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            assert!(self.active.len() < 2, "admitted past max_batch");
+            if asked == "retry" && self.hot_reclaimed {
+                self.reclaimed_hits.fetch_add(1, Ordering::SeqCst);
+                self.hot_reclaimed = false;
+            }
+            self.next_id += 1;
+            let id = SessionId(self.next_id);
+            self.active.push((id, asked, 0));
+            Ok(id)
+        }
+
+        fn step_batch(&mut self) -> Vec<SessionEvent> {
+            self.step_entered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+            let mut events = Vec::new();
+            let mut done = Vec::new();
+            for (idx, (id, prompt, step)) in self.active.iter_mut().enumerate() {
+                let pieces = if prompt == "abort-me" { 40 } else { 1 };
+                if *step < pieces {
+                    events.push(SessionEvent::Delta { id: *id, delta: Delta::Content("ok".into()) });
+                    *step += 1;
+                }
+                if *step >= pieces {
+                    done.push(idx);
+                }
+            }
+            for idx in done.into_iter().rev() {
+                let (id, _, steps) = self.active.remove(idx);
+                events.push(SessionEvent::Finished {
+                    id,
+                    finish: Finish::Stop,
+                    usage: Usage { prompt_tokens: 4, completion_tokens: steps, sweeps: steps, ..Usage::default() },
+                });
+            }
+            events
+        }
+
+        fn cancel_session(&mut self, id: SessionId) -> Option<Usage> {
+            let pos = self.active.iter().position(|(sid, _, _)| *sid == id)?;
+            let (_, prompt, steps) = self.active.remove(pos);
+            if prompt == "abort-me" {
+                self.hot_reclaimed = true;
+            }
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+            Some(Usage { prompt_tokens: 4, completion_tokens: steps, sweeps: steps, ..Usage::default() })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let reclaimed_hits = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let step_entered = Arc::new(AtomicBool::new(false));
+    let (stop_flag, hits_bg, cancel_bg, step_bg) =
+        (flag.clone(), reclaimed_hits.clone(), cancelled.clone(), step_entered.clone());
+    let thread = std::thread::spawn(move || {
+        let mut engine = ReclaimOrderEngine {
+            next_id: 0,
+            active: Vec::new(),
+            hot_reclaimed: false,
+            reclaimed_hits: hits_bg,
+            cancelled: cancel_bg,
+            step_entered: step_bg,
+        };
+        serve(listener, &mut engine, Config { queue: 8, ..Config::default() }, stop_flag, &mut |_| {}).unwrap();
+    });
+
+    // Repeat cancel-and-immediate-retry cycles while step_batch is in flight.
+    // Because max_batch is 2, an engine that admits before reclaiming would admit "retry"
+    // into slot 1 before calling cancel_session("abort-me"), missing `hot_reclaimed`.
+    const CYCLES: usize = 6;
+    for _ in 0..CYCLES {
+        step_entered.store(false, Ordering::SeqCst);
+        let body = chat("abort-me", r#","stream":true"#);
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        // Wait until `step_batch` is sleeping on "abort-me".
+        for _ in 0..40 {
+            if step_entered.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(step_entered.load(Ordering::SeqCst), "abort-me never entered step_batch");
+        // Drop client A and immediately send follow-up "retry" while step_batch is still sleeping.
+        drop(client);
+        let (status, reply) = post(addr, &chat("retry", ""), "");
+        assert_eq!(status, 200, "retry failed: {reply}");
+        assert_eq!(json(&reply)["choices"][0]["message"]["content"], "ok");
+    }
+
+    assert_eq!(cancelled.load(Ordering::SeqCst), CYCLES);
+    assert_eq!(
+        reclaimed_hits.load(Ordering::SeqCst),
+        CYCLES,
+        "every follow-up must see the cancelled slot reclaimed before admission"
+    );
+    let (status, idle_body) = get(addr, "/idle");
+    assert_eq!(status, 200, "slots leaked after cancel-reclaim cycles: {idle_body}");
+    let (status, metrics) = get(addr, "/metrics");
+    assert_eq!(status, 200);
+    assert!(metrics.contains(&format!("dluth_cancel_reclaim_total {CYCLES}")), "{metrics}");
+
+    stop(addr, &flag);
+    thread.join().unwrap();
+}

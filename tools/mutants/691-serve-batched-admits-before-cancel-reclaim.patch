@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server batched_scheduler_reclaims_cancelled_slot_before_admitting_followup
+# Bug: serve_batched admits queued follow-up requests before reclaiming cancelled active slots.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -881,8 +881,6 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
+     loop {
+         // 1. Reclaim disconnected/stalled active peers BEFORE admitting queued follow-ups so
+         // rapid cancel-and-retry loops reuse the hot KV slot instead of cold-starting another.
+-        reclaim_cancelled_conns(engine, &mut active, config, log);
+-        draining.retain_mut(|d| d.flush(config.patience) == FlushState::Pending);
+ 
+         // 2. Drain newly arrived jobs up to `max_batch`. When idle, block on `queue`.
+         if active.is_empty() {
