@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve chat_template_kwargs_enable_thinking_maps_to_effort_and_yields_to_reasoning_effort
+# Bug: Chat request parser ignores chat_template_kwargs.enable_thinking.
+diff --git a/crates/dluth-serve/src/api.rs b/crates/dluth-serve/src/api.rs
+--- a/crates/dluth-serve/src/api.rs
++++ b/crates/dluth-serve/src/api.rs
+@@ -330,7 +330,7 @@
+                 return Err("`chat_template_kwargs.enable_thinking` is not a boolean".into());
+             };
+             if effort.is_none() {
+-                effort = Some(if enabled { Effort::High } else { Effort::None });
++                let _ = enabled;
+             }
+         }
+     }

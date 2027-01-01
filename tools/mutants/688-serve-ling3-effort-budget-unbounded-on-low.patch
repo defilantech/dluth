@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve ling3_effort_thinking_budget_and_forced_think_close_respect_overrides
+# Bug: Ling-3.3 reasoning_effort low returns unbounded (0) thinking budget instead of 1536.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5598,7 +5598,7 @@
+     match effort {
+         Effort::None => 0,
+         Effort::Minimal => 512,
+-        Effort::Low => 1_536,
++        Effort::Low => 0,
+         Effort::Medium => 4_096,
+         Effort::High => 8_192,
+         Effort::XHigh => 0,

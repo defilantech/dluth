@@ -4,7 +4,8 @@
 //! `video` frame-array data URIs, assistant `tool_calls`, and `tool` results), `tools`
 //! (function definitions), `tool_choice` (`auto` or `none`), `max_completion_tokens` or
 //! `max_tokens`, `temperature`, `top_p`, `top_k`, `presence_penalty`, `thinking_budget`,
-//! `seed`, `stop`, `stream`, `stream_options.include_usage`, `reasoning_effort`. What is
+//! `seed`, `stop`, `stream`, `stream_options.include_usage`, `reasoning_effort`, and
+//! `chat_template_kwargs.enable_thinking`. What is
 //! refused, because answering without it would not be what was asked for: non-function
 //! tools, forced `tool_choice`, more than one choice, remote media URLs, unsupported
 //! content types. Everything else is ignored.
@@ -316,11 +317,24 @@ pub fn parse_chat(body: &[u8]) -> Result<ChatRequest, String> {
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("`stop` is neither a string nor a list of strings".into()),
     };
-    let effort = match root.get("reasoning_effort") {
+    let mut effort = match root.get("reasoning_effort") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => Some(parse_effort(name)?),
         Some(_) => return Err("`reasoning_effort` is not a string".into()),
     };
+    if let Some(kwargs) = root.get("chat_template_kwargs").filter(|v| !v.is_null()) {
+        let Some(obj) = kwargs.as_object() else {
+            return Err("`chat_template_kwargs` is not a JSON object".into());
+        };
+        if let Some(flag) = obj.get("enable_thinking").filter(|v| !v.is_null()) {
+            let Some(enabled) = flag.as_bool() else {
+                return Err("`chat_template_kwargs.enable_thinking` is not a boolean".into());
+            };
+            if effort.is_none() {
+                effort = Some(if enabled { Effort::High } else { Effort::None });
+            }
+        }
+    }
     Ok(ChatRequest {
         model: root.get("model").and_then(Value::as_str).map(str::to_string),
         messages,
@@ -689,10 +703,34 @@ mod tests {
             (r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":"many"}"#, "`max_tokens`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"stop":[1]}"#, "`stop`"),
             (r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"extreme"}"#, "extreme"),
+            (r#"{"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":"no"}"#, "`chat_template_kwargs`"),
+            (
+                r#"{"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"enable_thinking":"yes"}}"#,
+                "`chat_template_kwargs.enable_thinking`",
+            ),
         ] {
             let e = parse(body).unwrap_err();
             assert!(e.contains(word), "{body}: {e}");
         }
+    }
+
+    #[test]
+    fn chat_template_kwargs_enable_thinking_maps_to_effort_and_yields_to_reasoning_effort() {
+        let off =
+            parse(r#"{"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"enable_thinking":false}}"#)
+                .unwrap();
+        assert_eq!(off.effort, Some(Effort::None));
+
+        let on =
+            parse(r#"{"messages":[{"role":"user","content":"x"}],"chat_template_kwargs":{"enable_thinking":true}}"#)
+                .unwrap();
+        assert_eq!(on.effort, Some(Effort::High));
+
+        let explicit = parse(
+            r#"{"messages":[{"role":"user","content":"x"}],"reasoning_effort":"low","chat_template_kwargs":{"enable_thinking":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.effort, Some(Effort::Low));
     }
 
     #[test]
