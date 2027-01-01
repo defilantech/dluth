@@ -6,7 +6,7 @@
 //! new messages, only the new messages are fed: the model still holds the rest. Anything
 //! else starts the sequence from its first token.
 
-use crate::api::{ChatRequest, Usage};
+use crate::api::{ChatRequest, ModelCapabilities, ModelInfo, Usage};
 use crate::cache::{media_prefix_matches, MediaKey, PrefixCache};
 use crate::reply::{
     DeepseekV41Markers, DeepseekV41ReplyReader, Delta, Ling3Markers, Ling3ReplyReader, Markers, MuseGlimmerMarkers,
@@ -110,6 +110,11 @@ pub enum SessionEvent {
 pub trait Engine {
     /// The name the model is listed under.
     fn name(&self) -> &str;
+
+    /// Metadata advertised on `GET /v1/models` (context length and supported capabilities).
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo { id: self.name().to_string(), context_length: 0, capabilities: ModelCapabilities::default() }
+    }
 
     /// Answers `request`, handing each piece of the reply to `sink` as it is produced.
     /// `sink` returns false when nobody is listening any more, which ends the reply.
@@ -326,6 +331,14 @@ impl<'w, 't, O: Ops> InklingEngine<'w, 't, O> {
 impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
     fn name(&self) -> &str {
         &self.options.name
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.capacity(),
+            capabilities: ModelCapabilities { tools: false, vision: false, video: false, reasoning: true },
+        }
     }
 
     fn chat(
@@ -1428,6 +1441,19 @@ impl<'w, 't, O: Qwen4Ops> Qwen4Engine<'w, 't, O> {
 impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
     fn name(&self) -> &str {
         &self.options.name
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.capacity(),
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: self.vision.is_some(),
+                video: self.vision.is_some() && self.video_prep.is_some(),
+                reasoning: true,
+            },
+        }
     }
 
     fn chat(
@@ -2750,6 +2776,19 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         &self.options.name
     }
 
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.capacity(),
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: self.vision.is_some(),
+                video: false,
+                reasoning: true,
+            },
+        }
+    }
+
     fn chat(
         &mut self,
         request: &ChatRequest,
@@ -3732,6 +3771,19 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         &self.options.name
     }
 
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.max_seq(),
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: self.vision.is_some(),
+                video: self.vision.is_some() && self.video_cfg.is_some(),
+                reasoning: true,
+            },
+        }
+    }
+
     fn chat(
         &mut self,
         request: &ChatRequest,
@@ -4525,6 +4577,19 @@ impl<'t, O: NemoChonkOps> NemoChonkEngine<'t, O> {
 impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
     fn name(&self) -> &str {
         &self.options.name
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.ops().max_seq(),
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: self.vision.is_some(),
+                video: false,
+                reasoning: true,
+            },
+        }
     }
 
     fn chat(
@@ -5641,6 +5706,19 @@ fn ling3_has_post_think_output(content: &str, tool_calls: &[ToolCall], reader: &
 impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
     fn name(&self) -> &str {
         &self.options.name
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: self.options.name.clone(),
+            context_length: self.model.max_seq(),
+            capabilities: ModelCapabilities {
+                tools: true,
+                vision: self.vision.is_some(),
+                video: self.vision.is_some() && self.video_prep.is_some(),
+                reasoning: true,
+            },
+        }
     }
 
     fn chat(

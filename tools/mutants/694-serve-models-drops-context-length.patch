@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --lib api::tests::responses_are_the_shapes_clients_expect
+# Bug: GET /v1/models omits context_length from the serialized model entry.
+diff --git a/crates/dluth-serve/src/api.rs b/crates/dluth-serve/src/api.rs
+--- a/crates/dluth-serve/src/api.rs
++++ b/crates/dluth-serve/src/api.rs
+@@ -479,7 +479,6 @@ pub fn models(info: &ModelInfo, created: u64) -> String {
+             "object": "model",
+             "created": created,
+             "owned_by": "dluth",
+-            "context_length": info.context_length,
+             "capabilities": {
+                 "tools": info.capabilities.tools,
+                 "vision": info.capabilities.vision,

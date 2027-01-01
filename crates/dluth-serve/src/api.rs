@@ -480,9 +480,41 @@ pub fn error(message: &str, kind: &str, code: &str) -> String {
     json!({"error": {"message": message, "type": kind, "code": code}}).to_string()
 }
 
-pub fn models(name: &str, created: u64) -> String {
-    json!({"object": "list", "data": [{"id": name, "object": "model", "created": created, "owned_by": "dluth"}]})
-        .to_string()
+/// Static capabilities advertised for the served model in `GET /v1/models`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelCapabilities {
+    pub tools: bool,
+    pub vision: bool,
+    pub video: bool,
+    pub reasoning: bool,
+}
+
+/// Metadata describing the served model returned by `GET /v1/models`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_length: usize,
+    pub capabilities: ModelCapabilities,
+}
+
+pub fn models(info: &ModelInfo, created: u64) -> String {
+    json!({
+        "object": "list",
+        "data": [{
+            "id": info.id,
+            "object": "model",
+            "created": created,
+            "owned_by": "dluth",
+            "context_length": info.context_length,
+            "capabilities": {
+                "tools": info.capabilities.tools,
+                "vision": info.capabilities.vision,
+                "video": info.capabilities.video,
+                "reasoning": info.capabilities.reasoning,
+            }
+        }]
+    })
+    .to_string()
 }
 
 #[cfg(test)]
@@ -784,7 +816,17 @@ mod tests {
         assert_eq!(v["error"]["message"], "no \"such\" thing");
         assert_eq!(v["error"]["type"], "invalid_request_error");
         assert_eq!(v["error"]["code"], "context_length_exceeded");
-        let v: Value = serde_json::from_str(&models("inkling-2-mini", 5)).unwrap();
+        let info = ModelInfo {
+            id: "inkling-2-mini".into(),
+            context_length: 8192,
+            capabilities: ModelCapabilities { tools: false, vision: false, video: false, reasoning: true },
+        };
+        let v: Value = serde_json::from_str(&models(&info, 5)).unwrap();
         assert_eq!(v["data"][0]["id"], "inkling-2-mini");
+        assert_eq!(v["data"][0]["context_length"], 8192);
+        assert_eq!(v["data"][0]["capabilities"]["tools"], false);
+        assert_eq!(v["data"][0]["capabilities"]["vision"], false);
+        assert_eq!(v["data"][0]["capabilities"]["video"], false);
+        assert_eq!(v["data"][0]["capabilities"]["reasoning"], true);
     }
 }
