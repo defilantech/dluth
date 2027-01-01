@@ -429,12 +429,13 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
         return refuse(&mut stream, 404, "there is nothing at this path");
     }
     if let Some(key) = &config.api_key {
-        // `Bearer <key>`; the scheme's name in any case.
-        let given = request
+        // Accept either `Authorization: Bearer <key>` (scheme case-insensitive) or `X-API-Key: <key>`.
+        let bearer = request
             .header("authorization")
             .and_then(|h| h.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-            .map_or("", |(_, key)| key);
+            .map(|(_, key)| key);
+        let given = bearer.or_else(|| request.header("x-api-key")).unwrap_or("");
         if !same(given, key) {
             config.metrics.request(Outcome::Refused);
             return refuse(&mut stream, 401, "a valid API key is needed");

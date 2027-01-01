@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-model --lib min_p_filters_below_threshold
+# Bug: Sampler::pick_near ignores min_p filtering.
+diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
+--- a/crates/dluth-model/src/inkling/sample.rs
++++ b/crates/dluth-model/src/inkling/sample.rs
+@@ -445,7 +445,7 @@ impl Sampler {
+         if self.top_k > 0 {
+             near.truncate(self.top_k);
+         }
+-        if self.min_p > 0.0 && near.len() > 1 {
++        if false && self.min_p > 0.0 && near.len() > 1 {
+             let threshold = self.min_p as f64 * near[0].1;
+             let keep = near.iter().take_while(|(_, w)| *w >= threshold).count().max(1);
+             near.truncate(keep);

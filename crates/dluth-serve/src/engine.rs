@@ -189,6 +189,8 @@ pub struct Options {
     pub top_p: f32,
     /// Used when a request does not say (`0` disables top-k filtering).
     pub top_k: usize,
+    /// Used when a request does not say (`0.0` disables min-p filtering).
+    pub min_p: f32,
     /// Used when a request does not say (`0.0` disables presence penalty).
     pub presence_penalty: f32,
     /// Maximum reasoning tokens before forcing `</think>` on Qwen4 (`0` disables the cap).
@@ -210,6 +212,7 @@ impl Default for Options {
             temperature: 1.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
             presence_penalty: 0.0,
             thinking_budget: 0,
             effort: Effort::High,
@@ -400,7 +403,8 @@ impl<O: Ops> Engine for InklingEngine<'_, '_, O> {
                     .map_or(0, |d| d.as_nanos() as u64);
                 nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
-        });
+        })
+        .with_min_p(request.min_p.unwrap_or(self.options.min_p));
         // With no guesses asked for, the drafter is neither asked nor told of anything:
         // keeping one in step costs time, and this engine never changes its mind.
         let mut nothing = dluth_model::inkling::NoDraft;
@@ -1494,7 +1498,8 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     .map_or(0, |d| d.as_nanos() as u64);
                 nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
-        });
+        })
+        .with_min_p(request.min_p.unwrap_or(self.options.min_p));
         if effort != Qwen4Effort::Off {
             // Reset presence_penalty when `</think>` closes so words discussed during
             // reasoning never penalize tool names, JSON keys or final answer tokens.
@@ -1911,7 +1916,8 @@ impl<O: Qwen4Ops> Engine for Qwen4Engine<'_, '_, O> {
                     .map_or(0, |d| d.as_nanos() as u64);
                 nanos ^ id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
-        });
+        })
+        .with_min_p(request.min_p.unwrap_or(self.options.min_p));
         if effort != Qwen4Effort::Off {
             sampler.reset_seen_on(self.markers.think_close);
         }
@@ -2805,7 +2811,8 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                     .map_or(0, |d| d.as_nanos() as u64);
                 nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
-        });
+        })
+        .with_min_p(request.min_p.unwrap_or(self.options.min_p));
         if effort.is_thinking() {
             sampler.reset_seen_on(self.markers.think_close);
         }
@@ -3878,7 +3885,8 @@ impl<O: MuseGlimmerOps> Engine for MuseGlimmerEngine<'_, O> {
         let prompt_seconds = prompt_started.elapsed().as_secs_f64();
 
         let gen_started = Instant::now();
-        let mut sampler = Sampler::new(self.effective_sampling(request));
+        let mut sampler =
+            Sampler::new(self.effective_sampling(request)).with_min_p(request.min_p.unwrap_or(self.options.min_p));
         let greedy_fast = sampler.is_greedy_no_penalty();
         let top_k_fast = sampler.effective_top_k().filter(|&k| k > 1 && k <= 64);
 
@@ -4690,7 +4698,7 @@ impl<O: NemoChonkOps> Engine for NemoChonkEngine<'_, O> {
 
         self.next_call_seq += 1;
         let sampling = self.effective_sampling(request);
-        let mut sampler = Sampler::new(sampling);
+        let mut sampler = Sampler::new(sampling).with_min_p(request.min_p.unwrap_or(self.options.min_p));
         let mut reader =
             NemoChonkReplyReader::new(self.tokenizer, self.markers, format!("call_{}", self.next_call_seq));
         let mut stop_filter = StopFilter::new(&request.stop);
@@ -5705,7 +5713,8 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                     .map_or(0, |d| d.as_nanos() as u64);
                 nanos ^ self.requests.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             }),
-        });
+        })
+        .with_min_p(request.min_p.unwrap_or(self.options.min_p));
         if thinking {
             sampler.reset_seen_on(self.markers.think_close);
         }
@@ -6231,6 +6240,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(1),
@@ -6549,6 +6559,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(7),
@@ -6611,6 +6622,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: Some(2),
             seed: Some(1),
@@ -6790,6 +6802,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: Some(2),
             seed: Some(1),
@@ -6909,6 +6922,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(1),
@@ -6997,6 +7011,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(7),
@@ -7240,6 +7255,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(1),
@@ -7388,6 +7404,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(7),
@@ -7488,6 +7505,7 @@ mod tests {
             temperature: Some(0.0),
             top_p: None,
             top_k: None,
+            min_p: None,
             presence_penalty: None,
             thinking_budget: None,
             seed: Some(1),

@@ -256,14 +256,18 @@ fn a_key_is_asked_for_when_one_is_set() {
     assert_eq!(post(server.addr, &chat("hi", ""), "Authorization: Bearer s3cret-kez\r\n").0, 401);
     assert_eq!(post(server.addr, &chat("hi", ""), "Authorization: Bearer s3cret-key-and-more\r\n").0, 401);
     assert_eq!(post(server.addr, &chat("hi", ""), "Authorization: s3cret-key\r\n").0, 401);
+    assert_eq!(post(server.addr, &chat("hi", ""), "X-API-Key: wrong-key\r\n").0, 401);
     assert_eq!(post(server.addr, &chat("hi", ""), "authorization: bearer s3cret-key\r\n").0, 200);
+    assert_eq!(post(server.addr, &chat("hi-xkey", ""), "X-API-Key: s3cret-key\r\n").0, 200);
     let (status, body) = get(server.addr, "/v1/models");
     assert_eq!(
         (status, json(&body)["error"]["type"].as_str(), json(&body)["error"]["code"].as_str()),
         (401, Some("authentication_error"), Some("invalid_api_key"))
     );
     assert_eq!(send(server.addr, "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer s3cret-key\r\n\r\n").0, 200);
-    assert_eq!(*server.asked.lock().unwrap(), ["hi"]);
+    assert_eq!(send(server.addr, "GET /v1/models HTTP/1.1\r\nX-API-Key: s3cret-key\r\n\r\n").0, 200);
+    assert_eq!(get(server.addr, "/metrics").0, 200);
+    assert_eq!(*server.asked.lock().unwrap(), ["hi", "hi-xkey"]);
     server.finish();
 }
 
@@ -1192,6 +1196,7 @@ fn batched_qwen4_http_server_matches_solo_across_concurrent_clients() {
                 temperature: Some(0.0),
                 top_p: None,
                 top_k: None,
+                min_p: None,
                 presence_penalty: None,
                 thinking_budget: None,
                 seed: Some(0),

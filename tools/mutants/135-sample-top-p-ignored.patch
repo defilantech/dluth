@@ -3,8 +3,8 @@
 diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
 --- a/crates/dluth-model/src/inkling/sample.rs
 +++ b/crates/dluth-model/src/inkling/sample.rs
-@@ -85,7 +85,7 @@ impl Sampler {
-             near.truncate(self.top_k);
+@@ -451,7 +451,7 @@ impl Sampler {
+             near.truncate(keep);
          }
          let total: f64 = near.iter().map(|(_, w)| w).sum();
 -        if self.top_p < 1.0 {
