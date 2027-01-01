@@ -21,6 +21,8 @@ pub enum ModelError {
     /// token being computed was left half done: a model that returned this must be given
     /// position 0 (a new sequence) before it is used again.
     Device(String),
+    /// A peer rank in a multi-node collective disconnected, timed out, or faulted.
+    PeerLost(String),
 }
 
 impl ModelError {
@@ -41,6 +43,7 @@ impl fmt::Display for ModelError {
             ModelError::Unsupported(m) => write!(f, "unsupported: {m}"),
             ModelError::Capacity(m) => write!(f, "over capacity: {m}"),
             ModelError::Device(m) => write!(f, "device failure: {m}"),
+            ModelError::PeerLost(m) => write!(f, "peer lost: {m}"),
         }
     }
 }

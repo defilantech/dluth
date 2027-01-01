@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server peer_loss_flips_health_to_503_and_aborts_cleanly_when_configured
+# Bug: /health always returns 200 ok even after the server marks itself degraded on peer loss.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -383,7 +383,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
+     // they are not counted in dluth_requests_total; steady polling must not dilute the
+     // error rate.
+     if path == "/health" || path == "/healthz" {
+-        if config.degraded.load(Ordering::SeqCst) {
++        if false && config.degraded.load(Ordering::SeqCst) {
+             let _ =
+                 http::write_json(&mut stream, 503, &json!({"status": "degraded", "reason": "peer lost"}).to_string());
+         } else {

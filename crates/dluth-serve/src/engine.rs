@@ -156,6 +156,12 @@ pub trait Engine {
     fn cancel_session(&mut self, _id: SessionId) -> Option<Usage> {
         None
     }
+
+    /// Whether the engine has entered an unrecoverable degraded state (such as losing a
+    /// multi-node peer rank) and `/health` should return 503.
+    fn is_degraded(&self) -> bool {
+        false
+    }
 }
 
 /// Outcome of reading a prompt into a model.

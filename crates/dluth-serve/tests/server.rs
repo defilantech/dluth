@@ -1688,3 +1688,116 @@ fn batched_scheduler_reclaims_cancelled_slot_before_admitting_followup() {
     stop(addr, &flag);
     thread.join().unwrap();
 }
+
+/// Verifies that when a multi-node worker rank dies mid-collective, rank 0 aborts within
+/// `comm_step_timeout`, flips `/health` and `/healthz` to HTTP 503 (`degraded`), and exits
+/// cleanly with an error when `exit_on_peer_loss` is enabled.
+#[test]
+fn peer_loss_flips_health_to_503_and_aborts_cleanly_when_configured() {
+    use dluth_model::comm::{Comm, TcpBootstrap};
+
+    struct CommEngine {
+        comm: Arc<TcpBootstrap>,
+    }
+
+    impl Engine for CommEngine {
+        fn name(&self) -> &str {
+            "comm-engine"
+        }
+
+        fn chat(
+            &mut self,
+            _request: &ChatRequest,
+            sink: &mut dyn FnMut(Delta) -> bool,
+        ) -> Result<(Finish, Usage), EngineError> {
+            let mut buf = [1.0f32; 2];
+            self.comm.allreduce_sum_f32(&mut buf).map_err(|e| EngineError::Failed(e.to_string()))?;
+            let _ = sink(Delta::Content("ok".into()));
+            Ok((Finish::Stop, Usage { prompt_tokens: 1, completion_tokens: 1, ..Usage::default() }))
+        }
+
+        fn is_degraded(&self) -> bool {
+            self.comm.is_peer_lost()
+        }
+    }
+
+    // 1. Non-exiting mode: verify /health and /healthz flip from 200 to 503 after worker loss.
+    let comm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let comm_addr = comm_listener.local_addr().unwrap().to_string();
+    let worker_h = std::thread::spawn(move || {
+        TcpBootstrap::connect_with_timeouts(1, 2, &comm_addr, Duration::from_secs(2), Some(Duration::from_millis(120)))
+            .unwrap()
+    });
+    let master = Arc::new(
+        TcpBootstrap::from_listener_with_timeouts(
+            comm_listener,
+            2,
+            Duration::from_secs(2),
+            Some(Duration::from_millis(120)),
+        )
+        .unwrap(),
+    );
+    let worker = worker_h.join().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let (stop_flag, master_bg) = (flag.clone(), Arc::clone(&master));
+    let server_thread = std::thread::spawn(move || {
+        let mut engine = CommEngine { comm: master_bg };
+        serve(listener, &mut engine, Config { exit_on_peer_loss: false, ..Config::default() }, stop_flag, &mut |_| {})
+    });
+
+    assert_eq!(get(addr, "/health").0, 200);
+    assert_eq!(get(addr, "/healthz").0, 200);
+
+    // Drop the worker without participating in the next collective, then issue a chat request.
+    drop(worker);
+    let started = std::time::Instant::now();
+    let (status, body) = post(addr, &chat("hello", ""), "");
+    assert_eq!(status, 500, "peer loss must fail in-flight request cleanly: {body}");
+    assert!(body.contains("peer lost"), "expected peer lost diagnostic: {body}");
+    assert!(started.elapsed() < Duration::from_secs(2), "peer loss hung past step timeout");
+
+    // Both /health and /healthz must now report HTTP 503 degraded.
+    let (h_status, h_body) = get(addr, "/health");
+    assert_eq!(h_status, 503, "/health must degrade to 503: {h_body}");
+    assert_eq!(json(&h_body)["status"], "degraded");
+    let (hz_status, _) = get(addr, "/healthz");
+    assert_eq!(hz_status, 503, "/healthz must degrade to 503");
+
+    stop(addr, &flag);
+    server_thread.join().unwrap().unwrap();
+
+    // 2. Exiting mode (`exit_on_peer_loss: true`): `serve()` stops and returns an error.
+    let comm_listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let comm_addr2 = comm_listener2.local_addr().unwrap().to_string();
+    let worker_h2 = std::thread::spawn(move || {
+        TcpBootstrap::connect_with_timeouts(1, 2, &comm_addr2, Duration::from_secs(2), Some(Duration::from_millis(120)))
+            .unwrap()
+    });
+    let master2 = Arc::new(
+        TcpBootstrap::from_listener_with_timeouts(
+            comm_listener2,
+            2,
+            Duration::from_secs(2),
+            Some(Duration::from_millis(120)),
+        )
+        .unwrap(),
+    );
+    let worker2 = worker_h2.join().unwrap();
+
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let flag2 = Arc::new(AtomicBool::new(false));
+    let (stop_flag2, master_bg2) = (flag2.clone(), Arc::clone(&master2));
+    let server_thread2 = std::thread::spawn(move || {
+        let mut engine = CommEngine { comm: master_bg2 };
+        serve(listener2, &mut engine, Config { exit_on_peer_loss: true, ..Config::default() }, stop_flag2, &mut |_| {})
+    });
+    drop(worker2);
+    let (status2, _) = post(addr2, &chat("hello", ""), "");
+    assert_eq!(status2, 500);
+    let exit_res = server_thread2.join().unwrap();
+    assert!(exit_res.is_err(), "exit_on_peer_loss must return an error so orchestrators restart the pod");
+}

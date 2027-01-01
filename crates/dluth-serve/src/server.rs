@@ -41,6 +41,12 @@ pub struct Config {
     /// The numbers `/metrics` renders. Shared by every reader thread, the acceptor and
     /// the generation thread; cloning the `Arc` is the sharing.
     pub metrics: Arc<Metrics>,
+    /// Shared flag flipped to `true` when an unrecoverable cluster peer loss is observed so
+    /// `/health` and `/healthz` immediately report HTTP 503 (`degraded`).
+    pub degraded: Arc<AtomicBool>,
+    /// When true, observing a cluster peer loss also stops the server and returns an error so
+    /// an orchestrator (such as LLMKube/Kubernetes) restarts the pod automatically.
+    pub exit_on_peer_loss: bool,
 }
 
 impl Default for Config {
@@ -52,6 +58,8 @@ impl Default for Config {
             connections: 64,
             keepalive: Duration::from_secs(5),
             metrics: Arc::new(Metrics::new()),
+            degraded: Arc::new(AtomicBool::new(false)),
+            exit_on_peer_loss: false,
         }
     }
 }
@@ -401,7 +409,12 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
     // they are not counted in dluth_requests_total; steady polling must not dilute the
     // error rate.
     if path == "/health" || path == "/healthz" {
-        let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+        if config.degraded.load(Ordering::SeqCst) {
+            let _ =
+                http::write_json(&mut stream, 503, &json!({"status": "degraded", "reason": "peer lost"}).to_string());
+        } else {
+            let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+        }
         return;
     }
     if path == "/metrics" {
@@ -498,8 +511,13 @@ fn peer_closed(stream: &TcpStream) -> bool {
     closed
 }
 
-/// Answers one chat request on its connection. Returns a line for the log.
-fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, metrics: &Metrics) -> String {
+fn is_peer_loss_error(e: &EngineError) -> bool {
+    matches!(e, EngineError::Failed(m) if m.contains("peer lost"))
+}
+
+/// Answers one chat request on its connection. Returns a line for the log and whether an
+/// unrecoverable cluster peer loss occurred.
+fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, metrics: &Metrics) -> (String, bool) {
     let Job { request, stream, started, last_ping } = job;
     let envelope = Envelope {
         id: format!("chatcmpl-{:x}-{number}", now()),
@@ -616,7 +634,8 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
             } else {
                 refuse_with_code(&mut s.stream, status, code, message);
             }
-            format!("chat {number}: {status}: {message}")
+            let peer_lost = is_peer_loss_error(&e) || engine.is_degraded();
+            (format!("chat {number}: {status}: {message}"), peer_lost)
         }
         Ok((finish, usage)) => {
             // Success reflects the engine's answer, so a reply that was produced but never
@@ -627,7 +646,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
                 metrics.reply(&usage, first_token.map(|first| first.saturating_duration_since(picked_up)));
             }
             if s.client_gone {
-                return log_line(number, &usage, finish.name(), false);
+                return (log_line(number, &usage, finish.name(), false), engine.is_degraded());
             }
             let written = if request.stream {
                 (|| {
@@ -646,7 +665,7 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
                     &api::completion(&envelope, &s.content, &s.reasoning, &s.tool_calls, finish.name(), &usage),
                 )
             };
-            log_line(number, &usage, finish.name(), written.is_ok())
+            (log_line(number, &usage, finish.name(), written.is_ok()), engine.is_degraded())
         }
     }
 }
@@ -1043,6 +1062,10 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
                         EngineError::ContextLengthExceeded(_) | EngineError::Refused(_) => Outcome::Refused,
                         EngineError::Failed(_) => Outcome::Failed,
                     });
+                    let peer_lost = is_peer_loss_error(&error) || engine.is_degraded();
+                    if peer_lost {
+                        config.degraded.store(true, Ordering::SeqCst);
+                    }
                     let (status, kind, code, message) = engine_error_parts(&error);
                     if conn.started {
                         let _ = http::write_event(&mut conn.out_buf, &api::error(message, kind, code));
@@ -1054,8 +1077,15 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
                     }
                     log(&format!("chat {req_number}: {status}: {message}"));
                     config.metrics.answered();
+                    if peer_lost && config.exit_on_peer_loss {
+                        channel_closed = true;
+                        break;
+                    }
                 }
             }
+        }
+        if config.degraded.load(Ordering::SeqCst) && config.exit_on_peer_loss {
+            break;
         }
     }
 
@@ -1124,11 +1154,18 @@ pub fn serve(
     };
     if engine.max_batch() > 1 {
         serve_batched(engine, queue, &config, log);
+        if config.degraded.load(Ordering::SeqCst) && config.exit_on_peer_loss {
+            stop_flag.store(true, Ordering::SeqCst);
+        }
         let _ = acceptor.join();
         let _ = queue_keeper.join();
+        if config.degraded.load(Ordering::SeqCst) && config.exit_on_peer_loss {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cluster peer lost"));
+        }
         return Ok(());
     }
     let mut number = 0;
+    let mut aborted_peer_loss = false;
     while let Some(job) = queue.recv() {
         number += 1;
         // Every queued() is paired with a dequeued(), and every answering() with an
@@ -1136,10 +1173,23 @@ pub fn serve(
         // before dequeued() so /idle never reads idle while a request is in hand.
         config.metrics.answering();
         config.metrics.dequeued();
-        log(&answer(engine, job, number, config.keepalive, &config.metrics));
+        let (line, peer_lost) = answer(engine, job, number, config.keepalive, &config.metrics);
+        log(&line);
         config.metrics.answered();
+        if peer_lost {
+            config.degraded.store(true, Ordering::SeqCst);
+            if config.exit_on_peer_loss {
+                stop_flag.store(true, Ordering::SeqCst);
+                aborted_peer_loss = true;
+                break;
+            }
+        }
     }
+    drop(queue);
     let _ = acceptor.join();
     let _ = queue_keeper.join();
+    if aborted_peer_loss {
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cluster peer lost"));
+    }
     Ok(())
 }

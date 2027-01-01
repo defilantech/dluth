@@ -31,7 +31,7 @@ pub const USAGE: &str = "serve --model <directory> [--listen <address:port>] [--
 [--thinking-budget <tokens>] [--effort <default>] [--queue <requests>] [--max-batch <requests>] \
 [--head on|off] [--draft <directory>] [--kv-cache bf16|fp8|fp4] [--linear-quant bf16|q8] [--cache-mb <MiB>] [--max-image-pixels <pixels>] \
 [--max-video-frames <frames>] [--rank <rank>] [--world-size <ranks>] [--master-addr <host:port>] \
-[--comm auto|rdma|tcp]";
+[--comm auto|rdma|tcp] [--comm-boot-timeout-ms <ms>] [--comm-step-timeout-ms <ms>] [--exit-on-peer-loss on|off]";
 
 /// Global KV cache precision override (`--kv-cache`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +126,15 @@ pub struct ServeArgs {
     pub master_addr: Option<String>,
     /// Multi-node collective transport (`auto`, `rdma`, or `tcp`).
     pub comm: CommKind,
+    /// Timeout waiting for all ranks to complete cluster rendezvous at startup.
+    pub comm_boot_timeout: std::time::Duration,
+    pub comm_boot_timeout_given: bool,
+    /// Per-collective timeout waiting on peers during inference steps (`None` disables).
+    pub comm_step_timeout: Option<std::time::Duration>,
+    pub comm_step_timeout_given: bool,
+    /// Whether rank 0 exits non-zero upon cluster peer loss so orchestrators restart it.
+    pub exit_on_peer_loss: bool,
+    pub exit_on_peer_loss_given: bool,
 }
 
 /// Reads the arguments after `serve`. The error is a sentence for the person who typed them.
@@ -161,6 +170,12 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
         world_size_given: false,
         master_addr: None,
         comm: CommKind::Auto,
+        comm_boot_timeout: dluth_model::comm::DEFAULT_COMM_BOOT_TIMEOUT,
+        comm_boot_timeout_given: false,
+        comm_step_timeout: Some(dluth_model::comm::DEFAULT_COMM_STEP_TIMEOUT),
+        comm_step_timeout_given: false,
+        exit_on_peer_loss: false,
+        exit_on_peer_loss_given: false,
     };
     let mut name = None;
     let mut it = args.iter();
@@ -281,6 +296,31 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
                     other => return Err(format!("--comm {other}: auto, rdma or tcp is needed")),
                 };
             }
+            "--comm-boot-timeout-ms" => {
+                let ms = value
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("--comm-boot-timeout-ms {value}: a number of at least 1 is needed"))?;
+                out.comm_boot_timeout = std::time::Duration::from_millis(ms);
+                out.comm_boot_timeout_given = true;
+            }
+            "--comm-step-timeout-ms" => {
+                let ms = value
+                    .parse::<u64>()
+                    .ok()
+                    .ok_or_else(|| format!("--comm-step-timeout-ms {value}: a non-negative integer is needed"))?;
+                out.comm_step_timeout = (ms > 0).then(|| std::time::Duration::from_millis(ms));
+                out.comm_step_timeout_given = true;
+            }
+            "--exit-on-peer-loss" => {
+                out.exit_on_peer_loss = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    other => return Err(format!("--exit-on-peer-loss {other}: on or off is needed")),
+                };
+                out.exit_on_peer_loss_given = true;
+            }
             other => return Err(format!("unknown argument {other}; {USAGE}")),
         }
     }
@@ -292,6 +332,9 @@ pub fn parse(args: &[String]) -> Result<ServeArgs, String> {
     }
     if out.world_size > 1 && out.master_addr.is_none() {
         return Err(format!("--master-addr is needed when --world-size > 1; {USAGE}"));
+    }
+    if !out.exit_on_peer_loss_given {
+        out.exit_on_peer_loss = out.world_size > 1;
     }
     // Listed under the directory's name unless told otherwise.
     out.options.name = name
@@ -345,6 +388,29 @@ pub fn apply_multinode_env(args: &mut ServeArgs, env: impl Fn(&str) -> Option<St
     if args.world_size > 1 && args.master_addr.is_none() {
         return Err(format!("--master-addr is needed when --world-size > 1; {USAGE}"));
     }
+    if !args.comm_boot_timeout_given {
+        if let Some(raw) = env("DLUTH_COMM_BOOT_TIMEOUT_MS").filter(|s| !s.trim().is_empty()) {
+            let ms = raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| format!("DLUTH_COMM_BOOT_TIMEOUT_MS={raw:?}: a number of at least 1 is needed"))?;
+            args.comm_boot_timeout = std::time::Duration::from_millis(ms);
+        }
+    }
+    if !args.comm_step_timeout_given {
+        if let Some(raw) = env("DLUTH_COMM_STEP_TIMEOUT_MS").filter(|s| !s.trim().is_empty()) {
+            let ms = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("DLUTH_COMM_STEP_TIMEOUT_MS={raw:?}: a non-negative integer is needed"))?;
+            args.comm_step_timeout = (ms > 0).then(|| std::time::Duration::from_millis(ms));
+        }
+    }
+    if !args.exit_on_peer_loss_given {
+        args.exit_on_peer_loss = args.world_size > 1;
+    }
     Ok(())
 }
 
@@ -380,7 +446,7 @@ pub fn serve_engine(engine: &mut dyn Engine, args: &ServeArgs, summary: &str) ->
         args.options.name,
         if api_key.is_some() { "a key is required" } else { "no key is required" }
     );
-    let config = Config { api_key, queue: args.queue, ..Config::default() };
+    let config = Config { api_key, queue: args.queue, exit_on_peer_loss: args.exit_on_peer_loss, ..Config::default() };
     let flag = Arc::new(AtomicBool::new(false));
     // SIGTERM and SIGINT drain the server: stop accepting, finish the requests in
     // hand, then return.
@@ -515,6 +581,9 @@ mod tests {
             ("--model m --rank 2 --world-size 2 --master-addr 127.0.0.1:29500", "less than --world-size"),
             ("--model m --world-size 3", "--master-addr is needed"),
             ("--model m --comm nccl", "auto, rdma or tcp"),
+            ("--model m --comm-boot-timeout-ms 0", "at least 1"),
+            ("--model m --comm-step-timeout-ms nope", "non-negative"),
+            ("--model m --exit-on-peer-loss maybe", "on or off"),
             ("--model m --kv-cache int4", "bf16, fp8 or fp4"),
             ("--model m --linear-quant q4", "bf16 or q8"),
         ] {
@@ -571,6 +640,43 @@ mod tests {
         .unwrap();
         assert_eq!((b.rank, b.world_size), (0, 2));
         assert_eq!(b.master_addr.as_deref(), Some("10.0.0.1:29501"));
+    }
+
+    #[test]
+    fn comm_timeouts_and_exit_on_peer_loss_parse_from_cli_and_env() {
+        let single = parse(&args("--model m")).unwrap();
+        assert!(!single.exit_on_peer_loss);
+        assert_eq!(single.comm_boot_timeout, dluth_model::comm::DEFAULT_COMM_BOOT_TIMEOUT);
+        assert_eq!(single.comm_step_timeout, Some(dluth_model::comm::DEFAULT_COMM_STEP_TIMEOUT));
+
+        let multi = parse(&args(
+            "--model m --rank 0 --world-size 2 --master-addr 127.0.0.1:29500 --comm-boot-timeout-ms 45000 --comm-step-timeout-ms 5000",
+        ))
+        .unwrap();
+        assert!(multi.exit_on_peer_loss);
+        assert_eq!(multi.comm_boot_timeout, std::time::Duration::from_millis(45_000));
+        assert_eq!(multi.comm_step_timeout, Some(std::time::Duration::from_millis(5_000)));
+
+        let disabled = parse(&args(
+            "--model m --rank 0 --world-size 2 --master-addr 127.0.0.1:29500 --comm-step-timeout-ms 0 --exit-on-peer-loss off",
+        ))
+        .unwrap();
+        assert!(!disabled.exit_on_peer_loss);
+        assert_eq!(disabled.comm_step_timeout, None);
+
+        let mut from_env = parse(&args("--model m")).unwrap();
+        apply_multinode_env(&mut from_env, |k| match k {
+            "DLUTH_WORLD_SIZE" => Some("2".into()),
+            "DLUTH_RANK" => Some("0".into()),
+            "DLUTH_MASTER_ADDR" => Some("127.0.0.1:29500".into()),
+            "DLUTH_COMM_BOOT_TIMEOUT_MS" => Some("90000".into()),
+            "DLUTH_COMM_STEP_TIMEOUT_MS" => Some("12000".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(from_env.exit_on_peer_loss);
+        assert_eq!(from_env.comm_boot_timeout, std::time::Duration::from_millis(90_000));
+        assert_eq!(from_env.comm_step_timeout, Some(std::time::Duration::from_millis(12_000)));
     }
 
     #[test]
