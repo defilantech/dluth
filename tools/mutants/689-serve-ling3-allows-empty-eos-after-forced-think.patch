@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve ling3_forced_think_close_suppresses_empty_eos_and_reopen
+# Bug: Ling-3.3 does not arm the empty-EOS guard after forcing </think>, allowing an empty stop reply.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -5916,7 +5916,7 @@
+                 suffix_cooldown = suffix_cooldown.saturating_sub(1);
+                 let next = if forced_think_end {
+                     let _ = self.model.step_greedy(last_tok).map_err(refused)?;
+-                    empty_eos_guard_rem = LING3_EMPTY_EOS_GUARD_TOKENS;
++                    empty_eos_guard_rem = 0;
+                     self.markers.think_close.expect("checked above")
+                 } else if guard_empty_eos {
+                     let mut l = self.model.step(last_tok).map_err(refused)?;

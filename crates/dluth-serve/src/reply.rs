@@ -1298,6 +1298,15 @@ impl<'t> Ling3ReplyReader<'t> {
         self.next_tool_index > 0
     }
 
+    /// Whether the reader has entered a tool call or holds buffered non-whitespace text
+    /// (such as a partial `<tool_call>` prefix or incomplete multi-byte UTF-8 sequence).
+    pub fn has_pending_output(&self) -> bool {
+        self.channel == Ling3Channel::ToolCall
+            || self.next_tool_index > 0
+            || self.held_text.chars().any(|c| !c.is_whitespace())
+            || !self.pending.is_empty()
+    }
+
     fn drain_pending(&mut self) -> Option<String> {
         if self.pending.is_empty() {
             return None;
