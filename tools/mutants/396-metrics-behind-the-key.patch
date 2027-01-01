@@ -1,11 +1,10 @@
 # test: cargo test -p dluth-serve --test server metrics_are_scrapable_and_count_what_happened
 # Bug: /metrics is only open when no API key is set, so a keyed server refuses the scrape.
-diff --git i/crates/dluth-serve/src/server.rs w/crates/dluth-serve/src/server.rs
-index a076065e..0aad310e 100644
---- i/crates/dluth-serve/src/server.rs
-+++ w/crates/dluth-serve/src/server.rs
-@@ -121,7 +121,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
-         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -390,7 +390,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
+         }
          return;
      }
 -    if path == "/metrics" {

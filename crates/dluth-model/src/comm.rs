@@ -13,8 +13,15 @@
 use crate::error::ModelError;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Default timeout waiting for all ranks to complete TCP rendezvous at cluster startup.
+pub const DEFAULT_COMM_BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default per-collective timeout waiting on peer ranks during inference steps.
+pub const DEFAULT_COMM_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Converts an IEEE-754 `f32` to BF16 (`u16`) using round-to-nearest-even.
 #[inline]
@@ -59,6 +66,11 @@ pub trait Comm: Send + Sync {
 
     /// Blocks until every rank in the group reaches the barrier.
     fn barrier(&self) -> Result<(), ModelError>;
+
+    /// Whether this collective group has observed an unrecoverable peer loss or timeout.
+    fn is_peer_lost(&self) -> bool {
+        false
+    }
 
     /// Collectively pins a host-accessible buffer `[ptr, ptr + len)` as a Direct Memory Region for
     /// zero-copy RDMA sends and direct `RDMA_WRITE_WITH_IMM` AllGather. All ranks must invoke this
@@ -299,16 +311,14 @@ impl Comm for InProcessComm {
     }
 }
 
-fn net_err(ctx: &str, e: std::io::Error) -> ModelError {
-    ModelError::Device(format!("tcp comm ({ctx}): {e}"))
+fn peer_lost_err(ctx: &str, e: std::io::Error) -> ModelError {
+    ModelError::PeerLost(format!("tcp comm ({ctx}): {e}"))
 }
 
-fn write_exact_bytes(s: &mut TcpStream, data: &[u8], ctx: &str) -> Result<(), ModelError> {
-    s.write_all(data).map_err(|e| net_err(ctx, e))
-}
-
-fn read_exact_bytes(s: &mut TcpStream, data: &mut [u8], ctx: &str) -> Result<(), ModelError> {
-    s.read_exact(data).map_err(|e| net_err(ctx, e))
+fn configure_timeouts(stream: &TcpStream, timeout: Option<Duration>, ctx: &str) -> Result<(), ModelError> {
+    stream.set_read_timeout(timeout).map_err(|e| peer_lost_err(ctx, e))?;
+    stream.set_write_timeout(timeout).map_err(|e| peer_lost_err(ctx, e))?;
+    Ok(())
 }
 
 enum TcpRole {
@@ -320,8 +330,9 @@ enum TcpRole {
 
 /// Pure-Rust star-topology TCP control channel and collective group.
 ///
-/// Rank 0 binds `master_addr` (e.g. `192.168.1.28:29500` on `enP7s7`); ranks `1..world_size`
-/// connect with retries until `connect_timeout`. Every socket uses `TCP_NODELAY`.
+/// Rank 0 binds `master_addr`; ranks `1..world_size` connect with retries until `boot_timeout`.
+/// Every socket uses `TCP_NODELAY` and enforces `step_timeout` on collective reads and writes so
+/// a lost or hung worker fails fast with [`ModelError::PeerLost`] instead of hanging forever.
 ///
 /// Besides implementing [`Comm`] directly (usable on Mac/CI and as a fallback transport),
 /// [`TcpBootstrap::allgather_bytes`] is used by `dluth-cuda`'s RoCE v2 RDMA backend to exchange
@@ -329,72 +340,139 @@ enum TcpRole {
 pub struct TcpBootstrap {
     rank: usize,
     world_size: usize,
+    peer_lost: AtomicBool,
     role: Mutex<TcpRole>,
 }
 
 impl TcpBootstrap {
-    /// Establishes the TCP control plane among `world_size` ranks via `master_addr`.
+    /// Establishes the TCP control plane among `world_size` ranks via `master_addr` using the
+    /// default per-step collective timeout ([`DEFAULT_COMM_STEP_TIMEOUT`]).
     pub fn connect(
         rank: usize,
         world_size: usize,
         master_addr: &str,
         connect_timeout: Duration,
     ) -> Result<Self, ModelError> {
+        Self::connect_with_timeouts(rank, world_size, master_addr, connect_timeout, Some(DEFAULT_COMM_STEP_TIMEOUT))
+    }
+
+    /// Establishes the TCP control plane among `world_size` ranks with separate startup
+    /// (`boot_timeout`) and per-collective (`step_timeout`) timeouts.
+    pub fn connect_with_timeouts(
+        rank: usize,
+        world_size: usize,
+        master_addr: &str,
+        boot_timeout: Duration,
+        step_timeout: Option<Duration>,
+    ) -> Result<Self, ModelError> {
         if world_size == 0 || rank >= world_size {
             return Err(ModelError::Format(format!("invalid rank {rank} for world_size {world_size}")));
         }
         if world_size == 1 {
-            return Ok(Self { rank: 0, world_size: 1, role: Mutex::new(TcpRole::Master(Vec::new())) });
+            return Ok(Self {
+                rank: 0,
+                world_size: 1,
+                peer_lost: AtomicBool::new(false),
+                role: Mutex::new(TcpRole::Master(Vec::new())),
+            });
         }
         if rank == 0 {
-            let listener = TcpListener::bind(master_addr).map_err(|e| net_err("bind master", e))?;
-            Self::accept_workers(listener, world_size)
+            let listener = TcpListener::bind(master_addr).map_err(|e| peer_lost_err("bind master", e))?;
+            Self::accept_workers_with_timeout(listener, world_size, boot_timeout, step_timeout)
         } else {
-            let deadline = Instant::now() + connect_timeout;
+            let deadline = Instant::now() + boot_timeout;
             let mut stream = loop {
                 match TcpStream::connect(master_addr) {
                     Ok(s) => break s,
                     Err(e) => {
                         if Instant::now() >= deadline {
-                            return Err(net_err("connect master", e));
+                            return Err(peer_lost_err("connect master", e));
                         }
                         std::thread::sleep(Duration::from_millis(25));
                     }
                 }
             };
-            stream.set_nodelay(true).map_err(|e| net_err("set_nodelay", e))?;
-            write_exact_bytes(&mut stream, &(rank as u32).to_le_bytes(), "send rank")?;
+            stream.set_nodelay(true).map_err(|e| peer_lost_err("set_nodelay", e))?;
+            let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            configure_timeouts(&stream, Some(remaining), "boot handshake timeout")?;
+            stream.write_all(&(rank as u32).to_le_bytes()).map_err(|e| peer_lost_err("send rank", e))?;
             let mut ack = [0u8; 4];
-            read_exact_bytes(&mut stream, &mut ack, "read ack")?;
+            stream.read_exact(&mut ack).map_err(|e| peer_lost_err("read ack", e))?;
             if u32::from_le_bytes(ack) != world_size as u32 {
                 return Err(ModelError::Format(format!(
                     "master world_size {} != local world_size {world_size}",
                     u32::from_le_bytes(ack)
                 )));
             }
-            Ok(Self { rank, world_size, role: Mutex::new(TcpRole::Worker(stream)) })
+            configure_timeouts(&stream, step_timeout, "set step timeout")?;
+            Ok(Self { rank, world_size, peer_lost: AtomicBool::new(false), role: Mutex::new(TcpRole::Worker(stream)) })
         }
     }
 
     /// Binds an already-created `TcpListener` on rank 0 (handy for ephemeral-port tests).
     pub fn from_listener(listener: TcpListener, world_size: usize) -> Result<Self, ModelError> {
+        Self::from_listener_with_timeouts(
+            listener,
+            world_size,
+            DEFAULT_COMM_BOOT_TIMEOUT,
+            Some(DEFAULT_COMM_STEP_TIMEOUT),
+        )
+    }
+
+    /// Binds an already-created `TcpListener` on rank 0 with explicit boot and per-step timeouts.
+    pub fn from_listener_with_timeouts(
+        listener: TcpListener,
+        world_size: usize,
+        boot_timeout: Duration,
+        step_timeout: Option<Duration>,
+    ) -> Result<Self, ModelError> {
         if world_size == 0 {
             return Err(ModelError::Format("world_size must be at least 1".into()));
         }
         if world_size == 1 {
-            return Ok(Self { rank: 0, world_size: 1, role: Mutex::new(TcpRole::Master(Vec::new())) });
+            return Ok(Self {
+                rank: 0,
+                world_size: 1,
+                peer_lost: AtomicBool::new(false),
+                role: Mutex::new(TcpRole::Master(Vec::new())),
+            });
         }
-        Self::accept_workers(listener, world_size)
+        Self::accept_workers_with_timeout(listener, world_size, boot_timeout, step_timeout)
     }
 
-    fn accept_workers(listener: TcpListener, world_size: usize) -> Result<Self, ModelError> {
+    fn accept_workers_with_timeout(
+        listener: TcpListener,
+        world_size: usize,
+        boot_timeout: Duration,
+        step_timeout: Option<Duration>,
+    ) -> Result<Self, ModelError> {
+        listener.set_nonblocking(true).map_err(|e| peer_lost_err("listener nonblocking", e))?;
+        let deadline = Instant::now() + boot_timeout;
         let mut slots: Vec<Option<TcpStream>> = (0..world_size - 1).map(|_| None).collect();
         let mut accepted = 0usize;
         while accepted < world_size - 1 {
-            let (mut stream, _) = listener.accept().map_err(|e| net_err("accept worker", e))?;
-            stream.set_nodelay(true).map_err(|e| net_err("set_nodelay", e))?;
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(ModelError::PeerLost(format!(
+                            "tcp comm (accept worker): timed out after {} ms waiting for {} of {} ranks",
+                            boot_timeout.as_millis(),
+                            world_size - 1 - accepted,
+                            world_size - 1
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => return Err(peer_lost_err("accept worker", e)),
+            };
+            stream.set_nonblocking(false).map_err(|e| peer_lost_err("worker blocking", e))?;
+            stream.set_nodelay(true).map_err(|e| peer_lost_err("set_nodelay", e))?;
+            let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+            configure_timeouts(&stream, Some(remaining), "worker handshake timeout")?;
             let mut rank_buf = [0u8; 4];
-            read_exact_bytes(&mut stream, &mut rank_buf, "read worker rank")?;
+            stream.read_exact(&mut rank_buf).map_err(|e| peer_lost_err("read worker rank", e))?;
             let peer = u32::from_le_bytes(rank_buf) as usize;
             if peer == 0 || peer >= world_size {
                 return Err(ModelError::Format(format!("worker sent invalid rank {peer} for world_size {world_size}")));
@@ -402,12 +480,36 @@ impl TcpBootstrap {
             if slots[peer - 1].is_some() {
                 return Err(ModelError::Format(format!("duplicate connection from worker rank {peer}")));
             }
-            write_exact_bytes(&mut stream, &(world_size as u32).to_le_bytes(), "send world_size ack")?;
+            stream
+                .write_all(&(world_size as u32).to_le_bytes())
+                .map_err(|e| peer_lost_err("send world_size ack", e))?;
+            configure_timeouts(&stream, step_timeout, "set step timeout")?;
             slots[peer - 1] = Some(stream);
             accepted += 1;
         }
         let peers: Vec<TcpStream> = slots.into_iter().map(|s| s.expect("all worker ranks connected")).collect();
-        Ok(Self { rank: 0, world_size, role: Mutex::new(TcpRole::Master(peers)) })
+        Ok(Self { rank: 0, world_size, peer_lost: AtomicBool::new(false), role: Mutex::new(TcpRole::Master(peers)) })
+    }
+
+    fn write_exact(&self, s: &mut TcpStream, data: &[u8], ctx: &str) -> Result<(), ModelError> {
+        s.write_all(data).map_err(|e| {
+            self.peer_lost.store(true, Ordering::SeqCst);
+            peer_lost_err(ctx, e)
+        })
+    }
+
+    fn read_exact(&self, s: &mut TcpStream, data: &mut [u8], ctx: &str) -> Result<(), ModelError> {
+        s.read_exact(data).map_err(|e| {
+            self.peer_lost.store(true, Ordering::SeqCst);
+            peer_lost_err(ctx, e)
+        })
+    }
+
+    fn check_alive(&self, ctx: &str) -> Result<(), ModelError> {
+        if self.peer_lost.load(Ordering::SeqCst) {
+            return Err(ModelError::PeerLost(format!("tcp comm ({ctx}): cluster peer already lost")));
+        }
+        Ok(())
     }
 
     /// Exchanges fixed-size byte payloads of length `local.len()` across all ranks, returning
@@ -416,6 +518,7 @@ impl TcpBootstrap {
         if self.world_size == 1 {
             return Ok(vec![local.to_vec()]);
         }
+        self.check_alive("allgather")?;
         let n = local.len();
         let mut role = self.role.lock().expect("tcp comm poisoned");
         match &mut *role {
@@ -424,22 +527,22 @@ impl TcpBootstrap {
                 gathered.push(local.to_vec());
                 for p in peers.iter_mut() {
                     let mut buf = vec![0u8; n];
-                    read_exact_bytes(p, &mut buf, "allgather recv")?;
+                    self.read_exact(p, &mut buf, "allgather recv")?;
                     gathered.push(buf);
                 }
                 for p in peers.iter_mut() {
                     for chunk in &gathered {
-                        write_exact_bytes(p, chunk, "allgather send")?;
+                        self.write_exact(p, chunk, "allgather send")?;
                     }
                 }
                 Ok(gathered)
             }
             TcpRole::Worker(stream) => {
-                write_exact_bytes(stream, local, "allgather send")?;
+                self.write_exact(stream, local, "allgather send")?;
                 let mut gathered = Vec::with_capacity(self.world_size);
                 for _ in 0..self.world_size {
                     let mut buf = vec![0u8; n];
-                    read_exact_bytes(stream, &mut buf, "allgather recv")?;
+                    self.read_exact(stream, &mut buf, "allgather recv")?;
                     gathered.push(buf);
                 }
                 Ok(gathered)
@@ -460,10 +563,15 @@ impl Comm for TcpBootstrap {
         self.world_size
     }
 
+    fn is_peer_lost(&self) -> bool {
+        self.peer_lost.load(Ordering::SeqCst)
+    }
+
     fn allreduce_sum_f32(&self, buf: &mut [f32]) -> Result<(), ModelError> {
         if self.world_size == 1 || buf.is_empty() {
             return Ok(());
         }
+        self.check_alive("allreduce")?;
         let byte_len = buf.len() * 4;
         let mut role = self.role.lock().expect("tcp comm poisoned");
         match &mut *role {
@@ -471,7 +579,7 @@ impl Comm for TcpBootstrap {
                 // Accumulate in strict ascending rank order: rank 0 first, then 1..world_size.
                 let mut raw = vec![0u8; byte_len];
                 for p in peers.iter_mut() {
-                    read_exact_bytes(p, &mut raw, "allreduce recv")?;
+                    self.read_exact(p, &mut raw, "allreduce recv")?;
                     for (acc, chunk) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
                         *acc += f32::from_le_bytes(*chunk);
                     }
@@ -480,7 +588,7 @@ impl Comm for TcpBootstrap {
                     *dst = v.to_le_bytes();
                 }
                 for p in peers.iter_mut() {
-                    write_exact_bytes(p, &raw, "allreduce send")?;
+                    self.write_exact(p, &raw, "allreduce send")?;
                 }
                 Ok(())
             }
@@ -489,8 +597,8 @@ impl Comm for TcpBootstrap {
                 for (dst, &v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(buf.iter()) {
                     *dst = v.to_le_bytes();
                 }
-                write_exact_bytes(stream, &raw, "allreduce send")?;
-                read_exact_bytes(stream, &mut raw, "allreduce recv")?;
+                self.write_exact(stream, &raw, "allreduce send")?;
+                self.read_exact(stream, &mut raw, "allreduce recv")?;
                 for (dst, chunk) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
                     *dst = f32::from_le_bytes(*chunk);
                 }
@@ -506,6 +614,7 @@ impl Comm for TcpBootstrap {
         if self.world_size == 1 || buf.is_empty() {
             return Ok(());
         }
+        self.check_alive("broadcast")?;
         let byte_len = buf.len() * 4;
         let mut raw = vec![0u8; byte_len];
         let mut role = self.role.lock().expect("tcp comm poisoned");
@@ -516,14 +625,14 @@ impl Comm for TcpBootstrap {
                         *dst = v.to_le_bytes();
                     }
                 } else {
-                    read_exact_bytes(&mut peers[root - 1], &mut raw, "bcast recv from root")?;
+                    self.read_exact(&mut peers[root - 1], &mut raw, "bcast recv from root")?;
                     for (dst, chunk) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
                         *dst = u32::from_le_bytes(*chunk);
                     }
                 }
                 for (idx, p) in peers.iter_mut().enumerate() {
                     if idx + 1 != root {
-                        write_exact_bytes(p, &raw, "bcast send")?;
+                        self.write_exact(p, &raw, "bcast send")?;
                     }
                 }
                 Ok(())
@@ -533,9 +642,9 @@ impl Comm for TcpBootstrap {
                     for (dst, &v) in raw.as_chunks_mut::<4>().0.iter_mut().zip(buf.iter()) {
                         *dst = v.to_le_bytes();
                     }
-                    write_exact_bytes(stream, &raw, "bcast send")?;
+                    self.write_exact(stream, &raw, "bcast send")?;
                 } else {
-                    read_exact_bytes(stream, &mut raw, "bcast recv")?;
+                    self.read_exact(stream, &mut raw, "bcast recv")?;
                     for (dst, chunk) in buf.iter_mut().zip(raw.as_chunks::<4>().0) {
                         *dst = u32::from_le_bytes(*chunk);
                     }
@@ -577,5 +686,63 @@ mod tests {
             assert_eq!(v, vec![6.0, 60.0, -1.5]);
             assert_eq!(tok, vec![42, 99]);
         }
+    }
+
+    #[test]
+    fn tcp_comm_boot_timeout_aborts_when_worker_missing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        let err = TcpBootstrap::from_listener_with_timeouts(
+            listener,
+            2,
+            Duration::from_millis(80),
+            Some(Duration::from_millis(100)),
+        )
+        .err()
+        .expect("missing worker must time out");
+        assert!(matches!(err, ModelError::PeerLost(_)), "expected PeerLost, got {err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "boot timeout hung: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn tcp_comm_detects_killed_or_stalled_worker_within_step_timeout_and_latches_peer_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let worker_handle = std::thread::spawn(move || {
+            TcpBootstrap::connect_with_timeouts(1, 2, &addr, Duration::from_secs(2), Some(Duration::from_millis(120)))
+                .unwrap()
+        });
+        let master = TcpBootstrap::from_listener_with_timeouts(
+            listener,
+            2,
+            Duration::from_secs(2),
+            Some(Duration::from_millis(120)),
+        )
+        .unwrap();
+        let worker = worker_handle.join().unwrap();
+
+        // Sanity: barrier works while both ranks are healthy.
+        let m_ref = Arc::new(master);
+        let w_ref = Arc::new(worker);
+        let w_barrier = Arc::clone(&w_ref);
+        let j = std::thread::spawn(move || w_barrier.barrier().unwrap());
+        m_ref.barrier().unwrap();
+        j.join().unwrap();
+        assert!(!m_ref.is_peer_lost());
+
+        // Case 1: worker stalls (stays open without sending) -> master times out within step_timeout.
+        let start = Instant::now();
+        let mut buf = [1.0f32; 4];
+        let err = m_ref.allreduce_sum_f32(&mut buf).unwrap_err();
+        assert!(matches!(err, ModelError::PeerLost(_)), "expected PeerLost on stall, got {err:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "step timeout did not fire: {:?}", start.elapsed());
+        assert!(m_ref.is_peer_lost(), "peer_lost must latch true after timeout");
+
+        // Subsequent calls fail immediately without blocking.
+        let fast = Instant::now();
+        let err2 = m_ref.barrier().unwrap_err();
+        assert!(matches!(err2, ModelError::PeerLost(_)), "{err2:?}");
+        assert!(fast.elapsed() < Duration::from_millis(50));
+        drop(w_ref);
     }
 }

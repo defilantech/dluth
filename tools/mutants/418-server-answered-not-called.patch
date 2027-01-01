@@ -3,11 +3,11 @@
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -1093,7 +1093,6 @@ pub fn serve(
-         config.metrics.answering();
+@@ -1149,7 +1149,6 @@ pub fn serve(
          config.metrics.dequeued();
-         log(&answer(engine, job, number, config.keepalive, &config.metrics));
+         let (line, peer_lost) = answer(engine, job, number, config.keepalive, &config.metrics);
+         log(&line);
 -        config.metrics.answered();
-     }
-     let _ = acceptor.join();
-     let _ = queue_keeper.join();
+         if peer_lost {
+             config.degraded.store(true, Ordering::SeqCst);
+             if config.exit_on_peer_loss {

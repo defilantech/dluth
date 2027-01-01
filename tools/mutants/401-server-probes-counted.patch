@@ -3,12 +3,17 @@
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -169,11 +169,13 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+@@ -383,16 +383,18 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
      // they are not counted in dluth_requests_total; steady polling must not dilute the
      // error rate.
      if path == "/health" || path == "/healthz" {
 +        config.metrics.request(Outcome::Success);
-         let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+         if config.degraded.load(Ordering::SeqCst) {
+             let _ =
+                 http::write_json(&mut stream, 503, &json!({"status": "degraded", "reason": "peer lost"}).to_string());
+         } else {
+             let _ = http::write_json(&mut stream, 200, &json!({"status": "ok"}).to_string());
+         }
          return;
      }
      if path == "/metrics" {
@@ -17,7 +22,7 @@ diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
          let _ =
              http::write_text(&mut stream, 200, "text/plain; version=0.0.4; charset=utf-8", &config.metrics.render());
          return;
-@@ -184,6 +186,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
+@@ -403,6 +405,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
          // what a router or LLMKube's drain-before-a-roll reads. Read waiting before
          // answering (reverse of the answering -> dequeued handoff) so both are never
          // observed as zero mid-handoff.

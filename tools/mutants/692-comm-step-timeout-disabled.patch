@@ -1,0 +1,12 @@
+# test: cargo test -p dluth-model --lib tcp_comm_detects_killed_or_stalled_worker_within_step_timeout_and_latches_peer_lost
+# Bug: TcpBootstrap fails to latch peer_lost when a collective read times out or loses a peer.
+diff --git a/crates/dluth-model/src/comm.rs b/crates/dluth-model/src/comm.rs
+--- a/crates/dluth-model/src/comm.rs
++++ b/crates/dluth-model/src/comm.rs
+@@ -501,6 +501,5 @@ impl TcpBootstrap {
+     fn read_exact(&self, s: &mut TcpStream, data: &mut [u8], ctx: &str) -> Result<(), ModelError> {
+         s.read_exact(data).map_err(|e| {
+-            self.peer_lost.store(true, Ordering::SeqCst);
+             peer_lost_err(ctx, e)
+         })
+     }
