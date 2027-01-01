@@ -37,6 +37,7 @@ impl Engine for Scripted {
         self.log.lock().unwrap().push(asked.clone());
         match asked.as_str() {
             "refuse" => return Err(EngineError::Refused("that is too long".into())),
+            "overflow" => return Err(EngineError::ContextLengthExceeded("prompt exceeds context limit".into())),
             "fail" => return Err(EngineError::Failed("the device fell over".into())),
             "slow" => std::thread::sleep(Duration::from_millis(600)),
             "brief" => std::thread::sleep(Duration::from_millis(100)),
@@ -223,19 +224,27 @@ fn failures_get_a_status_while_one_can_still_be_sent() {
         let (status, body) = post(server.addr, &chat("refuse", stream), "");
         assert_eq!((status, json(&body)["error"]["message"].as_str()), (400, Some("that is too long")));
         assert_eq!(json(&body)["error"]["type"], "invalid_request_error");
+        assert_eq!(json(&body)["error"]["code"], "invalid_request_error");
+        let (status, body) = post(server.addr, &chat("overflow", stream), "");
+        assert_eq!((status, json(&body)["error"]["message"].as_str()), (400, Some("prompt exceeds context limit")));
+        assert_eq!(json(&body)["error"]["type"], "invalid_request_error");
+        assert_eq!(json(&body)["error"]["code"], "context_length_exceeded");
         let (status, body) = post(server.addr, &chat("fail", stream), "");
         assert_eq!((status, json(&body)["error"]["type"].as_str()), (500, Some("server_error")));
+        assert_eq!(json(&body)["error"]["code"], "internal_error");
     }
     // After the first piece of a streamed reply the status is sent: the error is an event.
     let (status, body) = post(server.addr, &chat("fail late", r#","stream":true"#), "");
     assert_eq!(status, 200);
     let last = body.split("\n\n").filter(|e| !e.is_empty()).last().unwrap();
-    assert_eq!(json(last.strip_prefix("data: ").unwrap())["error"]["message"], "the device fell over");
+    let last_err = json(last.strip_prefix("data: ").unwrap());
+    assert_eq!(last_err["error"]["message"], "the device fell over");
+    assert_eq!(last_err["error"]["code"], "internal_error");
     assert!(!body.contains("[DONE]"));
     // Not streamed, the same failure is a plain 500.
     assert_eq!(post(server.addr, &chat("fail late", ""), "").0, 500);
     let lines = server.finish();
-    assert!(lines[0].contains("400") && lines[1].contains("500"), "{lines:?}");
+    assert!(lines[0].contains("400") && lines[1].contains("400") && lines[2].contains("500"), "{lines:?}");
 }
 
 #[test]
@@ -249,7 +258,10 @@ fn a_key_is_asked_for_when_one_is_set() {
     assert_eq!(post(server.addr, &chat("hi", ""), "Authorization: s3cret-key\r\n").0, 401);
     assert_eq!(post(server.addr, &chat("hi", ""), "authorization: bearer s3cret-key\r\n").0, 200);
     let (status, body) = get(server.addr, "/v1/models");
-    assert_eq!((status, json(&body)["error"]["type"].as_str()), (401, Some("authentication_error")));
+    assert_eq!(
+        (status, json(&body)["error"]["type"].as_str(), json(&body)["error"]["code"].as_str()),
+        (401, Some("authentication_error"), Some("invalid_api_key"))
+    );
     assert_eq!(send(server.addr, "GET /v1/models HTTP/1.1\r\nAuthorization: Bearer s3cret-key\r\n\r\n").0, 200);
     assert_eq!(*server.asked.lock().unwrap(), ["hi"]);
     server.finish();
@@ -270,6 +282,7 @@ fn requests_wait_their_turn_and_a_full_queue_says_so() {
     let (status, body) = post(addr, &chat("third", ""), "");
     assert_eq!(status, 503);
     assert!(json(&body)["error"]["message"].as_str().unwrap().contains("busy"));
+    assert_eq!(json(&body)["error"]["code"], "server_overloaded");
     assert_eq!(get(addr, "/health").0, 200);
     assert!(started.elapsed() < Duration::from_millis(250), "the refusal waited for the model");
     assert_eq!(first.join().unwrap().0, 200);
@@ -652,6 +665,7 @@ fn the_waiting_gauge_tracks_queued_requests() {
     let (status, body) = post(addr, &chat("slow", ""), "");
     assert_eq!(status, 503);
     assert!(json(&body)["error"]["message"].as_str().unwrap().contains("busy"));
+    assert_eq!(json(&body)["error"]["code"], "server_overloaded");
     assert_eq!(first.join().unwrap().0, 200);
     assert_eq!(second.join().unwrap().0, 200);
     let (status, body) = get(addr, "/metrics");

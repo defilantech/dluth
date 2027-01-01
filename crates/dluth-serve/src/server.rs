@@ -345,13 +345,39 @@ impl io::Read for Until<'_> {
     }
 }
 
-fn refuse(stream: &mut TcpStream, status: u16, message: &str) {
+fn error_code_for_status(status: u16) -> &'static str {
+    match status {
+        401 => "invalid_api_key",
+        404 => "not_found",
+        405 => "method_not_allowed",
+        408 => "request_timeout",
+        413 => "request_too_large",
+        429 => "rate_limit_exceeded",
+        503 => "server_overloaded",
+        500.. => "internal_error",
+        _ => "invalid_request_error",
+    }
+}
+
+fn engine_error_parts(e: &EngineError) -> (u16, &'static str, &'static str, &str) {
+    match e {
+        EngineError::ContextLengthExceeded(m) => (400, "invalid_request_error", "context_length_exceeded", m.as_str()),
+        EngineError::Refused(m) => (400, "invalid_request_error", "invalid_request_error", m.as_str()),
+        EngineError::Failed(m) => (500, "server_error", "internal_error", m.as_str()),
+    }
+}
+
+fn refuse_with_code(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
     let kind = match status {
         401 => "authentication_error",
         500.. => "server_error",
         _ => "invalid_request_error",
     };
-    let _ = http::write_json(stream, status, &api::error(message, kind));
+    let _ = http::write_json(stream, status, &api::error(message, kind, code));
+}
+
+fn refuse(stream: &mut TcpStream, status: u16, message: &str) {
+    refuse_with_code(stream, status, error_code_for_status(status), message);
 }
 
 /// Reads one connection's request and answers it, or queues it for the model.
@@ -581,18 +607,14 @@ fn answer(engine: &mut dyn Engine, job: Job, number: u64, keepalive: Duration, m
                 metrics.time_to_first_token(first.saturating_duration_since(picked_up));
             }
             metrics.request(match &e {
-                EngineError::Refused(_) => Outcome::Refused,
+                EngineError::ContextLengthExceeded(_) | EngineError::Refused(_) => Outcome::Refused,
                 EngineError::Failed(_) => Outcome::Failed,
             });
-            let (status, message) = match &e {
-                EngineError::Refused(m) => (400, m.as_str()),
-                EngineError::Failed(m) => (500, m.as_str()),
-            };
+            let (status, kind, code, message) = engine_error_parts(&e);
             if s.started {
-                let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
-                let _ = http::write_event(&mut s.stream, &api::error(message, kind));
+                let _ = http::write_event(&mut s.stream, &api::error(message, kind, code));
             } else {
-                refuse(&mut s.stream, status, message);
+                refuse_with_code(&mut s.stream, status, code, message);
             }
             format!("chat {number}: {status}: {message}")
         }
@@ -817,19 +839,15 @@ fn admit_batched_job(
         }
         Err(e) => {
             config.metrics.request(match &e {
-                EngineError::Refused(_) => Outcome::Refused,
+                EngineError::ContextLengthExceeded(_) | EngineError::Refused(_) => Outcome::Refused,
                 EngineError::Failed(_) => Outcome::Failed,
             });
-            let (status, message) = match &e {
-                EngineError::Refused(m) => (400, m.as_str()),
-                EngineError::Failed(m) => (500, m.as_str()),
-            };
-            let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
+            let (status, kind, code, message) = engine_error_parts(&e);
             let mut buf = Vec::new();
             if started {
-                let _ = http::write_event(&mut buf, &api::error(message, kind));
+                let _ = http::write_event(&mut buf, &api::error(message, kind, code));
             } else {
-                let _ = http::write_json(&mut buf, status, &api::error(message, kind));
+                let _ = http::write_json(&mut buf, status, &api::error(message, kind, code));
             }
             let mut d = DrainingConn { stream, buf, off: 0, stalled_since: None };
             if d.flush(config.patience) == FlushState::Pending {
@@ -1005,18 +1023,14 @@ fn serve_batched(engine: &mut dyn Engine, queue: QueueReceiver, config: &Config,
                         config.metrics.time_to_first_token(first.saturating_duration_since(conn.picked_up));
                     }
                     config.metrics.request(match &error {
-                        EngineError::Refused(_) => Outcome::Refused,
+                        EngineError::ContextLengthExceeded(_) | EngineError::Refused(_) => Outcome::Refused,
                         EngineError::Failed(_) => Outcome::Failed,
                     });
-                    let (status, message) = match &error {
-                        EngineError::Refused(m) => (400, m.as_str()),
-                        EngineError::Failed(m) => (500, m.as_str()),
-                    };
-                    let kind = if status == 500 { "server_error" } else { "invalid_request_error" };
+                    let (status, kind, code, message) = engine_error_parts(&error);
                     if conn.started {
-                        let _ = http::write_event(&mut conn.out_buf, &api::error(message, kind));
+                        let _ = http::write_event(&mut conn.out_buf, &api::error(message, kind, code));
                     } else {
-                        let _ = http::write_json(&mut conn.out_buf, status, &api::error(message, kind));
+                        let _ = http::write_json(&mut conn.out_buf, status, &api::error(message, kind, code));
                     }
                     if conn.flush(config.patience) == FlushState::Pending {
                         draining.push(conn.into_draining());
