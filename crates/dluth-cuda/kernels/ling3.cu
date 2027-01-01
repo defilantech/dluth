@@ -28,6 +28,28 @@ static __device__ __forceinline__ unsigned short l3_f32_to_bf16_rne(float v) {
     return (unsigned short)((u + 0x7fffu + lsb) >> 16);
 }
 
+// Maps global expert id `eid` to local slab index `le`.
+// - Bit 31 of `local_exp_start` == 0: contiguous `[local_exp_start, local_exp_start + local_exp_count)`.
+// - Bit 31 of `local_exp_start` == 1: group-balanced interleaved (`e % world == rank`, `le = e / world`),
+//   encoded as `0x80000000u | (rank << 16) | world`.
+static __device__ __forceinline__ bool l3_expert_to_local(
+    unsigned int eid,
+    unsigned int local_exp_start,
+    unsigned int local_exp_count,
+    unsigned int& le
+) {
+    if ((local_exp_start & 0x80000000u) == 0u) {
+        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) return false;
+        le = eid - local_exp_start;
+        return true;
+    }
+    unsigned int world = local_exp_start & 0xffffu;
+    unsigned int rank = (local_exp_start >> 16) & 0x7fffu;
+    if ((eid % world) != rank) return false;
+    le = eid / world;
+    return le < local_exp_count;
+}
+
 static __device__ __forceinline__ size_t l3_kv_row_bytes(
     unsigned int kv_lora_rank,
     unsigned int qk_rope_head_dim,
@@ -1580,8 +1602,8 @@ extern "C" __global__ void l3_moe_nvfp4_gate_up_swiglu_batch(
     if (r >= inter) return;
 
     unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-    if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) return;
-    unsigned int le = eid - local_exp_start;
+    unsigned int le = 0u;
+    if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) return;
 
     size_t c_exp_stride = (size_t)inter * (hidden >> 1);
     size_t s_exp_stride = (size_t)inter * (hidden >> 4);
@@ -1642,8 +1664,8 @@ extern "C" __global__ void l3_moe_nvfp4_down_accum_batch(
 
     for (unsigned int slot = 0; slot < top_k; ++slot) {
         unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
-        unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) continue;
         float wt = expert_weights[(size_t)t * top_k + slot] * down_factors[le];
         const unsigned int* dcv = reinterpret_cast<const unsigned int*>(down_codes + le * c_exp_stride + (size_t)r * (inter >> 1));
         const unsigned char* dsv = down_scales + le * s_exp_stride + (size_t)r * (inter >> 4);
@@ -1684,8 +1706,8 @@ extern "C" __global__ void l3_moe_mxfp4_gate_up_swiglu_batch(
     if (r >= inter) return;
 
     unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-    if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) return;
-    unsigned int le = eid - local_exp_start;
+    unsigned int le = 0u;
+    if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) return;
 
     size_t c_exp_stride = (size_t)inter * (hidden >> 1);
     size_t s_exp_stride = (size_t)inter * (hidden >> 5);
@@ -1744,8 +1766,8 @@ extern "C" __global__ void l3_moe_mxfp4_down_accum_batch(
 
     for (unsigned int slot = 0; slot < top_k; ++slot) {
         unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
-        unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) continue;
         float wt = expert_weights[(size_t)t * top_k + slot];
         const uint4* dcv = reinterpret_cast<const uint4*>(down_codes + le * c_exp_stride + (size_t)r * (inter >> 1));
         const unsigned char* dsv = down_scales + le * s_exp_stride + (size_t)r * (inter >> 5);
@@ -1788,8 +1810,8 @@ extern "C" __global__ void l3_moe_fp8_b2d_gate_up_swiglu_batch(
     if (r >= inter) return;
 
     unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-    if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) return;
-    unsigned int le = eid - local_exp_start;
+    unsigned int le = 0u;
+    if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) return;
 
     unsigned int sc_rows = (inter + block_rows - 1u) / block_rows;
     unsigned int sc_cols = (hidden + block_cols - 1u) / block_cols;
@@ -1884,8 +1906,8 @@ extern "C" __global__ void l3_moe_fp8_b2d_down_accum_batch(
 
     for (unsigned int slot = 0; slot < top_k; ++slot) {
         unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
-        unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) continue;
         float wt = expert_weights[(size_t)t * top_k + slot];
         const float* sdrow = sd + le * s_exp + (size_t)br * sc_cols;
         const uint4* wdv = reinterpret_cast<const uint4*>(wd + le * w_exp + (size_t)r * inter);
@@ -1939,8 +1961,8 @@ extern "C" __global__ void l3_moe_bf16_gate_up_swiglu_batch(
     if (r >= inter) return;
 
     unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-    if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) return;
-    unsigned int le = eid - local_exp_start;
+    unsigned int le = 0u;
+    if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) return;
 
     size_t w_exp = (size_t)inter * hidden;
     const unsigned short* grow = wg + le * w_exp + (size_t)r * hidden;
@@ -1988,8 +2010,8 @@ extern "C" __global__ void l3_moe_bf16_down_accum_batch(
     float sum = 0.0f;
     for (unsigned int slot = 0; slot < top_k; ++slot) {
         unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
-        unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) continue;
         float wt = expert_weights[(size_t)t * top_k + slot];
         const unsigned short* drow = wd + le * w_exp + (size_t)r * inter;
         const float* arow = act_in + ((size_t)t * top_k + slot) * inter;
@@ -3171,8 +3193,9 @@ extern "C" __global__ void l3_moe_build_tiles(
     unsigned int total_slots = batch * top_k;
     for (unsigned int idx = tid; idx < total_slots; idx += 256u) {
         unsigned int eid = expert_ids[idx];
-        if (eid >= local_exp_start && eid < local_exp_start + local_exp_count) {
-            atomicAdd(&s_cnt[eid - local_exp_start], 1u);
+        unsigned int le = 0u;
+        if (l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) {
+            atomicAdd(&s_cnt[le], 1u);
         }
     }
     __syncthreads();
@@ -3205,8 +3228,8 @@ extern "C" __global__ void l3_moe_build_tiles(
 
     for (unsigned int idx = tid; idx < total_slots; idx += 256u) {
         unsigned int eid = expert_ids[idx];
-        if (eid >= local_exp_start && eid < local_exp_start + local_exp_count) {
-            unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) {
             unsigned int off = atomicAdd(&s_pos[le], 1u);
             unsigned int tidx = s_base[le] + (off >> 3);
             unsigned int slot_in_tile = off & 7u;
@@ -3549,7 +3572,8 @@ extern "C" __global__ void l3_moe_reduce_slots_accum(
     float sum = 0.0f;
     for (unsigned int slot = 0; slot < top_k; ++slot) {
         unsigned int eid = expert_ids[(size_t)t * top_k + slot];
-        if (eid < local_exp_start || eid >= local_exp_start + local_exp_count) continue;
+        unsigned int le = 0u;
+        if (!l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) continue;
         sum += slot_out[((size_t)t * top_k + slot) * hidden + r];
     }
     mlp_out[(size_t)t * hidden + r] += sum;
@@ -4458,8 +4482,9 @@ extern "C" __global__ void l3_moe_build_jobs64(
     unsigned int total_slots = batch * top_k;
     for (unsigned int idx = tid; idx < total_slots; idx += 256u) {
         unsigned int eid = expert_ids[idx];
-        if (eid >= local_exp_start && eid < local_exp_start + local_exp_count) {
-            atomicAdd(&s_cnt[eid - local_exp_start], 1u);
+        unsigned int le = 0u;
+        if (l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) {
+            atomicAdd(&s_cnt[le], 1u);
         }
     }
     __syncthreads();
@@ -4498,8 +4523,8 @@ extern "C" __global__ void l3_moe_build_jobs64(
 
     for (unsigned int idx = tid; idx < total_slots; idx += 256u) {
         unsigned int eid = expert_ids[idx];
-        if (eid >= local_exp_start && eid < local_exp_start + local_exp_count) {
-            unsigned int le = eid - local_exp_start;
+        unsigned int le = 0u;
+        if (l3_expert_to_local(eid, local_exp_start, local_exp_count, le)) {
             unsigned int off = atomicAdd(&s_pos[le], 1u);
             unsigned int jid = s_job_base[le] + (off >> 6);
             unsigned int in_job = off & 63u;
@@ -6919,5 +6944,279 @@ extern "C" __global__ void l3_add_residual_bf16_rmsnorm_quant_e4m3_batch(
         unsigned char b2 = l3_f32_to_e4m3_u8(nv.z * inv_q);
         unsigned char b3 = l3_f32_to_e4m3_u8(nv.w * inv_q);
         q4[idx] = (unsigned int)b0 | ((unsigned int)b1 << 8) | ((unsigned int)b2 << 16) | ((unsigned int)b3 << 24);
+    }
+}
+
+// ============================================================================
+// 15. Phase 7D Long-Context Decode: Multi-Query CSA Indexer, KDA Replay & DSpark Fill
+// ============================================================================
+
+// Multi-query Blackwell `m16n8k16` BF16 Tensor Core CSA indexer scoring (`index_n_heads=32, index_head_dim=128`).
+// Loads each 64-block `pooled_keys` tile ONCE into shared memory and scores all `qb` verify query
+// tokens (`1 <= qb <= 16`) against it, cutting long-context pooled_keys DRAM reads by `qb`x (6x-16x).
+// Grid: ((active_blocks + 255) / 256, 1, 1), Block: (128, 1, 1)
+extern "C" __global__ void l3_csa_indexer_score_blocks_tc_batch(
+    const float* __restrict__ iq,
+    const float* __restrict__ iw,
+    const unsigned char* __restrict__ pooled_keys,
+    float* __restrict__ block_scores,
+    unsigned int pos,
+    unsigned int ratio,
+    unsigned int max_blocks,
+    unsigned int active_blocks,
+    unsigned int qb,
+    unsigned int kv_mode
+) {
+    constexpr unsigned int INH = 32u;
+    constexpr unsigned int IDIM = 128u;
+    constexpr unsigned int G8_PER_ROW = 16u;
+    constexpr unsigned int SM_STRIDE = 136u;
+
+    __shared__ __align__(16) unsigned short smem_q[INH][SM_STRIDE];
+    __shared__ __align__(16) unsigned short smem_k[64][SM_STRIDE];
+    __shared__ float smem_iw[INH];
+    __shared__ float smem_out[2][64];
+
+    unsigned int tid = threadIdx.x;
+    unsigned int warp = tid >> 5;
+    unsigned int wh = warp >> 1;
+    unsigned int wb = warp & 1u;
+    unsigned int lane = tid & 31u;
+    unsigned int g = lane >> 2;
+    unsigned int k_p = (lane & 3u) << 1;
+
+    unsigned int blk_group_base = blockIdx.x * 256u;
+    if (blk_group_base >= active_blocks) return;
+
+    size_t pk_rb = l3_pk_row_bytes(IDIM, kv_mode);
+    unsigned int h0 = wh * 16u + g;
+    unsigned int h1 = h0 + 8u;
+    unsigned int lane_col = (lane & 3u) << 1;
+    unsigned int max_complete = (pos + qb) / ratio;
+
+    for (unsigned int sub = 0u; sub < 4u; ++sub) {
+        unsigned int b0 = blk_group_base + sub * 64u;
+        if (b0 >= active_blocks) break;
+
+        // Load 64 pooled keys ONCE across all `qb` query tokens.
+        for (unsigned int idx = tid; idx < 64u * G8_PER_ROW; idx += 128u) {
+            unsigned int kk = idx >> 4;
+            unsigned int g8 = idx & 15u;
+            unsigned int blk = b0 + kk;
+            uint4 kb = make_uint4(0u, 0u, 0u, 0u);
+            if (blk < max_complete && blk < active_blocks) {
+                const unsigned char* row = pooled_keys + (size_t)blk * pk_rb;
+                if (kv_mode == 0u) {
+                    const float4* pf = reinterpret_cast<const float4*>(row + g8 * 32u);
+                    float4 v0 = __ldg(&pf[0]);
+                    float4 v1 = __ldg(&pf[1]);
+                    kb.x = l3_pack_bf16x2(v0.x, v0.y);
+                    kb.y = l3_pack_bf16x2(v0.z, v0.w);
+                    kb.z = l3_pack_bf16x2(v1.x, v1.y);
+                    kb.w = l3_pack_bf16x2(v1.z, v1.w);
+                } else if (kv_mode == 1u) {
+                    kb = __ldg(reinterpret_cast<const uint4*>(row + g8 * 16u));
+                } else {
+                    float sc = __ldg(reinterpret_cast<const float*>(row + IDIM));
+                    const unsigned int* pw = reinterpret_cast<const unsigned int*>(row) + g8 * 2u;
+                    float2 p0, p1, p2, p3;
+                    l3_decode_e4m3x4(__ldg(&pw[0]), p0, p1);
+                    l3_decode_e4m3x4(__ldg(&pw[1]), p2, p3);
+                    kb.x = l3_pack_bf16x2(p0.x * sc, p0.y * sc);
+                    kb.y = l3_pack_bf16x2(p1.x * sc, p1.y * sc);
+                    kb.z = l3_pack_bf16x2(p2.x * sc, p2.y * sc);
+                    kb.w = l3_pack_bf16x2(p3.x * sc, p3.y * sc);
+                }
+            }
+            *reinterpret_cast<uint4*>(&smem_k[kk][g8 * 8u]) = kb;
+        }
+        __syncthreads();
+
+        for (unsigned int t = 0u; t < qb; ++t) {
+            unsigned int complete = (pos + t + 1u) / ratio;
+            for (unsigned int idx = tid; idx < INH * G8_PER_ROW; idx += 128u) {
+                unsigned int hh = idx >> 4;
+                unsigned int g8 = idx & 15u;
+                const float4* qf = reinterpret_cast<const float4*>(iq + ((size_t)t * INH + hh) * IDIM + g8 * 8u);
+                float4 v0 = __ldg(&qf[0]);
+                float4 v1 = __ldg(&qf[1]);
+                uint4 packed;
+                packed.x = l3_pack_bf16x2(v0.x, v0.y);
+                packed.y = l3_pack_bf16x2(v0.z, v0.w);
+                packed.z = l3_pack_bf16x2(v1.x, v1.y);
+                packed.w = l3_pack_bf16x2(v1.z, v1.w);
+                *reinterpret_cast<uint4*>(&smem_q[hh][g8 * 8u]) = packed;
+            }
+            if (tid < INH) {
+                smem_iw[tid] = __ldg(&iw[(size_t)t * INH + tid]);
+            }
+            __syncthreads();
+
+            float w0 = smem_iw[h0];
+            float w1 = smem_iw[h1];
+            float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            #pragma unroll
+            for (unsigned int d0 = 0u; d0 < IDIM; d0 += 16u) {
+                unsigned int ks = d0 + k_p;
+                unsigned int a0 = *reinterpret_cast<const unsigned int*>(&smem_q[h0][ks]);
+                unsigned int a1 = *reinterpret_cast<const unsigned int*>(&smem_q[h1][ks]);
+                unsigned int a2 = *reinterpret_cast<const unsigned int*>(&smem_q[h0][ks + 8u]);
+                unsigned int a3 = *reinterpret_cast<const unsigned int*>(&smem_q[h1][ks + 8u]);
+                #pragma unroll
+                for (unsigned int nt = 0u; nt < 4u; ++nt) {
+                    unsigned int k_row = wb * 32u + nt * 8u + g;
+                    unsigned int b0_m = *reinterpret_cast<const unsigned int*>(&smem_k[k_row][ks]);
+                    unsigned int b1_m = *reinterpret_cast<const unsigned int*>(&smem_k[k_row][ks + 8u]);
+                    l3_mma_m16n8k16_bf16(acc0[nt], acc1[nt], acc2[nt], acc3[nt], a0, a1, a2, a3, b0_m, b1_m);
+                }
+            }
+
+            #pragma unroll
+            for (unsigned int nt = 0u; nt < 4u; ++nt) {
+                float se = fmaxf(acc0[nt], 0.0f) * w0 + fmaxf(acc2[nt], 0.0f) * w1;
+                float so = fmaxf(acc1[nt], 0.0f) * w0 + fmaxf(acc3[nt], 0.0f) * w1;
+                se += __shfl_xor_sync(0xffffffffu, se, 16);
+                se += __shfl_xor_sync(0xffffffffu, se, 8);
+                se += __shfl_xor_sync(0xffffffffu, se, 4);
+                so += __shfl_xor_sync(0xffffffffu, so, 16);
+                so += __shfl_xor_sync(0xffffffffu, so, 8);
+                so += __shfl_xor_sync(0xffffffffu, so, 4);
+                if (g == 0u) {
+                    unsigned int be = wb * 32u + nt * 8u + lane_col;
+                    smem_out[wh][be] = se;
+                    smem_out[wh][be + 1u] = so;
+                }
+            }
+            __syncthreads();
+
+            if (tid < 64u) {
+                unsigned int blk = b0 + tid;
+                if (blk < active_blocks && blk < max_blocks) {
+                    block_scores[(size_t)t * max_blocks + blk] =
+                        (blk < complete) ? (smem_out[0][tid] + smem_out[1][tid]) : -3.402823466e+38f;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Bit-exact KDA `d=128` recurrent state replay from 1-slot `pre_state` -> `out_state` over `keep`
+// accepted tokens using saved `(k_conv, v_conv, f, b_raw)`. Eliminates 545 MB/sweep of per-token
+// `state_snaps` writes during verify and enables O(1) partial rollback for all `batch = 2..=16`.
+// Grid: (num_heads, 1, 1), Block: (512, 1, 1)
+extern "C" __global__ void l3_kda_recurrent_d128_replay(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const float* __restrict__ f,
+    const float* __restrict__ b_raw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ pre_state,
+    float* __restrict__ out_state,
+    unsigned int keep,
+    unsigned int num_heads,
+    float lower_bound
+) {
+    constexpr unsigned int D = 128u;
+    constexpr unsigned int QTR = 32u;
+    unsigned int h = blockIdx.x;
+    unsigned int tid = threadIdx.x;
+    unsigned int j = tid & 127u;
+    unsigned int qtr = tid >> 7;
+    unsigned int row0 = qtr * QTR;
+    unsigned int total_dim = num_heads * D;
+
+    __shared__ float sk[D];
+    __shared__ float sv[D];
+    __shared__ float sdec[D];
+    __shared__ float spred_qtr[4][D];
+    __shared__ float sreduce[8];
+
+    const float* src_h = pre_state + (size_t)h * D * D;
+    float* dst_h = out_state + (size_t)h * D * D;
+    float s_reg[QTR];
+    #pragma unroll
+    for (unsigned int i = 0u; i < QTR; ++i) {
+        s_reg[i] = src_h[(row0 + i) * D + j];
+    }
+
+    float a_exp = expf(a_log[h]);
+    float dt_j = dt_bias[h * D + j];
+    __syncthreads();
+
+    for (unsigned int t = 0u; t < keep; ++t) {
+        size_t base = (size_t)t * total_dim + (size_t)h * D;
+        if (qtr == 0u) {
+            float kv = k[base + j];
+            sk[j] = kv;
+            sv[j] = v[base + j];
+            float gk = lower_bound * l3_sigmoid(a_exp * (f[base + j] + dt_j));
+            sdec[j] = expf(gk);
+
+            float ksq = l3_warp_sum(kv * kv);
+            if ((j & 31u) == 0u) {
+                sreduce[4u + (j >> 5)] = ksq;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            float kt = sreduce[4] + sreduce[5] + sreduce[6] + sreduce[7];
+            sreduce[1] = rsqrtf(kt + 1e-6f);
+            sreduce[2] = l3_sigmoid(b_raw[(size_t)t * num_heads + h]);
+        }
+        __syncthreads();
+
+        if (qtr == 0u) {
+            sk[j] *= sreduce[1];
+        }
+        float beta = sreduce[2];
+        __syncthreads();
+
+        float p_pred = 0.0f;
+        #pragma unroll
+        for (unsigned int i = 0u; i < QTR; ++i) {
+            float val = s_reg[i] * sdec[row0 + i];
+            s_reg[i] = val;
+            p_pred = fmaf(sk[row0 + i], val, p_pred);
+        }
+        spred_qtr[qtr][j] = p_pred;
+        __syncthreads();
+        if (qtr == 0u) {
+            float pred = (spred_qtr[0][j] + spred_qtr[1][j]) + (spred_qtr[2][j] + spred_qtr[3][j]);
+            spred_qtr[0][j] = beta * (sv[j] - pred);
+        }
+        __syncthreads();
+
+        float delta_j = spred_qtr[0][j];
+        #pragma unroll
+        for (unsigned int i = 0u; i < QTR; ++i) {
+            s_reg[i] = fmaf(sk[row0 + i], delta_j, s_reg[i]);
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (unsigned int i = 0u; i < QTR; ++i) {
+        dst_h[(row0 + i) * D + j] = s_reg[i];
+    }
+}
+
+// Broadcasts cached DSpark `mask_embed[hidden]` into `hidden[1..block, hidden]` so `dspark_draft_gpu`
+// only embeds and AllReduces the single `last_token` row (5x smaller embed AllReduce).
+// Grid: ((hidden + 255) / 256, block - 1, 1), Block: (256, 1, 1)
+extern "C" __global__ void l3_dspark_fill_mask_rows(
+    const float* __restrict__ mask_embed,
+    float* __restrict__ hidden,
+    unsigned int hidden_size
+) {
+    unsigned int i = blockIdx.x * 256u + threadIdx.x;
+    if (i < hidden_size) {
+        hidden[(size_t)(blockIdx.y + 1u) * hidden_size + i] = mask_embed[i];
     }
 }

@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve suffix_index_matches_full_context_beyond_32k_and_matches_oracle
+# Bug: SuffixIndex::draft drops matches older than 32K tokens.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4246,7 +4246,7 @@
+         while cur != u32::MAX && inspected < Self::MAX_CHAIN {
+             let idx = cur as usize;
+             cur = self.prev[idx];
+-            if idx > latest || idx < 2 {
++            if idx > latest || idx < len.saturating_sub(32_768).max(2) {
+                 continue;
+             }
+             inspected += 1;
