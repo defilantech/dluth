@@ -5606,6 +5606,35 @@ pub(crate) fn ling3_effort_thinking_budget(effort: Effort) -> usize {
     }
 }
 
+/// Maximum consecutive post-`</think>` whitespace tokens during which a forced
+/// thinking-budget close suppresses immediate EOS and re-opening `<think>`.
+const LING3_EMPTY_EOS_GUARD_TOKENS: usize = 16;
+
+fn mask_empty_eos_after_forced_think(logits: &mut [f32], eos: u32, marker_eos: Option<u32>, think_open: Option<u32>) {
+    let mut masked = 0usize;
+    let mut mask_id = |id: u32| {
+        if masked + 1 < logits.len() {
+            if let Some(slot) = logits.get_mut(id as usize) {
+                if *slot != f32::NEG_INFINITY {
+                    *slot = f32::NEG_INFINITY;
+                    masked += 1;
+                }
+            }
+        }
+    };
+    mask_id(eos);
+    if let Some(m_eos) = marker_eos {
+        mask_id(m_eos);
+    }
+    if let Some(open) = think_open {
+        mask_id(open);
+    }
+}
+
+fn ling3_has_post_think_output(content: &str, tool_calls: &[ToolCall], reader: &Ling3ReplyReader<'_>) -> bool {
+    !tool_calls.is_empty() || content.chars().any(|c| !c.is_whitespace()) || reader.has_pending_output()
+}
+
 impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
     fn name(&self) -> &str {
         &self.options.name
@@ -5701,6 +5730,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
         let mut sweeps = 0usize;
         let mut guessed = 0usize;
         let mut guessed_right = 0usize;
+        let mut empty_eos_guard_rem = 0usize;
         let mut stopped = false;
         let mut listener_gone = false;
         let mut hit_eos = false;
@@ -5752,6 +5782,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 && reader.reasoning_tokens() >= thinking_budget
                 && self.markers.think_close.is_some();
             if forced_think_end {
+                empty_eos_guard_rem = LING3_EMPTY_EOS_GUARD_TOKENS;
                 self.markers.think_close.expect("checked above")
             } else {
                 sampler.pick(&logits)
@@ -5774,6 +5805,7 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 && reader.in_thinking()
                 && reader.reasoning_tokens() >= thinking_budget
                 && self.markers.think_close.is_some();
+            let guard_empty_eos = empty_eos_guard_rem > 0;
             let rem_think = if thinking_budget > 0 && reader.in_thinking() {
                 thinking_budget.saturating_sub(reader.reasoning_tokens())
             } else {
@@ -5781,10 +5813,10 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
             };
             let room_left = capacity.saturating_sub(self.model.pos() + 1);
             let max_rem = max_new.saturating_sub(generated + 1).min(room_left).min(rem_think.saturating_sub(1));
-            let suffix_want = if forced_think_end { 0 } else { suffix_depth.min(max_rem) };
+            let suffix_want = if forced_think_end || guard_empty_eos { 0 } else { suffix_depth.min(max_rem) };
 
             let dspark_block = self.model.dspark_block_size();
-            let dspark_want = if forced_think_end || self.options.guesses == 0 {
+            let dspark_want = if forced_think_end || guard_empty_eos || self.options.guesses == 0 {
                 0
             } else {
                 dspark_block.min(self.options.guesses).min(max_rem)
@@ -5878,7 +5910,12 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                 suffix_cooldown = suffix_cooldown.saturating_sub(1);
                 let next = if forced_think_end {
                     let _ = self.model.step_greedy(last_tok).map_err(refused)?;
+                    empty_eos_guard_rem = LING3_EMPTY_EOS_GUARD_TOKENS;
                     self.markers.think_close.expect("checked above")
+                } else if guard_empty_eos {
+                    let mut l = self.model.step(last_tok).map_err(refused)?;
+                    mask_empty_eos_after_forced_think(&mut l, self.eos, self.markers.eos, self.markers.think_open);
+                    sampler.pick(&l)
                 } else if sampler.is_greedy_no_penalty() {
                     self.model.step_greedy(last_tok).map_err(refused)?
                 } else if let Some(delta) = sampler.near_reach_delta() {
@@ -5905,6 +5942,13 @@ impl<M: Ling3Ops> Engine for Ling3Engine<'_, M> {
                     &mut stopped,
                     &mut listener_gone,
                 );
+                if guard_empty_eos {
+                    if ling3_has_post_think_output(&content, &tool_calls, &reader) {
+                        empty_eos_guard_rem = 0;
+                    } else {
+                        empty_eos_guard_rem = empty_eos_guard_rem.saturating_sub(1);
+                    }
+                }
                 last_tok = next;
                 if next == self.eos {
                     hit_eos = true;
@@ -6625,6 +6669,180 @@ mod tests {
             "explicit thinking_budget=0 must override server cap=2 (got {})",
             u_unb.reasoning_tokens
         );
+    }
+
+    #[test]
+    fn ling3_forced_think_close_suppresses_empty_eos_and_reopen() {
+        use crate::api::ChatRequest;
+        use crate::engine::{Delta, Engine, Finish, Ling3Engine, Ling3Ops, Options};
+        use dluth_model::inkling::prompt::{Effort, Message, Role};
+        use dluth_model::ling3::{Ling3Config, Ling3Snapshot};
+        use dluth_model::tokenizer::Tokenizer;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-ling3");
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let cpu1 = dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let markers = crate::reply::Ling3Markers::of(&tok);
+        let eos = cpu1.config().eos_token_id;
+        let think_open = markers.think_open.expect("think_open");
+        let think_close = markers.think_close.expect("think_close");
+        let nl = tok.encode("\n").unwrap()[0];
+        let thought = tok.encode("x").unwrap()[0];
+        let answer = tok.encode("ok").unwrap()[0];
+        assert_ne!(nl, eos);
+        assert_ne!(answer, eos);
+        assert_ne!(answer, think_open);
+
+        // Scripted logits by generation step (0 = prefill logits, 1 = after token 0, ...):
+        // Case 1 (forced close at budget=2):
+        //   step 0 -> thought (reasoning #1)
+        //   step 1 -> thought (reasoning #2; budget reached, engine injects `</think>`)
+        //   step 2 -> `</think>` injected (step_greedy ignored)
+        //   step 3 -> `\n` (whitespace only; guard stays active)
+        //   step 4 -> `eos` highest, `think_open` 2nd, `answer` 3rd (guard masks eos & think_open -> picks `answer`)
+        //   step 5 -> `eos` highest (guard cleared after `answer` -> cleanly stops)
+        struct EmptyEosMock {
+            inner: dluth_model::ling3::Ling3Cpu,
+            prompt_len: usize,
+            script: Vec<Vec<(u32, f32)>>,
+        }
+        impl EmptyEosMock {
+            fn override_logits(&self, logits: &mut [f32]) {
+                let step = self.inner.pos().saturating_sub(self.prompt_len);
+                if let Some(entries) = self.script.get(step) {
+                    logits.fill(-100.0);
+                    for &(id, score) in entries {
+                        logits[id as usize] = score;
+                    }
+                }
+            }
+        }
+        impl Ling3Ops for EmptyEosMock {
+            fn config(&self) -> &Ling3Config {
+                self.inner.config()
+            }
+            fn pos(&self) -> usize {
+                self.inner.pos()
+            }
+            fn max_seq(&self) -> usize {
+                self.inner.max_seq()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn step(&mut self, token: u32) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.step(token)?;
+                self.override_logits(&mut l);
+                Ok(l)
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, dluth_model::ModelError> {
+                let mut l = self.inner.prefill(tokens)?;
+                self.prompt_len = self.inner.pos();
+                self.override_logits(&mut l);
+                Ok(l)
+            }
+            fn verify_tokens(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, dluth_model::ModelError> {
+                let mut out = self.inner.verify_tokens(tokens)?;
+                for l in &mut out {
+                    self.override_logits(l);
+                }
+                Ok(out)
+            }
+            fn snapshot(&self) -> Result<Ling3Snapshot, dluth_model::ModelError> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Ling3Snapshot) -> Result<(), dluth_model::ModelError> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let mock1 = EmptyEosMock {
+            inner: cpu1,
+            prompt_len: 0,
+            script: vec![
+                vec![(thought, 10.0)],
+                vec![(thought, 10.0)],
+                vec![(thought, 10.0)],
+                vec![(nl, 10.0)],
+                vec![(eos, 30.0), (think_open, 20.0), (answer, 10.0)],
+                vec![(eos, 30.0), (answer, 10.0)],
+            ],
+        };
+        let mut eng1 = Ling3Engine::new(
+            mock1,
+            &tok,
+            Options {
+                name: "tiny-ling3".into(),
+                guesses: 5,
+                temperature: 0.0,
+                effort: Effort::Low,
+                ..Options::default()
+            },
+        );
+        let req_forced = ChatRequest {
+            model: None,
+            messages: vec![Message::text(Role::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: Some(16),
+            temperature: Some(0.0),
+            top_p: None,
+            top_k: None,
+            presence_penalty: None,
+            thinking_budget: Some(2),
+            seed: Some(1),
+            stop: Vec::new(),
+            stream: false,
+            include_usage: false,
+            effort: Some(Effort::Low),
+        };
+        let mut got_content = String::new();
+        let (fin1, u1) = eng1
+            .chat(&req_forced, &mut |d| {
+                if let Delta::Content(s) = d {
+                    got_content.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(fin1, Finish::Stop);
+        assert_eq!(u1.reasoning_tokens, 2, "must not re-enter <think> after forced close");
+        assert!(
+            got_content.trim() == tok.decode(&[answer]).trim(),
+            "expected suppressed EOS/think_open to emit answer token, got {:?}",
+            got_content
+        );
+
+        // Case 2 (natural `</think>` with unbounded budget): immediate EOS after `</think>` is NOT suppressed.
+        let cpu2 = dluth_model::ling3::Ling3Cpu::load(&dir, 128, dluth_model::ling3::Ling3ExpertQuant::Native).unwrap();
+        let mock2 = EmptyEosMock {
+            inner: cpu2,
+            prompt_len: 0,
+            script: vec![vec![(thought, 10.0)], vec![(think_close, 10.0)], vec![(eos, 30.0), (answer, 10.0)]],
+        };
+        let mut eng2 = Ling3Engine::new(
+            mock2,
+            &tok,
+            Options {
+                name: "tiny-ling3".into(),
+                guesses: 0,
+                temperature: 0.0,
+                effort: Effort::XHigh,
+                ..Options::default()
+            },
+        );
+        let req_natural = ChatRequest { thinking_budget: Some(0), effort: Some(Effort::XHigh), ..req_forced };
+        let mut got_content2 = String::new();
+        let (fin2, u2) = eng2
+            .chat(&req_natural, &mut |d| {
+                if let Delta::Content(s) = d {
+                    got_content2.push_str(&s);
+                }
+                true
+            })
+            .unwrap();
+        assert_eq!(fin2, Finish::Stop);
+        assert_eq!(u2.reasoning_tokens, 1);
+        assert!(got_content2.is_empty(), "natural </think> must allow immediate EOS, got {:?}", got_content2);
     }
 
     #[test]
