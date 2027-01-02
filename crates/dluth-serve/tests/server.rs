@@ -5,7 +5,7 @@ use dluth_model::inkling::sample::{Sampler, Sampling};
 use dluth_model::qwen4::{self, Qwen4Cpu, Qwen4Effort};
 use dluth_model::tokenizer::Tokenizer;
 use dluth_model::weights::Weights;
-use dluth_serve::api::{ChatRequest, Usage};
+use dluth_serve::api::{ChatRequest, ModelCapabilities, ModelInfo, Usage};
 use dluth_serve::engine::{Engine, EngineError, Finish, Options, Qwen4Engine, SessionEvent, SessionId};
 use dluth_serve::reply::Delta;
 use dluth_serve::server::{serve, stop, stop_on_signals, Config};
@@ -26,6 +26,14 @@ struct Scripted {
 impl Engine for Scripted {
     fn name(&self) -> &str {
         "scripted"
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        ModelInfo {
+            id: "scripted".into(),
+            context_length: 16_384,
+            capabilities: ModelCapabilities { tools: true, vision: false, video: false, reasoning: true },
+        }
     }
 
     fn chat(
@@ -158,7 +166,13 @@ fn the_small_routes_answer_without_the_model() {
     let (status, body) = get(server.addr, "/health");
     assert_eq!((status, json(&body)["status"].as_str()), (200, Some("ok")));
     let (status, body) = get(server.addr, "/v1/models?x=1");
-    assert_eq!((status, json(&body)["data"][0]["id"].as_str()), (200, Some("scripted")));
+    let models = json(&body);
+    assert_eq!((status, models["data"][0]["id"].as_str()), (200, Some("scripted")));
+    assert_eq!(models["data"][0]["context_length"], 16_384);
+    assert_eq!(models["data"][0]["capabilities"]["tools"], true);
+    assert_eq!(models["data"][0]["capabilities"]["vision"], false);
+    assert_eq!(models["data"][0]["capabilities"]["video"], false);
+    assert_eq!(models["data"][0]["capabilities"]["reasoning"], true);
     assert_eq!(get(server.addr, "/nothing").0, 404);
     assert_eq!(get(server.addr, "/v1/chat/completions").0, 405);
     assert_eq!(send(server.addr, "POST /v1/models HTTP/1.1\r\nContent-Length: 0\r\n\r\n").0, 405);

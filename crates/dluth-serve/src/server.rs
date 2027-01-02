@@ -11,7 +11,7 @@
 //! `stop` does: no new requests are accepted, the ones in hand are finished, and `serve`
 //! returns.
 
-use crate::api::{self, ChatRequest, Envelope, Usage};
+use crate::api::{self, ChatRequest, Envelope, ModelInfo, Usage};
 use crate::engine::{Engine, EngineError, Finish, SessionEvent, SessionId};
 use crate::http::{self, Request};
 use crate::metrics::{Metrics, Outcome};
@@ -389,7 +389,7 @@ fn refuse(stream: &mut TcpStream, status: u16, message: &str) {
 }
 
 /// Reads one connection's request and answers it, or queues it for the model.
-fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSender) {
+fn receive(mut stream: TcpStream, config: &Config, model: &ModelInfo, jobs: &QueueSender) {
     // The listener is polled non-blocking; the accepted socket is set back to blocking
     // so the timeouts below are the only pacing.
     let _ = stream.set_nonblocking(false);
@@ -456,7 +456,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
     match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") => {
             config.metrics.request(Outcome::Success);
-            let _ = http::write_json(&mut stream, 200, &api::models(name, now()));
+            let _ = http::write_json(&mut stream, 200, &api::models(model, now()));
         }
         ("POST", "/v1/chat/completions") => match api::parse_chat(&request.body) {
             Err(why) => {
@@ -1116,7 +1116,7 @@ pub fn serve(
             .name("dluth-queue".into())
             .spawn(move || maintain_queue(shared, keepalive, patience, metrics))?
     };
-    let name = engine.name().to_string();
+    let model = engine.model_info();
     let acceptor = {
         let stop_flag = stop_flag.clone();
         let config = config.clone();
@@ -1140,9 +1140,9 @@ pub fn serve(
                     continue;
                 }
                 reading.fetch_add(1, Ordering::SeqCst);
-                let (config, name, jobs, done) = (config.clone(), name.clone(), jobs.clone(), reading.clone());
+                let (config, model, jobs, done) = (config.clone(), model.clone(), jobs.clone(), reading.clone());
                 let spawned = std::thread::Builder::new().name("dluth-read".into()).spawn(move || {
-                    receive(stream, &config, &name, &jobs);
+                    receive(stream, &config, &model, &jobs);
                     done.fetch_sub(1, Ordering::SeqCst);
                 });
                 if spawned.is_err() {
