@@ -2839,6 +2839,7 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
         let max_verify = self.model.max_verify_guesses();
         let suffix_depth = if self.options.guesses > 0 { max_verify } else { 0 };
         let mut suffix_cooldown = 0usize;
+        let mut suffix_idx = if suffix_depth > 0 { Some(SuffixIndex::new(prompt.tokens.len())) } else { None };
 
         let gen_started = Instant::now();
         let mut emit_deltas = |deltas: &mut Vec<Delta>,
@@ -2917,17 +2918,25 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
             let want_drafts = if forced_think_end { 0 } else { max_guesses.min(max_rem) };
             let suffix_want = if forced_think_end { 0 } else { suffix_depth.min(max_rem) };
 
-            // Zero-cost lossless n-gram suffix lookup over prompt + generated history: because
-            // DeepSeek-V4.1 activates 6 of 384 experts per token, each mispredicted draft adds
-            // unique expert DRAM traffic (~7 ms/token). Require an exact 6-gram match yielding
-            // >= 6 continuation tokens when DSpark is active so fresh code/prose never suffers
-            // spurious misfires, while verbatim edits and repeated blocks bypass DSpark at up to
-            // `max_verify` tokens per sweep.
+            // Zero-cost lossless O(1) full-context n-gram suffix lookup over prompt + generated
+            // history (up to 1M tokens): because DeepSeek-V4.1 activates 6 of 384 experts per
+            // token, each mispredicted draft adds unique expert DRAM traffic (~7 ms/token).
+            // Require an exact 6-gram match yielding >= 6 continuation tokens when DSpark is
+            // active so fresh code/prose never suffers spurious misfires, while verbatim edits
+            // and repeated blocks bypass DSpark at up to `max_verify` tokens per sweep.
+            if let Some(sidx) = suffix_idx.as_mut() {
+                sidx.sync(&all_tokens);
+            }
             let min_ngram = 6;
             let suffix_min_len = if want_drafts > 0 { 6 } else { 2 };
-            let suffix_drafts = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > 1 {
+            let suffix_drafts = if suffix_cooldown == 0 && suffix_want >= suffix_min_len && all_tokens.len() > min_ngram
+            {
                 let hist = &all_tokens[..all_tokens.len() - 1];
-                let cand = ngram_suffix_draft(hist, last_tok, suffix_want, min_ngram);
+                let ctx_tail = &hist[hist.len().saturating_sub(5)..];
+                let cand = suffix_idx
+                    .as_ref()
+                    .map(|s| s.draft(hist, ctx_tail, last_tok, suffix_want, min_ngram))
+                    .unwrap_or_default();
                 if cand.len() >= suffix_min_len {
                     cand
                 } else {
@@ -2947,7 +2956,11 @@ impl<M: DeepseekV41Model> Engine for DeepseekV41Engine<'_, M> {
                 let d = self.model.dspark_draft_sampled(last_tok, want_drafts, temp, draft_seed).map_err(refused)?;
                 (d, Some((temp, verify_seed)))
             } else if want_drafts > 0 {
-                (self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?, None)
+                let mut d = self.model.dspark_draft(last_tok, want_drafts).map_err(refused)?;
+                if let Some(sidx) = suffix_idx.as_ref() {
+                    extend_draft_with_suffix(sidx, &all_tokens, &mut d, suffix_want);
+                }
+                (d, None)
             } else {
                 (Vec::new(), None)
             };
@@ -4203,7 +4216,7 @@ impl SuffixIndex {
     const MAX_CHAIN: usize = 64;
 
     fn new(expected_tokens: usize) -> Self {
-        let buckets = (expected_tokens.saturating_mul(2)).next_power_of_two().clamp(4096, 1 << 19);
+        let buckets = (expected_tokens.saturating_mul(2)).next_power_of_two().clamp(4096, 1 << 20);
         Self { head: vec![u32::MAX; buckets], prev: Vec::with_capacity(expected_tokens + 256), mask: buckets - 1 }
     }
 
@@ -4283,6 +4296,30 @@ impl SuffixIndex {
         } else {
             Vec::new()
         }
+    }
+}
+
+/// Extends a speculative draft vector `ds_toks` up to `max_total` tokens whenever the tail of
+/// `[all_tokens.., ds_toks..]` matches a 6-gram anywhere in `sidx` with at least 4 continuation
+/// tokens. Strictly lossless because all appended tokens undergo exact target-model verification.
+fn extend_draft_with_suffix(sidx: &SuffixIndex, all_tokens: &[u32], ds_toks: &mut Vec<u32>, max_total: usize) {
+    let rem = max_total.saturating_sub(ds_toks.len());
+    if rem < 4 || ds_toks.is_empty() || all_tokens.len() < 8 {
+        return;
+    }
+    let ds_anchor = *ds_toks.last().expect("checked non-empty");
+    let ds_prefix = &ds_toks[..ds_toks.len() - 1];
+    let mut tail_buf = [0u32; 5];
+    let total_pre = all_tokens.len() + ds_prefix.len();
+    let take = total_pre.min(5);
+    let start = total_pre - take;
+    for (k, slot) in tail_buf[..take].iter_mut().enumerate() {
+        let p = start + k;
+        *slot = if p < all_tokens.len() { all_tokens[p] } else { ds_prefix[p - all_tokens.len()] };
+    }
+    let ext = sidx.draft(all_tokens, &tail_buf[..take], ds_anchor, rem, 6);
+    if ext.len() >= 4 {
+        ds_toks.extend_from_slice(&ext);
     }
 }
 
@@ -6422,6 +6459,20 @@ mod tests {
         long_idx.sync(&long_hist);
         let got2 = long_idx.draft(&long_hist, &needle[..4], 81, 6, 5);
         assert_eq!(got2[..3], newer);
+
+        // 4. `extend_draft_with_suffix` extends a short DSpark draft from a 6-gram match > 32K
+        //    tokens back and caps at `max_total`.
+        let mut hist_1m: Vec<u32> = (0..50_000u32).map(|i| 2000 + (i % 40_000)).collect();
+        let pat = [11, 12, 13, 14, 15, 16];
+        let tail_ext = [501, 502, 503, 504, 505, 506, 507, 508];
+        hist_1m[100..106].copy_from_slice(&pat);
+        hist_1m[106..114].copy_from_slice(&tail_ext);
+        hist_1m.extend_from_slice(&pat[..3]);
+        let mut idx_1m = SuffixIndex::new(hist_1m.len());
+        idx_1m.sync(&hist_1m);
+        let mut ds = vec![14, 15, 16];
+        crate::engine::extend_draft_with_suffix(&idx_1m, &hist_1m, &mut ds, 11);
+        assert_eq!(ds, vec![14, 15, 16, 501, 502, 503, 504, 505, 506, 507, 508]);
     }
 
     #[test]

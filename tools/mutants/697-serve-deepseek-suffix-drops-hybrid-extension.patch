@@ -1,0 +1,13 @@
+# test: cargo test -p dluth-serve --lib suffix_index_matches_full_context_beyond_32k_and_matches_oracle
+# Bug: extend_draft_with_suffix never appends the matched suffix continuation to a DSpark draft.
+diff --git a/crates/dluth-serve/src/engine.rs b/crates/dluth-serve/src/engine.rs
+--- a/crates/dluth-serve/src/engine.rs
++++ b/crates/dluth-serve/src/engine.rs
+@@ -4313,6 +4313,6 @@ fn extend_draft_with_suffix(sidx: &SuffixIndex, all_tokens: &[u32], ds_toks: &mu
+     }
+     let ext = sidx.draft(all_tokens, &tail_buf[..take], ds_anchor, rem, 6);
+     if ext.len() >= 4 {
+-        ds_toks.extend_from_slice(&ext);
++        let _ = (ds_toks, ext);
+     }
+ }
