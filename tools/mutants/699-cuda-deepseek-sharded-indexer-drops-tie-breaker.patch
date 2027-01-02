@@ -1,0 +1,14 @@
+# needs: gpu
+# test: cargo test --release -p dluth-cuda --lib sharded_topk_and_cand_block_merges_match_cpu_oracle_with_ties_and_neg_inf
+diff --git a/crates/dluth-cuda/src/deepseek_v41.rs b/crates/dluth-cuda/src/deepseek_v41.rs
+--- a/crates/dluth-cuda/src/deepseek_v41.rs
++++ b/crates/dluth-cuda/src/deepseek_v41.rs
+@@ -8573,7 +8573,7 @@ fn merge_sharded_topk_slots(
+                 cand.push((score, gidx));
+             }
+         }
+-        let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1));
++        let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1));
+         if cand.len() > k {
+             cand.select_nth_unstable_by(k, cmp);
+             cand.truncate(k);

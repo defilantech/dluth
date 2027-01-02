@@ -6,7 +6,10 @@
 //! through the model, which copies every layer's weights to the device, so that the first
 //! request does not pay for that.
 
-use dluth_cuda::deepseek_v41::{estimate_device_bytes as estimate_deepseek_bytes, DeepseekV41Cuda};
+use dluth_cuda::deepseek_v41::{
+    estimate_device_bytes as estimate_deepseek_bytes, estimate_scratch_bytes as estimate_deepseek_scratch_bytes,
+    DeepseekV41Cuda,
+};
 use dluth_cuda::deepseek_v41_vision::DeepseekV41VisionCuda;
 use dluth_cuda::dflash2::CudaDFlash2Drafter;
 use dluth_cuda::draft_head::CudaDraftHead;
@@ -338,10 +341,16 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
     } else {
         cfg.max_position_embeddings.min(cli::DEEPSEEK_V41_DEFAULT_CONTEXT)
     };
-    let est_gb = estimate_deepseek_bytes(&cfg, context, args.world_size) as f64 / (1024.0 * 1024.0 * 1024.0);
+    let est_weights_gb = estimate_deepseek_bytes(&cfg, context, args.world_size) as f64 / (1024.0 * 1024.0 * 1024.0);
+    let est_scratch_gb =
+        estimate_deepseek_scratch_bytes(&cfg, context, args.world_size) as f64 / (1024.0 * 1024.0 * 1024.0);
     eprintln!(
-        "rank {}/{}: estimated device footprint {:.2} GiB (Engram stays on disk)",
-        args.rank, args.world_size, est_gb
+        "rank {}/{}: estimated device footprint {:.2} GiB weights+KV + {:.2} GiB scratch = {:.2} GiB total (Engram stays on disk)",
+        args.rank,
+        args.world_size,
+        est_weights_gb,
+        est_scratch_gb,
+        est_weights_gb + est_scratch_gb
     );
 
     let (comm, comm_desc) = build_comm(&args)?;
@@ -398,8 +407,8 @@ fn serve_deepseek_v41(args: cli::ServeArgs) -> Result<(), String> {
 
     let mut options = args.options.clone();
     if !args.prompt_batch_given {
-        // Matches `MAX_PREFILL_BATCH` in `deepseek_v41.rs` so long prompts use full 4096-token TC prefill batches.
-        options.prompt_batch = 4096;
+        // Matches `MAX_PREFILL_BATCH` in `deepseek_v41.rs` so long prompts use full 2048-token TC prefill batches.
+        options.prompt_batch = 2048;
     }
     let dspark_block = model.dspark_block_size();
     if !args.head || dspark_block == 0 {

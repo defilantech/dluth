@@ -1,7 +1,7 @@
 //! GPU oracle tests for `DeepseekV41Cuda` against the CPU reference and PyTorch golden fixture.
 
 use dluth_core::Backend;
-use dluth_cuda::deepseek_v41::{estimate_device_bytes, DeepseekV41Cuda};
+use dluth_cuda::deepseek_v41::{estimate_device_bytes, estimate_scratch_bytes, DeepseekV41Cuda};
 use dluth_cuda::{CudaDevice, Module};
 use dluth_kernels::deepseek_attn;
 use dluth_model::comm::{Comm, InProcessComm};
@@ -4536,5 +4536,477 @@ fn prefill_fp8_b128_coalesced_moe_and_hc_post_bf16_match_oracle() {
         let v_ref = download_f32(&d_ref, batch * hc * h);
         let v_new = download_f32(&d_new, batch * hc * h);
         assert_eq!(v_new, v_ref, "ds_hc_post_bf16 must match ds_bf16_to_f32_vec + ds_hc_post bit-for-bit");
+    }
+}
+
+#[test]
+fn deepseek_v41_1m_footprint_fits_3x_gb10_and_scratch_stays_bounded() {
+    let dir = fixture_dir();
+    let mut cfg = load_config(&dir).unwrap();
+    cfg.vocab_size = 129_280;
+    cfg.hidden_size = 5120;
+    cfg.num_hidden_layers = 43;
+    cfg.num_attention_heads = 64;
+    cfg.head_dim = 512;
+    cfg.q_lora_rank = 1536;
+    cfg.o_groups = 8;
+    cfg.o_lora_rank = 1024;
+    cfg.moe_intermediate_size = 2048;
+    cfg.n_routed_experts = 384;
+    cfg.num_experts_per_tok = 6;
+    cfg.sliding_window = 128;
+    cfg.kv_source_layer_ids = vec![2, 8, 14, 20];
+    cfg.index_source_layer_ids = vec![2, 8, 14, 20, 24, 28, 32, 36];
+    cfg.compress_ratios = {
+        let mut r = vec![0; 43];
+        for v in &mut r[2..20] {
+            *v = 2;
+        }
+        for v in &mut r[20..40] {
+            *v = 1;
+        }
+        r
+    };
+    cfg.index_n_heads = 32;
+    cfg.index_head_dim = 128;
+    cfg.index_topk = 512;
+    cfg.candidate_source_layer_id = Some(20);
+    cfg.candidate_topk_blocks = 2048;
+    cfg.candidate_block_size = 8;
+    cfg.hc_mult = 4;
+    cfg.num_nextn_predict_layers = 3;
+    cfg.dspark_block_size = 5;
+    cfg.dspark_target_layer_ids = vec![37, 38, 39];
+    cfg.dspark_markov_rank = 256;
+    cfg.dspark_n_routed_experts = 128;
+    cfg.dspark_num_experts_per_tok = 6;
+    cfg.weight_format = dluth_model::deepseek_v41::DeepseekV41WeightFormat::Fp8Mxfp4;
+
+    let gib = (1024 * 1024 * 1024) as f64;
+    let w_512k = estimate_device_bytes(&cfg, 524_288, 3);
+    let w_1m = estimate_device_bytes(&cfg, 1_048_576, 3);
+    let s_512k = estimate_scratch_bytes(&cfg, 524_288, 3);
+    let s_1m = estimate_scratch_bytes(&cfg, 1_048_576, 3);
+
+    let kv_delta_gib = (w_1m - w_512k) as f64 / gib;
+    let scratch_delta_gib = (s_1m - s_512k) as f64 / gib;
+    let scratch_1m_gib = s_1m as f64 / gib;
+    let total_1m_gib = (w_1m + s_1m) as f64 / gib;
+
+    assert!(
+        kv_delta_gib > 0.40 && kv_delta_gib < 0.55,
+        "512K -> 1M compressed KV + indexer K delta must be ~0.47 GiB, got {kv_delta_gib:.3} GiB"
+    );
+    assert!(
+        scratch_delta_gib < 0.12,
+        "512K -> 1M scratch delta must stay under 0.12 GiB after 48-row scores cap, got {scratch_delta_gib:.3} GiB"
+    );
+    assert!(
+        scratch_1m_gib < 2.05,
+        "1M per-rank scratch must stay under 2.05 GiB after MAX_PREFILL_BATCH=2048 + scores cap, got {scratch_1m_gib:.3} GiB (512K={:.3} GiB)",
+        s_512k as f64 / gib
+    );
+    assert!(total_1m_gib < 110.0, "1M per-rank total must fit on 3x GB10, got {total_1m_gib:.2} GiB");
+}
+
+#[test]
+fn sharded_mxf4_indexer_and_3rank_ep3_match_single_rank_oracle() {
+    let dev = CudaDevice::open(0).unwrap();
+    let module = Module::load_embedded(&dev).unwrap();
+
+    // 1. Direct MXFP4 TC sharded indexer + sharded cand-block/topk pairs vs unsharded MXFP4 TC oracle.
+    {
+        let (ih, idim, sub, ratio, pos0) = (32usize, 128usize, 6usize, 1usize, 507usize);
+        let max_comp = (pos0 + sub) / ratio; // 513 (non-multiple of 128, 8, and 3)
+        let topk = 32usize;
+        let block_size = 8usize;
+        let topk_blocks = 12usize;
+        let cand_cap = topk_blocks * block_size;
+        let score_stride = max_comp.next_multiple_of(4);
+        let block_stride = max_comp.div_ceil(block_size).next_multiple_of(4);
+        let out_stride = topk + 4;
+        let offset = 128usize;
+
+        let mut rng = 0x51a7_d00d_cafe_babe_u64;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 40) as f32) / (1u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        let iq_f32: Vec<f32> = (0..sub * ih * idim).map(|_| next_f32()).collect();
+        let mut ik_f32: Vec<f32> = (0..max_comp * idim).map(|_| next_f32()).collect();
+        // Copy identical keys across shard boundaries to force exact floating-point score ties.
+        for &(src, dst) in &[(3usize, 173usize), (3usize, 345usize), (41usize, 211usize), (41usize, 400usize)] {
+            let row = ik_f32[src * idim..(src + 1) * idim].to_vec();
+            ik_f32[dst * idim..(dst + 1) * idim].copy_from_slice(&row);
+        }
+        let iw: Vec<f32> = (0..sub * ih).map(|_| next_f32().abs() * 0.1).collect();
+
+        let to_bytes = |s: &[f32]| -> &[u8] {
+            // SAFETY: `f32` has no padding bytes.
+            unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+        };
+        let d_iq_f32 = dev.alloc(iq_f32.len() * 4).unwrap();
+        let d_ik_f32 = dev.alloc(ik_f32.len() * 4).unwrap();
+        let d_iw = dev.alloc(iw.len() * 4).unwrap();
+        dev.upload(&d_iq_f32, to_bytes(&iq_f32)).unwrap();
+        dev.upload(&d_ik_f32, to_bytes(&ik_f32)).unwrap();
+        dev.upload(&d_iw, to_bytes(&iw)).unwrap();
+
+        // Pack `iq` and `ik` into MXFP4 (80 bytes / 128-dim row).
+        let d_iq_mxf4 = dev.alloc(sub * ih * 80).unwrap();
+        let d_ik_mxf4 = dev.alloc(max_comp * 80).unwrap();
+        let k_pack = module.kernel("ds_act_quant_fp4_ue8m0_pack_rows").unwrap();
+        for (src, dst, rows) in [(&d_iq_f32, &d_iq_mxf4, sub * ih), (&d_ik_f32, &d_ik_mxf4, max_comp)] {
+            let (mut sp, mut dp, mut ru, mut du) = (src.handle, dst.handle, rows as u32, idim as u32);
+            let mut args: [*mut c_void; 4] = [
+                &mut sp as *mut _ as *mut c_void,
+                &mut dp as *mut _ as *mut c_void,
+                &mut ru as *mut _ as *mut c_void,
+                &mut du as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `rows * idim` f32s -> `rows * 80` packed MXFP4 bytes.
+            unsafe { k_pack.launch((ru, 1, 1), (128, 1, 1), &mut args) }.unwrap();
+        }
+
+        // Unsharded reference on GPU.
+        let d_scores_ref = dev.alloc(sub * score_stride * 4).unwrap();
+        let d_bscores_ref = dev.alloc(sub * block_stride * 4).unwrap();
+        let d_cidxs_ref = dev.alloc(sub * cand_cap * 4).unwrap();
+        let d_ccounts_ref = dev.alloc(sub * 4).unwrap();
+        let d_topk_ref = dev.alloc(sub * out_stride * 4).unwrap();
+        {
+            let (mut iqp, mut ikp, mut iwp, mut scp) =
+                (d_iq_mxf4.handle, d_ik_mxf4.handle, d_iw.handle, d_scores_ref.handle);
+            let (mut ihu, mut subu, mut ssu, mut p0u, mut ratu) =
+                (ih as u32, sub as u32, score_stride as u32, pos0 as u32, ratio as u32);
+            let mut args: [*mut c_void; 9] = [
+                &mut iqp as *mut _ as *mut c_void,
+                &mut ikp as *mut _ as *mut c_void,
+                &mut iwp as *mut _ as *mut c_void,
+                &mut scp as *mut _ as *mut c_void,
+                &mut ihu as *mut _ as *mut c_void,
+                &mut subu as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[sub, max_comp]`.
+            unsafe {
+                module.kernel("ds_indexer_scores_mxf4_tc").unwrap().launch(
+                    ((max_comp as u32).div_ceil(128), 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                )
+            }
+            .unwrap();
+        }
+        {
+            let (mut scp, mut bsp, mut cip, mut ccp) =
+                (d_scores_ref.handle, d_bscores_ref.handle, d_cidxs_ref.handle, d_ccounts_ref.handle);
+            let (mut ssu, mut bsu, mut ccap, mut p0u, mut ratu, mut tkb, mut bsz) = (
+                score_stride as u32,
+                block_stride as u32,
+                cand_cap as u32,
+                pos0 as u32,
+                ratio as u32,
+                topk_blocks as u32,
+                block_size as u32,
+            );
+            let mut args: [*mut c_void; 11] = [
+                &mut scp as *mut _ as *mut c_void,
+                &mut bsp as *mut _ as *mut c_void,
+                &mut cip as *mut _ as *mut c_void,
+                &mut ccp as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut bsu as *mut _ as *mut c_void,
+                &mut ccap as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+                &mut tkb as *mut _ as *mut c_void,
+                &mut bsz as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `sub` rows.
+            unsafe {
+                module.kernel("ds_select_candidate_blocks_batch").unwrap().launch(
+                    (sub as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut args,
+                )
+            }
+            .unwrap();
+        }
+        {
+            let (mut scp, mut cip, mut ccp, mut outp) = (d_scores_ref.handle, 0u64, 0u64, d_topk_ref.handle);
+            let (mut ssu, mut ccap, mut osu, mut p0u, mut ratu, mut tku, mut offu, mut padu) = (
+                score_stride as u32,
+                cand_cap as u32,
+                out_stride as u32,
+                pos0 as u32,
+                ratio as u32,
+                topk as u32,
+                offset as u32,
+                topk as u32,
+            );
+            let mut args: [*mut c_void; 12] = [
+                &mut scp as *mut _ as *mut c_void,
+                &mut cip as *mut _ as *mut c_void,
+                &mut ccp as *mut _ as *mut c_void,
+                &mut outp as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut ccap as *mut _ as *mut c_void,
+                &mut osu as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut offu as *mut _ as *mut c_void,
+                &mut padu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `sub` rows.
+            unsafe {
+                module.kernel("ds_select_topk_compressed_batch").unwrap().launch(
+                    (sub as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut args,
+                )
+            }
+            .unwrap();
+        }
+
+        let mut ref_cidxs_raw = vec![0u8; sub * cand_cap * 4];
+        let mut ref_ccounts_raw = vec![0u8; sub * 4];
+        let mut ref_topk_raw = vec![0u8; sub * out_stride * 4];
+        dev.download(&d_cidxs_ref, &mut ref_cidxs_raw).unwrap();
+        dev.download(&d_ccounts_ref, &mut ref_ccounts_raw).unwrap();
+        dev.download(&d_topk_ref, &mut ref_topk_raw).unwrap();
+        let ref_cidxs: Vec<i32> = ref_cidxs_raw.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+        let ref_ccounts: Vec<u32> = ref_ccounts_raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+        let ref_topk: Vec<i32> = ref_topk_raw.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect();
+
+        // Now run the 3-way sharded MXFP4 kernels across ranks 0, 1, 2 and merge.
+        let ws = 3usize;
+        let total_blks = max_comp.div_ceil(block_size);
+        let d_scores_sh = dev.alloc(sub * score_stride * 4).unwrap();
+        let d_bscores_sh = dev.alloc(sub * block_stride * 4).unwrap();
+        let d_cand_pairs = dev.alloc(sub * topk_blocks * 8).unwrap();
+        let d_topk_pairs = dev.alloc(sub * topk * 8).unwrap();
+        let mut all_cand_pairs = Vec::with_capacity(ws * sub * topk_blocks * 2);
+        let mut all_topk_pairs = Vec::with_capacity(ws * sub * topk * 2);
+
+        for r in 0..ws {
+            let base = total_blks / ws;
+            let rem = total_blks % ws;
+            let b_start = r * base + r.min(rem);
+            let b_count = base + usize::from(r < rem);
+            let k_start = (b_start * block_size).min(max_comp);
+            let k_end = ((b_start + b_count) * block_size).min(max_comp);
+            let local_max = k_end - k_start;
+
+            let (mut iqp, mut ikp, mut iwp, mut scp) =
+                (d_iq_mxf4.handle, d_ik_mxf4.handle, d_iw.handle, d_scores_sh.handle);
+            let (mut ihu, mut subu, mut ssu, mut p0u, mut ratu, mut ksu, mut keu) =
+                (ih as u32, sub as u32, score_stride as u32, pos0 as u32, ratio as u32, k_start as u32, k_end as u32);
+            let mut sargs: [*mut c_void; 11] = [
+                &mut iqp as *mut _ as *mut c_void,
+                &mut ikp as *mut _ as *mut c_void,
+                &mut iwp as *mut _ as *mut c_void,
+                &mut scp as *mut _ as *mut c_void,
+                &mut ihu as *mut _ as *mut c_void,
+                &mut subu as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+                &mut ksu as *mut _ as *mut c_void,
+                &mut keu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `[sub, local_max]` at `[k_start, k_end)`.
+            unsafe {
+                module.kernel("ds_indexer_scores_mxf4_tc_shard").unwrap().launch(
+                    ((local_max as u32).div_ceil(128), 1, 1),
+                    (256, 1, 1),
+                    &mut sargs,
+                )
+            }
+            .unwrap();
+
+            let (mut bsp, mut cpair_p) = (d_bscores_sh.handle, d_cand_pairs.handle);
+            let (mut bsu, mut tkb, mut bsz) = (block_stride as u32, topk_blocks as u32, block_size as u32);
+            let mut cargs: [*mut c_void; 11] = [
+                &mut scp as *mut _ as *mut c_void,
+                &mut bsp as *mut _ as *mut c_void,
+                &mut cpair_p as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut bsu as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+                &mut tkb as *mut _ as *mut c_void,
+                &mut bsz as *mut _ as *mut c_void,
+                &mut ksu as *mut _ as *mut c_void,
+                &mut keu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `sub` rows.
+            unsafe {
+                module.kernel("ds_select_cand_block_pairs_shard_batch").unwrap().launch(
+                    (sub as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut cargs,
+                )
+            }
+            .unwrap();
+
+            let (mut tpair_p, mut tku) = (d_topk_pairs.handle, topk as u32);
+            let mut targs: [*mut c_void; 8] = [
+                &mut scp as *mut _ as *mut c_void,
+                &mut tpair_p as *mut _ as *mut c_void,
+                &mut ssu as *mut _ as *mut c_void,
+                &mut p0u as *mut _ as *mut c_void,
+                &mut ratu as *mut _ as *mut c_void,
+                &mut tku as *mut _ as *mut c_void,
+                &mut ksu as *mut _ as *mut c_void,
+                &mut keu as *mut _ as *mut c_void,
+            ];
+            // SAFETY: buffers sized for `sub` rows.
+            unsafe {
+                module.kernel("ds_select_topk_pairs_shard_batch").unwrap().launch(
+                    (sub as u32, 1, 1),
+                    (512, 1, 1),
+                    &mut targs,
+                )
+            }
+            .unwrap();
+
+            let mut raw_c = vec![0u8; sub * topk_blocks * 8];
+            let mut raw_t = vec![0u8; sub * topk * 8];
+            dev.download(&d_cand_pairs, &mut raw_c).unwrap();
+            dev.download(&d_topk_pairs, &mut raw_t).unwrap();
+            all_cand_pairs.extend(raw_c.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)));
+            all_topk_pairs.extend(raw_t.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)));
+        }
+
+        // Verify exact bit-for-bit equality for every token in the sub-batch!
+        for b in 0..sub {
+            let comp_b = (pos0 + b + 1) / ratio;
+            let mut cands: Vec<(f32, u32)> = Vec::new();
+            for r in 0..ws {
+                let base = r * sub * topk_blocks * 2 + b * topk_blocks * 2;
+                for i in 0..topk_blocks {
+                    let gb = all_cand_pairs[base + i * 2 + 1];
+                    if gb != u32::MAX {
+                        cands.push((f32::from_bits(all_cand_pairs[base + i * 2]), gb));
+                    }
+                }
+            }
+            cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            cands.truncate(topk_blocks.min(comp_b.div_ceil(block_size)));
+            cands.retain(|&(s, _)| s > f32::NEG_INFINITY);
+            cands.sort_unstable_by_key(|&(_, gb)| gb);
+            let mut got_cands = Vec::new();
+            for &(_, gb) in &cands {
+                let lo = (gb as usize) * block_size;
+                let hi = (lo + block_size).min(comp_b);
+                for slot in lo..hi {
+                    got_cands.push(slot as i32);
+                }
+            }
+            let want_cnt = ref_ccounts[b] as usize;
+            assert_eq!(got_cands.len(), want_cnt, "tok {b}: sharded cand count mismatch");
+            assert_eq!(
+                got_cands,
+                &ref_cidxs[b * cand_cap..b * cand_cap + want_cnt],
+                "tok {b}: sharded cand_idxs mismatch"
+            );
+
+            let mut slots: Vec<(f32, u32)> = Vec::new();
+            for r in 0..ws {
+                let base = r * sub * topk * 2 + b * topk * 2;
+                for i in 0..topk {
+                    let gi = all_topk_pairs[base + i * 2 + 1];
+                    if gi != u32::MAX {
+                        slots.push((f32::from_bits(all_topk_pairs[base + i * 2]), gi));
+                    }
+                }
+            }
+            slots.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            slots.truncate(topk.min(comp_b));
+            slots.sort_unstable_by_key(|&(_, gi)| gi);
+            let got_topk: Vec<i32> = slots
+                .into_iter()
+                .map(|(s, gi)| if s > f32::NEG_INFINITY { (gi as usize + offset) as i32 } else { -1 })
+                .collect();
+            assert_eq!(got_topk, &ref_topk[b * out_stride..b * out_stride + topk], "tok {b}: sharded topk mismatch");
+        }
+    }
+
+    // 2. End-to-end 3-thread EP3 `DeepseekV41Cuda` with `set_shard_indexer_min_comp(1)` matches
+    //    single-rank CPU oracle across both batched prefill and decode steps!
+    {
+        let dir = fixture_dir();
+        let cfg = load_config(&dir).unwrap();
+        let tok = Tokenizer::from_dir(&dir).unwrap();
+        let weights = Weights::open_dir(&dir).unwrap();
+        let golden: Value = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
+        let prompt: Vec<u32> =
+            golden["prompt"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+        let steps = golden["steps"].as_array().unwrap();
+
+        let mut cpu = DeepseekV41Cpu::new(cfg.clone(), &weights, &tok, 64).unwrap();
+        let mut cpu_logits = Vec::new();
+        for &tid in &prompt {
+            cpu_logits = cpu.step(tid).unwrap();
+        }
+
+        let group = InProcessComm::new_group(3).unwrap();
+        let handles: Vec<_> = group
+            .into_iter()
+            .map(|comm| {
+                let dir = dir.clone();
+                let cfg = cfg.clone();
+                let prompt = prompt.clone();
+                let step_toks: Vec<u32> = steps.iter().map(|s| s["token"].as_u64().unwrap() as u32).collect();
+                std::thread::spawn(move || {
+                    let dev = CudaDevice::open(0).unwrap();
+                    let module = Module::load_embedded(&dev).unwrap();
+                    let tok = Tokenizer::from_dir(&dir).unwrap();
+                    let weights = Weights::open_dir(&dir).unwrap();
+                    let mut gpu = DeepseekV41Cuda::load_with_comm(
+                        &dev,
+                        &module,
+                        &dir,
+                        cfg,
+                        &weights,
+                        &tok,
+                        64,
+                        comm,
+                        EngramOpts::default(),
+                    )
+                    .unwrap();
+                    gpu.set_shard_indexer_min_comp(1);
+                    let mut out = vec![gpu.prefill_tokens(&prompt, true).unwrap()];
+                    for &t in &step_toks[..step_toks.len().saturating_sub(1)] {
+                        out.push(gpu.step(t).unwrap());
+                    }
+                    out
+                })
+            })
+            .collect();
+
+        let rank_outputs: Vec<Vec<Vec<f32>>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (step_idx, step) in steps.iter().enumerate() {
+            let gpu_lp = log_softmax(&rank_outputs[0][step_idx]);
+            let cpu_lp = log_softmax(&cpu_logits);
+            let max_diff = gpu_lp.iter().zip(&cpu_lp).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff <= 5e-4, "sharded EP3 step {step_idx}: GPU vs CPU max logprob diff {max_diff}");
+            assert_eq!(
+                rank_outputs[0][step_idx], rank_outputs[1][step_idx],
+                "sharded EP3 rank 0 vs rank 1 logits must match bit-for-bit"
+            );
+            assert_eq!(
+                rank_outputs[0][step_idx], rank_outputs[2][step_idx],
+                "sharded EP3 rank 0 vs rank 2 logits must match bit-for-bit"
+            );
+            if step_idx + 1 < steps.len() {
+                cpu_logits = cpu.step(step["token"].as_u64().unwrap() as u32).unwrap();
+            }
+        }
     }
 }

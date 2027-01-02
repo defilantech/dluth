@@ -1777,6 +1777,65 @@ mod imp {
             self.bootstrap.barrier()
         }
 
+        fn allgather_u32(&self, send: &[u32], recv: &mut [u32]) -> Result<(), ModelError> {
+            let ws = self.bootstrap.world_size();
+            let n = send.len();
+            if recv.len() != ws * n {
+                return Err(ModelError::Format(format!(
+                    "allgather_u32 recv len {} != world_size ({ws}) * send len ({n})",
+                    recv.len()
+                )));
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            let mut inner = self.inner.lock().expect("rdma comm poisoned");
+            if let Topology::Triangle { rank, n_rails } = inner.topo {
+                let others = other_ranks_3(rank);
+                recv[rank * n..(rank + 1) * n].copy_from_slice(send);
+                let max_elems = (inner.max_bytes / 4).max(1);
+                let max_bytes = inner.max_bytes;
+                let mut off = 0usize;
+                while off < n {
+                    let cn = (n - off).min(max_elems);
+                    let byte_len = cn * 4;
+                    inner.reply_bufs[0][..cn].copy_from_slice(&send[off..off + cn]);
+                    let reply_addr = inner.reply_bufs[0].as_ptr() as u64;
+                    for pi in 0..2 {
+                        let link = &inner.peers[pi * n_rails];
+                        post_send_raw(link.qp, reply_addr, link.reply_lkey(0), byte_len, 2100 + pi as u64)?;
+                    }
+                    for (pi, &peer_rank) in others.iter().enumerate() {
+                        let peer_idx = pi * n_rails;
+                        let peer = &mut inner.peers[peer_idx];
+                        poll_completions(peer.recv_cq, 1)?;
+                        let slot = peer.recv_idx;
+                        let dst_slice = &mut recv[peer_rank * n + off..peer_rank * n + off + cn];
+                        for (dst, &src) in dst_slice.iter_mut().zip(&peer.recv_bufs[slot].data[..cn]) {
+                            *dst = src.to_bits();
+                        }
+                        post_recv(peer.qp, &peer.recv_bufs[slot], max_bytes, ((peer_idx << 5) | slot) as u64)?;
+                        peer.recv_idx = (slot + 1) % peer.recv_bufs.len();
+                    }
+                    for pi in 0..2 {
+                        poll_completions(inner.peers[pi * n_rails].send_cq, 1)?;
+                    }
+                    off += cn;
+                }
+                return Ok(());
+            }
+            drop(inner);
+            let my_rank = self.rank();
+            for r in 0..ws {
+                let slot = &mut recv[r * n..(r + 1) * n];
+                if r == my_rank {
+                    slot.copy_from_slice(send);
+                }
+                self.broadcast_u32(r, slot)?;
+            }
+            Ok(())
+        }
+
         unsafe fn register_direct_buf(&self, ptr: *const u8, len: usize) {
             if ptr.is_null() || len == 0 {
                 return;

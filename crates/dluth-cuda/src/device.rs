@@ -399,6 +399,31 @@ impl CudaDevice {
         // SAFETY: `self.stream` is owned by this device until Drop.
         check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "").map_err(backend)
     }
+
+    /// Uploads `src.len()` bytes starting at `dst_offset` into `dst`, synchronizing the default stream.
+    pub fn upload_offset(&self, dst: &Buffer, dst_offset: usize, src: &[u8]) -> Result<(), CoreError> {
+        let capacity = self.size_of(dst)?;
+        if dst_offset > capacity || src.len() > capacity - dst_offset {
+            return Err(CoreError::OutOfBounds { bytes: dst_offset.saturating_add(src.len()), capacity });
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.make_current().map_err(backend)?;
+        // SAFETY: `dst` is a live allocation with verified bounds for `dst_offset..dst_offset + src.len()`,
+        // `src` is a valid borrowed slice of that length, and we synchronize `self.stream` before returning.
+        let code = unsafe {
+            sys::cuMemcpyHtoDAsync_v2(
+                dst.handle + dst_offset as u64,
+                src.as_ptr() as *const c_void,
+                src.len(),
+                self.stream,
+            )
+        };
+        check("cuMemcpyHtoDAsync", code, "").map_err(backend)?;
+        // SAFETY: `self.stream` is owned by this device until Drop.
+        check("cuStreamSynchronize", unsafe { sys::cuStreamSynchronize(self.stream) }, "").map_err(backend)
+    }
 }
 
 impl Backend for CudaDevice {
