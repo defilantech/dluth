@@ -26,4 +26,4 @@ serde_json = "1.0.154"
 [build-dependencies]
 # Generates Rust declarations for the HIP runtime API from AMD's own header at build time,
 # so the bindings are ours and always match the installed ROCm toolkit.
-bindgen = "0.72"
+bindgen = "0.73"
