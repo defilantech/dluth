@@ -3,13 +3,13 @@
 diff --git a/crates/dluth-model/src/inkling/sample.rs b/crates/dluth-model/src/inkling/sample.rs
 --- a/crates/dluth-model/src/inkling/sample.rs
 +++ b/crates/dluth-model/src/inkling/sample.rs
-@@ -81,9 +81,6 @@ impl Sampler {
+@@ -440,9 +440,6 @@ impl Sampler {
          // Most likely first; equal weights by token id, so the order does not depend on
          // anything but the scores.
          near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 -        if self.top_k > 0 {
 -            near.truncate(self.top_k);
 -        }
-         let total: f64 = near.iter().map(|(_, w)| w).sum();
-         if self.top_p < 1.0 {
-             let mut kept = 0.0;
+         if self.min_p > 0.0 && near.len() > 1 {
+             let threshold = self.min_p as f64 * near[0].1;
+             let keep = near.iter().take_while(|(_, w)| *w >= threshold).count().max(1);

@@ -1,0 +1,14 @@
+# test: cargo test -p dluth-serve --test server a_key_is_asked_for_when_one_is_set
+# Bug: server ignores X-API-Key header and only checks Authorization: Bearer.
+diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
+--- a/crates/dluth-serve/src/server.rs
++++ b/crates/dluth-serve/src/server.rs
+@@ -408,7 +408,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
+             .and_then(|h| h.split_once(' '))
+             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+             .map(|(_, key)| key);
+-        let given = bearer.or_else(|| request.header("x-api-key")).unwrap_or("");
++        let given = bearer.unwrap_or("");
+         if !same(given, key) {
+             config.metrics.request(Outcome::Refused);
+             return refuse(&mut stream, 401, "a valid API key is needed");

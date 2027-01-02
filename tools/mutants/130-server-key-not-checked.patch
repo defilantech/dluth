@@ -1,13 +1,12 @@
 # test: cargo test -p dluth-serve --test server a_key_is_asked
 # Bug: any key is accepted.
 diff --git a/crates/dluth-serve/src/server.rs b/crates/dluth-serve/src/server.rs
-index 075df549..bd41b562 100644
 --- a/crates/dluth-serve/src/server.rs
 +++ b/crates/dluth-serve/src/server.rs
-@@ -136,7 +136,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &SyncSender
-             .and_then(|h| h.split_once(' '))
+@@ -409,7 +409,7 @@ fn receive(mut stream: TcpStream, config: &Config, name: &str, jobs: &QueueSende
              .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-             .map_or("", |(_, key)| key);
+             .map(|(_, key)| key);
+         let given = bearer.or_else(|| request.header("x-api-key")).unwrap_or("");
 -        if !same(given, key) {
 +        if !same(given, key) && given.is_empty() {
              config.metrics.request(Outcome::Refused);

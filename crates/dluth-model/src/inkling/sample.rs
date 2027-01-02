@@ -267,6 +267,7 @@ pub struct Sampler {
     temperature: f32,
     top_p: f32,
     top_k: usize,
+    min_p: f32,
     presence_penalty: f32,
     seen_bits: Vec<u64>,
     /// Optional token id (e.g. `</think>`) whose emission clears `seen_bits` so tokens
@@ -292,11 +293,25 @@ impl Sampler {
             temperature,
             top_p,
             top_k: sampling.top_k,
+            min_p: 0.0,
             presence_penalty,
             seen_bits: Vec::new(),
             reset_seen_on: None,
             state: sampling.seed,
         }
+    }
+
+    /// Sets the `min_p` relative probability threshold (`0.0` disables; values in `(0.0, 1.0]`
+    /// drop any token whose probability is below `min_p * max_prob` while always preserving
+    /// the highest-scoring token).
+    pub fn with_min_p(mut self, min_p: f32) -> Self {
+        self.min_p = if min_p.is_finite() { min_p.clamp(0.0, 1.0) } else { 0.0 };
+        self
+    }
+
+    /// Configured `min_p` threshold (`0.0` when disabled).
+    pub fn min_p(&self) -> f32 {
+        self.min_p
     }
 
     /// Clears the recorded presence-penalty token set (for example, after forcing `</think>`).
@@ -413,9 +428,14 @@ impl Sampler {
     }
 
     /// True when sampling draws from the unfiltered softmax (`temperature > 0`, `top_p == 1`,
-    /// `top_k == 0`, and `presence_penalty == 0`), eligible for distributed GPU rejection sampling.
+    /// `top_k == 0`, `min_p == 0`, and `presence_penalty == 0`), eligible for distributed GPU
+    /// rejection sampling.
     pub fn is_unfiltered_sampled(&self) -> bool {
-        self.temperature > 0.0 && self.top_p == 1.0 && self.top_k == 0 && self.presence_penalty == 0.0
+        self.temperature > 0.0
+            && self.top_p == 1.0
+            && self.top_k == 0
+            && self.min_p == 0.0
+            && self.presence_penalty == 0.0
     }
 
     fn pick_near(&mut self, mut near: Vec<(u32, f64)>) -> u32 {
@@ -424,6 +444,11 @@ impl Sampler {
         near.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         if self.top_k > 0 {
             near.truncate(self.top_k);
+        }
+        if self.min_p > 0.0 && near.len() > 1 {
+            let threshold = self.min_p as f64 * near[0].1;
+            let keep = near.iter().take_while(|(_, w)| *w >= threshold).count().max(1);
+            near.truncate(keep);
         }
         let total: f64 = near.iter().map(|(_, w)| w).sum();
         if self.top_p < 1.0 {
@@ -961,5 +986,37 @@ mod tests {
         }
         let acc_rate = accepted as f64 / n as f64;
         assert!((acc_rate - 0.675).abs() < 0.015, "acc_rate={acc_rate}");
+    }
+
+    #[test]
+    fn min_p_filters_below_threshold_preserves_argmax_and_disables_unfiltered_fast_path() {
+        // Probabilities at temperature=1.0: [0.25, 0.125, 0.125, 0.50] (max_prob = 0.50 -> token 3).
+        let logits = scores();
+        // min_p = 0.30 -> threshold = 0.15 -> keeps only tokens 3 (0.50) and 0 (0.25).
+        let mut s = Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 7 })
+            .with_min_p(0.30);
+        assert!(!s.is_unfiltered_sampled(), "min_p > 0 must disable unfiltered GPU fast path");
+        let mut seen = [0usize; 4];
+        for _ in 0..400 {
+            seen[s.pick(&logits) as usize] += 1;
+        }
+        assert!(seen[3] > 0 && seen[0] > 0, "expected both kept tokens to be drawn: {seen:?}");
+        assert_eq!((seen[1], seen[2]), (0, 0), "tokens below min_p * max_prob must never be drawn: {seen:?}");
+
+        // min_p = 1.0 always preserves the argmax token (token 3).
+        let mut strict =
+            Sampler::new(Sampling { temperature: 1.0, top_p: 1.0, top_k: 0, presence_penalty: 0.0, seed: 11 })
+                .with_min_p(1.0);
+        for _ in 0..50 {
+            assert_eq!(strict.pick(&logits), 3);
+        }
+
+        // Interaction with top_k and top_p: top_k=2 keeps {3, 0}, min_p=0.6 keeps only {3} (0.25 < 0.30).
+        let mut combo =
+            Sampler::new(Sampling { temperature: 1.0, top_p: 0.99, top_k: 2, presence_penalty: 0.0, seed: 19 })
+                .with_min_p(0.60);
+        for _ in 0..50 {
+            assert_eq!(combo.pick(&logits), 3);
+        }
     }
 }
