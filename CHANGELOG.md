@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.1.16](https://github.com/defilantech/dluth/compare/v0.1.15...v0.1.16) (2027-01-02)
+
+
+### Features
+
+* **comm,serve:** detect multi-node peer loss, enforce timeouts, and degrade /health ([#308](https://github.com/defilantech/dluth/issues/308)) ([7e00da7](https://github.com/defilantech/dluth/commit/7e00da763963bed67da9ead6799ef6e27472cd33))
+* **serve,model:** add min_p sampling and X-API-Key authentication ([#310](https://github.com/defilantech/dluth/issues/310)) ([f0a3c29](https://github.com/defilantech/dluth/commit/f0a3c29a044cc7becd34ed28517d306f50795458))
+* **serve:** emit standard OpenAI error.code values ([#306](https://github.com/defilantech/dluth/issues/306)) ([e35e0f9](https://github.com/defilantech/dluth/commit/e35e0f950831cd39380248069a963e133bd03eca))
+* **serve:** expose context_length and capabilities in GET /v1/models ([#309](https://github.com/defilantech/dluth/issues/309)) ([b2d5eb0](https://github.com/defilantech/dluth/commit/b2d5eb061cd294c3d721163a9ffa6722f1838de8))
+* **serve:** map Ling-3.3 reasoning_effort to thinking budgets and accept chat_template_kwargs.enable_thinking ([#270](https://github.com/defilantech/dluth/issues/270)) ([70a637f](https://github.com/defilantech/dluth/commit/70a637f21c8e3eb6d58e10ecf1b14bb8a07a105f))
+* **serve:** reclaim cancelled active slots before admitting queued requests ([#307](https://github.com/defilantech/dluth/issues/307)) ([9e958cd](https://github.com/defilantech/dluth/commit/9e958cd5b7c2905290d6928c1b8afa73b4901adf))
+
+
+### Bug Fixes
+
+* **serve:** suppress empty EOS after forced Ling-3.3 think close ([#272](https://github.com/defilantech/dluth/issues/272)) ([c47eb8c](https://github.com/defilantech/dluth/commit/c47eb8c93b56f0fa9f0ea5c2bcf42c00ac36d674))
+
+
+### Performance Improvements
+
+* **cuda:** reclaim DeepSeek-V4.1 1M scratch headroom and shard DSA indexer across ranks ([#314](https://github.com/defilantech/dluth/issues/314)) ([93034c1](https://github.com/defilantech/dluth/commit/93034c16443ab3bd999bb73684ad327a9ce7935e))
+* **serve:** use O(1) 1M SuffixIndex and hybrid DSpark tail for DeepSeek-V4.1 ([#313](https://github.com/defilantech/dluth/issues/313)) ([c46dfbe](https://github.com/defilantech/dluth/commit/c46dfbe501a99ec1c5d0f3f5f842485dbb8fb4df))
+
+
+### Documentation
+
+* **analysis:** add gap analysis of dluth vs warpgrid v1.0.0 ([#273](https://github.com/defilantech/dluth/issues/273)) ([895ab6c](https://github.com/defilantech/dluth/commit/895ab6c36724a9b7eb9bc2a18d30b02e0eadd397))
+
 ## [0.1.15](https://github.com/defilantech/dluth/compare/v0.1.14...v0.1.15) (2027-01-01)
 
 
